@@ -109,11 +109,11 @@ window.$docsify = Object.assign(lejiConfig, {
    // emitted app-root absolute (leading slash) so they are unaffected. Without
    // this, a `../`-style link on a nested page escapes the router entirely.
    relativePath: true,
-   // A missing document renders Docsify's in-app not-found message; the vendored
-   // runtime's default (true) would issue a second, always-failing fetch for a
-   // `_404.md` no layer ships. The primary missing-document 404 is inherent to
-   // static serving.
-   notFoundPage: false,
+   // The generated not-found page, which ships live and exported. The route guard
+   // below answers a route the layer has no page for with it before any request is
+   // made; this setting covers a navigation whose route list could not be read, where
+   // Docsify's one failing fetch then falls back to the same page.
+   notFoundPage: '_404.md',
    subMaxLevel: 3,
    auto2top: true,
    // Docsify's script execution runs a `new Function(...)` over a rendered page's
@@ -157,6 +157,93 @@ window.$docsify = Object.assign(lejiConfig, {
             next(container.innerHTML);
          });
       },
+      function routeGuard(hook, vm) {
+         // The browser knows the complete route set before it asks for a route: the
+         // generated _routes.json, read fresh before each document fetch (the local
+         // server regenerates it with the sidebar; an export carries it frozen with
+         // its tree). A markdown route the set does not name is answered with the
+         // generated _404.md instead of a request for a file that is not there.
+         // Docsify has no pre-fetch hook and its router does not exist yet at init,
+         // so the document fetch itself is wrapped here, and router.getFile is patched
+         // on the wrapper's first run. The bracket is one call wide: the wrapped fetch's
+         // first getFile call resolves its own document, and that call alone may be
+         // substituted. Everything the same fetch goes on to do, which for a document
+         // Docsify already holds includes rendering, loading the sidebar, and doneEach
+         // with the search plugin's index fetches, sees the bracket closed, as does the
+         // not-found fallback's own fetch. A list that cannot be fetched or parsed turns
+         // the check off for that navigation.
+         var routes = null;
+         var resolving = false;
+         var navigation = 0;
+         var guarded = false;
+         // The content base as the router resolves files under it, taken once from a
+         // sentinel route: getBasePath() names the page itself when the viewer is opened
+         // through an explicit index.html, while files still resolve under the content
+         // directory. Null when an alias rewrites the sentinel, which leaves the check
+         // off for the session.
+         var base = null;
+         var sentinel = 'leji-route-probe.md';
+         function guard(router) {
+            var getFile = router.getFile;
+            var probe = getFile.call(router, '/leji-route-probe');
+            if (typeof probe === 'string' && probe.slice(-sentinel.length) === sentinel) {
+               base = probe.slice(0, probe.length - sentinel.length);
+            }
+            router.getFile = function (route, isRelative) {
+               var file = getFile.apply(this, arguments);
+               // The relative form is the router's parse, which names the route
+               // itself: it stays the requested route whatever page renders for it.
+               if (!resolving || isRelative || routes === null) return file;
+               resolving = false;
+               if (typeof file !== 'string' || file.indexOf(base) !== 0 || !/\.md$/.test(file)) return file;
+               var key;
+               try {
+                  key = decodeURIComponent(file.slice(base.length));
+               } catch (e) {
+                  key = null; // no listed route decodes from a malformed escape
+               }
+               if (key !== null && routes.has(key)) return file;
+               vm.lejiRouteMissing = true;
+               return base + '_404.md';
+            };
+         }
+         hook.init(function () {
+            var original = vm._fetch;
+            vm._fetch = function () {
+               var self = this;
+               var args = arguments;
+               var current = ++navigation;
+               if (!guarded) {
+                  guard(self.router);
+                  guarded = true;
+               }
+               fetch(lejiContentBase + '_routes.json', { cache: 'no-store' })
+                  .then(function (r) {
+                     return r.ok ? r.json() : null;
+                  })
+                  .then(function (list) {
+                     return list && Array.isArray(list.routes) ? new Set(list.routes) : null;
+                  })
+                  .catch(function () {
+                     return null;
+                  })
+                  .then(function (set) {
+                     // A later navigation began while this list was read; that one renders.
+                     if (current !== navigation) return;
+                     routes = base === null ? null : set;
+                     vm.lejiRouteMissing = false;
+                     resolving = true;
+                     try {
+                        original.apply(self, args);
+                     } finally {
+                        // A route the fetch answers without a getFile call (an absolute
+                        // one) leaves the bracket open; it closes here.
+                        resolving = false;
+                     }
+                  });
+            };
+         });
+      },
       function categoryBadge(hook, vm) {
          // Top-right classification chip: the category (emoji + label) every
          // governed page carries for agents, made visible to people. Records
@@ -166,6 +253,12 @@ window.$docsify = Object.assign(lejiConfig, {
          var cfg = window.$docsify;
          if (!cfg.lejiIndexRel || !cfg.lejiCategories) return;
          hook.doneEach(function () {
+            // The not-found page classifies as nothing: no chip, and no index fetch.
+            if (vm.lejiRouteMissing === true) {
+               var stale = document.querySelector('.lj-cat');
+               if (stale) stale.remove();
+               return;
+            }
             var rel = vm.route && vm.route.file ? vm.route.file : '';
             fetch(lejiContentBase + cfg.lejiIndexRel, { cache: 'no-store' })
                .then(function (r) {
@@ -256,9 +349,12 @@ window.$docsify = Object.assign(lejiConfig, {
          // In the light scheme the nodes take the layer's accent color, and the
          // node-text color is the SDK's, computed at generation time over every
          // color form the manifest accepts; the local fallback covers only a viewer
-         // tree generated before that field shipped. In the dark scheme the palette
-         // is fixed, because an authored accent that reads on white need not read
-         // on the dark ground.
+         // tree generated before that field shipped. In the dark scheme the grounds
+         // are fixed, because an authored accent that reads on white need not read
+         // on the dark ground. Lines take the link tone the generator derives from
+         // the context layer's primary (lejiTones, absent for a context layer that sets none), and
+         // edge labels, whose text is the node text color, sit on a ground of their
+         // own in both schemes rather than on mermaid's default.
 
          // The scheme the layer named, stamped on the root element at generation
          // time, or nothing at all where the choice is the reader's system's. A
@@ -270,12 +366,13 @@ window.$docsify = Object.assign(lejiConfig, {
          var darkScheme =
             forced === null && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
          function themeVariables() {
+            var tones = window.$docsify.lejiTones;
             if (forced === 'dark' || (darkScheme && darkScheme.matches)) {
                return {
                   primaryColor: '#1b2422',
                   primaryTextColor: '#f2f4f3',
-                  primaryBorderColor: '#70d8c2',
-                  lineColor: '#70d8c2',
+                  primaryBorderColor: tones ? tones.dark.link : '#70d8c2',
+                  lineColor: tones ? tones.dark.link : '#70d8c2',
                   secondaryColor: '#161e1d',
                   tertiaryColor: '#131a19',
                   background: '#131a19',
@@ -283,12 +380,18 @@ window.$docsify = Object.assign(lejiConfig, {
                   darkMode: true,
                };
             }
+            var textColor =
+               window.$docsify.lejiMermaidTextColor || lejiMermaidTextColor(window.$docsify.themeColor);
             return {
                primaryColor: window.$docsify.themeColor,
-               primaryTextColor:
-                  window.$docsify.lejiMermaidTextColor || lejiMermaidTextColor(window.$docsify.themeColor),
-               lineColor: '#666',
+               primaryTextColor: textColor,
+               lineColor: tones ? tones.light.link : '#666',
                tertiaryColor: '#f7f8f5',
+               // Edge-label text is the node text color, so its ground is one that
+               // color reads on: the primary where the text is white, the code ground
+               // otherwise.
+               edgeLabelBackground:
+                  textColor === '#ffffff' ? window.$docsify.themeColor : tones ? tones.light.codeBg : '#e8f4ee',
             };
          }
          // Mermaid bakes its colors into the SVG it writes, so CSS cannot re-theme a

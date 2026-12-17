@@ -10,14 +10,14 @@ entries that contain them or are contained by them, and a path that is itself a
 governed document signals that document's category for decision and mount
 matching without expanding it; only a category the task explicitly names expands
 that category's intent documents and record candidates. Topics select sibling
-mounts and nothing else. Prints the expanded categories and the signalled ones,
-the governed documents (with each document's review horizon and whether it has
-expired), the record candidates a reader loads by judgment, the live decision
-records routed to the task, and the sibling mounts the supplied category and
-topic signals match. It computes the scope-dependent portion only: the boot
-profile's unconditional load set and the active agent profile's requiredRead are
-the caller's baseline and are never emitted here. Reads and reports context; it
-never executes a task.
+mounts and nothing else. Prints the expanded categories, the governed documents
+(with each document's review horizon and whether it has expired), the record
+candidates a reader loads by judgment, the live decision records routed to the
+task, and the sibling mounts the supplied category and topic signals match; the
+signalled categories are in the `--json` document, as `categorySignals`. It
+computes the scope-dependent portion only: the boot profile's unconditional load
+set and the active agent profile's requiredRead are the caller's baseline and
+are never emitted here. Reads and reports context; it never executes a task.
 
 Details:
    - --paths and --categories take comma-separated values; either or both may be

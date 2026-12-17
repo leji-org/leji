@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/leji-org/leji/packages/sdk-go/internal/fsx"
 )
 
 // PlanStatus is the disposition of a single path in a planned operation.
@@ -28,6 +30,9 @@ const (
 type PlannedWrite struct {
 	Rel     string
 	Content string
+	// Note is what an overwrite of this file does, where the conversion note does not
+	// say it; empty for the conversion note.
+	Note string
 }
 
 // PlanEntry is one classified path in a write plan.
@@ -46,16 +51,21 @@ func Build(rootAbs string, writes []PlannedWrite, wontModify, overwrite []string
 	}
 	entries := make([]PlanEntry, 0, len(writes)+len(wontModify))
 	for _, w := range writes {
+		// Walked from the root before the test: a path through a link that leaves the
+		// root is not present here, and the guarded write that follows refuses it.
+		target := filepath.Join(rootAbs, w.Rel)
 		exists := false
-		if _, err := os.Stat(filepath.Join(rootAbs, w.Rel)); err == nil {
-			exists = true
+		if fsx.ResolvedWithinRoot(rootAbs, target) {
+			if _, err := os.Stat(target); err == nil {
+				exists = true
+			}
 		}
 		if exists && allowOverwrite[w.Rel] {
-			entries = append(entries, PlanEntry{
-				Rel:    w.Rel,
-				Status: Overwrite,
-				Note:   "convert to a boot-profile redirect (content migrated first)",
-			})
+			note := w.Note
+			if note == "" {
+				note = "convert to a boot-profile redirect (content migrated first)"
+			}
+			entries = append(entries, PlanEntry{Rel: w.Rel, Status: Overwrite, Note: note})
 			continue
 		}
 		status := Create

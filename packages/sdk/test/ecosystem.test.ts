@@ -4,7 +4,7 @@ import * as Module from 'node:module';
 import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ECOSYSTEM_TEXT } from '../dist/lib/ecosystem.js';
 import {
@@ -26,9 +26,17 @@ function serialize(report: EcosystemReport): string {
    return JSON.stringify({ ecosystem: report }, null, 2) + '\n';
 }
 
+const temps: string[] = [];
+
 function tmpRoot(name: string): string {
-   return fs.mkdtempSync(path.join(os.tmpdir(), `leji-eco-${name}-`));
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `leji-eco-${name}-`));
+   temps.push(dir);
+   return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** A root holding exactly the given files (contents may be empty: lockfiles are
  * presence-only evidence). */
@@ -619,7 +627,7 @@ test('detectEcosystem: an unreadable manifest consults neither locks nor default
    assert.equal(detectEcosystem(pyDir).reason, 'refused-evidence');
 });
 
-test('detectEcosystem: no walk-up — a parent manifest never answers for the root', () => {
+test('detectEcosystem: no walk-up: a parent manifest never answers for the root', () => {
    const parent = plant('parent', { 'package.json': '{}', 'package-lock.json': '' });
    const child = path.join(parent, 'child');
    fs.mkdirSync(child);

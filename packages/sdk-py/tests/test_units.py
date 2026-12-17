@@ -1,6 +1,7 @@
 """Unit tests mirroring packages/sdk/test/units.test.ts."""
 
 import binascii
+import datetime as dt
 import hashlib
 import http.client
 import json
@@ -9,12 +10,13 @@ import posixpath
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-import datetime as dt
-
+import pytest
 from helpers.copytree import copy_tree
+
 from leji import (
     RouteInput,
     check_changelog_append_only,
@@ -22,6 +24,7 @@ from leji import (
     compact_changelog,
     conformance_report,
     freshness_report,
+    generate_index,
     generate_viewer,
     load_manifest,
     render_overview,
@@ -31,17 +34,21 @@ from leji import (
     validate_layer,
     write_index,
 )
-from leji.fsx import under_path, walk_md
-from leji.viewer_cmd import SidebarGroup, build_layer_map
-from leji.manifest import Manifest, bind_agent_in_manifest_text
+from leji.frontmatter import parse_frontmatter
+from leji.fsx import join_under_root, under_path, walk_md
+from leji.indexfile import parse_index_file
+from leji.indexgen import _content_hash
+from leji.init_cmd import _index_can_name_root, _yaml_scalar
 from leji.layer import (
     excluded_from_categories,
     scan_agent_profiles,
     scan_categories,
     scan_decision_records,
 )
+from leji.manifest import Manifest, bind_agent_in_manifest_text
 from leji.route import RoutedRecord
 from leji.status import ShadowedSelector
+from leji.viewer_cmd import SidebarGroup, build_layer_map
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "examples" / "monorepo"
@@ -102,26 +109,21 @@ def test_no_machine_block_agents_and_decisions_resolve_to_defaults(tmp_path: Pat
     agents_dir = layer / "docs" / "agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
     (agents_dir / "core.md").write_text(
-        "\n".join(
-            [
-                "---",
-                "id: core",
-                "name: Core",
-                "role: core",
-                "requiredRead:",
-                "  - docs/boot-profile.md",
-                "mustAskWhen:",
-                "  - a proposal weakens an invariant",
-                "freshness:",
-                "  reviewAfter: 2020-01-01",
-                "---",
-                "",
-                "# Core",
-                "",
-                "A profile under the default agents directory.",
-                "",
-            ]
-        )
+        "---\n"
+        "id: core\n"
+        "name: Core\n"
+        "role: core\n"
+        "requiredRead:\n"
+        "  - docs/boot-profile.md\n"
+        "mustAskWhen:\n"
+        "  - a proposal weakens an invariant\n"
+        "freshness:\n"
+        "  reviewAfter: 2020-01-01\n"
+        "---\n"
+        "\n"
+        "# Core\n"
+        "\n"
+        "A profile under the default agents directory.\n"
     )
 
     # scan_agent_profiles finds the profile at the undeclared-but-defaulted path.
@@ -260,7 +262,6 @@ def test_declared_vendor_adapter_that_redirects_passes(tmp_path: Path) -> None:
 
 
 def test_legacy_leji_dir_is_one_warning_never_the_root_tree(tmp_path: Path, monkeypatch) -> None:
-    from leji import fsx
     from leji.findings import Finding
 
     legacy = Finding(
@@ -280,17 +281,26 @@ def test_legacy_leji_dir_is_one_warning_never_the_root_tree(tmp_path: Path, monk
     (layer / "docs" / ".leji" / "x").write_text("")
     # The migration case: the old tree present, the root tree not yet created.
     assert validate_layer(str(layer)).findings == [legacy]
-    # A resolver that throws is a different tree, never a failure.
-    root_leji = str(layer / ".leji")
+    # A resolver that throws is a different tree, never a failure: a dangling root .leji
+    # symlink that disappears between lstat and readlink. The walk reads the link at the
+    # root's resolved spelling, so that is the spelling the patch matches.
+    root_leji = layer / ".leji"
+    root_leji.symlink_to("gone")
+    resolved_root_leji = os.path.join(os.path.realpath(layer), ".leji")
+    real_readlink = os.readlink
+    state = {"thrown": False}
 
-    def throwing(abs_path: str) -> str | None:
-        if abs_path == root_leji:
-            raise FileNotFoundError(abs_path)
-        return fsx.resolved_path(abs_path)
+    def throwing(path, *args, **kwargs):
+        if os.path.abspath(os.fspath(path)) == resolved_root_leji:
+            state["thrown"] = True
+            raise FileNotFoundError(path)
+        return real_readlink(path, *args, **kwargs)
 
-    monkeypatch.setattr("leji.validate.resolved_path", throwing)
+    monkeypatch.setattr(os, "readlink", throwing)
     assert validate_layer(str(layer)).findings == [legacy], "a throwing resolution still warns"
     monkeypatch.undo()
+    assert state["thrown"], "the root side threw inside the resolution"
+    root_leji.unlink()
     # A stat failure on the candidate is no directory: no finding, and no exception.
     candidate = layer / "docs" / ".leji"
     real_is_dir = Path.is_dir
@@ -446,7 +456,7 @@ def test_quality_generated_index_content_exact(tmp_path: Path) -> None:
             "category": "system",
             "kind": "intent",
             "summary": "Money handling, ledger append-only rule, service boundaries.",
-            "freshness": {"reviewAfter": "2026-12-10"},
+            "freshness": {"reviewAfter": "2999-01-01"},
         },
     ]
     assert result.index["schemaVersion"] == "1.0"
@@ -455,6 +465,684 @@ def test_quality_generated_index_content_exact(tmp_path: Path) -> None:
 
     for entry in result.index["entries"]:
         assert _re.fullmatch(r"sha256:[0-9a-f]{16}", entry["contentHash"])
+
+
+# Line endings and the stored index. Every document below is written and read as bytes,
+# never through a text mode, so a carriage return, or a byte that is not UTF-8, is
+# written and compared as itself.
+GLOSSARY = "docs/domain/glossary.md"
+#: The hash the example's committed index holds for its glossary, written from LF.
+GLOSSARY_HASH = "sha256:22d9bcc4fe0ce860"
+GLOSSARY_SUMMARY = "What invoice, credit note, and settlement mean at Acme."
+
+
+def _sha16(data: bytes) -> str:
+    """A stored content hash's form: ``sha256:`` and the first sixteen hex digits."""
+    return "sha256:" + hashlib.sha256(data).hexdigest()[:16]
+
+
+def _read_doc(layer: Path, rel: str) -> bytes:
+    return (layer / rel).read_bytes()
+
+
+def _write_doc(layer: Path, rel: str, data: bytes) -> None:
+    (layer / rel).parent.mkdir(parents=True, exist_ok=True)
+    (layer / rel).write_bytes(data)
+
+
+def _with_crlf(data: bytes) -> bytes:
+    return data.replace(b"\n", b"\r\n")
+
+
+def _read_stored_index(layer: Path) -> dict:
+    return json.loads((layer / "docs" / "context-index.json").read_bytes())
+
+
+def _write_stored_index(layer: Path, index: dict) -> None:
+    (layer / "docs" / "context-index.json").write_bytes(
+        (json.dumps(index, indent=2) + "\n").encode("utf-8")
+    )
+
+
+def _governed_with_crlf(layer: Path) -> None:
+    """Every governed document rewritten with CRLF, as a checkout that converts line
+    endings hands it back, while the stored index stays as it was written."""
+    for entry in _read_stored_index(layer)["entries"]:
+        _write_doc(layer, entry["path"], _with_crlf(_read_doc(layer, entry["path"])))
+
+
+def _as_earlier_release_wrote(layer: Path) -> None:
+    """A stored index with each entry's hash taken over its document's bytes exactly as
+    they now stand, every other field as stored, as earlier releases wrote it."""
+    index = _read_stored_index(layer)
+    for entry in index["entries"]:
+        entry["contentHash"] = _sha16(_read_doc(layer, entry["path"]))
+    _write_stored_index(layer, index)
+
+
+def _error_findings(findings: list) -> list:
+    return [f for f in findings if f.severity == "error"]
+
+
+def _content_hash_rows() -> list:
+    g = (EXAMPLE / GLOSSARY).read_bytes()
+    first_lf = g.index(b"\n")
+    last_lf = g.rindex(b"\n")
+    lone_cr = g.replace(b"Immutable once sent", b"Immutable\r once sent")
+    trailing_cr = g[:last_lf] + b"\r" + g[last_lf + 1 :]
+    return [
+        pytest.param(g, GLOSSARY_HASH, False, id="an LF document"),
+        pytest.param(_with_crlf(g), GLOSSARY_HASH, False, id="every LF as CRLF"),
+        pytest.param(
+            g[:first_lf] + b"\r" + g[first_lf:],
+            GLOSSARY_HASH,
+            False,
+            id="only the first LF as CRLF",
+        ),
+        pytest.param(
+            g[: first_lf + 1] + _with_crlf(g[first_lf + 1 :]),
+            GLOSSARY_HASH,
+            False,
+            id="every LF but the first as CRLF",
+        ),
+        pytest.param(
+            lone_cr, _sha16(lone_cr), True, id="a carriage return inside a line is hashed as it is"
+        ),
+        pytest.param(
+            trailing_cr,
+            _sha16(trailing_cr),
+            True,
+            id="a carriage return in place of the last LF is hashed as it is",
+        ),
+        pytest.param(
+            g.replace(b"\n", b"\r\r\n"),
+            _sha16(_with_crlf(g)),
+            True,
+            id="CR CR LF loses only the carriage return before the LF",
+        ),
+        pytest.param(
+            _with_crlf(g) + b"\xff\xfe\r\n",
+            _sha16(g + b"\xff\xfe\n"),
+            False,
+            id="bytes that are not UTF-8 are read by the same rule",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(("data", "want", "not_the_lf_hash"), _content_hash_rows())
+def test_index_a_documents_content_hash_reads_each_crlf_as_lf_and_no_other_byte(
+    tmp_path: Path, data: bytes, want: str, not_the_lf_hash: bool
+) -> None:
+    # The phrase is in one body line, once, so the carriage return put into it lands
+    # inside a line and nowhere else.
+    assert (EXAMPLE / GLOSSARY).read_bytes().count(b"Immutable once sent") == 1
+    layer = _copy(EXAMPLE, tmp_path)
+    _write_doc(layer, GLOSSARY, data)
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        # For bytes that are not valid UTF-8, this row asks the hash function itself, by
+        # its first value, rather than reading the hash from a generated index.
+        stored = _content_hash(str(layer), GLOSSARY)[0]
+    else:
+        result = generate_index(str(layer), load_manifest(str(layer)).manifest)
+        stored = next(e for e in result.index["entries"] if e["path"] == GLOSSARY)["contentHash"]
+    assert stored == want
+    if not_the_lf_hash:
+        assert stored != GLOSSARY_HASH
+
+
+def _fields(index: dict) -> list:
+    return sorted(
+        ({k: e.get(k) for k in ("id", "path", "contentHash", "summary")} for e in index["entries"]),
+        key=lambda e: e["path"],
+    )
+
+
+def _crlf_committed_index(layer: Path) -> None:
+    _governed_with_crlf(layer)
+    check = check_index(str(layer), load_manifest(str(layer)).manifest)
+    assert check.stale is False
+    assert _error_findings(check.findings) == []
+    validated = validate_layer(str(layer)).findings
+    assert [f for f in validated if f.rule == "index-stale"] == []
+    assert _error_findings(validated) == []
+
+
+def _crlf_earlier_index(layer: Path) -> None:
+    _governed_with_crlf(layer)
+    _as_earlier_release_wrote(layer)
+    check = check_index(str(layer), load_manifest(str(layer)).manifest)
+    assert check.stale is True
+    stale = [f for f in check.findings if f.rule == "index-stale"]
+    assert len(stale) == 1
+    assert stale[0].message.endswith("(entry content drifted); run `leji index`"), stale[0].message
+
+
+def _crlf_earlier_index_written_again(layer: Path) -> None:
+    _governed_with_crlf(layer)
+    _as_earlier_release_wrote(layer)
+    manifest = load_manifest(str(layer)).manifest
+    assert _error_findings(write_index(str(layer), manifest).findings) == []
+    assert check_index(str(layer), manifest).stale is False
+    assert _fields(_read_stored_index(layer)) == _fields(_read_stored_index(EXAMPLE))
+
+
+def _crcrlf_against_earlier_crlf(layer: Path) -> None:
+    _write_doc(layer, GLOSSARY, _with_crlf(_read_doc(layer, GLOSSARY)))
+    _as_earlier_release_wrote(layer)
+    before = _fields(_read_stored_index(layer))
+    _write_doc(layer, GLOSSARY, _read_doc(layer, GLOSSARY).replace(b"\r\n", b"\r\r\n"))
+    manifest = load_manifest(str(layer)).manifest
+    assert check_index(str(layer), manifest).stale is False
+    write_index(str(layer), manifest)
+    assert _fields(_read_stored_index(layer)) == before
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(
+            _crlf_committed_index, id="every governed document with CRLF, the committed index"
+        ),
+        pytest.param(
+            _crlf_earlier_index,
+            id="the same documents, the stored index as an earlier release wrote it",
+        ),
+        pytest.param(_crlf_earlier_index_written_again, id="then the index written again"),
+        pytest.param(
+            _crcrlf_against_earlier_crlf,
+            id="one document with CRLF in an earlier release's index,"
+            " then CR CR LF in place of each CR LF",
+        ),
+    ],
+)
+def test_index_check_and_validate_governed_documents_with_crlf_are_current_against_an_index_written_from_lf(
+    tmp_path: Path, row: Callable[[Path], None]
+) -> None:
+    row(_copy(EXAMPLE, tmp_path))
+
+
+_Step = Callable[[Path], None]
+
+
+def _steps(*all_steps: _Step) -> _Step:
+    def run(layer: Path) -> None:
+        for step in all_steps:
+            step(layer)
+
+    return run
+
+
+def _add(rel: str, data: bytes) -> _Step:
+    return lambda layer: _write_doc(layer, rel, data)
+
+
+def _rewrite(rel: str, edit: Callable[[bytes], bytes]) -> _Step:
+    return lambda layer: _write_doc(layer, rel, edit(_read_doc(layer, rel)))
+
+
+def _mv(src: str, dst: str) -> _Step:
+    def run(layer: Path) -> None:
+        (layer / dst).parent.mkdir(parents=True, exist_ok=True)
+        (layer / src).rename(layer / dst)
+
+    return run
+
+
+def _cp(src: str, dst: str) -> _Step:
+    return lambda layer: shutil.copyfile(layer / src, layer / dst)
+
+
+def _rm(rel: str) -> _Step:
+    return lambda layer: (layer / rel).unlink()
+
+
+def _indexed(layer: Path) -> None:
+    result = write_index(str(layer), load_manifest(str(layer)).manifest)
+    assert _error_findings(result.findings) == []
+
+
+def _stored_summary(rel: str, summary: str) -> _Step:
+    def run(layer: Path) -> None:
+        index = _read_stored_index(layer)
+        next(e for e in index["entries"] if e["path"] == rel)["summary"] = summary
+        _write_stored_index(layer, index)
+
+    return run
+
+
+def _governed_with_lf(layer: Path) -> None:
+    for entry in _read_stored_index(layer)["entries"]:
+        _write_doc(layer, entry["path"], _read_doc(layer, entry["path"]).replace(b"\r\n", b"\n"))
+
+
+def _glossary_without_summary(frontmatter_id: bool) -> _Step:
+    # The glossary's frontmatter holds only its summary, so the stored entry is left the
+    # one place that summary is kept.
+    def edit(data: bytes) -> bytes:
+        out = re.sub(
+            rb"^---\nsummary: [^\n]*\n---\n\n",
+            b"---\nid: glossary\n---\n\n" if frontmatter_id else b"",
+            data,
+            count=1,
+        )
+        assert out != data
+        return out
+
+    return _rewrite(GLOSSARY, edit)
+
+
+def _domain(name: str) -> str:
+    return f"docs/domain/{name}"
+
+
+def _system(name: str) -> str:
+    return f"docs/system/{name}"
+
+
+def _carry_rows() -> list:
+    text = b"# Same text\n\nOne line.\n"
+    text_crlf = _with_crlf(text)
+    text_cr_cr_lf = text.replace(b"\n", b"\r\r\n")
+    text_mixed = text.replace(b"\n", b"\r\n", 1)
+    other = b"# Other text\n"
+    kept = b"# Kept text\n\nA document kept at its own path.\n"
+    held = "Held in the index only."
+    terms = _domain("terms.md")
+    alpha, beta, gamma, delta = (
+        _domain(n) for n in ("alpha.md", "beta.md", "gamma.md", "delta.md")
+    )
+    twins = _steps(_add(alpha, text), _add(beta, text), _indexed)
+    crlf_twin_earlier = _steps(
+        _add(alpha, text), _add(beta, text_crlf), _indexed, _as_earlier_release_wrote
+    )
+    crlf_twin_indexed = _steps(_add(alpha, text), _add(beta, text_crlf), _indexed)
+    rows: list[dict] = [
+        {
+            "label": "an LF document renamed, the committed index",
+            "change": _mv(GLOSSARY, terms),
+            "ids": {terms: "glossary"},
+            "vanished": [],
+        },
+        {
+            "label": "a CRLF document renamed, the committed index written from LF",
+            "before": _governed_with_crlf,
+            "change": _mv(GLOSSARY, terms),
+            "ids": {terms: "glossary"},
+            "vanished": [],
+        },
+        {
+            "label": "a CRLF document renamed, an earlier release's index of it",
+            "before": _steps(_governed_with_crlf, _as_earlier_release_wrote),
+            "change": _mv(GLOSSARY, terms),
+            "ids": {terms: "glossary"},
+            "summaries": {terms: GLOSSARY_SUMMARY},
+            "vanished": [],
+        },
+        {
+            "label": "an earlier release's index of CRLF documents met on an LF checkout",
+            "before": _steps(_governed_with_crlf, _as_earlier_release_wrote, _governed_with_lf),
+            "change": _mv(GLOSSARY, terms),
+            "ids": {terms: "terms"},
+            "vanished": ["glossary"],
+        },
+        {
+            "label": "a summary held only in the stored index is carried",
+            "before": _steps(
+                _glossary_without_summary(False), _governed_with_crlf, _as_earlier_release_wrote
+            ),
+            "change": _mv(GLOSSARY, terms),
+            "ids": {terms: "glossary"},
+            "summaries": {terms: GLOSSARY_SUMMARY},
+        },
+        {
+            "label": "a summary held only in the stored index is carried beside a frontmatter id",
+            "before": _steps(
+                _glossary_without_summary(True), _governed_with_crlf, _as_earlier_release_wrote
+            ),
+            "change": _mv(GLOSSARY, terms),
+            "ids": {terms: "glossary"},
+            "summaries": {terms: GLOSSARY_SUMMARY},
+        },
+        {
+            "label": "a CRLF document renamed while its LF twin stays, an earlier release's index",
+            "before": crlf_twin_earlier,
+            "change": _mv(beta, gamma),
+            "ids": {gamma: "beta", alpha: "alpha"},
+            "vanished": [],
+            "errors": [],
+        },
+        {
+            "label": "a CRLF document renamed and its LF twin removed, an earlier release's index",
+            "before": crlf_twin_earlier,
+            "change": _steps(_rm(alpha), _mv(beta, gamma)),
+            "ids": {gamma: "gamma"},
+            "vanished": ["alpha", "beta"],
+        },
+        {
+            "label": "an LF document and its CRLF twin both renamed, an earlier release's index",
+            "before": crlf_twin_earlier,
+            "change": _steps(_mv(alpha, gamma), _mv(beta, delta)),
+            "ids": {gamma: "alpha", delta: "delta"},
+            "vanished": ["beta"],
+        },
+        {
+            "label": "a mixed document a checkout rewrote all in CRLF, renamed, its LF twin removed",
+            "before": _steps(
+                _add(alpha, text),
+                _add(beta, text_mixed),
+                _indexed,
+                _as_earlier_release_wrote,
+                _stored_summary(alpha, held),
+            ),
+            "change": _steps(
+                _rewrite(beta, lambda data: re.sub(rb"\r?\n", b"\r\n", data)),
+                _rm(alpha),
+                _mv(beta, gamma),
+            ),
+            "ids": {gamma: "alpha"},
+            "summaries": {gamma: held},
+            "vanished": ["beta"],
+        },
+        {
+            "label": "an LF document renamed while its CRLF twin stays, indexed by this release",
+            "before": crlf_twin_indexed,
+            "change": _mv(alpha, gamma),
+            "ids": {gamma: "alpha"},
+            "vanished": [],
+        },
+        {
+            "label": "an LF document removed and its CRLF twin renamed, indexed by this release",
+            "before": crlf_twin_indexed,
+            "change": _steps(_rm(alpha), _mv(beta, gamma)),
+            "ids": {gamma: "gamma"},
+            "vanished": ["alpha", "beta"],
+        },
+        {
+            "label": "a CR CR LF document removed and its CRLF twin renamed, indexed by this release",
+            "before": _steps(_add(alpha, text_crlf), _add(beta, text_cr_cr_lf), _indexed),
+            "change": _steps(_rm(beta), _mv(alpha, gamma)),
+            "ids": {gamma: "gamma"},
+            "vanished": ["alpha", "beta"],
+        },
+        {
+            "label": (
+                "a CRLF document renamed, its CRLF and LF twins removed, an earlier release's index"
+            ),
+            "before": _steps(
+                _add(alpha, text),
+                _add(beta, text_crlf),
+                _add(_domain("beta-two.md"), text_crlf),
+                _indexed,
+                _as_earlier_release_wrote,
+            ),
+            "change": _steps(_rm(alpha), _rm(_domain("beta-two.md")), _mv(beta, gamma)),
+            "ids": {gamma: "gamma"},
+            "vanished": ["alpha", "beta", "beta-two"],
+        },
+        {
+            "label": "CR CR LF in place of the CR LF an earlier release hashed, and a rename",
+            "before": _steps(
+                _glossary_without_summary(False),
+                _rewrite(GLOSSARY, _with_crlf),
+                _as_earlier_release_wrote,
+            ),
+            "change": _steps(
+                _rewrite(GLOSSARY, lambda data: data.replace(b"\r\n", b"\r\r\n")),
+                _mv(GLOSSARY, terms),
+            ),
+            "ids": {terms: "glossary"},
+            "summaries": {terms: GLOSSARY_SUMMARY},
+            "vanished": [],
+        },
+        {
+            "label": "CR LF in place of the CR CR LF this release hashed, and a rename",
+            "before": _steps(_add(delta, text_cr_cr_lf), _indexed, _stored_summary(delta, held)),
+            "change": _steps(
+                _rewrite(delta, lambda data: data.replace(b"\r\r\n", b"\r\n")),
+                _mv(delta, gamma),
+            ),
+            "ids": {gamma: "delta"},
+            "summaries": {gamma: held},
+            "vanished": [],
+        },
+        {
+            "label": "a renamed document not carried falls back to a file name with no letter or digit",
+            "before": _steps(_add(alpha, text), _indexed),
+            "change": _steps(_mv(alpha, _domain("中文.md")), _add(_domain("copy.md"), text_crlf)),
+            "ids": {_domain("copy.md"): "copy"},
+            "vanished": ["alpha"],
+            "errors": [f'id-pattern {_domain("中文.md")}: derived id "" is not lowercase-hyphen'],
+        },
+        {
+            "label": "a copy beside its original gets its own id",
+            "change": _cp(GLOSSARY, terms),
+            "ids": {GLOSSARY: "glossary", terms: "terms"},
+            "vanished": [],
+            "errors": [],
+        },
+        {
+            "label": "a document moved and copied gives both new paths fresh ids",
+            "change": _steps(_mv(GLOSSARY, terms), _cp(terms, _domain("terms-copy.md"))),
+            "ids": {terms: "terms", _domain("terms-copy.md"): "terms-copy"},
+            "vanished": ["glossary"],
+            "errors": [],
+        },
+        {
+            "label": (
+                "a new document of the moved one's old file name, visited first,"
+                " steps around the carried id"
+            ),
+            "change": _steps(
+                _mv(GLOSSARY, _system("zeta.md")), _add(_system("glossary.md"), other)
+            ),
+            "ids": {_system("zeta.md"): "glossary", _system("glossary.md"): "system-glossary"},
+            "summaries": {_system("zeta.md"): GLOSSARY_SUMMARY},
+            "errors": [],
+        },
+        {
+            "label": (
+                "a new document of the moved one's old file name, visited after it,"
+                " gets the same id"
+            ),
+            "change": _steps(_mv(GLOSSARY, _domain("a.md")), _add(_system("glossary.md"), other)),
+            "ids": {_domain("a.md"): "glossary", _system("glossary.md"): "system-glossary"},
+            "errors": [],
+        },
+        {
+            "label": "byte-identical twins, one renamed while the other stays",
+            "before": twins,
+            "change": _mv(beta, gamma),
+            "ids": {gamma: "beta", alpha: "alpha"},
+            "vanished": [],
+        },
+        {
+            "label": "byte-identical twins, both renamed",
+            "before": twins,
+            "change": _steps(_mv(alpha, gamma), _mv(beta, delta)),
+            "ids": {gamma: "gamma", delta: "delta"},
+            "vanished": ["alpha", "beta"],
+        },
+        {
+            "label": "byte-identical twins, one removed and the other renamed",
+            "before": twins,
+            "change": _steps(_rm(alpha), _mv(beta, gamma)),
+            "ids": {gamma: "gamma"},
+            "vanished": ["alpha", "beta"],
+        },
+        {
+            "label": "a twin renamed and copied, the copy visited first",
+            "before": twins,
+            "change": _steps(_mv(beta, gamma), _cp(gamma, delta)),
+            "ids": {alpha: "alpha", gamma: "gamma", delta: "delta"},
+            "vanished": ["beta"],
+            "errors": [],
+        },
+        {
+            "label": "a twin renamed and copied, the copy visited after",
+            "before": twins,
+            "change": _steps(_mv(beta, gamma), _cp(gamma, _domain("zeta.md"))),
+            "ids": {alpha: "alpha", gamma: "gamma", _domain("zeta.md"): "zeta"},
+            "vanished": ["beta"],
+            "errors": [],
+        },
+        {
+            "label": "a twin renamed beside a new document of its old file name, visited first",
+            "before": twins,
+            "change": _steps(_mv(beta, _system("zeta.md")), _add(_system("beta.md"), other)),
+            "ids": {_system("zeta.md"): "beta", _system("beta.md"): "system-beta"},
+            "vanished": [],
+            "errors": [],
+        },
+        {
+            "label": "a twin renamed beside a new document of its old file name, visited after it",
+            "before": twins,
+            "change": _steps(_mv(beta, _domain("a.md")), _add(_system("beta.md"), other)),
+            "ids": {_domain("a.md"): "beta", _system("beta.md"): "system-beta"},
+            "vanished": [],
+            "errors": [],
+        },
+        {
+            "label": (
+                "a carried id that another document declares in its frontmatter still stops the run"
+            ),
+            "before": twins,
+            "change": _steps(
+                _mv(beta, gamma), _add(_system("new.md"), b"---\nid: beta\n---\n\n# New\n")
+            ),
+            "errors": [
+                f'id-duplicate {_system("new.md")}: index id "beta" already used by {gamma}'
+            ],
+        },
+        {
+            "label": (
+                "a twin renamed beside a new document of its old file name,"
+                " the prefixed id kept by a document visited later"
+            ),
+            "before": _steps(
+                _add(alpha, text),
+                _add(beta, text),
+                _add(_system("beta.md"), kept),
+                _indexed,
+                _mv(_system("beta.md"), _system("zeta.md")),
+                _indexed,
+            ),
+            "change": _steps(_mv(beta, gamma), _add(_system("beta.md"), other)),
+            "ids": {
+                gamma: "beta",
+                _system("beta.md"): "system-beta-2",
+                _system("zeta.md"): "system-beta",
+            },
+            "vanished": [],
+            "errors": [],
+        },
+        {
+            "label": (
+                "a twin moved beside a new document of its old file name, visited first,"
+                " the prefixed id kept by a document visited later"
+            ),
+            "before": _steps(
+                _add(alpha, text), _add(beta, text), _add(_system("system-beta.md"), kept), _indexed
+            ),
+            "change": _steps(_mv(beta, _system("zeta.md")), _add(_system("beta.md"), other)),
+            "ids": {
+                _system("zeta.md"): "beta",
+                _system("beta.md"): "system-beta-2",
+                _system("system-beta.md"): "system-beta",
+            },
+            "errors": [],
+        },
+        {
+            "label": (
+                "a twin moved beside a new document of its old file name, visited first,"
+                " the prefixed id declared by a document visited later"
+            ),
+            "before": twins,
+            "change": _steps(
+                _mv(beta, _system("zeta.md")),
+                _add(_system("system-beta.md"), b"---\nid: system-beta\n---\n\n" + kept),
+                _add(_system("beta.md"), other),
+            ),
+            "ids": {
+                _system("zeta.md"): "beta",
+                _system("beta.md"): "system-beta-2",
+                _system("system-beta.md"): "system-beta",
+            },
+            "errors": [],
+        },
+        {
+            "label": (
+                "a new document whose file-name id another document keeps at its stored path,"
+                " visited first"
+            ),
+            "before": _steps(_mv(GLOSSARY, _system("zeta.md")), _indexed),
+            "change": _add(_system("glossary.md"), other),
+            "ids": {_system("glossary.md"): "system-glossary", _system("zeta.md"): "glossary"},
+            "summaries": {_system("zeta.md"): GLOSSARY_SUMMARY},
+            "errors": [],
+        },
+        {
+            "label": (
+                "a new document whose file-name id another document keeps at its stored path,"
+                " visited after it"
+            ),
+            "before": _steps(_mv(GLOSSARY, _domain("a.md")), _indexed),
+            "change": _add(_system("glossary.md"), other),
+            "ids": {_domain("a.md"): "glossary", _system("glossary.md"): "system-glossary"},
+        },
+        {
+            "label": (
+                "a new document whose file-name id another document declares in its frontmatter,"
+                " visited first"
+            ),
+            "change": _steps(
+                _add(_system("alpha.md"), other),
+                _add(_system("zeta.md"), b"---\nid: alpha\n---\n\n" + kept),
+            ),
+            "ids": {_system("alpha.md"): "system-alpha", _system("zeta.md"): "alpha"},
+            "errors": [],
+        },
+        {
+            "label": (
+                "a new document whose file-name id another document declares in its frontmatter,"
+                " visited after it"
+            ),
+            "change": _steps(
+                _add(_domain("zeta.md"), b"---\nid: alpha\n---\n\n" + kept),
+                _add(_system("alpha.md"), other),
+            ),
+            "ids": {_domain("zeta.md"): "alpha", _system("alpha.md"): "system-alpha"},
+        },
+    ]
+    return [pytest.param(row, id=row["label"]) for row in rows]
+
+
+@pytest.mark.parametrize("row", _carry_rows())
+def test_index_a_moved_document_keeps_its_id_when_its_content_is_unchanged_line_endings_aside_and_the_move_is_unambiguous(
+    tmp_path: Path, row: dict
+) -> None:
+    layer = _copy(EXAMPLE, tmp_path)
+    if "before" in row:
+        row["before"](layer)
+    row["change"](layer)
+    result = generate_index(str(layer), load_manifest(str(layer)).manifest)
+    by_path = {e["path"]: e for e in result.index["entries"]}
+    if "ids" in row:
+        assert {rel: by_path.get(rel, {}).get("id") for rel in row["ids"]} == row["ids"]
+    if "summaries" in row:
+        got = {rel: by_path.get(rel, {}).get("summary") for rel in row["summaries"]}
+        assert got == row["summaries"]
+    if "vanished" in row:
+        named = sorted(
+            m.group(1)
+            for f in result.findings
+            if f.rule == "id-vanished" and (m := re.match(r'stored id "([^"]*)"', f.message))
+        )
+        assert named == row["vanished"]
+    if "errors" in row:
+        got_errors = [f"{f.rule} {f.path}: {f.message}" for f in _error_findings(result.findings)]
+        assert got_errors == row["errors"]
 
 
 def test_quality_duplicate_decision_ids_reported(tmp_path: Path) -> None:
@@ -641,6 +1329,8 @@ def test_changelog_modifying_surviving_entry_fails(tmp_path: Path) -> None:
 
 def test_viewer_generates_viewer_and_sidebar(tmp_path: Path) -> None:
     layer = _copy(EXAMPLE, tmp_path)
+    # drop the example's own overview so the seed runs
+    (layer / "docs" / "overview.md").unlink(missing_ok=True)
     manifest = load_manifest(str(layer)).manifest
     result = generate_viewer(str(layer), manifest)
     assert result.written == [
@@ -678,6 +1368,8 @@ def test_viewer_generates_viewer_and_sidebar(tmp_path: Path) -> None:
         "docs/overview.md",
         ".leji/viewer/_manifest.md",
         ".leji/viewer/_decisions.md",
+        ".leji/viewer/_routes.json",
+        ".leji/viewer/_404.md",
     ]
     viewer = layer / ".leji" / "viewer"
     html = (viewer / "index.html").read_text()
@@ -723,25 +1415,22 @@ def test_viewer_generates_viewer_and_sidebar(tmp_path: Path) -> None:
     assert (viewer / "assets" / "docsify-sidebar-collapse.min.js").is_file()
     assert not (viewer / "assets" / "PROVENANCE.txt").exists()
     sidebar = (viewer / "_sidebar.md").read_text()
-    assert sidebar == "\n".join(
-        [
-            "- [🤖 Boot profile](/boot-profile.md)",
-            "- [📄 Manifest](/_manifest.md)",
-            "",
-            "---",
-            "",
-            "- **🤖 Agents**",
-            "  - [Agent Core](/agents/core.md)",
-            "  - [Thought Partner (Codex)](/agents/thought-partner.md)",
-            "- **📖 Domain**",
-            "  - [Glossary](/domain/glossary.md)",
-            "- **⚙️ System**",
-            "  - [Invariants](/system/invariants.md)",
-            "- **🧭 Decisions**",
-            "  - [Decisions index](/_decisions.md)",
-            "  - [0001. Adopt the Leji context layer](/decisions/0001-adopt-leji.md)",
-            "",
-        ]
+    assert sidebar == (
+        "- [🤖 Boot profile](/boot-profile.md)\n"
+        "- [📄 Manifest](/_manifest.md)\n"
+        "\n"
+        "---\n"
+        "\n"
+        "- **🤖 Agents**\n"
+        "  - [Agent Core](/agents/core.md)\n"
+        "  - [Thought Partner (Codex)](/agents/thought-partner.md)\n"
+        "- **📖 Domain**\n"
+        "  - [Glossary](/domain/glossary.md)\n"
+        "- **⚙️ System**\n"
+        "  - [Invariants](/system/invariants.md)\n"
+        "- **🧭 Decisions**\n"
+        "  - [Decisions index](/_decisions.md)\n"
+        "  - [0001. Adopt the Leji context layer](/decisions/0001-adopt-leji.md)\n"
     )
     generate_viewer(str(layer), manifest)
     assert (viewer / "_sidebar.md").read_text() == sidebar
@@ -847,6 +1536,8 @@ def test_viewer_build_sidebar_skips_out_of_root_boot_and_renders_plain_entries(
 
 def test_viewer_seeds_overview_with_empty_markers(tmp_path: Path) -> None:
     layer = _copy(EXAMPLE, tmp_path)
+    # drop the example's own overview so the seed runs
+    (layer / "docs" / "overview.md").unlink(missing_ok=True)
     manifest = load_manifest(str(layer)).manifest
     generate_viewer(str(layer), manifest)
     overview = layer / "docs" / "overview.md"
@@ -868,6 +1559,8 @@ def test_viewer_map_is_rendered_from_the_index_never_written_into_the_source(
     tmp_path: Path,
 ) -> None:
     layer = _copy(EXAMPLE, tmp_path)
+    # drop the example's own overview so the seed runs
+    (layer / "docs" / "overview.md").unlink(missing_ok=True)
     manifest = load_manifest(str(layer)).manifest
     generate_viewer(str(layer), manifest)
     overview = layer / "docs" / "overview.md"
@@ -1105,23 +1798,20 @@ def test_viewer_serves_a_document_byte_identical_whatever_links_it_carries(
     # the generated sidebar, never a transform over the author's markdown, so the
     # served bytes are the file's. How an image path resolves under relativePath is
     # out of scope here and is deliberately not asserted.
-    body = "\n".join(
-        [
-            "# Links",
-            "",
-            "- [parent](../target.md)",
-            "- [sibling](sibling.md)",
-            "- [root](/root-target.md)",
-            "- [fragment](#fragment)",
-            "- [doc fragment](target.md#fragment)",
-            "- [query](target.md?q=1)",
-            "- [external](https://leji.org/spec)",
-            "",
-            "![x](assets/x.svg)",
-            "",
-            '<img src="assets/x.svg">',
-            "",
-        ]
+    body = (
+        "# Links\n"
+        "\n"
+        "- [parent](../target.md)\n"
+        "- [sibling](sibling.md)\n"
+        "- [root](/root-target.md)\n"
+        "- [fragment](#fragment)\n"
+        "- [doc fragment](target.md#fragment)\n"
+        "- [query](target.md?q=1)\n"
+        "- [external](https://leji.org/spec)\n"
+        "\n"
+        "![x](assets/x.svg)\n"
+        "\n"
+        '<img src="assets/x.svg">\n'
     )
     _write_under(layer, "docs/notes/deep/links.md", body)
     manifest = load_manifest(str(layer)).manifest
@@ -1149,7 +1839,9 @@ def test_viewer_routing_config_ships_in_the_served_and_built_boot_script(
     # config block, so the assertion is on the asset text.
     def assert_routing(boot: str, where: str) -> None:
         assert re.search(r"relativePath:\s*true", boot), f"relativePath is on ({where})"
-        assert re.search(r"notFoundPage:\s*false", boot), f"notFoundPage is off ({where})"
+        assert re.search(r"notFoundPage:\s*'_404\.md'", boot), (
+            f"notFoundPage names the generated page ({where})"
+        )
 
     server, port = _serve_on_free_port(layer, manifest["rootPath"])
     try:
@@ -1178,15 +1870,12 @@ def test_viewer_nested_page_links_resolve_to_documents_the_server_has(tmp_path: 
     _write_under(
         layer,
         "docs/work/README.md",
-        "\n".join(
-            [
-                "# Work",
-                "",
-                "- [workflow](../practice/feature-workflow.md)",
-                "- [spec](spec.md)",
-                "- [glossary](/domain/glossary.md)",
-                "",
-            ]
+        (
+            "# Work\n"
+            "\n"
+            "- [workflow](../practice/feature-workflow.md)\n"
+            "- [spec](spec.md)\n"
+            "- [glossary](/domain/glossary.md)\n"
         ),
     )
     manifest = load_manifest(str(layer)).manifest
@@ -1204,21 +1893,122 @@ def test_viewer_nested_page_links_resolve_to_documents_the_server_has(tmp_path: 
         server.shutdown()
 
 
-def test_viewer_unknown_document_route_404s_with_no_404_page(tmp_path: Path) -> None:
+#: The generated not-found page, byte for byte: identical in every SDK.
+NOT_FOUND_BYTES = (
+    b"# Not found\n\nThis context layer has no page at this address. The sidebar lists the"
+    b" pages this context layer has, and the search box finds one by its text.\n\n"
+    b"[Back to the start page](/)\n"
+)
+
+
+def test_viewer_generated_404_page_has_the_fixed_bytes_and_is_served(tmp_path: Path) -> None:
     layer = _copy(EXAMPLE, tmp_path)
     manifest = load_manifest(str(layer)).manifest
     result = generate_viewer(str(layer), manifest)
     viewer = layer / ".leji" / "viewer"
-    # The config disables Docsify's secondary _404.md fetch (pinned by the routing
-    # config test above) and the viewer generates no such page. That the browser
-    # therefore makes exactly one failing request is verified at the browser level,
-    # not here.
-    assert not (viewer / "_404.md").exists()
-    assert not any(w.endswith("_404.md") for w in result.written)
+    # The page the boot script renders for a route the route list does not name, and
+    # the page Docsify's own not-found fallback fetches when the list cannot be read
+    # (pinned by the routing config test above). That the browser never requests the
+    # missing document is verified at the browser level, not here.
+    assert (viewer / "_404.md").read_bytes() == NOT_FOUND_BYTES
+    assert ".leji/viewer/_404.md" in result.written
     server, port = _serve_on_free_port(layer, manifest["rootPath"])
     try:
-        # The missing document itself is the one 404.
+        assert _get(port, "/content/_404.md") == (200, NOT_FOUND_BYTES)
+        # The server still answers a missing document with a 404.
         assert _get(port, "/content/does-not-exist.md")[0] == 404
+    finally:
+        server.shutdown()
+
+
+def _served_routes(port: int) -> list[str]:
+    """The live route list, parsed, after checking its status and content type."""
+    conn = http.client.HTTPConnection("127.0.0.1", port)
+    try:
+        conn.request("GET", "/content/_routes.json")
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.getheader("content-type") == "application/json; charset=utf-8"
+        return json.loads(resp.read())["routes"]
+    finally:
+        conn.close()
+
+
+def test_viewer_on_a_layer_without_links_served_routes_json_is_generated_and_names_a_late_document(
+    tmp_path: Path,
+) -> None:
+    layer = _copy(EXAMPLE, tmp_path)
+    manifest = load_manifest(str(layer)).manifest
+    generate_viewer(str(layer), manifest)
+    generated = (layer / ".leji" / "viewer" / "_routes.json").read_bytes()
+    server, port = _serve_on_free_port(layer, manifest["rootPath"])
+    try:
+        assert _get(port, "/content/_routes.json") == (200, generated)
+        listed = json.loads(generated)["routes"]
+        for chrome in ("_sidebar.md", "_manifest.md", "_decisions.md", "_404.md", "overview.md"):
+            assert chrome in listed, chrome
+        assert "notes/late.md" not in _served_routes(port)
+        _write_under(layer, "docs/notes/late.md", "# Late\n")
+        assert "notes/late.md" in _served_routes(port), "the next request lists it"
+    finally:
+        server.shutdown()
+
+
+def test_viewer_served_routes_json_names_a_late_node_modules_document(tmp_path: Path) -> None:
+    layer = _copy(EXAMPLE, tmp_path)
+    manifest = load_manifest(str(layer)).manifest
+    generate_viewer(str(layer), manifest)
+    server, port = _serve_on_free_port(layer, manifest["rootPath"])
+    try:
+        assert "node_modules/pkg/README.md" not in _served_routes(port)
+        # The export carries node_modules, and the sidebar walk does not: the cache key
+        # has to cover the wider set or this request would answer from the old list.
+        _write_under(layer, "docs/node_modules/pkg/README.md", "# Package\n")
+        assert "node_modules/pkg/README.md" in _served_routes(port)
+    finally:
+        server.shutdown()
+
+
+def _reviewer_profile(inherits: bool) -> str:
+    lines = [
+        "---",
+        "id: reviewer",
+        "name: Reviewer",
+        "role: reviewer",
+        "purpose: Reviews a change before it lands.",
+        *(["inherits: core"] if inherits else []),
+        "requiredRead:",
+        "  - docs/boot-profile.md",
+        "mustAskWhen:",
+        "  - the change deletes customer data",
+        "---",
+        "",
+        "# Reviewer",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def test_viewer_bound_symlinked_profile_gaining_inherits_is_listed_next_request(
+    tmp_path: Path,
+) -> None:
+    layer = _copy(EXAMPLE, tmp_path)
+    # The bound path is under the content root; its target is outside it. Neither the
+    # walk (which skips the symlink) nor leji.json moves when the target is edited.
+    _write_under(layer, "shared/reviewer.md", _reviewer_profile(False))
+    (layer / "docs" / "roles").mkdir()
+    os.symlink(os.path.join("..", "..", "shared", "reviewer.md"), layer / "docs/roles/reviewer.md")
+    data = json.loads((layer / "leji.json").read_text())
+    data["agents"]["reviewer"] = "docs/roles/reviewer.md"
+    (layer / "leji.json").write_text(json.dumps(data, indent=2) + "\n")
+    manifest = load_manifest(str(layer)).manifest
+    generated = generate_viewer(str(layer), manifest)
+    assert not any(f.severity == "error" for f in generated.findings), generated.findings
+    server, port = _serve_on_free_port(layer, manifest["rootPath"])
+    try:
+        assert "roles/reviewer.md" not in _served_routes(port), "a profile that inherits nothing"
+        (layer / "shared" / "reviewer.md").write_text(_reviewer_profile(True))
+        assert "roles/reviewer.md" in _served_routes(port), "the resolved page is listed"
     finally:
         server.shutdown()
 
@@ -1758,6 +2548,146 @@ def test_viewer_link_that_clears_the_floor_reaches_the_page(tmp_path: Path) -> N
     assert "--leji-link:" not in (layer / ".leji" / "viewer" / "index.html").read_text()
 
 
+# The tones a context layer's primary derives. A context layer that sets viewer.theme.primary gets its
+# link, inline-code and heading tones from that color's hue: shaded toward black in
+# the light scheme and tinted toward white in the dark one, at the smallest step that
+# reaches 4.5:1 on every ground the tone lands on. These cases hold the derivation to
+# that sentence; the contrast arithmetic is _wcag_contrast, this file's own. Mirrors
+# packages/sdk/test/viewer-tones.test.ts.
+
+TONE_LIGHT_GROUNDS = ["#ffffff", "#f8f8f8"]
+TONE_DARK_GROUNDS = ["#161e1d", "#1b2422"]
+
+
+def _clears(tone: str, grounds: list[str]) -> bool:
+    return all(_wcag_contrast(tone, g) >= 4.5 for g in grounds)
+
+
+def _assert_smallest_step(label: str, base: tuple, step, tone: str, grounds: list[str]) -> None:
+    """The step that produced `tone` from `base`, and the proof that it is the
+    smallest: the tone clears every ground, and the step below it does not."""
+    from leji.viewer_cmd import _to_hex
+
+    assert re.fullmatch(r"#[0-9a-f]{6}", tone), f"{label}: a lowercase #rrggbb value"
+    n = next((n for n in range(101) if _to_hex(step(base, n)) == tone), None)
+    assert n is not None, f"{label}: {tone} is a step of the primary's own hue"
+    for ground in grounds:
+        assert _wcag_contrast(tone, ground) >= 4.5, f"{label}: {tone} on {ground}"
+    if _clears(_to_hex(base), grounds):
+        assert tone == _to_hex(base), f"{label}: a primary that clears is used unshaded"
+    else:
+        assert not _clears(_to_hex(step(base, n - 1)), grounds), f"{label}: step {n - 1}"
+
+
+def test_viewer_tones_clear_the_floor_at_the_smallest_step() -> None:
+    """Orange, a dark blue, the Leji green, yellow, and a 4-digit hex with alpha, which
+    the derivation reads composited over white."""
+    from leji.viewer_cmd import _derive_tones, _parse_accent_color, _shade, _tint, _to_hex
+
+    for primary in ("#F97316", "#2244AA", "#009F71", "#FFFF00", "#F978"):
+        base = _parse_accent_color(primary)
+        assert base is not None, primary
+        tones = _derive_tones(primary)
+        assert tones is not None, primary
+        # The light code ground is the primary tinted 90 steps toward white.
+        assert tones["light"]["codeBg"] == _to_hex(_tint(base, 90)), primary
+        _assert_smallest_step(
+            f"{primary} light",
+            base,
+            _shade,
+            tones["light"]["link"],
+            [tones["light"]["codeBg"], *TONE_LIGHT_GROUNDS],
+        )
+        _assert_smallest_step(
+            f"{primary} dark", base, _tint, tones["dark"]["link"], TONE_DARK_GROUNDS
+        )
+
+
+def test_viewer_tones_exercise_both_branches_in_each_scheme() -> None:
+    """Each scheme has a primary that clears unshaded. The dark blue has to be
+    lightened for the dark scheme, and the sidebar ground is the lighter of the two it
+    lands on, so it is the one the step is set by."""
+    from leji.viewer_cmd import _derive_tones
+
+    blue, yellow = _derive_tones("#2244AA"), _derive_tones("#FFFF00")
+    assert blue is not None and yellow is not None
+    assert blue["light"]["link"] == "#2244aa"
+    assert yellow["dark"]["link"] == "#ffff00"
+    dark = blue["dark"]["link"]
+    assert dark == "#7287c9"
+    assert _wcag_contrast(dark, "#1b2422") >= 4.5, "clears the sidebar ground"
+    assert _wcag_contrast(dark, "#161e1d") >= 4.5, "clears the code ground"
+    # The derived values the three SDKs share, key order included.
+    assert list(blue) == ["light", "dark"] and list(blue["light"]) == ["link", "codeBg"]
+    assert _derive_tones("#F97316") == {
+        "light": {"link": "#b35310", "codeBg": "#fef1e8"},
+        "dark": {"link": "#f97316"},
+    }
+
+
+def test_viewer_tones_from_a_value_that_names_no_color_are_none() -> None:
+    from leji.viewer_cmd import _derive_tones
+
+    for value in ("rebeccapurple", "#12345", "", "currentColor"):
+        assert _derive_tones(value) is None, repr(value)
+
+
+def test_viewer_tone_step_rounds_half_up_in_integers() -> None:
+    """150 shaded one step is 148.5. Truncating it gives 148 and rounding it gives
+    149; the three SDKs have to agree, so the step is integer arithmetic that rounds
+    half up, and this is the case that tells the two readings apart."""
+    from leji.viewer_cmd import _shade, _tint
+
+    grey = (150, 150, 150)
+    assert _shade(grey, 1) == (149, 149, 149), "the shade rounds 148.5 up to 149, never 148"
+    assert _tint(grey, 1) == (151, 151, 151), "the tint of 150 by one step is 151.05, so 151"
+    assert _shade(grey, 0) == grey
+    assert _shade(grey, 100) == (0, 0, 0)
+    assert _tint(grey, 100) == (255, 255, 255)
+
+
+def test_viewer_link_guard_measures_on_the_tint_a_primary_derives(tmp_path: Path) -> None:
+    """#6E6E6E reaches 4.52:1 on the fixed mint ground, which a context layer without a
+    primary paints, and 4.32:1 on the tint #2244AA derives, which this context layer paints. A
+    guard that kept measuring on the mint would admit a link its own inline code
+    cannot carry; this one refuses it, and the derived tone stands."""
+    from leji.viewer_cmd import _derive_tones
+
+    primary, gray = "#2244AA", "#6E6E6E"
+    tones = _derive_tones(primary)
+    assert tones is not None
+    assert abs(_wcag_contrast(gray, "#E8F4EE") - 4.52) < 0.01
+    assert abs(_wcag_contrast(gray, tones["light"]["codeBg"]) - 4.32) < 0.01
+
+    layer = _copy(FIXTURES / "valid-viewer-link-pass", tmp_path)
+    manifest = load_manifest(str(layer)).manifest
+    manifest["viewer"] = {"theme": {"primary": primary, "link": gray}}
+    result = generate_viewer(str(layer), manifest)
+    warnings = [f for f in result.findings if f.rule == "viewer-theme-link-contrast"]
+    assert len(warnings) == 1
+    assert warnings[0].severity == "warning"
+    assert warnings[0].message == (
+        'viewer.theme.link "#6E6E6E" reaches 4.32:1 against the inline-code ground; '
+        "body links keep the tone the primary derives"
+    )
+    html = (layer / ".leji" / "viewer" / "index.html").read_text()
+    assert f"--leji-link: {tones['light']['link']};" in html, "the derived tone stands"
+    assert gray not in html, "the refused link is emitted nowhere"
+
+
+def test_viewer_with_no_theme_emits_no_tones(tmp_path: Path) -> None:
+    """A layer that sets no viewer.theme keeps the stylesheets' fixed tones: the page
+    declares none of its own and the config block carries no lejiTones."""
+    layer = _copy(FIXTURES / "valid-viewer-link-pass", tmp_path)
+    manifest = load_manifest(str(layer)).manifest
+    manifest.pop("viewer", None)
+    result = generate_viewer(str(layer), manifest)
+    assert [f for f in result.findings if f.rule.startswith("viewer-theme")] == []
+    html = (layer / ".leji" / "viewer" / "index.html").read_text()
+    for token in ("--leji-link:", "--leji-heading:", "--leji-code-bg:", "lejiTones"):
+        assert token not in html, token
+
+
 def test_viewer_escapes_html_in_sidebar_labels(tmp_path: Path) -> None:
     """A manifest label reaches the generated sidebar verbatim, so its angle
     brackets are escaped rather than landing as live HTML."""
@@ -1820,8 +2750,9 @@ def test_viewer_serve_policy_headers_and_inert_content_types(tmp_path: Path) -> 
         assert "frame-src 'none'" in shell.getheader("content-security-policy")
         doc, _ = get("/content/domain/glossary.md")
         assert "sandbox" in doc.getheader("content-security-policy")
-        # A NUL in the path is a clean 404, matching Node and Go, not a 500.
-        assert get("/content/%00")[0].status == 404
+        # A NUL in the path is a clean refusal, not a 500: the walk cannot settle a
+        # spelling the runtime refuses, and a path it cannot place inside the root is 403.
+        assert get("/content/%00")[0].status == 403
         # HEAD answers like GET with the body suppressed, rather than 501.
         head, head_body = get("/", method="HEAD")
         assert head.status == 200
@@ -1988,14 +2919,11 @@ def test_check_before_act_overview_swapped_between_authorization_and_read_is_ref
     # the resolution that authorizes the source and BEFORE the bytes are taken, at a
     # target inside the repository but outside the content mount, where the private-role
     # and containment guards alone say yes. Deterministic, not a race: the patched
-    # resolver performs the swap inline, so the window is exercised on every run (the
+    # os.readlink performs the swap inline, so the window is exercised on every run (the
     # idiom the export canaries use).
     #
-    # Mutation that reddens: give the route the unguarded shape, a resolved_path that
-    # authorizes the path followed by a read that resolves the path again
-    # (verified_target_read), and the swapped-in file's bytes are served with a 200.
-    from leji import fsx
-
+    # The test proves the verified open's recheck refuses the source: the route never
+    # answers 200 for a link that by then leads outside the content mount.
     layer, manifest = _overview_layer(tmp_path)
     overview = layer / "docs" / "overview.md"
     # The legitimate target is a real page inside the content root; overview.md is the
@@ -2008,20 +2936,25 @@ def test_check_before_act_overview_swapped_between_authorization_and_read_is_ref
     overview.symlink_to(inside)
     server, port = _serve_on_free_port(layer, manifest["rootPath"])
 
-    state = {"swapped": False}
-    real_resolver = fsx.resolved_path_under
+    # The route walks overview.md from the root twice before it reads: once before
+    # anything is opened, and once inside the verified open, whose answer authorizes the
+    # source. Each walk reads the link's text with os.readlink, so the swap lands just
+    # after the second read: the authorizing walk has judged the old target, and the
+    # open and its recheck are still to come.
+    state = {"swapped": False, "reads": 0}
+    real_readlink = os.readlink
 
-    def swapping_resolver(base: str, abs_path: str):
-        # Called with the answer the real resolver just produced: the caller is about to
-        # judge or open THAT path, and the entry it came from is retargeted first.
-        answer = real_resolver(base, abs_path)
-        if not state["swapped"] and os.path.abspath(abs_path) == str(overview):
-            state["swapped"] = True
-            overview.unlink()
-            overview.symlink_to(outside)
+    def swapping_readlink(path, *args, **kwargs):
+        answer = real_readlink(path, *args, **kwargs)
+        if not state["swapped"] and os.path.abspath(os.fspath(path)) == str(overview):
+            state["reads"] += 1
+            if state["reads"] == 2:
+                state["swapped"] = True
+                overview.unlink()
+                overview.symlink_to(outside)
         return answer
 
-    monkeypatch.setattr(fsx, "resolved_path_under", swapping_resolver)
+    monkeypatch.setattr(os, "readlink", swapping_readlink)
     try:
         status, body = _get(port, "/content/overview.md")
     finally:
@@ -2358,6 +3291,217 @@ def test_bind_agent_prepends_second_and_is_idempotent() -> None:
     again, changed_again = bind_agent_in_manifest_text(two, "reviewer", "docs/agents/reviewer.md")
     assert changed_again is False
     assert again == two
+
+
+# Mirrors units.test.ts "bindAgentInManifestText writes the name and the path as JSON
+# strings".
+def test_bind_agent_writes_the_name_and_the_path_as_json_strings() -> None:
+    # A path holding `"` is written as a JSON string, so it cannot end the spliced string
+    # early and leave a manifest that does not parse. Both branches: the map created, and
+    # an entry prepended.
+    quoted = 'docs/my "roles"/porter.md'
+    one, _ = bind_agent_in_manifest_text(_MANIFEST_NO_AGENTS, "reviewer", "docs/agents/reviewer.md")
+    for text, line in (
+        (_MANIFEST_NO_AGENTS, '    "porter": "docs/my \\"roles\\"/porter.md"'),
+        (one, '    "porter": "docs/my \\"roles\\"/porter.md",'),
+    ):
+        res, _ = bind_agent_in_manifest_text(text, "porter", quoted)
+        assert json.loads(res)["agents"]["porter"] == quoted
+        assert line in res.split("\n"), res
+    # A tab takes JSON's short escape; a line separator and a letter beyond ASCII are
+    # written as themselves, as the JSON encoder writes them.
+    unusual = "docs/a\tb\u2028c\u00e9/porter.md"
+    res, _ = bind_agent_in_manifest_text(_MANIFEST_NO_AGENTS, "porter", unusual)
+    assert json.loads(res)["agents"]["porter"] == unusual
+    assert '    "porter": "docs/a\\tb\u2028c\u00e9/porter.md"' in res.split("\n"), res
+
+
+# --- a scaffolded path as one YAML scalar (the Node and Go suites hold the same rows) ---
+
+
+def _as_given(s: str) -> tuple[str, str]:
+    return (s, s)
+
+
+def _double_quoted(s: str) -> tuple[str, str]:
+    return (s, f'"{s}"')
+
+
+# Each string, and the scalar a profile's `requiredRead` entry writes it as.
+_YAML_SCALAR_CASES: list[tuple[str, str]] = [
+    *map(
+        _as_given,
+        [
+            "docs/boot-profile.md",
+            "boot-profile.md",
+            "my docs/governance/",
+            "it's ctx/boot-profile.md",
+        ],
+    ),
+    *map(_as_given, ["c#/x.md", "a:b/x.md", 'a "b" c/x.md', "a&b/[c]/{d}/x.md", "a\\b/x.md"]),
+    *map(_as_given, ["-docs/x.md", "~/x.md", "123/", "true/x.md", "2001-01-01/"]),
+    *map(_as_given, ["\u6587\u6863/x.md", "a\u00a0#b/x.md", "a\ufeffb/x.md"]),
+    *map(
+        _as_given,
+        ["core", "README", "yes", "on", "2001-01-01", "nan", "0X1F", "1:60", "-x", "---"],
+    ),
+    *map(_double_quoted, ["ctx #1/boot-profile.md", "ctx: 1/governance/"]),
+    *(
+        _double_quoted(f"{c}ctx/x.md")
+        for c in [",", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", "%", "@", "`"]
+    ),
+    ('"ctx"/x.md', '"\\"ctx\\"/x.md"'),
+    *map(_double_quoted, [" ctx/x.md", "ctx/x.md ", "ctx/x:"]),
+    *map(_double_quoted, ["- ctx/x.md", "? ctx/x.md", ": ctx/x.md", "-", "?", ":"]),
+    (" a\\b/x.md", '" a\\\\b/x.md"'),
+    ("a\tb/x.md", '"a\\u0009b/x.md"'),
+    ("a\nb/x.md", '"a\\u000ab/x.md"'),
+    ("a\u0085b/x.md", '"a\\u0085b/x.md"'),
+    ("a\u007fb/x.md", '"a\\u007fb/x.md"'),
+    ("a\u2028b/x.md", '"a\\u2028b/x.md"'),
+    ("a\rb", '"a\\u000db"'),
+    ("a\u2029b", '"a\\u2029b"'),
+    *map(_double_quoted, ["true", "False", "null", "NULL", "~", ""]),
+    *map(_double_quoted, ["123", "-1", "08", "0o17", "0x1F", "-0x1F", "0b101", "1_000"]),
+    *map(
+        _double_quoted,
+        ["1.5", ".5", "1e3", "1.0e+3", ".inf", "-.inf", ".NaN", "1:30", "190:20:30.15"],
+    ),
+    *map(_double_quoted, ["<<", "="]),
+]
+
+
+# Mirrors units.test.ts "a scaffolded path is written plain when it reads back plain, and
+# double-quoted when it does not".
+def test_a_scaffolded_path_is_written_plain_when_it_reads_back_plain_else_double_quoted() -> None:
+    assert len(_YAML_SCALAR_CASES) == 87
+    for s, scalar in _YAML_SCALAR_CASES:
+        assert _yaml_scalar(s) == scalar, repr(s)
+        fm = parse_frontmatter(f"---\nrequiredRead:\n  - {scalar}\n---\n")
+        assert fm.error is None, repr(s)
+        assert fm.data == {"requiredRead": [s]}, repr(s)
+
+
+# --- a context root a leji-index entry can name (the Node and Go suites hold the same rows) ---
+
+
+def _admitted(s: str) -> tuple[str, bool]:
+    return (s, True)
+
+
+def _refused(s: str) -> tuple[str, bool]:
+    return (s, False)
+
+
+# Context roots as init holds them, after the prompt's trim and closing slash, each with
+# whether init takes it.
+_INDEX_ROOT_CASES: list[tuple[str, bool]] = [
+    # A "#" no space or tab precedes, inner and closing spaces and tabs, characters other
+    # than space and tab that a runtime calls whitespace, and characters YAML or markdown
+    # give a meaning: an entry names each of these.
+    *map(
+        _admitted,
+        ["k00/", "k01 docs/", "k02\tdocs/", "k03#1/", "k04# 1/", "#k05/", "# k06/", "k07/#x/"],
+    ),
+    *map(_admitted, ["k08 /", "k09\t/"]),
+    *map(_admitted, ["k10\u00a0#1/", "k11\u3000#1/", "k12\u0085#1/", "\u00a0k13/", "\ufeffk14/"]),
+    *map(_admitted, ["&k15/", "k16: 1/", '"k17"/', "it's k18/", "```k19/", "\u6587\u6863k20/"]),
+    # A space or a tab immediately before a "#", wherever it falls: the entry's path ends there.
+    *map(_refused, ["k21 #1/", "k22\t#1/", "k23 #/", "k24/b #c/"]),
+    *map(_refused, ["k25  #1/", "k26 #1 #2/", "k27 \t#1/", " #k30/"]),
+    # Line characters other than a line feed, which the grammar reads as path content.
+    *map(_admitted, ["k33\rx/", "k34\u2028x/", "k35\u2029x/", "k36\u000bx/", "k37\u000cx/"]),
+    *map(_admitted, ["k38\u0085x/", "k39\u001cx/"]),
+]
+
+# A carriage return alone, U+2028 and U+2029: the grammar splits lines on a line feed
+# only, so these are path content and the rule admits them, but the three SDKs' index
+# readers do not read an entry holding one alike. These rows hold the rule's verdict
+# and stay out of the reader check.
+_READERS_PART = {"k33\rx/", "k34\u2028x/", "k35\u2029x/"}
+
+
+# Mirrors units.test.ts "a context root is refused when no leji-index entry can name a
+# path under it".
+def test_a_context_root_is_refused_when_no_leji_index_entry_can_name_a_path_under_it() -> None:
+    assert len(_INDEX_ROOT_CASES) == 36
+    for root, admits in _INDEX_ROOT_CASES:
+        assert _index_can_name_root(root) == admits, repr(root)
+        if root in _READERS_PART:
+            continue
+        # The entry init writes under the root, read back by this SDK's own index reader.
+        entry = join_under_root(root, "domain/")
+        parsed = parse_index_file("```leji-index\n- path: " + entry + "\n```\n")
+        read_back = not parsed.errors and [e.path for e in parsed.entries] == [entry]
+        assert read_back == admits, repr(root)
+
+
+# --- a scaffolded name as one YAML scalar (the Node and Go suites hold the same rows) ---
+
+# Each string, and the scalar a decision record's decider or a profile's `name` writes it as.
+_YAML_NAME_CASES: list[tuple[str, str]] = [
+    *map(
+        _as_given,
+        [
+            "Jane Doe",
+            "jane",
+            "O'Brien",
+            "Jane Doe, PhD",
+            "J. Doe",
+            'Jane "JD" Doe',
+            "Jane & John",
+            "Jane <jane@example.invalid>",
+            "<named owner>",
+        ],
+    ),
+    *map(
+        _as_given,
+        ["x:y", "x#y", "-Jane", "?Jane", ":Jane", "---", "~Jane", "A$$AP", "a\\b", "\u6587\u6863"],
+    ),
+    _as_given("Jane\u00a0Doe"),
+    *map(
+        _as_given,
+        ["porter", "thought-partner", "core", "README", "1-2", "v1", "2nd", "3M", "123 Main"],
+    ),
+    *map(_as_given, ["2001-01-01", "12-30"]),
+    *map(_as_given, ["yes", "Yes", "no", "on", "off", "y", "n", "nil", "None", "NaN", "inf"]),
+    *map(_as_given, ["nULL", "tRUE", "~~"]),
+    *map(_as_given, ["1.5.2", "1e", "0x", "0xg", "0o8", "0b12", "-0o17", "0X1F", "1:60", "0:30"]),
+    *map(_as_given, ["01:30", ".", "...", "+", "-.nan", ".iNf", "<", "<<<", "=="]),
+    *map(_double_quoted, ["@jane", "#1 Dev", "Jane Doe #1", "Dr. Jane: PhD", "Jane:"]),
+    *map(_double_quoted, ["- Jane", "? Jane", ": Jane", "-", "?", ":"]),
+    *(
+        _double_quoted(f"{c}Jane")
+        for c in [",", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", "%", "@", "`"]
+    ),
+    ('"Jane"', '"\\"Jane\\""'),
+    *map(_double_quoted, [" Jane", "Jane "]),
+    ("Ja\tne", '"Ja\\u0009ne"'),
+    ("Ja\u0085ne", '"Ja\\u0085ne"'),
+    ("Ja\u2028ne", '"Ja\\u2028ne"'),
+    *map(_double_quoted, ["~", "null", "Null", "NULL", "true", "True", "TRUE", "false"]),
+    *map(_double_quoted, ["False", "FALSE"]),
+    *map(_double_quoted, ["0", "123", "-1", "+1", "007", "08", "99999999999999999999", "0o17"]),
+    *map(_double_quoted, ["0x1f", "0x1F"]),
+    *map(_double_quoted, ["1.5", "1.", ".5", "-.5", "1e3", "1E3", "1e-3", "1.5e3", "1e999"]),
+    *map(_double_quoted, [".inf", "-.inf", "+.INF", ".nan", ".NaN"]),
+    *map(_double_quoted, ["0b11", "-0b11", "017", "1_000", "0_", "-0x1f", "0x1_f", "1:30"]),
+    *map(_double_quoted, ["12:30:45", "-1:30", "1_0.5", "1._", ".5_", "1:30.5", "0:30."]),
+    *map(_double_quoted, ["0b_", "0x_", "<<", "="]),
+    _double_quoted(""),
+]
+
+
+# Mirrors units.test.ts "a scaffolded name is written plain when it reads back plain, and
+# double-quoted when it does not".
+def test_a_scaffolded_name_is_written_plain_when_it_reads_back_plain_else_double_quoted() -> None:
+    assert len(_YAML_NAME_CASES) == 150
+    for s, scalar in _YAML_NAME_CASES:
+        assert _yaml_scalar(s) == scalar, repr(s)
+        # As a decision record's decider, and as a profile's `name`.
+        fm = parse_frontmatter(f"---\ndeciders:\n  - {scalar}\nname: {scalar}\n---\n")
+        assert fm.error is None, repr(s)
+        assert fm.data == {"deciders": [s], "name": s}, repr(s)
 
 
 # --- intent/records ---
@@ -2743,8 +3887,8 @@ def test_build_decisions_page_empty_viewer_title() -> None:
 
 
 def test_build_decisions_page_blank_checks_use_js_trim() -> None:
-    """JS `.trim()` counts U+FEFF and the U+2000 block as whitespace; Python's default
-    str.strip() does not. The reference blank-checks the decision title and the
+    """JS `.trim()` counts U+FEFF as whitespace; Python's default str.strip() does
+    not. The reference blank-checks the decision title and the
     supersession pointer with `.trim()`, so a BOM-only value is blank to it: the title
     falls back to the file name and the pointer cell renders empty."""
     from leji.viewer_cmd import build_decisions_page
@@ -2843,23 +3987,16 @@ def test_sidebar_order_subgroup_at_first_member_and_browse_zone_alphabetical() -
         [TreeNode(rel="zeta.md", title="Zeta"), TreeNode(rel="alpha.md", title="Alpha")],
     )
     assert (
-        "\n".join(
-            [
-                "- **Domain context**",
-                "  - [Zebra](/domain/zebra.md)",
-                "  - **Nested**",
-                "    - [Alpha](/domain/nested/alpha.md)",
-                "    - [Beta](/domain/nested/beta.md)",
-                "  - [Apple](/domain/apple.md)",
-            ]
-        )
-        in sidebar
-    )
+        "- **Domain context**\n"
+        "  - [Zebra](/domain/zebra.md)\n"
+        "  - **Nested**\n"
+        "    - [Alpha](/domain/nested/alpha.md)\n"
+        "    - [Beta](/domain/nested/beta.md)\n"
+        "  - [Apple](/domain/apple.md)"
+    ) in sidebar
     # The reference tree is nobody's curated order, so it keeps sorting by name:
     # fed zeta before alpha, it still renders alpha first.
-    assert (
-        "\n".join(["- **Reference**", "  - [Alpha](/alpha.md)", "  - [Zeta](/zeta.md)"]) in sidebar
-    )
+    assert "- **Reference**\n  - [Alpha](/alpha.md)\n  - [Zeta](/zeta.md)" in sidebar
 
 
 def test_sidebar_order_hoisted_directory_keeps_its_declared_place() -> None:
@@ -2874,16 +4011,11 @@ def test_sidebar_order_hoisted_directory_keeps_its_declared_place() -> None:
     # them around it. Merging that level in after the fact and sorting by name
     # would render Accounts, Middle, Pricing: the exact reversal.
     assert (
-        "\n".join(
-            [
-                "- **Business**",
-                "  - [Pricing](/business/pricing.md)",
-                "  - [Middle](/middle.md)",
-                "  - [Accounts](/business/accounts.md)",
-            ]
-        )
-        in sidebar
-    )
+        "- **Business**\n"
+        "  - [Pricing](/business/pricing.md)\n"
+        "  - [Middle](/middle.md)\n"
+        "  - [Accounts](/business/accounts.md)"
+    ) in sidebar
 
 
 def test_sidebar_order_takes_the_winning_selector_position() -> None:
@@ -2898,6 +4030,264 @@ def test_sidebar_order_takes_the_winning_selector_position() -> None:
         "records/ledger.md",
         "records/escalation-policy.md",
     ]
+
+
+def _group_entries(groups: list[SidebarGroup], label: str) -> list[tuple[str, str]]:
+    for g in groups:
+        if g.label == label:
+            return [(e.rel, e.title) for e in g.entries]
+    raise AssertionError(f"no group labeled {label!r}")
+
+
+def test_sidebar_labels_a_governed_profile_outside_the_directory_takes_its_name() -> None:
+    _manifest, groups = _fixture_sidebar_groups("valid-sidebar-profile-label")
+    # docs/roles/planner.md is bound in `agents` and claimed by the governance
+    # index; its frontmatter name labels it, as the Agents group labels a profile.
+    # The plain document beside it keeps the filename label.
+    assert _group_entries(groups, "Roles") == [
+        ("roles/planner.md", "Plan Writer"),
+        ("roles/charter.md", "Charter"),
+    ]
+
+
+def test_sidebar_labels_the_agents_group_keeps_its_members() -> None:
+    _manifest, groups = _fixture_sidebar_groups("valid-sidebar-profile-label")
+    # The bound profile outside the profiles directory is not among them.
+    assert _group_entries(groups, "🤖 Agents") == [("agents/reviewer.md", "Release Reviewer")]
+
+
+def test_sidebar_labels_a_governed_profile_whose_name_is_blank_falls_back_to_the_filename(
+    tmp_path: Path,
+) -> None:
+    from leji.viewer_cmd import build_sidebar_groups
+
+    layer = tmp_path / "layer"
+    copy_tree(FIXTURES / "valid-sidebar-profile-label", layer)
+    profile = layer / "docs" / "roles" / "planner.md"
+    profile.write_text(
+        profile.read_text(encoding="utf-8").replace("name: Plan Writer", 'name: " "'),
+        encoding="utf-8",
+    )
+    manifest = load_manifest(str(layer)).manifest
+    assert manifest is not None
+    entries = [
+        {"path": d.rel_path, "title": d.rel_path}
+        for d in scan_categories(str(layer), manifest).docs
+    ]
+    groups = build_sidebar_groups(str(layer), manifest, entries)
+    assert _group_entries(groups, "Roles")[0] == ("roles/planner.md", "Planner")
+
+
+def test_sidebar_labels_a_governed_profile_whose_name_is_a_lone_bom_falls_back_to_the_filename(
+    tmp_path: Path,
+) -> None:
+    """The reference blank-checks `name` with JS `.trim()`, which strips U+FEFF; a
+    BOM-only name is blank to it and the label falls back to the filename."""
+    from leji.viewer_cmd import build_sidebar_groups
+
+    layer = tmp_path / "layer"
+    copy_tree(FIXTURES / "valid-sidebar-profile-label", layer)
+    profile = layer / "docs" / "roles" / "planner.md"
+    profile.write_text(
+        profile.read_text(encoding="utf-8").replace("name: Plan Writer", "name: " + _BOM),
+        encoding="utf-8",
+    )
+    manifest = load_manifest(str(layer)).manifest
+    assert manifest is not None
+    entries = [
+        {"path": d.rel_path, "title": d.rel_path}
+        for d in scan_categories(str(layer), manifest).docs
+    ]
+    groups = build_sidebar_groups(str(layer), manifest, entries)
+    assert _group_entries(groups, "Roles")[0] == ("roles/planner.md", "Planner")
+
+
+def _rewritten_label_groups(tmp_path: Path, rel: str, rewrite) -> list[SidebarGroup]:
+    """The spine groups of a valid-sidebar-profile-label copy with one file rewritten."""
+    from leji.viewer_cmd import build_sidebar_groups
+
+    layer = tmp_path / "layer"
+    copy_tree(FIXTURES / "valid-sidebar-profile-label", layer)
+    target = layer / rel
+    target.write_text(rewrite(target.read_text(encoding="utf-8")), encoding="utf-8")
+    manifest = load_manifest(str(layer)).manifest
+    assert manifest is not None
+    entries = [
+        {"path": d.rel_path, "title": d.rel_path}
+        for d in scan_categories(str(layer), manifest).docs
+    ]
+    return build_sidebar_groups(str(layer), manifest, entries)
+
+
+_LABEL_TRIM_MANIFEST: Manifest = {"rootPath": "docs/", "bootProfilePath": "docs/boot-profile.md"}
+
+
+def test_sidebar_labels_a_governed_document_whose_title_is_a_lone_bom_falls_back_to_the_filename(
+    tmp_path: Path,
+) -> None:
+    """The reference blank-checks `title` with JS `.trim()`, which strips U+FEFF; a
+    BOM-only title is blank to it and the label falls back to the filename."""
+    groups = _rewritten_label_groups(
+        tmp_path, "docs/roles/charter.md", lambda text: f"---\ntitle: {_BOM}\n---\n{text}"
+    )
+    assert _group_entries(groups, "Roles")[1] == ("roles/charter.md", "Charter")
+
+
+def test_sidebar_labels_an_index_h1_ending_in_a_bom_labels_its_group_without_it(
+    tmp_path: Path,
+) -> None:
+    groups = _rewritten_label_groups(
+        tmp_path,
+        "docs/context/governance.md",
+        lambda text: text.replace("# Roles\n", "# Roles" + _BOM + "\n"),
+    )
+    assert _group_rels(groups, "Roles") == ["roles/planner.md", "roles/charter.md"]
+
+
+def test_sidebar_labels_an_index_h1_is_matched_as_the_reference_regex_matches_it(
+    tmp_path: Path,
+) -> None:
+    """JS `\\s` matches U+00A0 and not U+0085: `#` then U+00A0 is an H1, and the
+    U+0085 after `# ` stays in the label, which Python's own `\\s` would consume."""
+    nbsp = _rewritten_label_groups(
+        tmp_path / "nbsp",
+        "docs/context/governance.md",
+        lambda text: text.replace("# Roles\n", "#\u00a0Roles\n"),
+    )
+    assert _group_rels(nbsp, "Roles") == ["roles/planner.md", "roles/charter.md"]
+    nel = _rewritten_label_groups(
+        tmp_path / "nel",
+        "docs/context/governance.md",
+        lambda text: text.replace("# Roles\n", "# \u0085Roles\n"),
+    )
+    assert _group_rels(nel, "\u0085Roles") == ["roles/planner.md", "roles/charter.md"]
+
+
+def test_index_titles_a_documents_first_heading_is_hash_whitespace_then_text_on_one_line(
+    tmp_path: Path,
+) -> None:
+    def heading(line: str):
+        def edit(layer: Path) -> None:
+            charter = layer / "docs" / "roles" / "charter.md"
+            text = charter.read_text(encoding="utf-8")
+            charter.write_text(text.replace("# Charter\n", line), encoding="utf-8")
+
+        return edit
+
+    def whole_body(layer: Path) -> None:
+        (layer / "docs" / "roles" / "charter.md").write_text("#   ", encoding="utf-8")
+
+    def dot_md(layer: Path) -> None:
+        (layer / "docs" / "roles" / ".md").write_text("#   ", encoding="utf-8")
+        index = layer / "docs" / "context" / "governance.md"
+        index.write_text(
+            index.read_text(encoding="utf-8").replace(
+                "- path: docs/roles/charter.md\n",
+                "- path: docs/roles/charter.md\n- path: docs/roles/.md\n",
+            ),
+            encoding="utf-8",
+        )
+
+    charter = "docs/roles/charter.md"
+    rows = [
+        ("#\u00a0Charter", charter, heading("#\u00a0Charter\n"), "Charter"),
+        ("# \ufeffCharter", charter, heading("# \ufeffCharter\n"), "Charter"),
+        ("# \u0085Charter", charter, heading("# \u0085Charter\n"), "\u0085Charter"),
+        ("x\\r# Charter", charter, heading("x\r# Charter\n"), "Charter"),
+        ("#   , then prose", charter, heading("#   \n"), "charter"),
+        ("#   \\n# Charter", charter, heading("#   \n# Charter\n"), "Charter"),
+        ("#\\nCharter", charter, heading("#\nCharter\n"), "charter"),
+        ("the whole body is #   ", charter, whole_body, "charter"),
+        ("docs/roles/.md whose whole body is #   ", "docs/roles/.md", dot_md, ".md"),
+    ]
+    for n, (label, rel, edit, want) in enumerate(rows):
+        layer = tmp_path / str(n)
+        copy_tree(FIXTURES / "valid-sidebar-profile-label", layer)
+        edit(layer)
+        manifest = load_manifest(str(layer)).manifest
+        assert manifest is not None
+        index = generate_index(str(layer), manifest).index
+        assert index is not None
+        titles = [e["title"] for e in index["entries"] if e["path"] == rel]
+        assert titles == [want], f"{label!r}: the index title of {rel}"
+
+
+def test_sidebar_labels_an_index_files_hash_line_with_nothing_after_it_is_no_heading(
+    tmp_path: Path,
+) -> None:
+    from leji.viewer_cmd import build_sidebar_groups
+
+    def label(groups: list[SidebarGroup]) -> str | None:
+        members = ["roles/planner.md", "roles/charter.md"]
+        return next((g.label for g in groups if [e.rel for e in g.entries] == members), None)
+
+    governance = "docs/context/governance.md"
+    rows = [
+        ("#   , then prose", lambda text: text.replace("# Roles\n", "#   \n"), "governance"),
+        ("#   \\n# Roles", lambda text: text.replace("# Roles\n", "#   \n# Roles\n"), "Roles"),
+        ("#\\nRoles", lambda text: text.replace("# Roles\n", "#\nRoles\n"), "governance"),
+        (
+            "the body ends in #   ",
+            lambda text: text.replace("# Roles\n", "") + "#   ",
+            "governance",
+        ),
+    ]
+    for n, (case, rewrite, want) in enumerate(rows):
+        groups = _rewritten_label_groups(tmp_path / str(n), governance, rewrite)
+        assert label(groups) == want, case
+    # An index file moved to a name that prettifies to nothing labels its group with the name.
+    for name, want in [("--.md", "--"), (".md", ".md")]:
+        layer = tmp_path / ("moved" + name)
+        copy_tree(FIXTURES / "valid-sidebar-profile-label", layer)
+        moved = f"docs/context/{name}"
+        text = (layer / governance).read_text(encoding="utf-8")
+        (layer / moved).write_text(text.replace("# Roles\n", "#   \n"), encoding="utf-8")
+        (layer / governance).unlink()
+        manifest_path = layer / "leji.json"
+        manifest_path.write_text(
+            manifest_path.read_text(encoding="utf-8").replace(f'"{governance}"', f'"{moved}"'),
+            encoding="utf-8",
+        )
+        manifest = load_manifest(str(layer)).manifest
+        assert manifest is not None, f"the manifest naming {moved} must load"
+        entries = [
+            {"path": d.rel_path, "title": d.rel_path}
+            for d in scan_categories(str(layer), manifest).docs
+        ]
+        groups = build_sidebar_groups(str(layer), manifest, entries)
+        assert label(groups) == want, f"{moved}: #   , then prose"
+
+
+def test_sidebar_labels_a_group_directory_ending_in_a_bom_prettifies_without_it() -> None:
+    from leji.viewer_cmd import SidebarEntry, build_sidebar
+
+    group = SidebarGroup(
+        label="Roles",
+        entries=[
+            SidebarEntry(rel="roles/a.md", title="A"),
+            SidebarEntry(rel="roles/sub" + _BOM + "/b.md", title="B"),
+        ],
+    )
+    lines = build_sidebar(_LABEL_TRIM_MANIFEST, [group]).split("\n")
+    assert "  - **Sub**" in lines
+    assert not any("Sub" + _BOM in line for line in lines)
+
+
+def test_sidebar_labels_a_group_label_ending_in_a_bom_still_hoists_its_matching_directory() -> None:
+    """A pin: the label key drops every character but letters, digits and spaces
+    before it trims, so the BOM is gone either way."""
+    from leji.viewer_cmd import SidebarEntry, build_sidebar
+
+    group = SidebarGroup(
+        label="Roles" + _BOM,
+        entries=[
+            SidebarEntry(rel="roles/roles/a.md", title="A"),
+            SidebarEntry(rel="roles/b.md", title="B"),
+        ],
+    )
+    lines = build_sidebar(_LABEL_TRIM_MANIFEST, [group]).split("\n")
+    assert "  - **Roles**" not in lines
+    assert "  - [A](/roles/roles/a.md)" in lines
 
 
 def test_assignment_order_spends_failed_expansions_and_compacts_bad_lines(
@@ -2929,22 +4319,17 @@ def test_assignment_order_spends_failed_expansions_and_compacts_bad_lines(
     for n in ("good1", "good2", "good3"):
         (layer / "docs" / "domain" / f"{n}.md").write_text(f"# {n}\n\nbody\n")
     (layer / "docs" / "context" / "domain.md").write_text(
-        "\n".join(
-            [
-                "# Domain context",
-                "",
-                "```leji-index",
-                "- path: docs/domain/good1.md",  # parsed, expands         -> pos 0
-                "- path: docs/domain/missing.md",  # parsed, expansion fails -> spends pos 1
-                "- path: docs/domain/good2.md",  # parsed, expands         -> pos 2
-                "- path: docs/domain/good1.md",  # duplicate: no entry, spends nothing
-                "- path: ",  # no path: no entry, spends nothing
-                "not an entry line",  # malformed: no entry, spends nothing
-                "- path: docs/domain/good3.md",  # parsed, expands         -> pos 3
-                "```",
-                "",
-            ]
-        )
+        "# Domain context\n"
+        "\n"
+        "```leji-index\n"
+        "- path: docs/domain/good1.md\n"  # parsed, expands         -> pos 0
+        "- path: docs/domain/missing.md\n"  # parsed, expansion fails -> spends pos 1
+        "- path: docs/domain/good2.md\n"  # parsed, expands         -> pos 2
+        "- path: docs/domain/good1.md\n"  # duplicate: no entry, spends nothing
+        "- path: \n"  # no path: no entry, spends nothing
+        "not an entry line\n"  # malformed: no entry, spends nothing
+        "- path: docs/domain/good3.md\n"  # parsed, expands         -> pos 3
+        "```\n"
     )
     manifest = load_manifest(str(layer)).manifest
     assert manifest is not None

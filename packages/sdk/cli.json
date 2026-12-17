@@ -9,7 +9,7 @@
     },
     {
       "flags": "--json",
-      "summary": "Machine-readable JSON output instead of human-readable text."
+      "summary": "A command's report as one JSON document on standard output, in place of text. `init` without `--yes` asks its questions on standard output before the document. `--help` and `--version` print their text whatever this flag says."
     },
     {
       "flags": "-v, --version",
@@ -62,7 +62,7 @@
       "details": [
         "Writes `leji.json`, a boot profile, a pointer-only `AGENTS.md` (the portable entrypoint many agent hosts read, redirecting to the boot profile; `--no-agents` skips it), seeded category documents, a first decision record, an agent onboarding brief, and a generated index, so the scaffold is ready for the CI job `leji ci` writes. At the indexed level it also writes the machine changelog. The index is a requirement of `indexed`, not of `core`; a hand-authored core context layer without one still conforms.",
         "`--mode solo` (a team of one) also seeds identity and writing-style starters, maps the practice category, routes identity and writing work in the boot profile, and points the onboarding brief at the owner interview (answer in text or with dropped files).",
-        "Refuses to overwrite an existing `leji.json`, and refuses when the git tree has uncommitted changes; never overwrites individual files.",
+        "Refuses to overwrite an existing `leji.json`, `--dry-run` included. Also refuses when the git tree has uncommitted changes, which `--dry-run` is exempt from because it writes nothing. Overwrites no existing file except the generated index, which it regenerates.",
         "Reports the repository's dependency ecosystem (its package manager, from the manifest and lockfiles present) and how to declare the Leji CLI as a dev dependency there, so a clean install brings `leji`; on a real terminal it offers to run that manager's own add command, and only on your explicit yes. `--yes`, a non-TTY and `--json` print the command instead of running it, and leji never edits a manifest or lockfile itself.",
         "`--dry-run` prints the write plan without writing.",
         "Also backs `npm create leji`."
@@ -82,7 +82,7 @@
         },
         {
           "flags": "--level <level>",
-          "summary": "Conformance level to claim: core or indexed (default: core)."
+          "summary": "Conformance level, core or indexed (default: core): claimed under --yes, and otherwise the default answer to the level question."
         },
         {
           "flags": "--name <name>",
@@ -168,9 +168,9 @@
       "usage": "leji start [--agent <name>] [--root <dir>] [--json] [-- <host flags…>]",
       "description": "Detects an installed agent (or use --agent), launches it from the repository root, and points it at the boot profile so it loads the team's context first. The agent-facing counterpart to `leji view`. Several detected agents prompt for which; with none detected or in a non-interactive shell, it prints the command to run. Everything after a literal -- passes verbatim to the launched host binary, before the boot prompt. Host-specific flags ride with a pinned host: `leji start --agent claude-code -- --chrome`, never bare `-- --chrome`, which could hand the flag to whichever host gets picked. `leji doctor` prints the same Setup report without launching an agent.",
       "details": [
-        "Before the agent starts, prints a Setup block for this clone: whether the Leji CLI this repository declares resolves here and meets the minimum version for the layer's spec line, whether the MCP server is registered for the selected host, whether the shared `.mcp.json` is committed, and whether the pre-commit hook is installed.",
+        "Before the agent starts, prints a Setup block for this clone: whether the Leji CLI this repository declares resolves here and meets the minimum version for the context layer's spec line, whether the MCP server is registered for the selected or inferred host, whether the shared `.mcp.json` exists as a file at the repository root, and whether the pre-commit hook is installed.",
         "Each row is personal or shared. Personal state (your host's MCP registration, this clone's `.git` hook) is offered on a real terminal and printed as an exact command otherwise; shared state (the dependency declaration, a committed `.mcp.json`, a hooks directory inside the working tree) is only ever reported, with the command a maintainer runs and commits. A gap never blocks entry: the agent still boots.",
-        "`--json` makes it report-only: one document with `ready` and the same checks, no prompts and no launch, exit 0 even when `ready` is false. The launch-selection arguments are accepted and have no effect there; an `--agent` naming no launchable host is still a usage error."
+        "`--json` makes it report-only: one document, no prompts and no launch. With no `leji.json` that loads, the document is the findings report other commands print, with no `ready` or `checks`, and the exit is 1. When the manifest's `bootProfilePath` is absolute, starts with `./`, holds a `..` segment or a backslash, or names no file, the document has `ready: false`, `error: \"boot-missing\"` and empty `checks`, and the exit is 1. Otherwise the document has `ready` and the same checks, and the exit is 0 even when `ready` is false. In this mode `--agent` chooses the host the MCP checks report on. An `--agent` naming no launchable host is still a usage error. Host flags after `--` are accepted and ignored, because nothing launches."
       ],
       "options": [
         {
@@ -227,7 +227,7 @@
       "group": "start",
       "summary": "Detect the coding-agent hosts available on this machine.",
       "usage": "leji detect [--root <dir>] [--json]",
-      "description": "Best-effort, read-only detection of installed agent hosts (Claude Code, Codex, Copilot, Gemini, Cursor, Windsurf), ranked by signal strength: a runnable binary, a config file in the repository, or a user-level config directory. Writes nothing; use it to decide which host to open with `leji start --agent <name>` (launchable hosts today: claude-code and codex; other detected hosts enter the context layer through their vendor-file redirect). Also reports the repository's own dependency ecosystem: the package manager its manifest and lockfiles name, whether the Leji CLI is already declared as a dev dependency there, and the command that would declare it.",
+      "description": "Best-effort, read-only detection of installed agent hosts (Claude Code, Codex, Copilot, Gemini, Cursor, Windsurf), ranked by signal strength: a runnable binary, a config file in the repository, or a user-level config directory. Writes nothing; use it to decide which host to open with `leji start --agent <name>` (launchable hosts today: claude-code and codex; other detected hosts enter the context layer through their vendor-file redirect). Also reports the repository's own dependency ecosystem: the package manager its manifest and lockfiles name, whether the repository already declares the Leji CLI, and the command that would declare it.",
       "options": [],
       "examples": [
         "leji detect",
@@ -246,14 +246,15 @@
         "GitLab: merges a managed block into `.gitlab-ci.yml`, creating the file if it's absent.",
         "CircleCI: writes `.circleci/config.yml` if absent; when a config already exists that leji did not generate, prints a snippet to add by hand instead of editing it.",
         "Azure DevOps: writes `.azure-pipelines/leji.yml`. ADO does not auto-discover it, so activation is manual: create a pipeline that points at the file (e.g. `az pipelines create --yml-path .azure-pipelines/leji.yml`), then add a build-validation branch policy on `main` for pull-request checks. This activation note prints once, on first creation.",
-        "Local hook (`--hooks`): writes a managed pre-commit running `leji validate` and `leji index --check` through the same detected runner the CI job uses (`'pnpm' 'exec' 'leji' validate`, and so on), each argument single-quoted for the shell; a repository that does not declare the CLI runs the `leji` on PATH. `core.hooksPath` is detected, so a husky repo gets a managed block merged into `.husky/pre-commit` rather than a dead `.git/hooks` file; an existing unmanaged hook is never touched, its snippet printed to add by hand.",
+        "Local hook (`--hooks`): writes a managed pre-commit running `leji validate` and `leji index --check` through the detected package manager's runner when the repository declares the CLI (`'pnpm' 'exec' 'leji' validate`, and so on), each argument single-quoted for the shell, and through the `leji` on PATH otherwise. `core.hooksPath` is detected. Where no pre-commit exists yet, the hook is written whole; a husky repo gets `.husky/pre-commit` rather than a dead `.git/hooks` file. A pre-commit that already exists inside the repository keeps its own lines: the two gates go into one marked block, replaced in place on a re-run, and removing the block is the opt-out. The block goes after the hook's `#!` line and before its own lines, so a failing gate stops the commit and the hook's own lines still decide the rest; in a husky hook it goes at the end.",
+        "Outside husky, an existing pre-commit gets the block only when it is a POSIX shell script: its `#!` line names `sh`, `bash`, `dash`, `ksh` or `zsh`, directly or through `env` with nothing before the shell but `-i`, `-` and `NAME=value` words, or it has no `#!` line, or one that names nothing, and holds no NUL byte. Any other hook is left byte for byte as it is, as is a hooks directory outside the repository, and the block is printed instead, to run its two checks from there; `leji doctor` and `leji start` print the same block on the hook row rather than naming `leji ci --hooks`. With `--json`, such a result carries `action` `manual`, `reason` and `snippet` (the block): `reason` is `outside-root` for a hooks directory outside the repository, or `non-shell-hook`, which adds `interpreter` before `snippet`: the name the `#!` line runs; `env` and every word after it, when `env` carries another option or names nothing; or an empty string for a binary file.",
         "Local-first, through the package manager this repository actually uses: `leji ci` detects it from the manifest and lockfiles present, and when the repository DECLARES the Leji CLI and carries that manager's lock evidence the generated job installs its locked dependencies and runs the local binary (`corepack enable && pnpm install --frozen-lockfile` then `pnpm exec leji`, `uv sync --locked` then `uv run leji`, `go mod download` then `go tool leji`, and so on). Everything else takes a fallback that needs no manifest: `npx @leji-org/leji@1` for Node, several ecosystems and none; `pip install 'leji>=1,<2'` for Python; `go install .../cmd/leji@latest` for Go. A bootstrap tool the job installs unpinned (poetry, pdm, pipenv, uv outside GitHub) is disclosed in one comment line.",
         "Generated files carry the marker `# generated by leji ci (managed) v2`. A re-run replaces a whole file (GitHub, CircleCI, Azure) only when its bytes are ones leji generated, in this release or an earlier one, so a manager change or an upgrade refreshes the job; a generated file you edited, and any file you wrote yourself, are left untouched with a snippet to add by hand. Editing the file, or deleting the marker, is the opt-out. GitLab owns only its marker-delimited block inside `.gitlab-ci.yml`."
       ],
       "options": [
         {
           "flags": "--hooks",
-          "summary": "Write a managed local pre-commit running validate + index --check; core.hooksPath is detected, so a husky repo gets a managed block in .husky/pre-commit, and an existing unmanaged hook is left untouched with the snippet printed."
+          "summary": "Write a managed local pre-commit running validate + index --check; core.hooksPath is detected, and a shell pre-commit that already exists inside the repository gets one marked block, its own lines untouched."
         },
         {
           "flags": "--provider <name>",
@@ -272,7 +273,7 @@
       "group": "everyday",
       "summary": "Validate the context layer: manifest, artifacts, frontmatter, and lint rules.",
       "usage": "leji validate [--content] [--federation <available|required> [--paths <a,b,...>]] [--root <dir>] [--json]",
-      "description": "Loads leji.json and checks it against the schemas and the lint rules: declared files exist, categories are populated, vendor entrypoints redirect to the boot profile, frontmatter is valid, every markdown link in a governed document resolves inside the layer, and (per the claimed conformance level) the index is current and the changelog is append-only. One of the two gates the generated CI runs, beside `leji index --check`. With --content it also runs a warning-only content lint (placeholder text, generic boot identity, thin categories) that never errors and never affects a conformance level. A `.leji/` directory under the context root other than the repository's own is the tool tree's location before Leji 1.4.0, reported as the warning `legacy-leji-dir`: delete it.",
+      "description": "Loads leji.json and checks it against the schemas and the lint rules: declared files exist, categories are populated, vendor entrypoints redirect to the boot profile, frontmatter is valid, every markdown link in a governed document whose target is a path names an existing file, or a directory holding a `README.md`, inside the repository root (a URL scheme, a bare fragment or an empty target is not judged, and a path's fragment and query are not checked), and (per the claimed conformance level) the index is current and the changelog is append-only. One of the two gates the generated CI runs, beside `leji index --check`. With --content it also runs a warning-only content lint (placeholder text, generic boot identity, thin categories) that never errors and never affects a conformance level. A `.leji/` directory under the context root other than the repository's own is the tool tree's location before Leji 1.4.0, reported as the warning `legacy-leji-dir`: delete it.",
       "options": [
         {
           "flags": "--content",
@@ -298,7 +299,7 @@
       "group": "everyday",
       "summary": "Generate the context index at the declared path, or verify it is current.",
       "usage": "leji index [--check] [--root <dir>] [--json]",
-      "description": "Resolves the category index files to the documents they list and writes the context index to machine.indexPath. Ids are carried across a move when the move is unambiguous: a document whose path changes keeps its id if its content is unchanged and that content is unique in the context layer. A move that also edits the content, or that moves one of several byte-identical documents, cannot be carried and mints a fresh id. Declare a frontmatter id to make a document's id survive any move; that is the only unconditional guarantee. With --check it writes nothing and instead fails when the stored index no longer matches what the index files resolve to (a stale index is a hard failure).",
+      "description": "Resolves the category index files to the documents they list and writes the context index to machine.indexPath. Ids are carried across a move when the move is unambiguous. The stored index records a hash of each document's content: from Leji 1.5.3 it is taken with each CRLF read as LF, so a change between LF and CRLF alone leaves it unchanged, and before Leji 1.5.3 it was taken over the bytes as they were. A document at a new path matches a document that has left its path when the hash recorded for that one equals the document's own, taken over its bytes as they are or with each CRLF read as LF. It takes that document's id when that is the only one it matches and no other document at a new path matches only that one; otherwise it mints a fresh id. Declare a frontmatter id to make a document's id survive any move; that is the only unconditional guarantee. With --check it writes nothing and instead fails when the stored index no longer matches what the index files resolve to (a stale index is a hard failure).",
       "options": [
         {
           "flags": "--check",
@@ -332,7 +333,7 @@
       "group": "everyday",
       "summary": "Report this clone's setup without launching an agent.",
       "usage": "leji doctor [--agent <name>] [--root <dir>] [--json]",
-      "description": "Checks whether the Leji CLI this repository declares resolves here and meets the minimum version for the context layer's spec line, whether the MCP server is registered for the selected host, whether the shared `.mcp.json` is committed, and whether the pre-commit hook is installed. Exits 1 when the clone is not ready. `leji start` runs the same report before it launches an agent.",
+      "description": "Checks whether the Leji CLI this repository declares resolves here and meets the minimum version for the context layer's spec line, whether the MCP server is registered for the selected or inferred host, whether the shared `.mcp.json` exists as a file at the repository root, and whether the pre-commit hook is installed. Exits 1 when the clone is not ready. `leji start` runs the same report before it launches an agent.",
       "details": [
         "Prints the block `leji start` prints before it launches, with one difference: the closing line counts the fixes and does not say the agent starts; nothing is offered, written, or launched.",
         "Exit status agrees with `ready`: 0 when the clone is ready, 1 otherwise. In `--json`, `ok` says only that the report was produced."
@@ -340,7 +341,7 @@
       "options": [
         {
           "flags": "--agent <name>",
-          "summary": "Answer for a specific host (claude-code or codex) instead of auto-detecting; several detected hosts and no --agent leave the MCP row unresolved."
+          "summary": "Answer for a specific host (claude-code or codex) instead of inferring it from the registrations found; with several hosts detected and none registered, the MCP row stays unresolved."
         }
       ],
       "examples": [
@@ -376,7 +377,7 @@
       "group": "everyday",
       "summary": "Write the self-attested conformance badge for this repository.",
       "usage": "leji badge [--root <dir>] [--out <path>] [--json]",
-      "description": "Writes one SVG (default: leji-badge.svg at the repository root) and prints the markdown line that embeds it. Self-attested: the badge states the level `leji conformance` verified in this offline run, never more than the layer claims and possibly less, and a claim this run could not confirm is named beside it. Nothing is sent anywhere and no service or registry is involved; the bytes are constants, and the file is yours to commit. A run with an error finding, or one that verified no level at all, writes nothing and exits 1. An existing target is replaced only when its bytes are a badge this command wrote, which is how a level change regenerates; any other file is left untouched and the run refuses.",
+      "description": "Writes one SVG (default: leji-badge.svg at the repository root) and prints the markdown line that embeds it. Self-attested: the badge states the level `leji conformance` verified in this offline run, never more than the layer claims and possibly less, and a claim this run could not confirm is named beside it. Nothing is sent anywhere and no service or registry is involved; the bytes are constants, and the file is yours to commit. A run with a conformance error finding, or one that verified no level at all, writes nothing and exits 1. An absent target is written. An existing target is replaced only when its bytes are a badge this command wrote, which is how a level change regenerates, and is left as it is when they already match. Any other existing file, and a target that resolves outside the repository, under `.leji/`, or to an entry that is not a regular file (a directory, a link that leads nowhere), is refused: the run writes nothing and exits 2.",
       "options": [
         {
           "flags": "--out <path>",
@@ -411,7 +412,7 @@
       "group": "everyday",
       "summary": "Show the governed context a task's scope routes to.",
       "usage": "leji route [--paths <a,b,...>] [--categories <a,b,...>] [--topics <topic>]... [--as-of <YYYY-MM-DD>] [--root <dir>] [--json]",
-      "description": "Read-only: given a task's scope (repository-relative paths it reads or changes, plus any categories and topics it names), print the slice of governed context that scope selects per the Task routing algorithm. Paths select the governed entries that contain them or are contained by them, and a path that is itself a governed document signals that document's category for decision and mount matching without expanding it; only a category the task explicitly names expands that category's intent documents and record candidates. Topics select sibling mounts and nothing else. Prints the expanded categories and the signalled ones, the governed documents (with each document's review horizon and whether it has expired), the record candidates a reader loads by judgment, the live decision records routed to the task, and the sibling mounts the supplied category and topic signals match. It computes the scope-dependent portion only: the boot profile's unconditional load set and the active agent profile's requiredRead are the caller's baseline and are never emitted here. Reads and reports context; it never executes a task.",
+      "description": "Read-only: given a task's scope (repository-relative paths it reads or changes, plus any categories and topics it names), print the slice of governed context that scope selects per the Task routing algorithm. Paths select the governed entries that contain them or are contained by them, and a path that is itself a governed document signals that document's category for decision and mount matching without expanding it; only a category the task explicitly names expands that category's intent documents and record candidates. Topics select sibling mounts and nothing else. Prints the expanded categories, the governed documents (with each document's review horizon and whether it has expired), the record candidates a reader loads by judgment, the live decision records routed to the task, and the sibling mounts the supplied category and topic signals match; the signalled categories are in the `--json` document, as `categorySignals`. It computes the scope-dependent portion only: the boot profile's unconditional load set and the active agent profile's requiredRead are the caller's baseline and are never emitted here. Reads and reports context; it never executes a task.",
       "details": [
         "--paths and --categories take comma-separated values; either or both may be given.",
         "--topics is repeatable and each occurrence is one whole topic: values are never comma-split and never trimmed, all occurrences accumulate, exact duplicates count once, and an empty occurrence is an error.",
@@ -453,7 +454,7 @@
       "options": [
         {
           "flags": "--strict",
-          "summary": "Treat an unverifiable append-only check (no git baseline) as an error."
+          "summary": "Make the append-only check an error when git reports no repository for the root, whatever the reason: the directory is outside any repository, git is not installed, or git fails or times out. A changelog not yet in HEAD, or a HEAD copy that does not parse, is reported unverified with no finding, with or without this flag."
         }
       ],
       "examples": [
@@ -508,7 +509,7 @@
     {
       "name": "mounts status",
       "group": "federation",
-      "summary": "Report each mount's availability, integrity, and pin ancestry.",
+      "summary": "Report each mount's availability and pin ancestry; --check-integrity also verifies integrity.",
       "usage": "leji mounts status [--check-integrity] [--root <dir>] [--json]",
       "description": "Read-only diagnostics for the declared federation mounts: whether the pinned projection is present in the cache, and an ancestry-aware pin report against the declared witness ref (trackingRef) computed from a reachable local object store: up-to-date, behind N, ahead, diverged, unrelated, or unknown, always naming the compared ref, the category of repository the comparison ran in (comparisonRepository: managed-store, hint, or submodule), whether the witness was the resolver's own ref or one it does not own (witnessProvenance), the observation time, and ancestry completeness. --check-integrity additionally re-derives the projection from the object store and compares it byte-for-byte (paths, modes, symlinks) against the cache. Never mutates and never touches the network.",
       "options": [
@@ -581,7 +582,7 @@
       "group": "viewer",
       "summary": "Generate the viewer and serve it locally.",
       "usage": "leji viewer serve [--port <n>] [--open] [--root <dir>] [--json]",
-      "description": "Generates the viewer, then serves it on localhost (a local preview, never hosting) at the web root. With --open it also opens your default browser at the viewer.",
+      "description": "Generates the viewer, then serves it on localhost (a local preview, never hosting) at the web root. With --open it also opens your default browser at the viewer. With --json, standard output carries the JSON document and nothing else, and the serving line, which gives the address, goes to standard error; a reader of standard output has the whole document while the viewer serves.",
       "options": [
         {
           "flags": "--open",

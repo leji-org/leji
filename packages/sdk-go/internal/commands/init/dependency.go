@@ -27,7 +27,8 @@ type AddResult struct {
 // flow is deterministically testable and no test can reach a real package
 // manager. DefaultDependencyIO is the production wiring.
 type DependencyIO struct {
-	// ReadLine prompts and returns one trimmed line; "" means accept the default.
+	// ReadLine prompts and returns one trimmed line; "" means nothing was typed: an
+	// empty line, or the end of input. The offer declines on it.
 	ReadLine func(question, fallback string) string
 	// Run runs the manager's own add command from cwd, argv only and never a
 	// shell, with the child inheriting the terminal so the user sees the manager's
@@ -133,8 +134,10 @@ func OfferDependency(opts DependencyOfferOptions, out io.Writer) DependencyOffer
 	// Consent is only consent if it is informed: the manager runs here, as this
 	// user, with this environment, and does whatever it normally does.
 	fmt.Fprintln(out, ecosystem.ConsentDisclosure(command[0]))
-	answer := strings.ToLower(dio.ReadLine(ecosystem.ConsentPrompt, "Y/n"))
-	if !(answer == "" || answer == "y" || answer == "yes") {
+	// Only a typed yes runs the manager: an empty line and the end of input both
+	// decline, so the add never runs on an answer nobody gave.
+	answer := strings.ToLower(dio.ReadLine(ecosystem.ConsentPrompt, "y/N"))
+	if !(answer == "y" || answer == "yes") {
 		fmt.Fprintln(out, ecosystem.ConsentDeclined)
 		fmt.Fprintln(out, ecosystem.ConsentCommand(command))
 		return skipped

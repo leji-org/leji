@@ -155,11 +155,19 @@ func copySeed(t *testing.T, from, to string) {
 }
 
 // materialize is a pristine working copy of the fixture with every declared seed
-// materialized.
+// materialized. A fixture that declares seeds is refused before anything is copied if
+// it carries a link or a root .git, for the reasons seededRefusal in fixtures_test.go
+// gives.
 func materialize(t *testing.T, name string, seeds []seed) string {
 	t.Helper()
+	src := filepath.Join(fixturesDir(t), name)
+	if len(seeds) > 0 {
+		if refusal := seededRefusal(t, src); refusal != "" {
+			t.Fatal(refusal)
+		}
+	}
 	dir := t.TempDir()
-	cpTree(t, filepath.Join(fixturesDir(t), name), dir)
+	cpTree(t, src, dir)
 	var targets []string
 	for _, s := range seeds {
 		from := fixtureRel(t, s.From, "seed.from")
@@ -183,7 +191,9 @@ func materialize(t *testing.T, name string, seeds []seed) string {
 }
 
 // cpTree copies src's contents into dst (which must exist); plain files and
-// directories, the shape every fixture ships.
+// directories, the shape every fixture ships, leaving out every entry named .leji, as
+// the TypeScript and Python test copies do: a local `leji view` leaves its gitignored
+// viewer build in the working tree.
 func cpTree(t *testing.T, src, dst string) {
 	t.Helper()
 	entries, err := os.ReadDir(src)
@@ -191,6 +201,9 @@ func cpTree(t *testing.T, src, dst string) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
+		if e.Name() == ".leji" {
+			continue
+		}
 		from := filepath.Join(src, e.Name())
 		to := filepath.Join(dst, e.Name())
 		if e.IsDir() {
@@ -462,7 +475,7 @@ func noteOf(r canaryRequest) string {
 	if r.Note == "" {
 		return ""
 	}
-	return " — " + r.Note
+	return ": " + r.Note
 }
 
 // diffStrings is the entries of a not present in b (sorted slices).
@@ -1301,4 +1314,19 @@ func captureStderr(t *testing.T, fn func()) string {
 	out := <-done
 	_ = r.Close()
 	return out
+}
+
+// The canary suite's copier refuses a seed carrying a link before it copies anything,
+// with the fixture runners' error.
+func TestMaterializeRefusesASeedCarryingALink(t *testing.T) {
+	seeds := []seed{{From: ".leji-seed", To: ".leji"}}
+	if fixture := os.Getenv(seededRefusalChild); fixture != "" {
+		materialize(t, fixtureName(t, fixture), seeds)
+		return
+	}
+	out := refusedInChild(t, "TestMaterializeRefusesASeedCarryingALink", seedCarryingALink(t))
+	want := "a fixture that declares seeds carries regular files and directories only, and no .git at its root; refused: .leji-seed/link"
+	if !strings.Contains(out, want) {
+		t.Fatalf("the child failed, but not on the refusal %q:\n%s", want, out)
+	}
 }

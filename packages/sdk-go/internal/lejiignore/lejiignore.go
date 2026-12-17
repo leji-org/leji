@@ -13,6 +13,7 @@ package lejiignore
 import (
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/leji-org/leji/packages/sdk-go/internal/fsx"
@@ -21,7 +22,8 @@ import (
 
 // Content is the whole file: ignore everything under `.leji/`, this file included.
 // Nothing in that tree is committed by design, so the rule needs no exceptions and
-// never grows any. A byte contract shared with the Node and Python SDKs.
+// never grows any. A byte contract shared with the Node and Python SDKs: written as
+// these bytes, and recognized in a standing file with CRLF read as LF.
 const Content = "*\n"
 
 // Notice is what a run says, once, when it left an existing file alone. Frozen text,
@@ -79,7 +81,7 @@ type Outcome string
 const (
 	// Created is nothing standing there and the file created exclusively.
 	Created Outcome = "created"
-	// Present is a regular file already holding exactly these bytes.
+	// Present is a regular file already holding these bytes, with CRLF read as LF.
 	Present Outcome = "present"
 	// LeftAsIs is a regular file holding something else: it is untouched and the
 	// notice was emitted (once per context).
@@ -128,7 +130,9 @@ func EnsureFile(root string, ctx *Context) (Outcome, error) {
 			return Refused, nil
 		}
 		if standing.Status == fsx.ReadRegular {
-			if string(standing.Bytes) == Content {
+			// Read with each CRLF as LF: `*` then CRLF is still this file, and git reads it
+			// as `*`. A CR with no LF after it, and every other byte, is compared as it is.
+			if strings.ReplaceAll(string(standing.Bytes), "\r\n", "\n") == Content {
 				return Present, nil
 			}
 			// An empty file is the other half of that concurrent create: the winner has

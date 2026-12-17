@@ -5,13 +5,15 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createSatteriMarkdownProcessor } from '@astrojs/markdown-satteri';
 import { satteriCjkGap } from '../src/satteri-cjk-gap.ts';
+import { satteriHeadingAnchors } from '../src/satteri-heading-anchors.ts';
+import { satteriTableScroll } from '../src/satteri-table-scroll.ts';
 
 // What the plugin deletes is a space the author could not leave out: CommonMark closes
 // `**` after `。` only when a space follows it. So these cases are written the way a
 // translator has to write them, rendered, and read for the space that should not have
 // survived. The kept set is the other half of the convention, and the larger one: a
-// Latin neighbour, a code span, an ideographic space, a heading, a link, or any raw
-// HTML in the document means the space is someone's spacing rather than Markdown's.
+// Latin neighbour, a code span, an ideographic space, a heading, a link, or authored
+// raw HTML in the document means the space is someone's spacing rather than Markdown's.
 //
 // The renders go through a processor built here rather than the site's own options
 // module, which Node cannot load directly (its imports carry no extensions); the last
@@ -34,6 +36,10 @@ const render = async (markdown: string, fileURL?: URL) => (await plugged.render(
 const untouched = async (markdown: string, fileURL?: URL) => (await plain.render(markdown, { fileURL })).code;
 
 const ja = source('ja');
+
+/** A fenced block, which the highlighter hands to the tree as one closed raw `<pre>`. */
+const FENCE = '```json\n{"a": 1}\n```\n';
+const highlighted = await untouched(FENCE);
 
 /** The boundaries the convention describes, each with the render it must produce. */
 const DELETED: [string, string, string][] = [
@@ -63,6 +69,7 @@ const DELETED: [string, string, string][] = [
       '| 見出し |\n|---|\n| **注意。** 次へ |',
       '<table>\n<thead>\n<tr>\n<th>見出し</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><strong>注意。</strong>次へ</td>\n</tr>\n</tbody>\n</table>\n',
    ],
+   ['after a fenced code block', `${FENCE}\n**注意。** 次へ`, `${highlighted}<p><strong>注意。</strong>次へ</p>\n`],
 ];
 
 /** Boundaries that look like the ones above and are not them. */
@@ -104,14 +111,12 @@ test('a heading keeps its spaces, so every id and fragment link stays put', asyn
    }
 });
 
-test('a document carrying raw HTML is left as authored, whole', async () => {
+test('a document carrying authored raw HTML is left as authored, whole', async () => {
    const documents: [string, string][] = [
       ['an inline wrapper', '<span data-cjk-gap="keep">**注意。** 次へ</span>'],
       ['a wrapper spanning blocks', '<a href="/x">\n\n**注意。** 次へ\n\n</a>'],
       ['raw inside the emphasis', '前へ **注意 <span>例</span>。** 次へ'],
-      // A highlighted code block reaches the tree as raw HTML too, so a document with
-      // a fenced block keeps its spaces exactly as authored.
-      ['a fenced code block', '```json\n{"a": 1}\n```\n\n**注意。** 次へ'],
+      ['a fenced block beside an authored wrapper', `${FENCE}\n<span data-cjk-gap="keep">**注意。** 次へ</span>`],
    ];
    for (const [name, markdown] of documents) {
       assert.equal(await render(markdown, ja), await untouched(markdown, ja), name);
@@ -146,6 +151,43 @@ test('a second pass over the mutated tree changes nothing', async () => {
    for (const [name, markdown, expected] of DELETED) {
       assert.equal((await twice.render(markdown, { fileURL: ja })).code, expected, name);
    }
+});
+
+/** A forced space as it survives a render, CJK on both sides of it: an emphasis that
+ *  ends on a CJK letter or closing mark, then the space, then a CJK letter or opening
+ *  mark; or the same edges the other way round. */
+const LETTER = '[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}ー]';
+const CLOSES = `(?:${LETTER}|[。、，．：；！？…‥）」』】〕〉》｝〙〗・〜～])`;
+const OPENS = `(?:${LETTER}|[（「『【〔〈《｛〘〖])`;
+const GAP = new RegExp(`${CLOSES}(?:</(?:strong|em)>)+ ${OPENS}|${CLOSES} (?:<(?:strong|em)>)+${OPENS}`, 'gu');
+/** The subtrees the plugin never reads, blanked before the search. */
+const UNREAD = /<(pre|code|a|h[1-6])\b[^>]*>[\s\S]*?<\/\1>/g;
+
+/** The real documents render the way the site renders them: its syntax theme and the
+ *  hast plugins it registers, in order. The link rewriter is the one left out, since
+ *  its module cannot load under Node; it only sets attributes on links, which this
+ *  plugin never reads into. */
+const site = await createSatteriMarkdownProcessor({
+   shikiConfig: {
+      theme: JSON.parse(fs.readFileSync(path.join(testDir, '..', 'src', 'styles', 'shiki-leji.json'), 'utf8')),
+   },
+   hastPlugins: [satteriTableScroll, satteriHeadingAnchors, satteriCjkGap],
+   features: FEATURES,
+});
+
+test('no forced space survives in a Japanese or Simplified Chinese specification document', async () => {
+   const gaps: string[] = [];
+   for (const locale of ['ja', 'zh-hans']) {
+      const dir = new URL(`../src/content/i18n/${locale}/spec/`, import.meta.url);
+      const files = fs.readdirSync(dir).filter((file) => file.endsWith('.md'));
+      assert.ok(files.length > 0, `${locale}: no specification documents`);
+      for (const file of files) {
+         const markdown = fs.readFileSync(new URL(file, dir), 'utf8').replace(/^---\n[\s\S]*?\n---\n/, '');
+         const html = (await site.render(markdown, { fileURL: new URL(file, dir) })).code.replace(UNREAD, '\uFFFC');
+         for (const match of html.matchAll(GAP)) gaps.push(`${locale}/${file}: ${match[0]}`);
+      }
+   }
+   assert.deepEqual(gaps, []);
 });
 
 test('the site pipeline runs the plugin last, after the tree is otherwise final', () => {

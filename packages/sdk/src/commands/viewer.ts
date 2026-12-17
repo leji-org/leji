@@ -1,12 +1,15 @@
-import * as fs from 'node:fs';
+import fs from '../lib/diskfs.js';
 import * as path from 'node:path';
 import { type Finding, finding } from '../lib/findings.js';
 import {
+   guardRoot,
+   guardedWrite,
    isFile,
    openVerifiedSource,
+   placedUnderRoot,
    readText,
-   readTextWithin,
-   resolvedPath,
+   reservedBeforeNormalizing,
+   resolvedUnderRoot,
    resolvedWithinRoot,
    stripSlash,
    underPath,
@@ -14,7 +17,7 @@ import {
    walkTree,
    writeFileGuarded,
 } from '../lib/fsx.js';
-import { parseFrontmatter } from '../lib/frontmatter.js';
+import { parseFrontmatter, withoutYamlWarnings } from '../lib/frontmatter.js';
 import { LEJI_DIR, LEJI_IGNORE_REL, VIEWER_REL, servablePath, writableTarget } from '../lib/layout.js';
 import { type LejiIgnoreContext, ensureLejiIgnoreFile } from '../lib/leji-ignore.js';
 import {
@@ -29,7 +32,8 @@ import { mountStatus, type StatusResult } from '../lib/mounts.js';
 import { type Manifest, CATEGORY_IDS, effectiveAgentProfilesPath, effectiveIndexPath } from '../lib/manifest.js';
 import { templatesDir } from '../lib/schemas.js';
 import { byteCompare } from '../lib/text.js';
-import { generateIndex } from './indexgen.js';
+import { jsonText, shownName } from '../lib/diskname.js';
+import { firstHeading, generateIndex } from './indexgen.js';
 
 /**
  * The viewer's chrome: the sidebar, the manifest page, the resolved-profile pages,
@@ -125,51 +129,64 @@ function resolveThemeColor(manifest: Manifest, findings: Finding[]): string {
    return DEFAULT_THEME_COLOR;
 }
 
-/** The ground the link tone is measured against: the inline-code background
- * (`--leji-code-bg` in assets/vue.css). Body links land on white and inline code on
- * this, and this is the narrower of the two: the fixed tone is 5.15:1 on white but
- * 4.56:1 here (packages/sdk/test/viewer-contrast.test.ts), so a color clearing AA
- * here clears white too, and one check covers both. */
+/** The inline-code ground of a context layer that sets no primary (`--leji-code-bg` in
+ * assets/vue.css), and with the page and the striped row one of the three light
+ * grounds an authored link is measured on. It is the narrowest of them: the fixed
+ * tone is 5.15:1 on white but 4.56:1 here (packages/sdk/test/viewer-contrast.test.ts).
+ * A context layer that sets a primary paints the tint that primary derives instead, and the
+ * link is measured on that. */
 const LINK_GROUND = '#E8F4EE';
+
+/** The light grounds a link lands on besides the inline-code ground: the page, and
+ * the striped table row (`tr:nth-child(2n)` in assets/vue.css). */
+const LIGHT_PAGE = '#FFFFFF';
+const STRIPED_ROW = '#F8F8F8';
 
 /** WCAG AA for normal-size text. */
 const LINK_CONTRAST_FLOOR = 4.5;
 
 type ViewerTheme = NonNullable<Manifest['viewer']>['theme'];
 
-/** The viewer's body-link tone: viewer.theme.link when it is a hex color that stays
- * readable on the ground above, else null: the stylesheet's fixed accessible tone
- * stands and nothing is emitted, so the layer renders exactly as it did without the
- * field. Either refusal warns, naming the value the author wrote.
+/** The viewer's light body-link tone: viewer.theme.link when it is a hex color that
+ * stays readable on every light ground it lands on, else null: the tone below it
+ * stands (the one the primary derives, or the stylesheet's fixed accessible tone
+ * when there is no primary) and no link of the author's is emitted. Either refusal
+ * warns, naming the value the author wrote and the tone that stands. `codeGround` is
+ * the derived code ground when a primary is set, else null for the fixed one.
  *
  * Only a MISSING key is absent. The schema accepts `link: ""` and `link: "   "` as
  * strings, so they are present-but-not-a-color: they take the predicate like any
  * other unusable value and warn, rather than passing silently as an unset field. */
-function resolveThemeLink(theme: ViewerTheme | undefined, findings: Finding[]): string | null {
+function resolveThemeLink(
+   theme: ViewerTheme | undefined,
+   codeGround: string | null,
+   findings: Finding[],
+): string | null {
    const configured = theme?.link;
    if (configured === undefined) return null;
+   const stands = codeGround === null ? 'the fixed accessible tone' : 'the tone the primary derives';
    if (!SAFE_CSS_COLOR.test(configured)) {
       findings.push(
          finding(
             'viewer-theme-link-contrast',
             'warning',
-            `viewer.theme.link "${configured}" is not a hex color; body links keep the fixed accessible tone`,
+            `viewer.theme.link "${configured}" is not a hex color; body links keep ${stands}`,
          ),
       );
       return null;
    }
    // SAFE_CSS_COLOR admits exactly the hex lengths parseAccentColor resolves, so
-   // neither parse can fail here; the guard is the type's, not a second policy.
+   // the parse cannot fail here; the guard is the type's, not a second policy.
    const rgb = parseAccentColor(configured);
-   const ground = parseAccentColor(LINK_GROUND);
-   if (rgb === null || ground === null) return null;
-   const ratio = contrastRatio(relativeLuminance(rgb), relativeLuminance(ground));
+   if (rgb === null) return null;
+   const { ratio, index } = narrowest(rgb, [codeGround ?? LINK_GROUND, LIGHT_PAGE, STRIPED_ROW]);
    if (ratio < LINK_CONTRAST_FLOOR) {
+      const ground = ['the inline-code ground', 'the page', 'the striped table row'][index];
       findings.push(
          finding(
             'viewer-theme-link-contrast',
             'warning',
-            `viewer.theme.link "${configured}" reaches ${ratio.toFixed(2)}:1 against the inline-code ground; body links keep the fixed accessible tone`,
+            `viewer.theme.link "${configured}" reaches ${ratio.toFixed(2)}:1 against ${ground}; body links keep ${stands}`,
          ),
       );
       return null;
@@ -195,7 +212,7 @@ function resolveAppearance(theme: ViewerTheme | undefined): 'light' | 'dark' | n
  * composited over white, the viewer's content background, which is the only backdrop
  * knowable at generation time (the accent itself keeps its authored alpha everywhere
  * it is used: this composite decides text color, nothing that renders). */
-function parseAccentColor(value: string): { r: number; g: number; b: number } | null {
+export function parseAccentColor(value: string): { r: number; g: number; b: number } | null {
    const raw = value.trim().toLowerCase();
    if (!raw.startsWith('#')) return null;
    const hex = raw.slice(1);
@@ -227,6 +244,82 @@ function contrastRatio(a: number, b: number): number {
    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
+type Rgb = { r: number; g: number; b: number };
+
+/** The color `n` steps toward black, one step being one percent. Integer arithmetic
+ * that rounds half up, so the three SDKs agree on every channel. */
+export function shade(rgb: Rgb, n: number): Rgb {
+   const step = (c: number): number => Math.floor((c * (100 - n) + 50) / 100);
+   return { r: step(rgb.r), g: step(rgb.g), b: step(rgb.b) };
+}
+
+/** The color `n` steps toward white, in the same integer arithmetic as `shade`. */
+export function tint(rgb: Rgb, n: number): Rgb {
+   const step = (c: number): number => c + Math.floor(((255 - c) * n + 50) / 100);
+   return { r: step(rgb.r), g: step(rgb.g), b: step(rgb.b) };
+}
+
+function toHex(rgb: Rgb): string {
+   return '#' + [rgb.r, rgb.g, rgb.b].map((c) => c.toString(16).padStart(2, '0')).join('');
+}
+
+/** The dark grounds `--leji-link` lands on, which the dark scheme keeps fixed: the
+ * code ground and the sidebar, where the chrome's hover and active states ride the
+ * token (assets/vue-dark.css). The page is darker than both. */
+const DARK_GROUNDS = ['#161E1D', '#1B2422'];
+
+/** The lowest ratio `rgb` reaches on `grounds`, and the index of the ground it
+ * reaches it on (the first, on a tie). */
+function narrowest(rgb: Rgb, grounds: string[]): { ratio: number; index: number } {
+   const own = relativeLuminance(rgb);
+   let best = { ratio: Infinity, index: 0 };
+   grounds.forEach((ground, index) => {
+      const ratio = contrastRatio(own, relativeLuminance(parseAccentColor(ground)!));
+      if (ratio < best.ratio) best = { ratio, index };
+   });
+   return best;
+}
+
+/** The first of `step(rgb, 0..100)` that reaches the floor on every ground. Step 100
+ * is black or white, which clears every ground the viewer paints, so the search
+ * always ends inside the range. */
+function firstClearing(rgb: Rgb, step: (rgb: Rgb, n: number) => Rgb, grounds: string[]): Rgb {
+   for (let n = 0; n < 100; n++) {
+      const candidate = step(rgb, n);
+      if (narrowest(candidate, grounds).ratio >= LINK_CONTRAST_FLOOR) return candidate;
+   }
+   return step(rgb, 100);
+}
+
+/** The text tones a primary derives, as the config block carries them: the light
+ * link tone and code ground, and the dark link tone. The heading tone in each
+ * scheme is the link tone. */
+export interface ThemeTones {
+   light: { link: string; codeBg: string };
+   dark: { link: string };
+}
+
+/**
+ * The tones a context layer's primary derives, or null for a value that names no color.
+ *
+ * The code ground is the primary tinted 90 steps toward white. The light tone is
+ * the primary shaded toward black at the smallest step that reaches 4.5:1 on that
+ * tint, the page and the striped row; the dark tone is the primary tinted toward
+ * white at the smallest step that reaches it on both dark grounds. A primary that
+ * already clears is used as it is. Both operations keep the hue, up to per-channel
+ * rounding, and the primary is read as `parseAccentColor` reads it, alpha
+ * composited over white.
+ */
+export function deriveTones(primary: string): ThemeTones | null {
+   const rgb = parseAccentColor(primary);
+   if (rgb === null) return null;
+   const codeBg = toHex(tint(rgb, 90));
+   return {
+      light: { link: toHex(firstClearing(rgb, shade, [codeBg, LIGHT_PAGE, STRIPED_ROW])), codeBg },
+      dark: { link: toHex(firstClearing(rgb, tint, DARK_GROUNDS)) },
+   };
+}
+
 /**
  * The mermaid node-text color for an accent, computed here rather than in the
  * browser: the viewer's boot script sees only what the config block carries, while
@@ -250,13 +343,16 @@ export function mermaidTextColor(themeColor: string): string {
  * canonical form is rootPath-relative, but a repository-root-relative path
  * under the context root is accepted too (`docs/README.md` for `README.md`):
  * the manifest's pins are repo-relative, so authors mix the forms. Returns
- * null when neither form names an existing file. */
+ * null when neither form names an existing file inside the root: each is walked from
+ * the root before it is tested, so a link that leaves the root names nothing. */
 function resolveViewerRel(root: string, rootPath: string, value: string): string | null {
    const clean = stripSlash(value).replace(/^\.\//, '');
    const base = stripSlash(rootPath);
-   if (isFile(base && base !== '.' ? path.join(root, base, clean) : path.join(root, clean))) return clean;
+   const asRootRel = base && base !== '.' ? path.join(root, base, clean) : path.join(root, clean);
+   if (resolvedWithinRoot(root, asRootRel) && isFile(asRootRel)) return clean;
    const stripped = relativeToRoot(clean, rootPath);
-   if (stripped !== null && isFile(path.join(root, clean))) return stripped;
+   const asRepoRel = path.join(root, clean);
+   if (stripped !== null && resolvedWithinRoot(root, asRepoRel) && isFile(asRepoRel)) return stripped;
    return null;
 }
 
@@ -356,9 +452,10 @@ export interface TreeNode {
 }
 
 /** Prettify a directory segment for a non-link label: separators to spaces,
- * title-cased so derived labels read like curated ones. */
+ * title-cased so derived labels read like curated ones. A byte of the name that is not
+ * UTF-8 reads as U+FFFD. */
 function prettifyDirName(name: string): string {
-   return name
+   return shownName(name)
       .replace(/[-_]+/g, ' ')
       .trim()
       .replace(/\b\p{Ll}/gu, (c) => c.toUpperCase());
@@ -577,7 +674,8 @@ function buildGroupTree(entries: SidebarEntry[], label = ''): string[] {
  * group (a product area, a program) spans categories by splitting into
  * per-category index files under one shared label. Documents outside rootPath
  * are not servable and are skipped. A group's members carry the order its index
- * file declared them in: curation an author writes is what a reader sees.
+ * file declared them in: curation an author writes is what a reader sees. An
+ * agent profile is labeled by its frontmatter `name` in whichever group lists it.
  */
 export function buildSidebarGroups(
    root: string,
@@ -586,6 +684,7 @@ export function buildSidebarGroups(
 ): SidebarGroup[] {
    const { assignments } = resolveCategoryAssignments(root, manifest);
    const byPath = new Map(entries.map((e) => [e.path, e]));
+   const profiles = new Map(servableProfileSet(root, manifest).map((p) => [p.relPath, p.frontmatter]));
    const groups: SidebarGroup[] = [];
    const seen = new Set<string>();
    for (const category of CATEGORY_IDS) {
@@ -604,8 +703,11 @@ export function buildSidebarGroups(
             if (!entry) continue;
             const rel = relativeToRoot(relPath, manifest.rootPath);
             if (rel === null) continue;
+            // A profile the `agents` map binds from outside the profiles directory
+            // is category content, governed through an index; it takes its `name`
+            // here as the Agents group's members do.
             claimed.push({
-               entry: { rel, title: sidebarLabel(root, relPath, rel, category === 'decisions') },
+               entry: { rel, title: profileLabel(profiles.get(relPath), root, relPath, rel, category === 'decisions') },
                order: a.order,
             });
          }
@@ -628,9 +730,7 @@ export function buildSidebarGroups(
       // servable, so neither is the label lifted out of one. The route would 404
       // anyway. This keeps the bytes out of the sidebar that links it.
       if (!servableSource(root, p.relPath)) continue;
-      const name = p.frontmatter?.name;
-      const title = typeof name === 'string' && name.trim() !== '' ? name.trim() : sidebarLabel(root, p.relPath, rel);
-      agentMembers.push({ rel, title });
+      agentMembers.push({ rel, title: profileLabel(p.frontmatter, root, p.relPath, rel) });
    }
    if (agentMembers.length > 0) {
       groups.unshift({ label: manifest.viewer?.agentsLabel ?? '🤖 Agents', entries: agentMembers });
@@ -667,15 +767,17 @@ export function buildSidebarGroups(
 }
 
 /** Display title for a reference doc: frontmatter title, else first body heading,
- * else a prettified filename. */
+ * else a prettified filename, or the filename itself where prettifying leaves nothing. */
 function docTitle(root: string, relPath: string): string {
    const text = readText(path.join(root, relPath));
    const fm = parseFrontmatter(text);
    const title = fm.data?.title;
    if (typeof title === 'string' && title.trim() !== '') return title.trim();
-   const m = /^#\s+(.+)$/m.exec(fm.body);
-   if (m) return m[1].trim();
-   return path.posix.basename(relPath).replace(/\.md$/, '').replace(/[-_]+/g, ' ').trim();
+   const heading = firstHeading(fm.body);
+   if (heading !== null) return heading;
+   const base = path.posix.basename(relPath);
+   const stem = base.replace(/\.md$/, '') || base;
+   return stem.replace(/[-_]+/g, ' ').trim() || stem;
 }
 
 /** A filename-derived sidebar label: all-caps stems stay as-is (TODO, ICP),
@@ -709,6 +811,24 @@ function sidebarLabel(root: string, relPath: string, rootRel: string, decision =
    return filenameLabel(rootRel);
 }
 
+/**
+ * Sidebar label for a document that may be an agent profile: one function labels a
+ * profile wherever the sidebar lists it. A profile's frontmatter `name`, when it is
+ * a non-blank string, wins (the profile schema has no `title` to curate); anything
+ * else, a non-profile included (no frontmatter given), takes `sidebarLabel`.
+ */
+function profileLabel(
+   frontmatter: Record<string, unknown> | null | undefined,
+   root: string,
+   relPath: string,
+   rootRel: string,
+   decision = false,
+): string {
+   const name = frontmatter?.name;
+   if (typeof name === 'string' && name.trim() !== '') return name.trim();
+   return sidebarLabel(root, relPath, rootRel, decision);
+}
+
 /** The overview homepage, named relative to the context root: the one content path
  * the tool seeds, and the one whose read renders the layer map into it. Shared by
  * generation, the local server's route, and the export's copy. */
@@ -718,6 +838,20 @@ export const OVERVIEW_REL = 'overview.md';
  * reserved-underscore convention: written into the viewer dir, served under the
  * content root, copied into an export. */
 export const DECISIONS_REL = '_decisions.md';
+
+/** The generated route list, under the same reserved-underscore convention: every
+ * markdown path the content root serves, which the boot script reads before each
+ * document fetch. Written into the viewer dir, served under the content root from
+ * the sidebar's live generation, copied into an export. */
+export const ROUTES_REL = '_routes.json';
+
+/** The generated not-found page, beside the route list: what the viewer renders for
+ * a route the list does not name. Served and exported like `_manifest.md`. */
+export const NOT_FOUND_REL = '_404.md';
+
+/** The not-found page's bytes, fixed and identical in every SDK. */
+const NOT_FOUND_PAGE =
+   '# Not found\n\nThis context layer has no page at this address. The sidebar lists the pages this context layer has, and the search box finds one by its text.\n\n[Back to the start page](/)\n';
 
 /** True when the layer declares a decisions category. The page, its sidebar entry,
  * and its copy into an export exist for exactly those layers: the category is
@@ -1212,13 +1346,51 @@ function renderResolvedProfile(profiles: ScannedProfile[], derived: ScannedProfi
    return lines.join('\n');
 }
 
+/** True when `bytes` declare `inherits`: decoded as this SDK reads a file's text, they
+ * open a frontmatter block whose `inherits` is a string. The one classifier behind
+ * `declaresInherits` and the serve path, so the two cannot disagree. Bytes that do not
+ * begin with `---` open no frontmatter block, so they are answered without decoding.
+ * Total, and silent: the reader's YAML warnings stay off the process, since the file
+ * is only being classified. Only the block is decoded, in place: the bytes through its
+ * closing fence. The fence is ASCII and no other byte decodes to an ASCII character,
+ * so the block found in the bytes is the block the reader finds in the decoded file,
+ * and nothing past it decides the answer. */
+export function declaresInheritsBytes(bytes: Uint8Array): boolean {
+   if (bytes.length < 3 || bytes[0] !== 0x2d || bytes[1] !== 0x2d || bytes[2] !== 0x2d) return false;
+   try {
+      const end = blockEnd(bytes);
+      if (end < 0) return false;
+      const text = Buffer.from(bytes.buffer, bytes.byteOffset, end).toString('utf8');
+      return typeof withoutYamlWarnings(() => parseFrontmatter(text)).data?.inherits === 'string';
+   } catch {
+      return false;
+   }
+}
+
+/** The index just past the closing fence of a frontmatter block opened at the start of
+ * `bytes`, or -1 when it does not close: the first line break at or after index 3,
+ * then `---`, spaces or tabs, and a line break, the fence `parseFrontmatter` looks for. */
+function blockEnd(bytes: Uint8Array): number {
+   for (let at = bytes.indexOf(0x0a, 3); at !== -1; at = bytes.indexOf(0x0a, at + 1)) {
+      if (bytes[at + 1] !== 0x2d || bytes[at + 2] !== 0x2d || bytes[at + 3] !== 0x2d) continue;
+      let end = at + 4;
+      while (bytes[end] === 0x20 || bytes[end] === 0x09) end++;
+      if (bytes[end] === 0x0a) return end + 1;
+      if (bytes[end] === 0x0d && bytes[end + 1] === 0x0a) return end + 2;
+   }
+   return -1;
+}
+
 /** True when the file at `repoRel` declares `inherits`, so it is one half of a
  * profile and must never reach a reader as the effective one. Manifest-free and
- * total, so the serve path can still classify when nothing else is readable. */
+ * total. Nothing the servable-roots whitelist refuses is read: a path that resolves
+ * into a private `.leji/` role is false, however it is spelled. */
 export function declaresInherits(root: string, repoRel: string): boolean {
    try {
-      const text = readTextWithin(path.resolve(root), path.join(root, repoRel));
-      return text !== null && typeof parseFrontmatter(text).data?.inherits === 'string';
+      if (!servableSource(root, repoRel)) return false;
+      const abs = path.join(root, repoRel);
+      if (!resolvedWithinRoot(path.resolve(root), abs) || !isFile(abs)) return false;
+      return declaresInheritsBytes(fs.readFileSync(abs));
    } catch {
       return false;
    }
@@ -1231,11 +1403,10 @@ export function declaresInherits(root: string, repoRel: string): boolean {
  * resolves into a private `.leji/` role fails, however it was spelled.
  */
 function servableSource(root: string, repoRel: string): boolean {
-   const rootAbs = resolvedPath(path.resolve(root));
-   if (rootAbs === null) return false;
+   const rootAbs = guardRoot(root);
    const abs = path.join(rootAbs, repoRel);
    if (!servablePath(rootAbs, abs)) return false;
-   const real = resolvedPath(abs);
+   const real = resolvedUnderRoot(rootAbs, abs);
    return real !== null && servablePath(rootAbs, real);
 }
 
@@ -1252,6 +1423,7 @@ function servableProfileText(rootAbs: string, repoRel: string): string | null {
    const { fd } = openVerifiedSource(
       abs,
       (real) => servablePath(rootAbs, real) && (real === rootAbs || real.startsWith(rootAbs + path.sep)),
+      (p) => resolvedUnderRoot(rootAbs, p),
    );
    if (fd === null) return null;
    try {
@@ -1270,14 +1442,16 @@ function servableProfileText(rootAbs: string, repoRel: string): string | null {
  * still reports on those files.
  */
 function servableProfileSet(root: string, manifest: Manifest): ScannedProfile[] {
-   const rootAbs = resolvedPath(path.resolve(root));
-   if (rootAbs === null) return [];
+   const rootAbs = guardRoot(root);
    return scanProfileSetWith(root, manifest, (relPath) => servableProfileText(rootAbs, relPath));
 }
 
 /**
  * The page for `repoRel` when it is an agent profile that declares `inherits`,
- * else null (every other document is served from disk as authored).
+ * else null (every other document is served from disk as authored). A spelling is
+ * judged only when the manifest claims it: an `agents` value, or a path under the
+ * profiles directory. Its page is the page of the member of the profile set whose
+ * path it is, or else of the first member whose file stands where its file stands.
  *
  * Fails closed. Once the file is known to be an inheriting profile, this function
  * owns the response: any failure below that point returns a findings page, never
@@ -1288,46 +1462,409 @@ function servableProfileSet(root: string, manifest: Manifest): ScannedProfile[] 
 export function resolvedProfilePage(root: string, manifest: Manifest, repoRel: string): string | null {
    let committed = false;
    try {
-      // Cheap rejects before the profile scan: the viewer calls this per markdown
-      // fetch. Path first (an ordinary document is never a profile), then the
-      // file's own frontmatter (a profile that inherits nothing is served as-is).
-      const bound = Object.values(manifest.agents ?? {}).includes(repoRel);
-      if (!bound && !underPath(repoRel, effectiveAgentProfilesPath(manifest))) return null;
-      // The whitelist, judged before this file is read into a page: a profile that
-      // resolves into a private `.leji/` role is not the viewer's to render. Null
-      // hands the request back to the content walk, which refuses it the same way
-      // it refuses any unservable file. This branch never becomes the way in.
-      if (!servableSource(root, repoRel)) return null;
+      // Cheap rejects before the profile scan. Path first (an ordinary document is
+      // never a profile), then the file's own frontmatter (a profile that inherits
+      // nothing is served as-is), read only where the servable-roots whitelist allows.
+      if (!claimedProfile(manifest, repoRel)) return null;
       if (!declaresInherits(root, repoRel)) return null;
       committed = true;
-      const profiles = servableProfileSet(root, manifest);
-      const derived = profiles.find((p) => p.relPath === repoRel);
-      if (!derived) {
-         return unresolvedProfilePage(repoRel, [
-            finding('artifact-parse', 'error', 'the profile scan did not reach this file', repoRel),
-         ]);
-      }
-      return renderResolvedProfile(profiles, derived);
-   } catch (e) {
+      const rootAbs = guardRoot(root);
+      return profilePageAt(root, manifest, resolvedUnderRoot(rootAbs, path.join(rootAbs, repoRel)), repoRel, true);
+   } catch {
       if (!committed) return null; // not established as a profile: not this page's file
-      return unresolvedProfilePage(repoRel, [
-         finding('artifact-parse', 'error', `resolving this profile failed: ${(e as Error).message}`, repoRel),
-      ]);
+      return failedProfilePage(repoRel);
    }
+}
+
+/** True when the manifest claims `repoRel` as an agent profile: an `agents` value, or
+ * a path under the effective profiles directory. */
+function claimedProfile(manifest: Manifest, repoRel: string): boolean {
+   return (
+      Object.values(manifest.agents ?? {}).includes(repoRel) || underPath(repoRel, effectiveAgentProfilesPath(manifest))
+   );
+}
+
+/** The findings page for a profile whose resolution threw. Its words are fixed: it names
+ * the request's spelling and no location. */
+function failedProfilePage(repoRel: string): string {
+   return unresolvedProfilePage(repoRel, [
+      finding('artifact-parse', 'error', 'resolving this profile failed', repoRel),
+   ]);
+}
+
+/**
+ * The page for a file known to declare `inherits`, served as `repoRel` from
+ * `location`: the page of the member of the profile set whose path is `repoRel`, or
+ * else of the first member, in the set's order, whose path the walk from the root
+ * places at `location`. Byte for byte the page that member's own path resolves to.
+ * With no member there, a findings page when `claimed`, or when a document of the
+ * profile set stands at `location`; otherwise null, since the file is no profile of
+ * the layer and is served as authored.
+ */
+function profilePageAt(
+   root: string,
+   manifest: Manifest,
+   location: string | null,
+   repoRel: string,
+   claimed: boolean,
+): string | null {
+   const rootAbs = guardRoot(root);
+   const profiles = servableProfileSet(root, manifest);
+   const member =
+      profiles.find((p) => p.relPath === repoRel) ??
+      profiles.find((p) => location !== null && resolvedUnderRoot(rootAbs, path.join(rootAbs, p.relPath)) === location);
+   if (member !== undefined) return renderResolvedProfile(profiles, member);
+   if (!claimed && location !== null && !standsInProfileSet(rootAbs, manifest, location)) return null;
+   return unresolvedProfilePage(repoRel, [
+      finding('artifact-parse', 'error', 'the profile scan did not reach this file', repoRel),
+   ]);
+}
+
+/** The inheriting profiles of a servable profile set, each with its
+ * rootPath-relative viewer path: the one selection behind both the resolved pages
+ * an export writes and the route list, so the two cannot disagree. */
+function inheritingProfiles(
+   profiles: ScannedProfile[],
+   manifest: Manifest,
+): { rel: string; profile: ScannedProfile }[] {
+   const out: { rel: string; profile: ScannedProfile }[] = [];
+   for (const p of profiles) {
+      if (typeof p.frontmatter?.inherits !== 'string') continue;
+      const rel = relativeToRoot(p.relPath, manifest.rootPath);
+      if (rel === null) continue; // outside the context root: not servable
+      out.push({ rel, profile: p });
+   }
+   return out;
+}
+
+/** The rootPath-relative viewer path of every page `resolvedProfilePages` writes. */
+export function resolvedProfileRels(root: string, manifest: Manifest): string[] {
+   return inheritingProfiles(servableProfileSet(root, manifest), manifest).map((p) => p.rel);
 }
 
 /** Every inheriting profile as its rootPath-relative viewer path and resolved
  * page, so a static export carries what the local server renders. */
 export function resolvedProfilePages(root: string, manifest: Manifest): { rel: string; page: string }[] {
    const profiles = servableProfileSet(root, manifest);
-   const out: { rel: string; page: string }[] = [];
-   for (const p of profiles) {
-      if (typeof p.frontmatter?.inherits !== 'string') continue;
-      const rel = relativeToRoot(p.relPath, manifest.rootPath);
-      if (rel === null) continue; // outside the context root: not servable
-      out.push({ rel, page: renderResolvedProfile(profiles, p) });
+   return inheritingProfiles(profiles, manifest).map(({ rel, profile }) => ({
+      rel,
+      page: renderResolvedProfile(profiles, profile),
+   }));
+}
+
+/**
+ * Where the local server serves `candidate` from under a mount whose own location is
+ * `mount`, or the status that refuses it: 403 when the containment walk cannot place
+ * it inside the root or its location is neither the mount nor under it, then 404 when
+ * that location is not servable. The server's content mount and the live route walk
+ * both judge a name by this one function, so the list and the server cannot disagree
+ * about a link.
+ */
+export function servedLocation(rootAbs: string, mount: string | null, candidate: string): string | 403 | 404 {
+   const loc = resolvedUnderRoot(rootAbs, candidate);
+   if (loc === null || mount === null || (loc !== mount && !loc.startsWith(mount + path.sep))) return 403;
+   return servablePath(rootAbs, loc) ? loc : 404;
+}
+
+/**
+ * The page the local server sends in place of a file's bytes, or null to send the
+ * bytes as authored: the last step before a file's bytes are written, on every route
+ * that sends one. `location` is where `bytes` were read, and `repoRel` is the
+ * request's repository spelling. A file that declares `inherits` is never sent as
+ * authored unless it is no profile of the layer. In order:
+ *
+ * 1. Bytes that do not declare `inherits` are sent as authored, and nothing is loaded.
+ * 2. From here on the answer is a page, unless step 5 shows the file is no profile.
+ * 3. A manifest that cannot be read gives a findings page.
+ * 4. A member of the profile set at `repoRel` or at `location` gives its own page.
+ * 5. Otherwise a findings page when the manifest claims `repoRel` or a document of the
+ *    profile set stands at `location`, and null when neither holds.
+ * 6. Anything that fails after step 1 gives a findings page.
+ */
+export function servedProfilePage(
+   root: string,
+   load: () => Manifest | null,
+   location: string,
+   bytes: Uint8Array,
+   repoRel: string,
+): string | null {
+   if (!declaresInheritsBytes(bytes)) return null;
+   try {
+      const manifest = load();
+      if (manifest === null) {
+         return unresolvedProfilePage(repoRel, [
+            finding('artifact-parse', 'error', 'the layer manifest could not be read', 'leji.json'),
+         ]);
+      }
+      return profilePageAt(root, manifest, location, repoRel, claimedProfile(manifest, repoRel));
+   } catch {
+      return failedProfilePage(repoRel);
    }
-   return out;
+}
+
+/** How many entries the profile set's membership walk examines in all before it stops
+ * and counts the location as standing in the set. The same in the three SDKs. */
+export const PROFILE_MEMBERSHIP_BUDGET = 1000;
+
+/**
+ * True when a document of the profile set stands at `location`, checked in this
+ * order: the location an `agents` value walks to, whatever its name; a location under
+ * the profiles directory; one a link under that directory reaches, itself or under a
+ * directory it names. The walk lists each directory once, by location, from the
+ * profiles directory down through real subdirectories and links to directories, and
+ * examines every entry whatever its name; a link that leaves the root, that loops or
+ * runs past the hop budget, or at whose location nothing stands, is skipped. A
+ * directory is read one entry at a time, and the walk stops reading at the budget:
+ * once `PROFILE_MEMBERSHIP_BUDGET` entries are examined it reads no further. A bound
+ * path that leaves the root, loops or runs past the hop budget matches nothing; a
+ * profiles directory that is absent, is not a directory, leaves the root, loops or
+ * runs past the hop budget holds nothing. At the budget, or when a bound path, the
+ * profiles directory or a link under it meets a step or a listing that fails, or a
+ * directory that stands cannot be listed, membership cannot be established and the
+ * answer is true. Reads names and link targets only; opens no file. Total.
+ */
+function standsInProfileSet(rootAbs: string, manifest: Manifest, location: string): boolean {
+   try {
+      for (const bound of Object.values(manifest.agents ?? {})) {
+         const placed = placedUnderRoot(rootAbs, path.join(rootAbs, bound));
+         if (placed.outcome === 'unsettled') return true;
+         if (placed.outcome === 'inside' && placed.location === location) return true;
+      }
+      const profilesRel = stripSlash(effectiveAgentProfilesPath(manifest));
+      const placed = placedUnderRoot(rootAbs, path.join(rootAbs, profilesRel));
+      if (placed.outcome === 'unsettled') return true;
+      if (placed.outcome !== 'inside') return false;
+      const profilesDir = placed.location;
+      if (standingAt(profilesDir)?.isDirectory() !== true) return false;
+      if (location.startsWith(profilesDir + path.sep)) return true;
+      const listed = new Set<string>();
+      const pending = [profilesDir];
+      let examined = 0;
+      while (pending.length > 0) {
+         const dir = pending.shift()!;
+         if (listed.has(dir)) continue;
+         listed.add(dir);
+         const handle = fs.opendirSync(dir, { bufferSize: 1 });
+         try {
+            for (;;) {
+               if (examined === PROFILE_MEMBERSHIP_BUDGET) return true;
+               const entry = handle.readSync();
+               if (entry === null) break;
+               examined++;
+               const child = path.join(dir, entry.name);
+               if (entry.isDirectory()) {
+                  pending.push(child);
+                  continue;
+               }
+               if (!entry.isSymbolicLink()) continue;
+               const reached = placedUnderRoot(rootAbs, child);
+               if (reached.outcome === 'unsettled') return true;
+               if (reached.outcome !== 'inside') continue;
+               const loc = reached.location;
+               const st = standingAt(loc);
+               if (st === undefined) continue;
+               if (loc === location) return true;
+               if (!st.isDirectory()) continue;
+               if (location.startsWith(loc + path.sep)) return true;
+               pending.push(loc);
+            }
+         } finally {
+            handle.closeSync();
+         }
+      }
+      return false;
+   } catch {
+      return true;
+   }
+}
+
+/** What stands at `loc`, not followed, or undefined when nothing can stand there: the
+ * entry is absent, or a name before it is not a directory. Any other failure throws. */
+function standingAt(loc: string): fs.Stats | undefined {
+   try {
+      return fs.lstatSync(loc);
+   } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+      throw e;
+   }
+}
+
+/** How many entries the live route walk examines under links to directories, in all,
+ * before it stops and reports itself capped. The same in the three SDKs. */
+export const LIVE_ROUTE_ALIAS_CAP = 1000;
+
+/** One name the route walk lists: its rootPath-relative POSIX spelling, the location it
+ * is served from, and, for a name that is itself a link, the link's own location. */
+export interface RouteEntry {
+   rel: string;
+   loc: string;
+   link: string | null;
+}
+
+/**
+ * Every markdown file the content root serves, rootPath-relative POSIX, sorted. Dot
+ * entries are skipped; `node_modules` and any letter case of the `.md` extension are
+ * kept, as the export keeps them. The content root is the location the containment
+ * walk gives it from the root, and a content root whose walk leaves the root lists
+ * nothing. Each directory is listed at its location, and a directory child is walked
+ * before it is listed, since entering it follows it: one the walk refuses, or that
+ * resolves outside the content root or into a private `.leji/` role, contributes
+ * nothing. A file child is its directory's location plus its listed name, kept by the
+ * listing's type with no call, since nothing is followed to reach it. A file child
+ * whose name Win32 reads as a device is walked too, and left out when the walk refuses
+ * it. What is left is a regular markdown file, kept, or a directory, walked in turn.
+ *
+ * The two scopes differ at a link entry. The export scope skips it and never follows
+ * it, as the export walk skips it. The live scope places it with `servedLocation`, as
+ * the local server does, and reads what stands there without following anything: a
+ * regular file under a markdown name is listed under its own spelling, and a directory
+ * is walked under it unless its location is already one of the directories from the
+ * content root down, which ends every cycle. A link that cannot be placed or read is
+ * left out on its own. Under a directory reached through a link, every name the walk
+ * lists or enters is placed by its whole spelling from the content root, as the server
+ * places a request for it, so each refusal the server makes on that spelling (the
+ * link budget among them) is made here too. The live scope also lists the content
+ * root's `overview.md` only when the homepage route serves it. Every entry examined
+ * inside a directory reached through a link counts against `LIVE_ROUTE_ALIAS_CAP`; an
+ * entry past the cap is not examined, and from then on the walk enters no further link
+ * to a directory, lists nothing further under one, still places and lists a link to a
+ * file, so it stays in the server's cache key, finishes the rest, and reports itself
+ * capped. So the walk is capped exactly when more entries than the cap stand under link
+ * descents, whatever order the directories list in. Names and metadata only; no file
+ * is opened.
+ */
+function routeWalk(
+   root: string,
+   manifest: Manifest,
+   scope: 'export' | 'live',
+): { entries: RouteEntry[]; capped: boolean } {
+   const rootReal = guardRoot(root);
+   const rootDir = stripSlash(manifest.rootPath) || '.';
+   const contentReal = resolvedUnderRoot(rootReal, rootDir === '.' ? rootReal : path.join(rootReal, rootDir));
+   if (contentReal === null) return { entries: [], capped: false };
+   const out: RouteEntry[] = [];
+   let examined = 0;
+   let capped = false;
+   const isMarkdown = (name: string): boolean => path.extname(name).toLowerCase() === '.md';
+   const served = (rel: string, loc: string): boolean =>
+      scope === 'export' || rel !== OVERVIEW_REL || writableTarget(rootReal, loc, null).ok;
+   // Where the server would serve the spelling `rel` from, judged as it judges a request.
+   const placed = (rel: string): string | 403 | 404 =>
+      servedLocation(rootReal, contentReal, path.join(contentReal, ...rel.split('/')));
+   // `aliased` marks a directory reached through a link, and `ancestors` holds the
+   // location of each directory from the content root down to the one above `dir`.
+   const walk = (rel: string, dir: string, aliased: boolean, ancestors: string[]): void => {
+      let entries: fs.Dirent[];
+      try {
+         entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+         return; // a directory that cannot be listed contributes no names
+      }
+      const descent = [...ancestors, dir];
+      for (const entry of entries) {
+         if (entry.name.startsWith('.')) continue;
+         if (aliased) {
+            if (examined === LIVE_ROUTE_ALIAS_CAP) {
+               capped = true;
+               return;
+            }
+            examined++;
+         }
+         const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`;
+         const childAbs = path.join(dir, entry.name);
+         if (entry.isSymbolicLink()) {
+            if (scope === 'export') continue;
+            let target: string | null = null;
+            try {
+               const loc = placed(childRel);
+               if (typeof loc !== 'string') continue;
+               const st = fs.lstatSync(loc);
+               if (st.isFile()) {
+                  if (isMarkdown(entry.name) && served(childRel, loc)) out.push({ rel: childRel, loc, link: childAbs });
+               } else if (st.isDirectory() && !capped && !descent.includes(loc)) {
+                  target = loc;
+               }
+            } catch {
+               continue; // a link that cannot be placed or read, such as a dangling one
+            }
+            if (target !== null) walk(childRel, target, true, descent);
+         } else if (aliased) {
+            // Under a link descent, a plain entry is placed by its whole spelling too.
+            if (!entry.isDirectory() && !(entry.isFile() && isMarkdown(entry.name))) continue;
+            const loc = placed(childRel);
+            if (typeof loc !== 'string') continue;
+            if (entry.isDirectory()) walk(childRel, loc, true, descent);
+            else out.push({ rel: childRel, loc, link: null });
+         } else if (entry.isDirectory()) {
+            const loc = resolvedUnderRoot(rootReal, childAbs);
+            if (loc === null || !loc.startsWith(contentReal + path.sep) || !servablePath(rootReal, loc)) continue;
+            walk(childRel, loc, false, descent);
+         } else if (entry.isFile() && isMarkdown(entry.name)) {
+            // A plain entry can carry a name the walk refuses on Windows, one Win32 reads as a
+            // device. Only such a name is walked, and the walk decides, so the list holds no
+            // such name the server refuses. The name is read on its own, as a child of the
+            // root: off Windows a directory above it may carry such a name too.
+            if (
+               reservedBeforeNormalizing(rootReal, path.join(rootReal, entry.name)) &&
+               resolvedUnderRoot(rootReal, childAbs) === null
+            ) {
+               continue;
+            }
+            if (servablePath(rootReal, childAbs) && served(childRel, childAbs)) {
+               out.push({ rel: childRel, loc: childAbs, link: null });
+            }
+         }
+      }
+   };
+   walk('', contentReal, false, []);
+   return { entries: out.sort((a, b) => byteCompare(a.rel, b.rel)), capped };
+}
+
+/** The export's file set: the route walk with every link skipped, as the export walk
+ * skips it. The file set of the generated route list. */
+export function walkRouteFiles(root: string, manifest: Manifest): string[] {
+   return routeWalk(root, manifest, 'export').entries.map((e) => e.rel);
+}
+
+/** The local server's file set: the route walk with each link judged as the server
+ * judges it, and whether the walk reached `LIVE_ROUTE_ALIAS_CAP`. The file set of the
+ * live route list and of the server's cache key. */
+export function walkLiveRoutes(root: string, manifest: Manifest): { entries: RouteEntry[]; capped: boolean } {
+   return routeWalk(root, manifest, 'live');
+}
+
+/** A walked file set with the resolved profile pages the export writes after its walk
+ * (a bound profile reached through a symlink that leaves the content root is one) and
+ * the generated chrome pages served under the content root. Deduplicated and
+ * byte-ordered, so the three SDKs write the same list for the same tree. */
+function withProfilesAndChrome(root: string, manifest: Manifest, walked: string[]): string[] {
+   const chrome = ['_sidebar.md', '_manifest.md', NOT_FOUND_REL];
+   if (hasDecisionsPage(manifest)) chrome.push(DECISIONS_REL);
+   return [...new Set([...walked, ...resolvedProfileRels(root, manifest), ...chrome])].sort(byteCompare);
+}
+
+/** The route list an export carries and generation writes. */
+export function enumerateRoutes(root: string, manifest: Manifest): string[] {
+   return withProfilesAndChrome(root, manifest, walkRouteFiles(root, manifest));
+}
+
+/** The route list the local server answers, or null when the live walk reached
+ * `LIVE_ROUTE_ALIAS_CAP`: a list cut short would refuse pages the server serves. */
+export function enumerateLiveRoutes(root: string, manifest: Manifest): string[] | null {
+   const { entries, capped } = walkLiveRoutes(root, manifest);
+   return capped
+      ? null
+      : withProfilesAndChrome(
+           root,
+           manifest,
+           entries.map((e) => e.rel),
+        );
+}
+
+/** The route list's bytes: `{ "routes": [...] }`, two-space indent, trailing newline. */
+export function buildRoutesJson(routes: string[]): string {
+   return jsonText({ routes }, 2) + '\n';
 }
 
 /** The starter overview/home page: a short explainer the owner can edit freely,
@@ -1381,14 +1918,20 @@ export function assembleSidebar(
       const pinLabel = typeof pin === 'string' ? undefined : pin.label;
       // Pins are repo-relative canonically; a rootPath-relative pin under the
       // context root is accepted too (same tolerance as homepage/logo/favicon).
-      // repoRel tracks where the file actually lives for reads and comparisons.
+      // repoRel tracks where the file actually lives for reads and comparisons. Each
+      // form is walked from the root before it is tested, so a pin linked out of the
+      // root names no file.
+      const fileInside = (repoPath: string): boolean => {
+         const abs = path.join(root, repoPath);
+         return resolvedWithinRoot(root, abs) && isFile(abs);
+      };
       let rel = relativeToRoot(pinPath, manifest.rootPath);
       let repoRel = pinPath;
-      if (rel === null || !isFile(path.join(root, pinPath))) {
+      if (rel === null || !fileInside(pinPath)) {
          const base = stripSlash(manifest.rootPath);
          const alt = stripSlash(pinPath).replace(/^\.\//, '');
          const altRepo = base && base !== '.' ? `${base}/${alt}` : alt;
-         if (isFile(path.join(root, altRepo))) {
+         if (fileInside(altRepo)) {
             rel = alt;
             repoRel = altRepo;
          } else {
@@ -1475,17 +2018,41 @@ export function buildIndexHtml(root: string, manifest: Manifest, base: ChromeBas
    // findings they raise.
    const homepage = effectiveHomepage(root, manifest, findings);
    const themeColor = resolveThemeColor(manifest, findings);
-   // The body-link override, or nothing at all: a layer without viewer.theme.link,
-   // and one whose value the guard refuses, both substitute the empty string, so
-   // their page declares no link tone of its own. The declaration lands inside the
-   // page's own <style>, which loads after assets/vue.css and therefore wins the
-   // cascade against the fixed tone declared there. The guard runs whatever scheme
-   // the page carries, so its finding is raised even where the value it judges is
-   // then emitted nowhere.
-   const themeLink = resolveThemeLink(manifest.viewer?.theme, findings);
+   // The tones a valid primary derives, or null: the accent is the configured value
+   // exactly when the guard above accepted one, and only then is there a primary to
+   // derive from. A context layer without one keeps the stylesheets' fixed tones.
+   const tones = themeColor === manifest.viewer?.theme?.primary ? deriveTones(themeColor) : null;
+   // The authored link, measured on the light grounds this page paints, or null. The
+   // guard runs whatever scheme the page carries, so its finding is raised even where
+   // the value it judges is then emitted nowhere.
+   const themeLink = resolveThemeLink(manifest.viewer?.theme, tones?.light.codeBg ?? null, findings);
    // The scheme the layer names, which decides three of the substitutions below and
-   // the shape of the link declaration.
+   // the shape of the tone declarations.
    const appearance = resolveAppearance(manifest.viewer?.theme);
+   // Each scheme's declarations in one fixed order, single-spaced: the light link is
+   // the authored one where it passed, else the derived one; the heading tone and the
+   // code ground follow the primary either way. The authored link never reaches dark.
+   // A context layer with no primary and no passing link declares nothing.
+   const declarations = (entries: [string, string | undefined][]): string =>
+      entries
+         .filter(([, value]) => value !== undefined)
+         .map(([name, value]) => `${name}: ${value};`)
+         .join(' ');
+   const lightTones = declarations([
+      ['--leji-link', themeLink ?? tones?.light.link],
+      ['--leji-heading', tones?.light.link],
+      ['--leji-code-bg', tones?.light.codeBg],
+   ]);
+   const darkTones = declarations([
+      ['--leji-link', tones?.dark.link],
+      ['--leji-heading', tones?.dark.link],
+   ]);
+   const toneBlock = (scheme: 'light' | 'dark' | null, body: string): string =>
+      body === ''
+         ? ''
+         : scheme === null
+           ? `:root { ${body} }`
+           : `@media (prefers-color-scheme: ${scheme}) { :root { ${body} } }`;
    // One pass over the template with a resolver map, never four sequential
    // replaces: a sequential pass re-scans what the previous one substituted, so a
    // manifest string like "{{DOCSIFY_CONFIG}}" in viewer.title or viewer.favicon
@@ -1511,17 +2078,14 @@ export function buildIndexHtml(root: string, manifest: Manifest, base: ChromeBas
             : `\n      <link rel="stylesheet" href="assets/vue-dark.css" media="${
                  appearance === 'dark' ? 'all' : '(prefers-color-scheme: dark)'
               }" />`,
-      // Scoped to the light scheme on a page that follows the system, because the
-      // dark scheme's link tone is fixed and the guard measures the authored color
-      // against the light grounds only. A page stamped light needs no scope, having
-      // no other scheme to leak into; a page stamped dark declares nothing, the tone
-      // there never being the layer's to move.
+      // One block per scheme the page carries: both, each behind its media query, on
+      // a page that follows the system; the one it names, unscoped, on a page stamped
+      // light or dark. The page's own <style> loads after both stylesheets, so these
+      // declarations win the cascade against the tokens declared there.
       LEJI_LINK_STYLE:
-         themeLink === null || appearance === 'dark'
-            ? ''
-            : appearance === 'light'
-              ? `:root { --leji-link: ${themeLink}; }`
-              : `@media (prefers-color-scheme: light) { :root { --leji-link: ${themeLink}; } }`,
+         appearance === null
+            ? [toneBlock('light', lightTones), toneBlock('dark', darkTones)].filter((b) => b !== '').join(' ')
+            : toneBlock(null, appearance === 'light' ? lightTones : darkTones),
       DOCSIFY_CONFIG: jsonForScript({
          name: nameHtml,
          // Where the layer's markdown is mounted. Docsify's own key, so the boot
@@ -1554,6 +2118,10 @@ export function buildIndexHtml(root: string, manifest: Manifest, base: ChromeBas
          // hex-only fallback covers viewer trees generated before this field.
          // Leji's own key, not one Docsify reads, hence the prefix.
          lejiMermaidTextColor: mermaidTextColor(themeColor),
+         // The derived tones the boot script's mermaid palette reads, present only
+         // when a primary is set; the heading tone reaches the page through its CSS
+         // declaration alone.
+         ...(tones === null ? {} : { lejiTones: tones }),
          // Read by the boot script's powered-by plugin; false removes the mark.
          lejiPoweredBy: manifest.viewer?.poweredBy !== false,
       }),
@@ -1598,19 +2166,26 @@ export function generateViewer(root: string, manifest: Manifest, ignoreContext?:
    // symlinked viewer can never be written through into the trust domain or out of the
    // tree; only its own directory passes. Unresolvable (permission/I/O error, not mere
    // absence) fails the check rather than being rebuilt lexically.
-   const resolvedRoot = resolvedPath(rootAbs) ?? rootAbs;
-   const viewerTarget = resolvedPath(path.join(resolvedRoot, VIEWER_REL));
-   const verdict = viewerTarget === null ? null : writableTarget(resolvedRoot, viewerTarget, VIEWER_REL);
-   if (viewerTarget === null || verdict === null || !verdict.ok) {
+   // The target is walked from the resolved root; a walk that leaves the root or
+   // cannot settle has no location, and the guarded write, handed the same root and the
+   // same path, says which of the two it was, its operation never running.
+   const resolvedRoot = guardRoot(rootAbs);
+   const viewerCandidate = path.join(resolvedRoot, VIEWER_REL);
+   const viewerTarget = resolvedUnderRoot(resolvedRoot, viewerCandidate);
+   const verdict =
+      viewerTarget === null
+         ? guardedWrite(resolvedRoot, viewerCandidate, VIEWER_REL, () => {})
+         : writableTarget(resolvedRoot, viewerTarget, VIEWER_REL);
+   if (viewerTarget === null || !verdict.ok) {
       findings.push(
          finding(
             'viewer-target-refused',
             'error',
-            viewerTarget === null
-               ? `refusing to generate the viewer: ${VIEWER_REL}/ cannot be resolved (permission or I/O error); remove the symlink`
-               : verdict!.outsideRoot === true
-                 ? `refusing to generate the viewer: ${VIEWER_REL}/ resolves outside the repository; remove the symlink`
-                 : `refusing to generate the viewer: ${VIEWER_REL}/ resolves into ${LEJI_DIR}/${verdict!.role} (private); remove the symlink`,
+            verdict.outsideRoot === true
+               ? `refusing to generate the viewer: ${VIEWER_REL}/ resolves outside the repository; remove the symlink`
+               : viewerTarget === null || verdict.ok
+                 ? `refusing to generate the viewer: ${VIEWER_REL}/ cannot be resolved (permission or I/O error); remove the symlink`
+                 : `refusing to generate the viewer: ${VIEWER_REL}/ resolves into ${LEJI_DIR}/${verdict.role} (private); remove the symlink`,
             VIEWER_REL,
          ),
       );
@@ -1622,7 +2197,7 @@ export function generateViewer(root: string, manifest: Manifest, ignoreContext?:
    // written and lands there: the role was validated as a whole above, and this keeps
    // a symlink planted inside the tree from redirecting a single file elsewhere.
    const writeViewerFile = (rel: string, content: string | Buffer): void => {
-      const verdict = writeFileGuarded(resolvedRoot, path.join(root, rel), VIEWER_REL, content);
+      const verdict = writeFileGuarded(resolvedRoot, path.join(resolvedRoot, rel), VIEWER_REL, content);
       if (!verdict.ok) {
          findings.push(finding('artifact-parse', 'error', `viewer path ${rel} resolves outside ${VIEWER_REL}/`, rel));
          return;
@@ -1681,12 +2256,9 @@ export function generateViewer(root: string, manifest: Manifest, ignoreContext?:
    // `.leji/mounts/` is refused before the seed writes through it or the page is read,
    // and the seed itself then lands via the guarded-write chokepoint on that path.
    const overviewRel = rootDir === '.' ? OVERVIEW_REL : `${rootDir}/${OVERVIEW_REL}`;
-   const overviewAbs = path.join(root, overviewRel);
-   const overviewResolved = resolvedPath(overviewAbs);
-   const overviewVerdict =
-      overviewResolved !== null && resolvedWithinRoot(rootAbs, overviewAbs)
-         ? writableTarget(resolvedRoot, overviewResolved, null)
-         : null;
+   const overviewAbs = path.join(resolvedRoot, overviewRel);
+   const overviewResolved = resolvedUnderRoot(resolvedRoot, overviewAbs);
+   const overviewVerdict = overviewResolved !== null ? writableTarget(resolvedRoot, overviewResolved, null) : null;
    const overviewRead = verifiedTargetRead(resolvedRoot, overviewAbs, null);
    if (overviewVerdict === null) {
       findings.push(finding('artifact-parse', 'error', `overview.md resolves outside the layer root`, overviewRel));
@@ -1745,6 +2317,11 @@ export function generateViewer(root: string, manifest: Manifest, ignoreContext?:
          buildDecisionsPage(manifest, scanDecisionRecords(root, manifest)),
       );
    }
+
+   // The route list and the not-found page: the same generated chrome, written last
+   // so the walk sees the overview this run may have just seeded.
+   writeViewerFile(`${viewerDir}/${ROUTES_REL}`, buildRoutesJson(enumerateRoutes(root, manifest)));
+   writeViewerFile(`${viewerDir}/${NOT_FOUND_REL}`, NOT_FOUND_PAGE);
 
    return { written, findings, entries: entries.length, indexEntries: entries };
 }

@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Optional, TextIO
+from typing import TextIO
 
 from .ecosystem import (
     CONSENT_DECLINED,
@@ -50,18 +51,51 @@ class DependencyIO:
     run: Callable[[str, list[str], str], AddResult]
 
 
+def read_answer(question: str) -> str:
+    """Show ``question`` on standard output, then read the answer with ``input`` given
+    an empty prompt, ``EOFError`` at the end of input included.
+
+    The question is written here and not by ``input``, for two reasons. Given a prompt,
+    ``input`` writes it to standard error when standard input and standard output are
+    both terminals, where the Node and Go CLIs write every question to standard output.
+    And it drops the failure of its own prompt's write and reads on, but an answer is
+    never read to a question that could not be shown: an empty line takes a question's
+    default, and a line typed earlier would be read as its answer, so reading on would
+    act on a question nobody saw. So a write that fails raises its error, which ends the
+    command as any other error does. A stream that drops what a reader that has gone no
+    longer takes (the installed console script's, in ``leji.cli``) records that in
+    ``gone``, and that is raised the same way."""
+    if sys.stdin is None or sys.stdout is None or sys.stderr is None:
+        # input refuses to read when the process was started without one of its
+        # three standard streams, and checks all three before it writes anything,
+        # so the question is handed to it unwritten and the refusal is input's own.
+        return input(question)
+    stream = sys.stdout
+    # input flushes standard error first and ignores its failure; so does this.
+    try:
+        sys.stderr.flush()
+    except OSError:
+        pass
+    stream.write(question)
+    stream.flush()
+    gone = getattr(stream, "gone", None)
+    if isinstance(gone, OSError):
+        raise gone
+    return input("")
+
+
 def default_dependency_io() -> DependencyIO:
     """Real I/O: a stdin prompt and an argv spawn, never a shell."""
 
     def read_line(question: str, fallback: str) -> str:
         try:
-            return input(f"{question} [{fallback}]: ").strip()
+            return read_answer(f"{question} [{fallback}]: ").strip()
         except EOFError:
             return ""
 
     def run(bin_name: str, args: list[str], cwd: str) -> AddResult:
         try:
-            proc = subprocess.run([bin_name, *args], cwd=cwd)  # noqa: S603 (no shell)
+            proc = subprocess.run([bin_name, *args], cwd=cwd, check=False)  # no shell
         except OSError:
             # Never started (ENOENT and friends): a missing binary, not a failed add.
             return AddResult(started=False)
@@ -92,9 +126,9 @@ class DependencyOffer:
 
     offered: bool = False
     ran: bool = False
-    command: Optional[list[str]] = None
-    exit_code: Optional[int] = None
-    signal: Optional[str] = None
+    command: list[str] | None = None
+    exit_code: int | None = None
+    signal: str | None = None
 
 
 def dependency_add_failed(offer: DependencyOffer) -> bool:
@@ -109,8 +143,8 @@ def offer_dependency(
     root: str,
     report: EcosystemReport,
     interactive: bool,
-    io: Optional[DependencyIO] = None,
-    out: Optional[TextIO] = None,
+    io: DependencyIO | None = None,
+    out: TextIO | None = None,
 ) -> DependencyOffer:
     """The block is ALWAYS printed (this function is simply not called under
     ``--json``, which is a single-document mode). The prompt fires only when the run
@@ -130,8 +164,10 @@ def offer_dependency(
     # user, with this environment, and does whatever it normally does.
     assert command is not None
     print(consent_disclosure(command[0]), file=stream)
-    answer = handle.read_line(CONSENT_PROMPT, "Y/n").lower()
-    if answer not in ("", "y", "yes"):
+    # Only a typed yes runs the manager: an empty line and the end of input both
+    # decline, so the add never runs on an answer nobody gave.
+    answer = handle.read_line(CONSENT_PROMPT, "y/N").lower()
+    if answer not in ("y", "yes"):
         print(CONSENT_DECLINED, file=stream)
         print(consent_command(command), file=stream)
         return skipped

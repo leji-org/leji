@@ -11,6 +11,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/unicode"
 
 	"github.com/leji-org/leji/packages/sdk-go/internal/findings"
 	"github.com/leji-org/leji/packages/sdk-go/internal/frontmatter"
@@ -21,6 +24,26 @@ import (
 	"github.com/leji-org/leji/packages/sdk-go/internal/schemas"
 )
 
+// GovernedText is a governed document's text as the scan reads it. Bytes that are not
+// UTF-8 become U+FFFD, one for each maximal invalid sequence, which is what the reference
+// SDK's utf8 read yields: the frontmatter reader, the titles and the link scan then see
+// the same text from the same bytes in the three SDKs. Left as bytes, the YAML reader
+// refuses the whole block, a sequence cut short is later written as one U+FFFD for each
+// of its bytes, and a link is looked up by a spelling the other two never use. Valid
+// UTF-8 is returned as it is. A content hash is taken over the file's bytes, elsewhere,
+// and this does not touch it. The validator reads a governed document through it too.
+func GovernedText(text string) string {
+	if utf8.ValidString(text) {
+		return text
+	}
+	// This decoder reports no error of its own; the bytes stand if it ever did.
+	out, err := unicode.UTF8.NewDecoder().String(text)
+	if err != nil {
+		return text
+	}
+	return out
+}
+
 type ScannedDoc struct {
 	RelPath  string
 	Category string
@@ -29,6 +52,10 @@ type ScannedDoc struct {
 	Kind        string
 	Frontmatter map[string]any
 	Body        string
+	// FrontmatterError is the reader's error when the document opens a frontmatter
+	// block it refused, and empty otherwise; Frontmatter is nil beside it. Validation
+	// reports it; nothing else reads it.
+	FrontmatterError string
 }
 
 type ScannedProfile struct {
@@ -94,13 +121,60 @@ func rank(s *selector) int {
 	return s.depth
 }
 
-// expandEntry expands one parsed entry to its markdown paths, with per-entry
-// diagnostics (a typo, a non-markdown file, and an empty directory each get a
-// distinct finding instead of collapsing to one warning). Returns ok=false when
-// the entry does not resolve.
-func expandEntry(root, indexRel, entryPath string, fs *[]findings.Finding) (covered []string, isFileSelector bool, skippedReadmes []string, ok bool) {
+// normalizeEntryPath folds `./` segments and doubled or trailing slashes in an
+// entry path, so two spellings of one path compare equal; case is left as
+// authored. The parser has already refused a leading `/`, a `..` segment and a
+// backslash.
+func normalizeEntryPath(p string) string {
+	return path.Clean(p)
+}
+
+// Standing is what stands at a path a layer authors relative to its root.
+type Standing string
+
+const (
+	StandingEscapes   Standing = "escapes"
+	StandingMissing   Standing = "missing"
+	StandingFile      Standing = "file"
+	StandingDirectory Standing = "directory"
+	StandingOther     Standing = "other"
+)
+
+// EntryStanding is the standing of one authored entry, an index entry or a profile's
+// requiredRead entry alike: every entry a layer authors is judged in this one order,
+// so the order cannot drift between the rules that read them.
+func EntryStanding(root, entryPath string) Standing {
 	abs := filepath.Join(root, entryPath)
+	// Judged once, before any existence or kind test: an entry that leaves the root is
+	// the escape whether it is a file, a directory, or a link whose target is missing.
+	if !fsx.ResolvedWithinRoot(root, abs) {
+		return StandingEscapes
+	}
 	if !fsx.Exists(abs) {
+		return StandingMissing
+	}
+	if fsx.IsFile(abs) {
+		return StandingFile
+	}
+	if fsx.IsDir(abs) {
+		return StandingDirectory
+	}
+	return StandingOther
+}
+
+// expandEntry expands one parsed entry to its markdown paths, with per-entry
+// diagnostics (a typo and a non-markdown file each get a distinct finding
+// instead of collapsing to one warning). Whether a directory that yields no
+// markdown is empty is the caller's decision: it depends on the rest of the
+// index. Returns ok=false when the entry does not resolve.
+func expandEntry(root, indexRel, entryPath string, fs *[]findings.Finding) (covered []string, isFileSelector bool, skippedReadmes []string, ok bool) {
+	standing := EntryStanding(root, entryPath)
+	if standing == StandingEscapes {
+		*fs = append(*fs, findings.New("index-entry-missing", findings.Error,
+			"entry \""+entryPath+"\" escapes the layer root", indexRel))
+		return nil, false, nil, false
+	}
+	if standing == StandingMissing {
 		*fs = append(*fs, findings.New("index-entry-missing", findings.Error,
 			// Plain quotes, never %q: an index entry is arbitrary authored text, and
 			// Go's quoting escapes a backslash or a non-ASCII rune (U+00A0 became
@@ -109,7 +183,7 @@ func expandEntry(root, indexRel, entryPath string, fs *[]findings.Finding) (cove
 			"entry \""+entryPath+"\" does not exist", indexRel))
 		return nil, false, nil, false
 	}
-	if fsx.IsFile(abs) {
+	if standing == StandingFile {
 		if !strings.HasSuffix(entryPath, ".md") {
 			*fs = append(*fs, findings.New("index-entry-not-markdown", findings.Error,
 				"entry \""+entryPath+"\" is not a markdown file", indexRel))
@@ -123,10 +197,11 @@ func expandEntry(root, indexRel, entryPath string, fs *[]findings.Finding) (cove
 		}
 		return md, true, nil, true
 	}
-	if fsx.IsDir(abs) {
+	if standing == StandingDirectory {
 		// Directory expansion skips READMEs (repo furniture by default); an
 		// explicit file selector includes one deliberately. The skips are reported
-		// so the carve-out is never silent (leji status surfaces them).
+		// so the carve-out is never silent (leji status surfaces them). An empty
+		// result is not judged here: collectSelectors decides it against the index.
 		all := fsx.WalkMd(root, entryPath)
 		var md, skipped []string
 		for _, p := range all {
@@ -135,10 +210,6 @@ func expandEntry(root, indexRel, entryPath string, fs *[]findings.Finding) (cove
 			} else {
 				md = append(md, p)
 			}
-		}
-		if len(md) == 0 {
-			*fs = append(*fs, findings.New("index-entry-empty", findings.Warning,
-				"directory entry \""+entryPath+"\" contains no markdown", indexRel))
 		}
 		return md, false, skipped, true
 	}
@@ -154,7 +225,7 @@ func collectSelectors(root string, m *manifest.Manifest) ([]*selector, []finding
 	var selectors []*selector
 	var fs []findings.Finding
 	var skippedReadmes []ShadowedSelector
-	rootAbs, _ := filepath.Abs(root)
+	rootAbs, _ := fsx.Absolute(root)
 	for _, category := range manifest.CategoryIDs {
 		mapping, ok := m.Categories[category]
 		if !ok {
@@ -167,9 +238,33 @@ func collectSelectors(root string, m *manifest.Manifest) ([]*selector, []finding
 					category+" index file is missing or escapes the layer root", indexRel))
 				continue
 			}
-			parsed := indexfile.Parse(text)
+			parsed := indexfile.Parse(GovernedText(text))
 			for _, e := range parsed.Errors {
 				fs = append(fs, findings.New("index-file-parse", findings.Error, e, indexRel))
+			}
+			// README files this index lists, spelled canonically. A README-only directory
+			// entry is empty unless the index names a README file under it: the README's
+			// own file selector governs it, so the decision reads the index's entries,
+			// never the walk, which skips READMEs and symlinks. A listed path counts only
+			// when its own file entry accepts it. The authored spelling must pass that
+			// entry's case-sensitive `.md` test, before folding, so a `README.MD` or a
+			// `README.md/.` entry, which errors as not markdown, governs nothing; then
+			// containment and the stat keep the rule to files inside the root: a link
+			// out of the tree, a directory named README.md, a dangling link or a missing
+			// path governs nothing either.
+			var listedReadmes []string
+			for _, e := range parsed.Entries {
+				if !strings.HasSuffix(e.Path, ".md") {
+					continue
+				}
+				p := normalizeEntryPath(e.Path)
+				if strings.ToLower(path.Base(p)) != "readme.md" {
+					continue
+				}
+				abs := filepath.Join(root, p)
+				if fsx.ResolvedWithinRoot(rootAbs, abs) && fsx.IsFile(abs) {
+					listedReadmes = append(listedReadmes, p)
+				}
 			}
 			// The entry's own index carries its authored position, so an entry that
 			// fails to expand still spends its place and the others keep theirs.
@@ -179,6 +274,24 @@ func collectSelectors(root string, m *manifest.Manifest) ([]*selector, []finding
 				covered, isFile, skipped, ok := expandEntry(root, indexRel, entry.Path, &fs)
 				if !ok {
 					continue
+				}
+				if !isFile && len(covered) == 0 {
+					dir := normalizeEntryPath(entry.Path)
+					under := dir + "/"
+					if dir == "." {
+						under = ""
+					}
+					governed := false
+					for _, p := range listedReadmes {
+						if strings.HasPrefix(p, under) {
+							governed = true
+							break
+						}
+					}
+					if !governed {
+						fs = append(fs, findings.New("index-entry-empty", findings.Warning,
+							"directory entry \""+entry.Path+"\" contains no markdown", indexRel))
+					}
 				}
 				selectors = append(selectors, &selector{
 					path:           entry.Path,
@@ -334,11 +447,17 @@ func ResolveCategoryAssignments(root string, m *manifest.Manifest, includeExclud
 	}
 
 	// A README skipped by directory expansion is only reportable while it stays
-	// ungoverned: an explicit file selector elsewhere resolves the carve-out.
+	// ungoverned: an explicit file selector elsewhere resolves the carve-out, under
+	// whatever spelling its entry authored (the keys fold as the emptiness decision
+	// folds; case does not).
+	governed := make(map[string]bool, len(assignments))
+	for k := range assignments {
+		governed[normalizeEntryPath(k)] = true
+	}
 	seenSkip := map[string]bool{}
 	var skippedReadmes []ShadowedSelector
 	for _, sk := range rawSkips {
-		if _, governed := assignments[sk.Path]; governed {
+		if governed[sk.Path] {
 			continue
 		}
 		key := sk.IndexRel + "\x00" + sk.Path
@@ -369,7 +488,7 @@ func ScanCategories(root string, m *manifest.Manifest) CategoryScan {
 	for _, relPath := range keys {
 		a := res.Assignments[relPath]
 		text, _ := fsx.ReadText(filepath.Join(root, relPath))
-		fm := frontmatter.Parse(text)
+		fm := frontmatter.Parse(GovernedText(text))
 		// Decision-category documents are inherently records; their (closed)
 		// schema rejects an explicit `kind`, so no override applies.
 		kind := a.Kind
@@ -392,11 +511,12 @@ func ScanCategories(root string, m *manifest.Manifest) CategoryScan {
 			}
 		}
 		docs = append(docs, ScannedDoc{
-			RelPath:     relPath,
-			Category:    a.Category,
-			Kind:        kind,
-			Frontmatter: fm.Data,
-			Body:        fm.Body,
+			RelPath:          relPath,
+			Category:         a.Category,
+			Kind:             kind,
+			Frontmatter:      fm.Data,
+			Body:             fm.Body,
+			FrontmatterError: fm.Error,
 		})
 	}
 	return CategoryScan{Docs: docs, Findings: fs}
@@ -450,6 +570,7 @@ func scanFrontmatterArtifacts(root, dir, schemaName, rule string, read ArtifactR
 		var text string
 		if read == nil {
 			text, _ = fsx.ReadText(filepath.Join(root, relPath))
+			text = GovernedText(text)
 		} else {
 			var ok bool
 			if text, ok = read(relPath); !ok {
@@ -493,7 +614,7 @@ func ScanProfileSetWith(root string, m *manifest.Manifest, read ArtifactReader) 
 	for _, p := range profiles {
 		seen[p.RelPath] = true
 	}
-	rootAbs, _ := filepath.Abs(root)
+	rootAbs, _ := fsx.Absolute(root)
 	for _, rel := range sortedValues(m.Agents) {
 		if seen[rel] || fsx.UnderPath(rel, dir) {
 			continue
@@ -502,6 +623,7 @@ func ScanProfileSetWith(root string, m *manifest.Manifest, read ArtifactReader) 
 		var ok bool
 		if read == nil {
 			text, ok = fsx.ReadTextWithin(rootAbs, filepath.Join(root, rel))
+			text = GovernedText(text)
 		} else {
 			text, ok = read(rel)
 		}
@@ -826,7 +948,7 @@ func ScanDecisionRecords(root string, m *manifest.Manifest) []ScannedProfile {
 			continue
 		}
 		text, _ := fsx.ReadText(filepath.Join(root, relPath))
-		fm := frontmatter.Parse(text)
+		fm := frontmatter.Parse(GovernedText(text))
 		var fs []findings.Finding
 		switch {
 		case fm.Error != "":
@@ -873,13 +995,15 @@ func DuplicateIDFindings(items []IDItem, scope string) []findings.Finding {
 // finding. Missing file yields (nil, no finding).
 func ReadJSONArtifact(root, relPath string) (any, *findings.Finding) {
 	abs := filepath.Join(root, relPath)
-	if !fsx.IsFile(abs) {
-		return nil, nil
-	}
+	// Containment first: an artifact linked out of the tree is the escape even when
+	// its target is missing, never an absent artifact.
 	if !fsx.ResolvedWithinRoot(root, abs) {
 		f := findings.New("artifact-parse", findings.Error,
 			fmt.Sprintf("artifact %s resolves outside the layer root", relPath), relPath)
 		return nil, &f
+	}
+	if !fsx.IsFile(abs) {
+		return nil, nil
 	}
 	text, err := fsx.ReadText(abs)
 	if err != nil {

@@ -59,12 +59,17 @@ where it actually lands, never by how it was written. A refusal is hard: the com
 reports it as a usage error, a build error, or an error finding, and nothing is written,
 cleared, or renamed.
 
+A declared path that resolves outside the root is reported as the escape before anything
+is said about what stands at its target: a link out of the tree whose target is missing is
+an escape, never a missing file.
+
 ## The mechanism
 
 Two sentences carry it, and every SDK implements both:
 
-- **Every write and clear**: resolve the target natively, judge the resolved path against
-  the rule, then act on that resolved path.
+- **Every write and clear**: walk the target from the root, reading each link's target
+  before following it, refuse at the first step that leaves, then act on the location the
+  walk returns.
 - **Every read whose bytes then decide an act**: open a verified descriptor and read from
   it, so the file that was judged is the file that is read. That covers every
   read-modify-write in the tool: the `.gitignore` merge, the manifest edit that binds an
@@ -98,7 +103,7 @@ write of their own. They call the guarded conveniences built on the chokepoint:
 | `renameGuarded` | rename, with BOTH ends judged before either is touched |
 | `chmodGuarded` | set a mode |
 | `openWriteGuarded` | open a judged destination for writing and hand back the descriptor |
-| `writeFileAtomicGuarded` | temp sibling plus rename, both paths judged, wholly inside the helper |
+| `writeFileAtomicGuarded` | a file of its own, created exclusively in the destination's directory, then a rename; a failure removes only that file |
 
 Parent directories are created only inside a write that actually happens, so a refused run
 establishes nothing. A per-file check is not a formality on a tree that was already

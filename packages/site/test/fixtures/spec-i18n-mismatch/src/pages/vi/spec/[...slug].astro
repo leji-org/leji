@@ -1,0 +1,12 @@
+---
+// The locale's one route: the document, and the registry's import of it.
+import { getSpecI18nStaticPaths, renderSpecI18nEntry, type SpecI18nPageProps } from '@site/spec-i18n';
+import { DOCUMENTS } from '../../../registry';
+
+export const getStaticPaths = () => getSpecI18nStaticPaths('vi');
+
+const { entry } = Astro.props as SpecI18nPageProps;
+const { Content } = await renderSpecI18nEntry(entry!);
+---
+
+<main data-documents={DOCUMENTS.length}><Content /></main>

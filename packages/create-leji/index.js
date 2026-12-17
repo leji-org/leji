@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// `npm create leji [dir]` — the one-time bootstrap: `leji init` where there is
+// `npm create leji [dir]`, the one-time bootstrap: `leji init` where there is
 // nothing to adopt, `leji adopt` where the repository already carries docs or an
 // agent entrypoint, nothing at all where a layer is already in place.
 //
 // A thin router and nothing else. It asks no question of its own, writes nothing,
 // and reads only the selected target directory: a listing plus a handful of exact
 // target-relative paths. Every durable offer (dependency declaration, MCP, hooks,
-// handoff) belongs to `init`/`adopt`, which own their own preconditions — the router
+// handoff) belongs to `init`/`adopt`, which own their own preconditions; the router
 // decides, they enforce.
 import * as path from 'node:path';
 import { run } from '@leji-org/leji';
@@ -101,7 +101,7 @@ async function main(argv) {
          return refuse('give the directory once: either as `create-leji <dir>` or as `--dir <dir>`');
       // A bare token is a second directory only when nothing flag-shaped precedes it;
       // after a flag it is that flag's value (`create-leji app --name acme`). The rule
-      // catches the mistake worth catching — `create-leji app other` — and stays out of
+      // catches the mistake worth catching (`create-leji app other`) and stays out of
       // the way of leji's own grammar, which the router deliberately does not model.
       const second = tail.find(
          (arg, i) => !arg.startsWith('-') && !(i === 0 ? positional : tail[i - 1]).startsWith('-'),

@@ -48,8 +48,17 @@ type ChangelogCheckResult struct {
 
 var headingsRe = regexp.MustCompile(`(?m)^#{1,6}\s+(.+)$`)
 
+// checkDeclaredFile judges containment before existence: a declared path whose link
+// leaves the root is reported as the escape whatever stands at its target, so a
+// dangling link out of the tree never reads as a file to create.
 func checkDeclaredFile(root, rel, what string, fs *[]findings.Finding) bool {
-	if !fsx.IsFile(filepath.Join(root, rel)) {
+	abs := filepath.Join(root, rel)
+	if !fsx.ResolvedWithinRoot(root, abs) {
+		*fs = append(*fs, findings.New("path-escapes-root", findings.Error,
+			what+" resolves outside the layer root", rel))
+		return false
+	}
+	if !fsx.IsFile(abs) {
 		*fs = append(*fs, findings.New("missing-declared-file", findings.Error,
 			what+" declared in leji.json does not exist", rel))
 		return false
@@ -125,7 +134,11 @@ func checkCategories(root string, m *manifest.Manifest, fs *[]findings.Finding) 
 	}
 	for _, category := range mapped {
 		for _, indexRel := range m.Categories[category].Indexes {
-			if !fsx.IsFile(filepath.Join(root, indexRel)) {
+			indexAbs := filepath.Join(root, indexRel)
+			if !fsx.ResolvedWithinRoot(root, indexAbs) {
+				*fs = append(*fs, findings.New("path-escapes-root", findings.Error,
+					category+" index file resolves outside the layer root", indexRel))
+			} else if !fsx.IsFile(indexAbs) {
 				*fs = append(*fs, findings.New("category-index-missing", findings.Error,
 					category+" index file does not exist", indexRel))
 			} else if !fsx.UnderPath(indexRel, m.RootPath) {
@@ -140,6 +153,32 @@ func checkCategories(root string, m *manifest.Manifest, fs *[]findings.Finding) 
 	// a populated category).
 	scan := layer.ScanCategories(root, m)
 	*fs = append(*fs, scan.Findings...)
+	// A block the reader refused is read as declaring nothing, and the checks below run
+	// on what is left, so the refusal is an error at the document. A file the profile
+	// set or the decision-record scan also reads has it reported under that scan's own
+	// rule. Paths compare folded, because an `agents` entry or an index's file entry may
+	// spell a file another way, and a file is reported once, at the spelling that sorts
+	// first, which is the first the scan's byte order gives. The two scans run again
+	// only once a block has been refused.
+	var reportedElsewhere map[string]bool
+	reported := map[string]bool{}
+	for _, d := range scan.Docs {
+		if d.FrontmatterError == "" {
+			continue
+		}
+		if reportedElsewhere == nil {
+			reportedElsewhere = map[string]bool{}
+			for _, p := range append(layer.ScanProfileSet(root, m), layer.ScanDecisionRecords(root, m)...) {
+				reportedElsewhere[path.Clean(p.RelPath)] = true
+			}
+		}
+		folded := path.Clean(d.RelPath)
+		if reportedElsewhere[folded] || reported[folded] {
+			continue
+		}
+		reported[folded] = true
+		*fs = append(*fs, findings.New("document-frontmatter", findings.Error, d.FrontmatterError, d.RelPath))
+	}
 	populated := map[string]bool{}
 	for _, d := range scan.Docs {
 		populated[d.Category] = true
@@ -178,6 +217,29 @@ func checkCategories(root string, m *manifest.Manifest, fs *[]findings.Finding) 
 					doc.RelPath))
 			}
 		}
+	}
+	// Route, freshness and the index read a value the horizon pattern refuses as no
+	// horizon, so it is reported here, where it was written. A document that is a file
+	// of the profile set, under whatever spelling, is left to the profile schema check,
+	// which checks the same pattern.
+	var isProfileFile func(relPath string) bool
+	for _, doc := range scan.Docs {
+		if doc.Kind != "intent" {
+			continue
+		}
+		ra := layer.ReadReviewAfter(doc.Frontmatter)
+		if !ra.Declared || ra.Horizon != "" {
+			continue
+		}
+		if isProfileFile == nil {
+			isProfileFile = layer.ProfileFileMatcher(root, m)
+		}
+		if isProfileFile(doc.RelPath) {
+			continue
+		}
+		*fs = append(*fs, findings.New("freshness-invalid", findings.Error,
+			"freshness.reviewAfter is not a date written YYYY-MM-DD (month 01-12, day 01-31), so the document has no review horizon; write the date that way or remove freshness.reviewAfter",
+			doc.RelPath))
 	}
 	for _, kv := range m.MachineEntries() {
 		key, rel := kv[0], kv[1]
@@ -221,9 +283,11 @@ func governedDocuments(root string, m *manifest.Manifest) []string {
 // resolve to something the layer carries. Structural and always on: a dangling link
 // is a reference to context that is not there, which the --content lint's advisory
 // signals never are. A document that cannot be read here is one the structural pass
-// already reports as missing or escaping, so it contributes nothing twice.
+// already reports as missing or escaping, so it contributes nothing twice. The text is
+// decoded as the scan decodes it, so a link holding bytes that are not UTF-8 is looked up
+// and reported by the spelling the other two SDKs use.
 func checkLinks(root string, m *manifest.Manifest, fs *[]findings.Finding) {
-	rootAbs, err := filepath.Abs(root)
+	rootAbs, err := fsx.Absolute(root)
 	if err != nil {
 		return
 	}
@@ -237,7 +301,7 @@ func checkLinks(root string, m *manifest.Manifest, fs *[]findings.Finding) {
 		if err != nil {
 			continue
 		}
-		*fs = append(*fs, links.Findings(rootAbs, layerRootAbs, relPath, text)...)
+		*fs = append(*fs, links.Findings(rootAbs, layerRootAbs, relPath, layer.GovernedText(text))...)
 	}
 }
 
@@ -342,7 +406,7 @@ func checkActors(root string, m *manifest.Manifest, fs *[]findings.Finding) {
 		if !ok {
 			continue
 		}
-		fm := frontmatter.Parse(text)
+		fm := frontmatter.Parse(layer.GovernedText(text))
 		if fm.Data == nil {
 			continue
 		}
@@ -370,7 +434,7 @@ func checkAgentsMap(root string, m *manifest.Manifest, fs *[]findings.Finding) {
 			continue
 		}
 		text, _ := fsx.ReadText(agentAbs)
-		fm := frontmatter.Parse(text)
+		fm := frontmatter.Parse(layer.GovernedText(text))
 		switch {
 		case fm.Error != "":
 			*fs = append(*fs, findings.New("profile-frontmatter", findings.Error, fm.Error, rel))
@@ -405,23 +469,21 @@ func checkBootAgentsDefault(root string, m *manifest.Manifest, fs *[]findings.Fi
 
 // checkLegacyLejiDir warns on a .leji/ directory under the context root that is not
 // the repository's own .leji/: the tool tree's location before 1.4.0, which nothing
-// current writes. A root context has only the live tree. The real paths are compared
-// so a symlink to the root tree is the live tree; an unresolvable side counts as
-// different, never a failure.
+// current writes. A root context has only the live tree. The locations the walk from
+// the root gives are compared, so a symlink to the root tree is the live tree, and one
+// that leaves the root names nothing in the repository to remove, so it is not
+// reported.
 func checkLegacyLejiDir(root string, m *manifest.Manifest, fs *[]findings.Finding) {
 	base := fsx.StripSlash(m.RootPath)
 	if base == "" || base == "." {
 		return
 	}
-	candidate := filepath.Join(root, base, ".leji")
-	if !fsx.IsDir(candidate) {
+	real, ok := fsx.ResolvedUnderRoot(root, filepath.Join(root, base, ".leji"))
+	if !ok || !fsx.IsDir(real) {
 		return
 	}
-	real, ok := fsx.ResolvedPath(candidate)
-	if ok && real != "" {
-		if rootReal, rok := fsx.ResolvedPath(filepath.Join(root, ".leji")); rok && rootReal == real {
-			return
-		}
+	if rootReal, rok := fsx.ResolvedUnderRoot(root, filepath.Join(root, ".leji")); rok && rootReal == real {
+		return
 	}
 	rel := base + "/.leji"
 	*fs = append(*fs, findings.New("legacy-leji-dir", findings.Warning,
@@ -477,12 +539,17 @@ func checkFederationMounts(root string, m *manifest.Manifest, fs *[]findings.Fin
 	// Availability is reported only for cleanly declared mounts (never for a name
 	// the manifest lies about), once per name.
 	warned := map[string]bool{}
+	var tracked *bool
 	for _, mount := range declared {
 		if badNames[mount.Name] || warned[mount.Name] {
 			continue
 		}
 		warned[mount.Name] = true
-		if MountProjectionDir(root, mount.Source, mount.Pin) == "" {
+		if tracked == nil {
+			v := mounts.TrackedCacheFiles(root).State != "none"
+			tracked = &v
+		}
+		if MountProjectionDir(root, mount.Source, mount.Pin, *tracked) == "" {
 			*fs = append(*fs, findings.New("mount-unavailable", findings.Warning,
 				"mount \""+mount.Name+"\" is not hydrated here; sibling knowledge is degraded, never the build. Run `leji mounts hydrate`.", mount.Name))
 		}
@@ -524,7 +591,7 @@ func MountSurfacingFindings(root string, m *manifest.Manifest) []findings.Findin
 	}
 	rel := m.BootProfilePath
 	var fs []findings.Finding
-	rootAbs, _ := filepath.Abs(root)
+	rootAbs, _ := fsx.Absolute(root)
 	text, readable := fsx.ReadTextWithin(rootAbs, filepath.Join(root, rel))
 	if !readable {
 		// The structural pass already reports the missing or escaping boot profile;
@@ -613,9 +680,11 @@ func MountSurfacingFindings(root string, m *manifest.Manifest) []findings.Findin
 
 // MountProjectionDir resolves a mount's hydrated projection directory, or "" when
 // the mount is not materialized here. The single implementation lives in the
-// mounts resolver package; this wrapper keeps the established validate API.
-func MountProjectionDir(root, source, pin string) string {
-	return mounts.ProjectionDir(root, source, pin)
+// mounts resolver package; this wrapper keeps the established validate API. A cache
+// the repository tracks, or whose tracking git cannot list, is not this machine's:
+// tracked is that answer when the caller already has it.
+func MountProjectionDir(root, source, pin string, tracked ...bool) string {
+	return mounts.ProjectionDir(root, source, pin, tracked...)
 }
 
 func checkProfilesAndDecisions(root string, m *manifest.Manifest, fs *[]findings.Finding) {
@@ -635,7 +704,9 @@ func checkProfilesAndDecisions(root string, m *manifest.Manifest, fs *[]findings
 	// resolution that cannot complete is an error (the derived file alone is not
 	// the profile). Resolved against the whole roster, bound out-of-directory
 	// profiles included.
-	*fs = append(*fs, layer.ProfileInheritanceFindings(layer.ScanProfileSet(root, m))...)
+	profileSet := layer.ScanProfileSet(root, m)
+	*fs = append(*fs, layer.ProfileInheritanceFindings(profileSet)...)
+	checkProfileReads(root, profileSet, fs)
 
 	decisions := layer.ScanDecisionRecords(root, m)
 	var decisionIDs []layer.IDItem
@@ -661,6 +732,52 @@ func checkProfilesAndDecisions(root string, m *manifest.Manifest, fs *[]findings
 		where := manifest.EffectiveDecisionRecordsPath(m)
 		*fs = append(*fs, findings.New("decisions-empty", findings.Error,
 			"no valid decision record found; core conformance requires at least one", where))
+	}
+}
+
+// checkProfileReads reports a requiredRead entry that names nothing in the layer as a
+// warning at the profile that lists it: a role would start without part of the
+// reading it declares.
+func checkProfileReads(root string, profiles []layer.ScannedProfile, fs *[]findings.Finding) {
+	for _, p := range profiles {
+		// A profile the scan refused already carries its error, and its entries are not
+		// judged again.
+		if len(p.Findings) > 0 {
+			continue
+		}
+		// The scan's frontmatter is the file's own, never the resolved profile, so an
+		// inherited entry is reported once, at the file that holds the line to edit.
+		entries, _ := p.Frontmatter["requiredRead"].([]any)
+		for _, e := range entries {
+			entry, isString := e.(string)
+			if !isString {
+				continue
+			}
+			// An entry no filesystem call can take is decided on its spelling, before
+			// anything is read: Go refuses a NUL in a path. No surrogate test is needed
+			// here: the YAML parser refuses every escape that would make an unpaired
+			// surrogate, so such a profile is a frontmatter error and never reaches this.
+			standing := layer.StandingMissing
+			if strings.IndexByte(entry, 0) < 0 {
+				standing = layer.EntryStanding(root, entry)
+			}
+			var tail string
+			switch {
+			case standing == layer.StandingEscapes:
+				tail = "escapes the layer root"
+			case standing == layer.StandingMissing:
+				tail = "does not exist"
+			case standing == layer.StandingOther:
+				tail = "is neither a file nor a directory"
+			case standing == layer.StandingFile && strings.HasSuffix(entry, "/"):
+				tail = "is not a directory"
+			default:
+				continue
+			}
+			// Plain quotes, never %q, so the entry prints as the other SDKs print it.
+			*fs = append(*fs, findings.New("profile-read-missing", findings.Warning,
+				"requiredRead entry \""+entry+"\" "+tail, p.RelPath))
+		}
 	}
 }
 
@@ -879,13 +996,16 @@ func CheckChangelogAppendOnly(root, rel string, strict bool) ChangelogCheckResul
 		fs = append(fs, f)
 	}
 
-	if _, ok := git.Toplevel(root); !ok {
+	if answer := git.Answer(root); answer != git.Repository {
 		sev := findings.Warning
 		if strict {
 			sev = findings.Error
 		}
-		fs = append(fs, findings.New("changelog-unverifiable", sev,
-			"not a git repository; append-only discipline cannot be verified", rel))
+		msg := "not a git repository; append-only discipline cannot be verified"
+		if answer == git.NoAnswer {
+			msg = git.NoAnswerText + "; append-only discipline cannot be verified"
+		}
+		fs = append(fs, findings.New("changelog-unverifiable", sev, msg, rel))
 		return ChangelogCheckResult{Findings: fs, Verified: false}
 	}
 	headText, ok := git.ShowHead(root, rel)
@@ -1187,10 +1307,12 @@ func ValidateLayer(root string, content bool) (Result, error) {
 	// history, checkout currency, and append-only integrity all derive from it. A
 	// non-git working copy is a degraded read, not a canonical layer; warn rather
 	// than pass it silently.
-	if _, ok := git.Toplevel(root); !ok {
-		fs = append(fs, findings.New("git-required", findings.Warning,
-			"context layer is not in a git repository; core conformance requires git (a degraded, no-git copy cannot claim conformance)",
-			"leji.json"))
+	if answer := git.Answer(root); answer != git.Repository {
+		msg := "context layer is not in a git repository; core conformance requires git (a degraded, no-git copy cannot claim conformance)"
+		if answer == git.NoAnswer {
+			msg = git.NoAnswerText + "; core conformance requires git, and this run could not confirm the repository"
+		}
+		fs = append(fs, findings.New("git-required", findings.Warning, msg, "leji.json"))
 	}
 	checkLegacyLejiDir(root, m, &fs)
 
@@ -1206,10 +1328,15 @@ func ValidateLayer(root string, content bool) (Result, error) {
 	checkProfilesAndDecisions(root, m, &fs)
 	checkLinks(root, m, &fs)
 
+	// An index or changelog path that resolves outside the root is read (and reported
+	// as the escape) at every level, whatever stands at its target: below `indexed` a
+	// missing target is otherwise silent, and at it a missing artifact.
 	indexRel := manifest.EffectiveIndexPath(m)
-	indexExists := fsx.IsFile(filepath.Join(root, indexRel))
-	if manifest.LevelAtLeast(level, "indexed") || indexExists {
-		if !manifest.LevelAtLeast(level, "indexed") && indexExists {
+	indexAbs := filepath.Join(root, indexRel)
+	indexEscapes := !fsx.ResolvedWithinRoot(root, indexAbs)
+	indexExists := !indexEscapes && fsx.IsFile(indexAbs)
+	if manifest.LevelAtLeast(level, "indexed") || indexExists || indexEscapes {
+		if !manifest.LevelAtLeast(level, "indexed") && (indexExists || indexEscapes) {
 			data, pf := layer.ReadJSONArtifact(root, indexRel)
 			if pf != nil {
 				fs = append(fs, *pf)
@@ -1243,11 +1370,13 @@ func ValidateLayer(root string, content bool) (Result, error) {
 	}
 
 	changelogRel := manifest.EffectiveChangelogPath(m)
-	changelogExists := fsx.IsFile(filepath.Join(root, changelogRel))
-	if manifest.LevelAtLeast(level, "indexed") && !changelogExists {
+	changelogAbs := filepath.Join(root, changelogRel)
+	changelogEscapes := !fsx.ResolvedWithinRoot(root, changelogAbs)
+	changelogExists := !changelogEscapes && fsx.IsFile(changelogAbs)
+	if manifest.LevelAtLeast(level, "indexed") && !changelogExists && !changelogEscapes {
 		fs = append(fs, findings.New("changelog-required", findings.Error,
 			"changelog "+changelogRel+" does not exist", changelogRel))
-	} else if changelogExists {
+	} else if changelogExists || changelogEscapes {
 		fs = append(fs, CheckChangelogAppendOnly(root, changelogRel, false).Findings...)
 	}
 

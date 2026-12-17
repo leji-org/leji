@@ -1,11 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import * as fs from 'node:fs';
+import fs from './diskfs.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { MIN_SDK_FOR_SPEC_LINE, VERSION_RE, installedNodeBin } from '../commands/preflight.js';
 import { effectiveRoot } from '../index.js';
 import { DEP_NAME, detectEcosystem } from './ecosystem.js';
-import { guardRoot, openVerifiedSource, resolvedPath, toPosix } from './fsx.js';
+import { escapeControls } from './escape.js';
+import { guardRoot, openVerifiedSource, resolvedUnderRoot, toPosix } from './fsx.js';
 import { MANIFEST_FILENAME } from './manifest.js';
 
 /**
@@ -133,13 +134,13 @@ function resolve(
    const node = detectEcosystem(rootAbs).all.find((r) => r.ecosystem === 'node');
    if (node === undefined || !NODE_ACCEPTED_STATUSES.has(node.status) || !node.directDeclared) return NONE;
 
-   const specLine = readSpecLine(rootReal, path.join(rootAbs, MANIFEST_FILENAME));
+   const specLine = readSpecLine(rootAbs, rootReal, path.join(rootAbs, MANIFEST_FILENAME));
    if (specLine === null) return NONE;
    const minimum = MIN_SDK_FOR_SPEC_LINE[specLine];
    if (minimum === undefined) return NONE;
 
    const packageDir = path.join(rootAbs, 'node_modules', ...DEP_NAME.split('/'));
-   const metadata = readInstalledMetadata(rootReal, path.join(packageDir, 'package.json'));
+   const metadata = readInstalledMetadata(rootAbs, rootReal, path.join(packageDir, 'package.json'));
    if (metadata === null || metadata.name !== DEP_NAME) return NONE;
    if (typeof metadata.version !== 'string') return NONE;
    const version = VERSION_RE.exec(metadata.version);
@@ -147,7 +148,7 @@ function resolve(
 
    // The identity of the copy, on every platform: what a hand-off would end up
    // running, whichever shape the shim in front of it has.
-   const entry = packageEntry(packageDir, metadata);
+   const entry = packageEntry(rootAbs, packageDir, metadata);
    if (entry === null || entry.real === selfEntryRealpath) return NONE;
 
    if (platform === 'win32') {
@@ -175,9 +176,11 @@ interface Entry {
  * The entry the installed package declares (`bin` as a string or as a map), or null.
  * It must resolve INSIDE the package's own resolved directory and be a regular file:
  * a `bin` field is repository-controlled text, and a path escaping the package it
- * belongs to is not this package's entry, whatever else it is.
+ * belongs to is not this package's entry, whatever else it is. Both are resolved by
+ * the walk from `rootAbs`, the root they are spelled under, so a link that leaves the
+ * repository resolves to nothing and no native resolver is handed either.
  */
-function packageEntry(packageDir: string, metadata: InstalledMetadata): Entry | null {
+function packageEntry(rootAbs: string, packageDir: string, metadata: InstalledMetadata): Entry | null {
    const bin = metadata.bin;
    const declared =
       typeof bin === 'string'
@@ -186,10 +189,10 @@ function packageEntry(packageDir: string, metadata: InstalledMetadata): Entry | 
            ? (bin as Record<string, unknown>)['leji']
            : undefined;
    if (typeof declared !== 'string' || declared === '') return null;
-   const packageReal = resolvedPath(packageDir);
+   const packageReal = resolvedUnderRoot(rootAbs, packageDir);
    if (packageReal === null) return null;
    const file = path.join(packageDir, declared);
-   const real = resolvedPath(file);
+   const real = resolvedUnderRoot(rootAbs, file);
    if (real === null || !(real === packageReal || real.startsWith(packageReal + path.sep))) return null;
    let entry: fs.Stats;
    try {
@@ -214,8 +217,8 @@ interface InstalledMetadata {
  * a valid layer is `run()`'s question, asked after the hand-off decision and by
  * whichever CLI ends up answering it.
  */
-function readSpecLine(rootReal: string, abs: string): string | null {
-   const data = readVerifiedJson(rootReal, abs);
+function readSpecLine(rootAbs: string, rootReal: string, abs: string): string | null {
+   const data = readVerifiedJson(rootAbs, rootReal, abs);
    if (data === null) return null;
    const line = (data as { leji?: unknown }).leji;
    return typeof line === 'string' ? line : null;
@@ -229,22 +232,27 @@ function readSpecLine(rootReal: string, abs: string): string | null {
  * input included: a size past the cap, unparseable JSON, or anything that is not a
  * JSON object is simply no hand-off.
  */
-function readInstalledMetadata(rootReal: string, abs: string): InstalledMetadata | null {
-   return readVerifiedJson(rootReal, abs);
+function readInstalledMetadata(rootAbs: string, rootReal: string, abs: string): InstalledMetadata | null {
+   return readVerifiedJson(rootAbs, rootReal, abs);
 }
 
 /**
  * One JSON document whose bytes decide whether repository code runs. Verified: the
- * path is resolved, the resolved path is required to stay inside the real repository
- * root, and the bytes come from the descriptor `fstat` proved a regular file, so the
- * document that decides is the document the containment check judged. Bounded and
- * total: a size past the cap, an I/O failure, unparseable JSON, or anything that is
- * not a JSON object is simply no hand-off.
+ * path is resolved by the walk from `rootAbs`, the root it is spelled under, the
+ * resolved path is required to stay inside the real repository root `rootReal`, and the
+ * bytes come from the descriptor `fstat` proved a regular file, so the document that
+ * decides is the document the containment check judged. Bounded and total: a size past
+ * the cap, an I/O failure, unparseable JSON, or anything that is not a JSON object is
+ * simply no hand-off.
  */
-function readVerifiedJson(rootReal: string, abs: string): Record<string, unknown> | null {
+function readVerifiedJson(rootAbs: string, rootReal: string, abs: string): Record<string, unknown> | null {
    let fd: number | null = null;
    try {
-      fd = openVerifiedSource(abs, (real) => real === rootReal || real.startsWith(rootReal + path.sep)).fd;
+      fd = openVerifiedSource(
+         abs,
+         (real) => real === rootReal || real.startsWith(rootReal + path.sep),
+         (p) => resolvedUnderRoot(rootAbs, p),
+      ).fd;
       if (fd === null) return null;
       if (fs.fstatSync(fd).size > MAX_METADATA_BYTES) return null;
       const data: unknown = JSON.parse(fs.readFileSync(fd, 'utf8'));
@@ -303,22 +311,24 @@ function defaultLaunchIo(): LaunchIo {
 }
 
 /**
- * Run the repository's CLI and become its result. Never returns.
+ * Run the repository's CLI and become its result. Never returns, except on the two
+ * failure rows: they return 2 rather than exit, because an exit here could drop their
+ * one line behind a full standard error pipe.
  *
  * | outcome | what this process does |
  * | --- | --- |
  * | integer status | exits with it: the child's 0/1/2 contract is the one that surfaces |
  * | signal, POSIX | re-raises it on itself, so the shell sees the same termination; exits 128+signum if that somehow leaves us alive |
  * | signal, Windows | names it on stderr and exits 1, the documented limitation |
- * | the spawn failed | names it on stderr and exits 2 |
- * | neither status nor signal | the same fail-closed exit 2 |
+ * | the spawn failed | names it on stderr and returns 2, which the entry point ends with once standard error has taken the line |
+ * | neither status nor signal | names it on stderr and returns 2, which the entry point ends with once standard error has taken the line |
  *
  * Failure is CLOSED, never a quiet fall-through to the global CLI: an eligible
  * pinned copy was already selected, so running a different version instead would
  * recreate the exact drift this hand-off exists to remove, possibly under a command
- * that writes.
+ * that writes. The entry point never calls `run()` on that return.
  */
-export function launchLocalCli(handoff: LocalCliHandoff, io: LaunchIo = defaultLaunchIo()): never {
+export function launchLocalCli(handoff: LocalCliHandoff, io: LaunchIo = defaultLaunchIo()): number {
    const result = io.spawn(handoff.bin, handoff.args);
    if (result.error !== undefined) {
       return failed(io, handoff, (result.error as NodeJS.ErrnoException).code ?? result.error.message);
@@ -335,7 +345,9 @@ export function launchLocalCli(handoff: LocalCliHandoff, io: LaunchIo = defaultL
    return io.exit(result.status);
 }
 
-function failed(io: LaunchIo, handoff: LocalCliHandoff, code: string): never {
-   io.stderr(`leji: cannot run the repository's Leji CLI at ${handoff.display}: ${code}`);
-   return io.exit(2);
+function failed(io: LaunchIo, handoff: LocalCliHandoff, code: string): number {
+   // The target is named from the installed package's own declaration, so the line is
+   // written with its control characters as escapes.
+   io.stderr(escapeControls(`leji: cannot run the repository's Leji CLI at ${handoff.display}: ${code}`));
+   return 2;
 }

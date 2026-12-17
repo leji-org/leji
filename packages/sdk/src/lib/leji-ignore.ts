@@ -16,7 +16,8 @@ import { LEJI_IGNORE_REL } from './layout.js';
 
 /** The whole file: ignore everything under `.leji/`, this file included. Nothing
  * in that tree is committed by design, so the rule needs no exceptions and never
- * grows any. A byte contract shared with the Go and Python SDKs. */
+ * grows any. A byte contract shared with the Go and Python SDKs: written as these
+ * bytes, and recognized in a standing file with CRLF read as LF. */
 export const LEJI_IGNORE_CONTENT = '*\n';
 
 /** What a run says, once, when it left an existing file alone. Frozen text, on
@@ -48,7 +49,7 @@ export function newLejiIgnoreContext(): LejiIgnoreContext {
  * What one call did:
  *
  * - `created`: nothing stood there and the file was created exclusively;
- * - `present`: a regular file already holds exactly these bytes;
+ * - `present`: a regular file already holds these bytes, with CRLF read as LF;
  * - `left-as-is`: a regular file holds something else; it is untouched and the
  *   notice was emitted (once per context);
  * - `exists`: an entry appeared between the read and the exclusive create, so the
@@ -84,7 +85,9 @@ export function ensureLejiIgnoreFile(root: string, ctx: LejiIgnoreContext = newL
          return 'refused';
       }
       if (standing.status === 'regular') {
-         if (standing.bytes.toString('utf8') === LEJI_IGNORE_CONTENT) return 'present';
+         // Read with each CRLF as LF: `*` then CRLF is still this file, and git reads it
+         // as `*`. A CR with no LF after it, and every other byte, is compared as it is.
+         if (standing.bytes.toString('utf8').replaceAll('\r\n', '\n') === LEJI_IGNORE_CONTENT) return 'present';
          // An empty file is the other half of that concurrent create: the winner has
          // opened it exclusively and not yet written its two bytes. Looking again
          // answers what it holds; a file that is genuinely empty answers the same

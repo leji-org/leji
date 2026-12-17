@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime as dt
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -31,18 +32,28 @@ import secrets
 import shutil
 import stat as statmod
 import subprocess
+import sys
 import tempfile
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Literal, cast
+from typing import Literal, cast
 
-from .fsx import guard_root, mkdirp_guarded, resolved_within_root
+from .fsx import (
+    guard_root,
+    mkdirp_guarded,
+    resolved_under_root,
+    resolved_within_root,
+    rooted,
+    rooted_text,
+)
+from .gitutil import dir_for_git
+from .layout import MOUNTS_REL
 from .leji_ignore import (
     LejiIgnoreContext,
     ensure_leji_ignore_file,
     new_leji_ignore_context,
 )
-from .layout import MOUNTS_REL
 from .manifest import Manifest, all_strings_scalar
 from .schemas import schema_errors
 
@@ -106,6 +117,8 @@ class GitResult:
     # knows why it stopped, so no caller has to recognize a transport failure by
     # its message.
     overflowed: bool = False
+    # No git program could be found: the one failure a caller may read as "no git here".
+    missing: bool = False
 
 
 @dataclass
@@ -162,7 +175,9 @@ class HydrateResult:
     reasons: dict[str, str] = field(default_factory=dict)
 
 
-def read_text_within(root: str, abs_path: Path) -> str | None:
+def read_text_within(
+    root: str, abs_path: Path, *, keep_line_endings: bool = False, errors: str = "strict"
+) -> str | None:
     """Read a declared file's text, only if it is a regular file whose real path
     stays within ``root``. Returns None when missing, not a regular file, or
     symlinked out of root. Mirrors Node's readTextWithin; the single shared
@@ -170,11 +185,24 @@ def read_text_within(root: str, abs_path: Path) -> str | None:
 
     Containment is judged first and existence second, the order the link resolver
     already uses, so the trust-boundary idiom reads the same way everywhere. Both
-    must pass, so the returned value is unchanged either way."""
+    must pass, so the returned value is unchanged either way.
+
+    The default read is Python's text mode, which turns CRLF and a carriage return
+    on its own into a line feed. A reader of a grammar that splits lines on LF alone,
+    as the ``leji-mounts`` block's does, asks for the endings kept, which is the text
+    Node's and Go's reads already hand their parsers.
+
+    The default decoding is the strict one, so a file that is not valid UTF-8 raises. A
+    caller reading a governed document passes ``errors=GOVERNED_TEXT_ERRORS`` and reads it
+    as the reference SDK does; the other callers read files that are not governed
+    documents and keep the strict read."""
     p = Path(abs_path)
     if not resolved_within_root(root, p) or not p.is_file():
         return None
-    return p.read_text(encoding="utf-8")
+    if keep_line_endings:
+        with p.open(encoding="utf-8", errors=errors, newline="") as f:
+            return f.read()
+    return p.read_text(encoding="utf-8", errors=errors)
 
 
 _SCP_RE = re.compile(r"^([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+):(?!//)(.+)$")
@@ -202,10 +230,8 @@ def normalize_source(raw: str) -> str | None:
     host = m.group(3).lower()
     port = f":{m.group(4)}" if m.group(4) else ""
     p = m.group(5)
-    if p.endswith("/"):
-        p = p[:-1]
-    if p.endswith(".git"):
-        p = p[:-4]
+    p = p.removesuffix("/")
+    p = p.removesuffix(".git")
     if p == "" or "\\" in p:
         return None
     # Userinfo is stripped except the ssh user; credentials never enter identities.
@@ -226,8 +252,11 @@ def cache_key_for(source_identity: str, pin: str) -> str:
 def _join(*parts: str) -> str:
     """Node's path.join: join then normalize, so '.'/'..' segments collapse
     ('host' + '../sibling' -> 'sibling'). os.path.join alone does not normalize,
-    which would leak into emitted paths (repository, projection path)."""
-    return os.path.normpath(os.path.join(*parts))
+    which would leak into emitted paths (repository, projection path). Each part after
+    the first is appended as text, as path.join appends it, so a part a layer authors
+    (a submodule path, a mounted tree's own entry) can never replace what precedes it
+    with an anchor of its own."""
+    return os.path.normpath(functools.reduce(lambda a, b: rooted_text(a, b, os.sep), parts))
 
 
 def mounts_dir(root: str) -> str:
@@ -247,7 +276,12 @@ def _establish_mounts_dir(
     symlink-escape rules, publish-by-rename) is the declared exception to the
     chokepoint, and it holds only because every one of its acts happens under a root
     this function checked and returned, never under a path re-joined from ``root``."""
-    established = mkdirp_guarded(guard_root(root), dir_abs, MOUNTS_REL)
+    # Every caller builds `dir_abs` under the `root` it hands here, so it is spelled
+    # under the resolved root the chokepoint is handed, which is the one it holds.
+    root_real = guard_root(root)
+    established = mkdirp_guarded(
+        root_real, os.path.join(root_real, os.path.relpath(dir_abs, root)), MOUNTS_REL
+    )
     if not established.ok:
         return None
     # A role under ``.leji/`` now exists, so the tool's own ignore file is ensured here
@@ -260,7 +294,7 @@ def _establish_mounts_dir(
 
 def read_hints(root: str) -> dict[str, str]:
     """Machine-local resolution hints (never committed): .leji/mounts.local.json."""
-    raw = read_text_within(root, Path(root) / ".leji" / "mounts.local.json")
+    raw = read_text_within(root, rooted(root, ".leji/mounts.local.json"))
     if raw is None:
         return {}
     try:
@@ -273,8 +307,173 @@ def read_hints(root: str) -> dict[str, str]:
                 if isinstance(repo, str) and repo != "":
                     out[name] = repo
         return out
-    except Exception:
+    except Exception:  # noqa: BLE001 - any parse failure reads as unavailable, as the TS and Go ports read it
         return {}
+
+
+# Configuration every git process the resolver starts runs under. A command-line value
+# is read after every configuration file, so these win over the repository's own.
+#
+# A store, a hint and a submodule are repositories this code did not write every byte
+# of, and git runs a repository's hooks on ordinary commands. No hook is ever wanted
+# here, so the hooks path names a place no file can stand under on any platform: below
+# a device on POSIX, and through a name Windows does not allow on Windows, where
+# ``/dev/null`` alone is an ordinary path any user can create. The two event switches
+# stop hooks that configuration defines, on the git versions that honour them. No
+# declared source is reached through the ``ext`` transport, whose address is a command
+# line. This is a short list and not a sandbox: git still reads the rest of a
+# repository's configuration.
+_GIT_OVERRIDES = (
+    "-c",
+    "core.hooksPath=/dev/null/?",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "hook.reference-transaction.enabled=false",
+    "-c",
+    "hook.pre-auto-gc.enabled=false",
+)
+
+# The resolver writes each pathspec's magic itself and asks git to read it as written,
+# so the variables that change how git reads every pathspec are not passed on.
+_PATHSPEC_VARIABLES = frozenset(
+    {
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    }
+)
+
+
+def without_pathspec_variables(
+    env: Mapping[str, str], platform: str = sys.platform
+) -> dict[str, str]:
+    """``env`` without the pathspec variables. Windows reads an environment name without
+    regard to case, so there a name in any case is removed."""
+    fold = platform == "win32"
+    return {
+        name: value
+        for name, value in env.items()
+        if (name.upper() if fold else name) not in _PATHSPEC_VARIABLES
+    }
+
+
+def without_ext_transport(env: Mapping[str, str], platform: str = sys.platform) -> dict[str, str]:
+    """``env`` with the entry ``ext`` taken out of an inherited ``GIT_ALLOW_PROTOCOL``. Git
+    reads that list in place of the ``protocol.*.allow`` configuration, so an ``ext`` entry
+    there would reopen the transport the overrides close. Every other entry stays, in
+    order, and a list that held only ``ext`` becomes empty, which allows nothing: the
+    user's restriction is never widened. The name is matched as the pathspec variables
+    are."""
+    fold = platform == "win32"
+    return {
+        name: ":".join(entry for entry in value.split(":") if entry != "ext")
+        if (name.upper() if fold else name) == "GIT_ALLOW_PROTOCOL"
+        else value
+        for name, value in env.items()
+    }
+
+
+#: The inherited names that begin ``GIT_`` and still reach the git processes the resolver
+#: starts. None of them says where a repository, an object store, a ref store, an index or
+#: a work tree is.
+_MOUNTS_KEPT_GIT_ENV = frozenset(
+    {
+        # The bounds of git's upward search for a repository.
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        # Where git's own programs are installed.
+        "GIT_EXEC_PATH",
+        # The program fetch runs in place of ssh, and how its arguments are spelled.
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_SSH_VARIANT",
+        # The program git asks for a password.
+        "GIT_ASKPASS",
+        # The proxy for the git protocol.
+        "GIT_PROXY_COMMAND",
+        # Which protocols may be used: each can only refuse a transport.
+        "GIT_ALLOW_PROTOCOL",
+        "GIT_PROTOCOL_FROM_USER",
+        # TLS to the server.
+        "GIT_SSL_NO_VERIFY",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
+        "GIT_SSL_CERT",
+        "GIT_SSL_KEY",
+        "GIT_SSL_CERT_PASSWORD_PROTECTED",
+        "GIT_SSL_CERT_TYPE",
+        "GIT_SSL_KEY_TYPE",
+        "GIT_SSL_VERSION",
+        "GIT_SSL_CIPHER_LIST",
+        # An HTTPS proxy.
+        "GIT_HTTP_PROXY_AUTHMETHOD",
+        "GIT_PROXY_SSL_CAINFO",
+        "GIT_PROXY_SSL_CERT",
+        "GIT_PROXY_SSL_KEY",
+        "GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED",
+        # HTTP behaviour.
+        "GIT_HTTP_USER_AGENT",
+        "GIT_HTTP_LOW_SPEED_LIMIT",
+        "GIT_HTTP_LOW_SPEED_TIME",
+        "GIT_HTTP_MAX_REQUESTS",
+        "GIT_HTTP_KEEPALIVE_IDLE",
+        "GIT_HTTP_KEEPALIVE_INTERVAL",
+        "GIT_HTTP_KEEPALIVE_COUNT",
+        "GIT_HTTP_RETRY_AFTER",
+        "GIT_HTTP_MAX_RETRIES",
+        "GIT_HTTP_MAX_RETRY_TIME",
+        "GIT_CURL_FTP_NO_EPSV",
+        # Where the user's git configuration comes from, with the numbered pairs below.
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_COUNT",
+        # Git's switch that makes every repository look owned by another user: it can only make
+        # git refuse a repository.
+        "GIT_TEST_ASSUME_DIFFERENT_OWNER",
+    }
+)
+
+#: The numbered configuration pairs ``GIT_CONFIG_COUNT`` counts, matched in full.
+_MOUNTS_KEPT_GIT_ENV_INDEXED = re.compile(r"GIT_CONFIG_(KEY|VALUE)_[0-9]+")
+
+#: Upper-cases the ASCII letters of a name and nothing else.
+_ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _inherited_env_for_git(
+    inherited: Mapping[str, str] | None = None, windows: bool | None = None
+) -> dict[str, str]:
+    """The inherited part of a resolver git process's environment: ``inherited`` without
+    the names that begin ``GIT_``, except the kept ones. Every command here names the
+    repository it acts on, but git reads the repository, its object store, its ref store,
+    its index and its work tree from the environment before it looks at ``-C``, and the
+    names that can do that grow with git, so the list is of what is kept: the bounds of
+    git's search, the place of git's own programs, the variables git documents for its
+    transport settings, since ``--fetch`` is where the resolver reaches a remote, the
+    sources of the user's git configuration, and one switch that can only make git refuse
+    a repository. Every name that does not begin ``GIT_`` passes with its own spelling
+    and value.
+
+    Windows looks a name up without regard to case, so there a kept name is handed on
+    under its upper-case name, with its own value: ``os.environ`` holds each name once,
+    upper-cased, so that is the value a read of the name returns, and git and every reader
+    of the environment in this process see one value. Computed at each call, since the
+    environment can change between calls; ``inherited`` is not changed."""
+    if inherited is None:
+        inherited = os.environ
+    if windows is None:
+        windows = os.name == "nt"
+    out: dict[str, str] = {}
+    for key in inherited:
+        name = key.translate(_ASCII_UPPER) if windows else key
+        if not name.startswith("GIT_"):
+            out[key] = inherited[key]
+        elif name in _MOUNTS_KEPT_GIT_ENV or _MOUNTS_KEPT_GIT_ENV_INDEXED.fullmatch(name):
+            out[name] = inherited[key]
+    return out
 
 
 def run_git(
@@ -283,7 +482,7 @@ def run_git(
     """Run git with a fixed, non-interactive environment; argv-array only, never
     a shell. Mirrors the Node runGit contract (ok / stdout bytes / error from
     stderr trimmed / overflowed when the output exceeded ``max_buffer``)."""
-    env = dict(os.environ)
+    env = without_ext_transport(without_pathspec_variables(_inherited_env_for_git()))
     env.update(
         {
             "LC_ALL": "C",
@@ -297,14 +496,21 @@ def run_git(
     )
     try:
         r = subprocess.run(
-            ["git", "--no-replace-objects", *args],
+            ["git", "--no-replace-objects", *_GIT_OVERRIDES, *args],
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            check=False,
         )
     except OSError as e:
-        return GitResult(ok=False, stdout=b"", code=None, error=str(e) or "git failed")
+        return GitResult(
+            ok=False,
+            stdout=b"",
+            code=None,
+            error=str(e) or "git failed",
+            missing=isinstance(e, FileNotFoundError),
+        )
     stderr = r.stderr.decode("utf-8", errors="replace").strip()
     # The output did not fit the buffer: the reader's own signal, never a message
     # match. Node surfaces the same condition as ENOBUFS with no exit status.
@@ -327,25 +533,134 @@ def _is_git_repo(directory: str) -> bool:
     return run_git(["-C", directory, "rev-parse", "--git-dir"]).ok
 
 
-def _has_commit(repo: str, pin: str) -> bool:
-    return run_git(["-C", repo, "cat-file", "-e", f"{pin}^{{commit}}"]).ok
+def git_repo_args(repo: str, managed_store: bool = False) -> list[str]:
+    """The leading arguments of a git command on ``repo``. With ``safe.bareRepository`` set
+    to ``explicit``, git refuses a bare repository it finds by searching from a directory,
+    and the managed store is one. The resolver made the store and owns it, so its own
+    commands on the store lift that policy for themselves alone; every other repository, a
+    hint's and the one that holds the context layer included, keeps git's policy."""
+    if managed_store:
+        return ["-C", repo, "-c", "safe.bareRepository=all"]
+    return ["-C", repo]
 
 
-def _rev_oid(repo: str, rev: str) -> str | None:
+def _git_answer(stdout: bytes) -> bytes:
+    """Git's output as the bytes it printed, less one trailing line feed and a carriage
+    return directly before it. Nothing else is removed: a path git prints may begin or end
+    with a space, and an inherited ``GIT_DIR`` is printed as given."""
+    if stdout.endswith(b"\n"):
+        stdout = stdout[:-1]
+        if stdout.endswith(b"\r"):
+            stdout = stdout[:-1]
+    return stdout
+
+
+def _is_store_repo(directory: str) -> bool:
+    """True when ``directory`` is a repository of its own. Git searches upward, so for a
+    store directory that is not a repository it answers with the repository whose work tree
+    the store sits in, and every ``git -C <store>`` after that would read and write there.
+    Only git's ``.`` says the search ended at the store. That question lifts git's
+    bare-repository policy, and lifted from a directory that is not a repository, the search
+    would be answered by a bare repository around it. So git is first asked, without opening
+    any repository, whether this directory is one."""
+    if not os.path.isdir(directory):
+        return False
+    shape = run_git(["-C", directory, "rev-parse", "--resolve-git-dir", "."])
+    if not shape.ok or _git_answer(shape.stdout) != b".":
+        return False
+    r = run_git([*git_repo_args(directory, True), "rev-parse", "--git-dir"])
+    return r.ok and _git_answer(r.stdout) == b"."
+
+
+def _ensure_store_repo(store: str) -> bool:
+    """Make the store a repository of its own when it is not one, and say whether it now is.
+    The init is trusted only by a second test: ``git init`` exits 0 on a directory it could
+    not make a repository, and with a ``GIT_DIR`` in the environment the commands that
+    follow would act on another repository."""
+    if _is_store_repo(store):
+        return True
+    if not run_git(["init", "--bare", "-q", store]).ok:
+        return False
+    return _is_store_repo(store)
+
+
+def _common_git_dir(directory: str) -> bytes | None:
+    """Git's common directory for ``directory`` as an absolute path, or None when git gives
+    none. A git before 2.31 does not know ``--path-format``, prints it back and exits 0, so
+    only one line that is an absolute path counts as an answer."""
+    r = run_git(["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if not r.ok:
+        return None
+    answer = _git_answer(r.stdout)
+    if answer == b"" or b"\n" in answer or not os.path.isabs(answer):
+        return None
+    return answer
+
+
+def _is_own_work_tree(directory: str, root: str) -> bool:
+    """True when a submodule path is a repository of its own, apart from the one that holds
+    the context layer. A submodule that is not initialized is an empty directory, which git
+    answers for with the repository around it. Git answers for the context layer's own
+    repository, and for a worktree of it, exactly as for a submodule, so the common
+    directories git gives are compared. Where git gives the root none, a ceiling in the
+    environment may be what hides the root's repository, so no path counts then."""
+    if not os.path.isdir(directory):
+        return False
+    top = run_git(["-C", directory, "rev-parse", "--is-inside-work-tree", "--show-prefix"])
+    if not top.ok:
+        return False
+    # Git ends each line with a line feed, and only a carriage return directly before one
+    # is part of that ending, so the raw text is two lines and nothing after the last.
+    parts = top.stdout.split(b"\n")
+    if len(parts) != 3 or parts[2] != b"":
+        return False
+    first, second = (part[:-1] if part.endswith(b"\r") else part for part in parts[:2])
+    if first != b"true" or second != b"":
+        return False
+    own = _common_git_dir(directory)
+    if own is None:
+        return False
+    layers = _common_git_dir(root)
+    if layers is None:
+        return os.environ.get("GIT_CEILING_DIRECTORIES", "") == ""
+    return own != layers
+
+
+def _has_commit(repo: str, pin: str, *, managed_store: bool = False) -> bool:
+    return run_git([*git_repo_args(repo, managed_store), "cat-file", "-e", f"{pin}^{{commit}}"]).ok
+
+
+def _rev_oid(repo: str, rev: str, *, managed_store: bool = False) -> str | None:
     """Resolve a revision to a commit id in ``repo``; None when it does not resolve."""
-    r = run_git(["-C", repo, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"])
+    r = run_git(
+        [
+            *git_repo_args(repo, managed_store),
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{rev}^{{commit}}",
+        ]
+    )
     return r.stdout.decode("utf-8").strip() if r.ok else None
 
 
-def _ref_oid(repo: str, ref: str) -> str | None:
+def _ref_oid(repo: str, ref: str, *, managed_store: bool = False) -> str | None:
     """The raw object a ref points at, unpeeled; None when the ref does not exist."""
-    r = run_git(["-C", repo, "rev-parse", "--verify", "--quiet", ref])
+    r = run_git([*git_repo_args(repo, managed_store), "rev-parse", "--verify", "--quiet", ref])
     return r.stdout.decode("utf-8").strip() if r.ok else None
 
 
 def _store_dir(root: str, source_identity: str) -> str:
     """The resolver-managed bare store for a source identity."""
     return _join(mounts_dir(root), "store", sha256_hex(source_identity))
+
+
+def _store_location(root: str, source_identity: str) -> str | None:
+    """The managed store's location by the walk from the root, or None when the walk
+    refuses it. Every read of the store and every git command run in it takes this
+    location: a link at ``.leji`` or below it would otherwise carry them out of the
+    repository."""
+    return resolved_under_root(root, _store_dir(root, source_identity))
 
 
 # Control characters, space, and the glob and revision metacharacters git forbids.
@@ -357,13 +672,13 @@ def valid_tracking_ref(ref: str) -> bool:
     check-ref-format`` would accept: no control characters, whitespace, glob or
     revision metacharacters, no ``..``, ``@{``, empty or dot-leading component,
     ``.lock`` suffix, or trailing ``/`` or ``.``."""
-    if not (ref.startswith("refs/heads/") or ref.startswith("refs/tags/")):
+    if not (ref.startswith(("refs/heads/", "refs/tags/"))):
         return False
     if _REF_META_RE.search(ref):
         return False
     if ".." in ref or "@{" in ref:
         return False
-    if ref.endswith("/") or ref.endswith("."):
+    if ref.endswith(("/", ".")):
         return False
     components = ref.split("/")
     if len(components) < 3:
@@ -394,7 +709,7 @@ _SUBMODULE_URL_RE = re.compile(r"^\s*url\s*=\s*(.+?)\s*$")
 
 def _submodule_candidates(root: str, source_identity: str) -> list[str]:
     """Discover host submodules whose .gitmodules URL normalizes to the identity."""
-    raw = read_text_within(root, Path(root) / ".gitmodules")
+    raw = read_text_within(root, rooted(root, ".gitmodules"))
     if raw is None:
         return []
     out: list[str] = []
@@ -410,11 +725,14 @@ def _submodule_candidates(root: str, source_identity: str) -> list[str]:
             ident = normalize_source(um.group(1))
             if ident is not None and ident == source_identity:
                 out.append(_join(root, current_path))
-    return [p for p in out if _is_git_repo(p)]
+    # Each path is walked from the root, and git runs on the location: a submodule path
+    # that leads out of the root is no candidate.
+    located = (resolved_under_root(root, p) for p in out)
+    return [loc for loc in located if loc is not None and _is_own_work_tree(loc, root)]
 
 
 def object_source_candidates(
-    root: str, mount: MountDecl, source_identity: str
+    root: str, mount: MountDecl, source_identity: str, tracked: bool | None = None
 ) -> tuple[list[ObjectSource], bool]:
     """Every object source holding the pin, in the deterministic offline
     precedence: explicit hint, then the resolver-managed store, then a unique
@@ -429,18 +747,25 @@ def object_source_candidates(
         abs_hint = hint if os.path.isabs(hint) else _join(root, hint)
         if _is_git_repo(abs_hint) and _has_commit(abs_hint, mount.pin):
             candidates.append(ObjectSource(repo=abs_hint, kind="hint"))
-    store = _store_dir(root, source_identity)
-    if _is_git_repo(store) and _has_commit(store, mount.pin):
-        candidates.append(ObjectSource(repo=store, kind="store"))
+    if not _mounts_tracked(root, tracked):
+        store = _store_location(root, source_identity)
+        if (
+            store is not None
+            and _is_store_repo(store)
+            and _has_commit(store, mount.pin, managed_store=True)
+        ):
+            candidates.append(ObjectSource(repo=store, kind="store"))
     subs = _submodule_candidates(root, source_identity)
     if len(subs) == 1 and _has_commit(subs[0], mount.pin):
         candidates.append(ObjectSource(repo=subs[0], kind="submodule"))
     return candidates, len(subs) > 1
 
 
-def find_object_source(root: str, mount: MountDecl, source_identity: str) -> ObjectSource:
+def find_object_source(
+    root: str, mount: MountDecl, source_identity: str, tracked: bool | None = None
+) -> ObjectSource:
     """The first object source holding the pin: what hydration projects from."""
-    candidates, ambiguous = object_source_candidates(root, mount, source_identity)
+    candidates, ambiguous = object_source_candidates(root, mount, source_identity, tracked)
     if candidates:
         return candidates[0]
     return ObjectSource(repo=None, kind=None, ambiguous=ambiguous)
@@ -480,20 +805,20 @@ def retain_pin_in_store(
     # The locator becomes argv here: anything option-shaped is refused, never passed.
     if mount.source.startswith("-"):
         return failed('the source locator may not begin with "-"')
+    if _mounts_tracked(root):
+        return failed("the managed store could not be initialized")
     store = _establish_mounts_dir(root, _store_dir(root, source_identity), ignore_context)
     if store is None:
         return failed("the managed store could not be initialized")
-    if not _is_git_repo(store):
-        if not run_git(["init", "--bare", "-q", store]).ok:
-            return failed("the managed store could not be initialized")
+    if not _ensure_store_repo(store):
+        return failed("the managed store could not be initialized")
     # A commit id is immutable: a store that already holds it needs no round trip.
     # The id is resolved directly, never read back out of FETCH_HEAD, so the fetch
     # has no reason to write one and races with a concurrent fetch.
-    if not _has_commit(store, oid):
+    if not _has_commit(store, oid, managed_store=True):
         fetch = run_git(
             [
-                "-C",
-                store,
+                *git_repo_args(store, True),
                 "-c",
                 "fetch.recurseSubmodules=no",
                 "fetch",
@@ -507,13 +832,18 @@ def retain_pin_in_store(
             return failed("the pin could not be fetched from the source")
     # Retain it by a ref of our own: without it, git maintenance may prune the
     # version of record.
-    pin_oid = _rev_oid(store, oid)
+    pin_oid = _rev_oid(store, oid, managed_store=True)
     if pin_oid is None:
         return failed("fetched, but the pin is not reachable")
     if (
         _retention_injected_failure(pin_oid)
         or not run_git(
-            ["-C", store, "update-ref", pin_ref_for(source_identity, pin_oid), pin_oid]
+            [
+                *git_repo_args(store, True),
+                "update-ref",
+                pin_ref_for(source_identity, pin_oid),
+                pin_oid,
+            ]
         ).ok
     ):
         return failed("the pin could not be retained by a ref in the managed store")
@@ -565,8 +895,7 @@ def refresh_witness(store: str, mount: MountDecl, source_identity: str) -> Witne
     # behind is a per-run path recorded inside the managed store.
     fetch = run_git(
         [
-            "-C",
-            store,
+            *git_repo_args(store, True),
             "-c",
             "fetch.recurseSubmodules=no",
             "fetch",
@@ -576,12 +905,12 @@ def refresh_witness(store: str, mount: MountDecl, source_identity: str) -> Witne
             spec,
         ]
     )
-    tip = _ref_oid(store, temp_ref) if fetch.ok else None
+    tip = _ref_oid(store, temp_ref, managed_store=True) if fetch.ok else None
     # An empty <oldvalue> is git's "must not exist yet".
-    expected = _ref_oid(store, witness_ref) or ""
+    expected = _ref_oid(store, witness_ref, managed_store=True) or ""
     published = False
     if tip is not None:
-        if run_git(["-C", store, "update-ref", witness_ref, tip, expected]).ok:
+        if run_git([*git_repo_args(store, True), "update-ref", witness_ref, tip, expected]).ok:
             published = True
         else:
             # A lost compare-and-swap is only a confirmed mismatch on <oldvalue>:
@@ -590,11 +919,11 @@ def refresh_witness(store: str, mount: MountDecl, source_identity: str) -> Witne
             # so the ref itself decides: a valid witness present means someone
             # published, anything else is an operational failure that must not read
             # as success.
-            current = _ref_oid(store, witness_ref)
+            current = _ref_oid(store, witness_ref, managed_store=True)
             published = current is not None and current != expected
     # Cleanup is not part of the outcome: the canonical ref has already moved, and
     # a surviving temporary is inert (nothing reads the tmp namespace as a witness).
-    run_git(["-C", store, "update-ref", "-d", temp_ref])
+    run_git([*git_repo_args(store, True), "update-ref", "-d", temp_ref])
     if published:
         return WitnessRefresh(ok=True)
     # Two failure classes, and no third: the tracking ref never arrived, or it
@@ -618,7 +947,11 @@ class _TreeEntry:
 
 
 def _list_tree(
-    repo: str, pin: str, selects_raw_path: Callable[[bytes], bool]
+    repo: str,
+    pin: str,
+    selects_raw_path: Callable[[bytes], bool],
+    *,
+    managed_store: bool = False,
 ) -> tuple[list[_TreeEntry], str | None, str | None]:
     """Every entry in the pinned tree, enumerated once and selected from in-process.
 
@@ -633,7 +966,7 @@ def _list_tree(
     routed by ``selects_raw_path`` before it is judged: inside the projection it is
     the safety failure it has always been, outside it is another repository's
     business. Returns (entries, error, kind)."""
-    args = ["-C", repo, "ls-tree", "-r", "-z", "--full-tree", pin]
+    args = [*git_repo_args(repo, managed_store), "ls-tree", "-r", "-z", "--full-tree", pin]
     r = run_git(args, max_buffer=MAX_TREE_LISTING_BYTES)
     if not r.ok:
         # Transport, not content: the listing did not fit, so nothing can be said
@@ -652,19 +985,22 @@ def _list_tree(
         mode, type_, oid = header[0], header[1], header[2]
         raw_path = chunk[tab + 1 :]
         # Node decodes utf8 with replacement then compares the re-encoding; a
-        # mismatch is a non-UTF-8 path (the error carries the replaced text).
+        # mismatch is a non-UTF-8 path (the error shows each such byte as U+FFFD).
         utf8 = raw_path.decode("utf-8", errors="replace")
         if utf8.encode("utf-8") != raw_path:
             # The routing decision needs no decode: the selections compare as bytes.
             if not selects_raw_path(raw_path):
                 continue
-            return [], f"non-UTF-8 path in the pinned tree: {utf8}", "safety"
+            return [], f"non-UTF-8 path in the pinned tree: {_shown_bytes(raw_path)}", "safety"
         entries.append(_TreeEntry(mode=mode, type=type_, oid=oid, rel_path=utf8))
     return entries, None, None
 
 
-def _cat_blob(repo: str, oid: str) -> bytes | None:
-    r = run_git(["-C", repo, "cat-file", "blob", oid], max_buffer=MAX_PROJECTION_BYTES)
+def _cat_blob(repo: str, oid: str, *, managed_store: bool = False) -> bytes | None:
+    r = run_git(
+        [*git_repo_args(repo, managed_store), "cat-file", "blob", oid],
+        max_buffer=MAX_PROJECTION_BYTES,
+    )
     return r.stdout if r.ok else None
 
 
@@ -690,8 +1026,7 @@ def _is_record(v: object) -> bool:
 def _declared_dir(p: str) -> str | None:
     """Normalize a manifest-declared directory path ("docs/", "./docs") to a prefix."""
     s = p.strip()
-    if s.startswith("./"):
-        s = s[2:]
+    s = s.removeprefix("./")
     while s.endswith("/"):
         s = s[:-1]
     if s in ("", "."):
@@ -702,8 +1037,7 @@ def _declared_dir(p: str) -> str | None:
 def _declared_file(p: str) -> str | None:
     """Normalize a manifest-declared file path ("./docs/x.md") for use as a selection."""
     s = p.strip()
-    if s.startswith("./"):
-        s = s[2:]
+    s = s.removeprefix("./")
     return s if _contained_rel_path(s) else None
 
 
@@ -780,7 +1114,7 @@ class _ClosureResult:
     gitlinks: list[dict[str, str]] = field(default_factory=list)
 
 
-def _compute_closure(repo: str, pin: str) -> _ClosureResult:  # noqa: C901
+def _compute_closure(repo: str, pin: str, *, managed_store: bool = False) -> _ClosureResult:
     """Compute the layer-projection closure at a pinned commit: the deduplicated
     union of the root manifest, the rootPath tree, the boot profile, the machine
     artifacts when present, the profiles/decisions trees when present, every bound
@@ -805,19 +1139,21 @@ def _compute_closure(repo: str, pin: str) -> _ClosureResult:  # noqa: C901
     def unsafe(error: str) -> _ClosureResult:
         return _ClosureResult(ok=False, error=error, kind="safety")
 
-    commit_r = run_git(["-C", repo, "rev-parse", f"{pin}^{{commit}}"])
+    commit_r = run_git([*git_repo_args(repo, managed_store), "rev-parse", f"{pin}^{{commit}}"])
     if not commit_r.ok:
         return unavailable("pin does not resolve to a commit")
     commit = commit_r.stdout.decode("utf-8").strip()
-    tree_r = run_git(["-C", repo, "rev-parse", f"{pin}^{{tree}}"])
+    tree_r = run_git([*git_repo_args(repo, managed_store), "rev-parse", f"{pin}^{{tree}}"])
     tree = tree_r.stdout.decode("utf-8").strip() if tree_r.ok else ""
 
-    manifest_raw = run_git(["-C", repo, "cat-file", "blob", f"{commit}:leji.json"])
+    manifest_raw = run_git(
+        [*git_repo_args(repo, managed_store), "cat-file", "blob", f"{commit}:leji.json"]
+    )
     if not manifest_raw.ok:
         return unavailable("the pinned tree has no leji.json at its root")
     try:
         parsed_manifest = json.loads(manifest_raw.stdout.decode("utf-8"))
-    except Exception:
+    except Exception:  # noqa: BLE001 - any parse failure reads as unavailable, as the TS and Go ports read it
         return unavailable("the pinned leji.json is not valid JSON")
     # A sibling manifest is untrusted input like any other: its strings reach
     # hashing, sorting and path construction, so they clear the same scalar gate as
@@ -842,7 +1178,7 @@ def _compute_closure(repo: str, pin: str) -> _ClosureResult:  # noqa: C901
     # not a mapping is an ordinary sibling-shape defect, so it is unavailability.
     if "machine" in sibling and not _is_record(sibling["machine"]):
         return unavailable("the pinned leji.json has no machine object")
-    machine: dict[str, object] = sibling["machine"] if "machine" in sibling else {}  # type: ignore[assignment]
+    machine: dict[str, object] = sibling.get("machine", {})  # type: ignore[assignment]
     # One level down, because the declared type is a claim about the host's own
     # manifest and says nothing about pinned bytes. A present non-string here either
     # raises in the path helpers or reads as absent and silently defaults, and a
@@ -951,11 +1287,13 @@ def _compute_closure(repo: str, pin: str) -> _ClosureResult:  # noqa: C901
     # are required wherever they live. Read as JSON from the object store; no new
     # parser.
     index_path = machine_files[0]
-    index_raw = run_git(["-C", repo, "cat-file", "blob", f"{commit}:{index_path}"])
+    index_raw = run_git(
+        [*git_repo_args(repo, managed_store), "cat-file", "blob", f"{commit}:{index_path}"]
+    )
     if index_raw.ok:
         try:
             stored = json.loads(index_raw.stdout.decode("utf-8"))
-        except Exception:
+        except Exception:  # noqa: BLE001 - any parse failure reads as unavailable, as the TS and Go ports read it
             return unavailable("the pinned context index is not valid JSON")
         if not all_strings_scalar(stored):
             return unsafe("the pinned context index contains a malformed string")
@@ -963,7 +1301,7 @@ def _compute_closure(repo: str, pin: str) -> _ClosureResult:  # noqa: C901
             return unavailable("the pinned context index is not an object")
         if "entries" in stored and not isinstance(stored["entries"], list):
             return unavailable("the pinned context index has no entries array")
-        for entry in stored["entries"] if "entries" in stored else []:
+        for entry in stored.get("entries", []):
             if not _is_record(entry):
                 return unavailable("the pinned context index entry is not an object")
             err = add_critical(entry.get("path"), "context index entry")
@@ -978,11 +1316,13 @@ def _compute_closure(repo: str, pin: str) -> _ClosureResult:  # noqa: C901
     # it is a pinned machine artifact, and a projection that publishes one which does
     # not validate hands the host malformed content under the schema's name. Absent is
     # normal (a core layer has no changelog) and contributes nothing.
-    changelog_raw = run_git(["-C", repo, "cat-file", "blob", f"{commit}:{machine_files[1]}"])
+    changelog_raw = run_git(
+        [*git_repo_args(repo, managed_store), "cat-file", "blob", f"{commit}:{machine_files[1]}"]
+    )
     if changelog_raw.ok:
         try:
             stored_changelog = json.loads(changelog_raw.stdout.decode("utf-8"))
-        except Exception:
+        except Exception:  # noqa: BLE001 - any parse failure reads as unavailable, as the TS and Go ports read it
             return unavailable("the pinned context changelog is not valid JSON")
         if not all_strings_scalar(stored_changelog):
             return unsafe("the pinned context changelog contains a malformed string")
@@ -1017,7 +1357,9 @@ def _compute_closure(repo: str, pin: str) -> _ClosureResult:  # noqa: C901
             for d in dir_bytes
         )
 
-    entries, list_error, list_kind = _list_tree(repo, commit, selects_raw_path)
+    entries, list_error, list_kind = _list_tree(
+        repo, commit, selects_raw_path, managed_store=managed_store
+    )
     if list_error:
         return _ClosureResult(ok=False, error=list_error, kind=list_kind)
 
@@ -1045,11 +1387,14 @@ def _compute_closure(repo: str, pin: str) -> _ClosureResult:  # noqa: C901
         if lower in lowered:
             return unsafe(f"case collision in the pinned tree: {e.rel_path}")
         lowered.add(lower)
+        at_resolver_name = _resolver_file_name_refusal(e.mode, e.rel_path)
+        if at_resolver_name is not None:
+            return unsafe(at_resolver_name)
         if e.mode == "160000":
             gitlinks.append({"path": e.rel_path, "oid": e.oid})
             continue
         if e.mode == "120000":
-            target = _cat_blob(repo, e.oid)
+            target = _cat_blob(repo, e.oid, managed_store=managed_store)
             if target is None:
                 return unsafe(f"unreadable symlink {e.rel_path}")
             # A target that is not valid UTF-8 is refused rather than decoded. The
@@ -1091,25 +1436,9 @@ def _compute_closure(repo: str, pin: str) -> _ClosureResult:  # noqa: C901
             return unavailable(f"closure-critical path missing at the pin: {critical[f]} {f}")
 
     # Symlink targets must stay inside the projection after resolution.
-    projected = {rel for rel, _oid, _mode in writes}
-    for rel, link_target in symlinks:
-        if link_target.startswith("/") or "\\" in link_target:
-            return unsafe(f"unsafe symlink target in {rel}")
-        # Trailing slashes come off the resolved path before it is compared. An
-        # ordinary directory symlink (``ln -s sub/ link``) resolves to ``dir/sub/``,
-        # which is not a key of any projected path and not a prefix any selection
-        # carries, so a conforming sibling was refused for pointing inside itself;
-        # Go's path.Join already Cleaned the slash away and hydrated it, and the
-        # explicit strip is what makes all three answer the same. Containment itself
-        # is unchanged: an escaping trailing-slash target is still refused, because
-        # ``..`` resolves before this.
-        resolved = _strip_trailing_slashes(
-            _posix_normalize(posixpath.join(posixpath.dirname(rel), link_target))
-        )
-        if not _contained_rel_path(resolved) or (
-            resolved not in projected and not _is_under_any(resolved, prefixes)
-        ):
-            return unsafe(f"symlink {rel} escapes the projection")
+    refusal = _projected_link_refusal([rel for rel, _oid, _mode in writes], symlinks, prefixes)
+    if refusal is not None:
+        return unsafe(refusal)
 
     sibling_name = sibling.get("name")
     return _ClosureResult(
@@ -1124,16 +1453,142 @@ def _compute_closure(repo: str, pin: str) -> _ClosureResult:  # noqa: C901
     )
 
 
-def extract_projection(repo: str, pin: str, dest_dir: str) -> ProjectionResult:
+def _resolver_file_name_refusal(mode: str, rel_path: str) -> str | None:
+    """The message refusing an entry of the pinned tree that stands at one of the cache
+    entry's own file names, or None. The cache entry's own files are written at
+    ``metadata.json`` and ``complete`` in the projection's top directory, so no file or
+    link of the pinned tree is projected there, ASCII letter case ignored. A gitlink is
+    not projected and is not refused."""
+    # Folding keeps a path's length, so a path of another length is neither name.
+    if mode == "160000" or len(rel_path) not in (8, 13):
+        return None
+    if _ascii_fold(rel_path) not in ("metadata.json", "complete"):
+        return None
+    return f"unsupported entry {mode} {rel_path} in the pinned tree"
+
+
+def _projected_link_refusal(
+    files: list[str], links: list[tuple[str, str]], prefixes: list[str]
+) -> str | None:
+    """The projected-link check: the message of the first rule a projected link
+    breaks, or None. ``files`` and ``links`` are the projected regular files and links
+    (path, target) in listing order, and ``prefixes`` the selected directories ('.' =
+    the whole tree). It reads neither git nor the disk.
+
+    Each target is judged as text first: one that is absolute, holds a backslash, or
+    cleans to a path outside the projection is refused. A target whose second code
+    point is ``:`` names a drive on Windows, and a pinned tree means the same on every
+    platform, so it is refused everywhere. No projected path may lie beneath a
+    projected link, ASCII letter case ignored. Then each target is resolved as the
+    operating system resolves it inside the projection, following every projected
+    link it names, and must end at a projected file or under a selected directory."""
+    projected = set(files)
+    for rel, link_target in links:
+        if link_target.startswith("/") or "\\" in link_target:
+            return f"unsafe symlink target in {rel}"
+        # Trailing slashes come off the resolved path before it is compared. An
+        # ordinary directory symlink (``ln -s sub/ link``) resolves to ``dir/sub/``,
+        # which is not a key of any projected path and not a prefix any selection
+        # carries, so a conforming sibling was refused for pointing inside itself;
+        # Go's path.Join already Cleaned the slash away and hydrated it, and the
+        # explicit strip is what makes all three answer the same. Containment itself
+        # is unchanged: an escaping trailing-slash target is still refused, because
+        # ``..`` resolves before this.
+        resolved = _strip_trailing_slashes(
+            _posix_normalize(posixpath.join(posixpath.dirname(rel), link_target))
+        )
+        if not _contained_rel_path(resolved) or (
+            resolved not in projected and not _is_under_any(resolved, prefixes)
+        ):
+            return f"symlink {rel} escapes the projection"
+    for rel, link_target in links:
+        if len(link_target) > 1 and link_target[1] == ":":
+            return f"unsafe symlink target in {rel}"
+    paths = [*files, *(rel for rel, _t in links)]
+    folded_links = {_ascii_fold(rel) for rel, _t in links}
+    for p in paths:
+        folded = _ascii_fold(p)
+        i = p.find("/")
+        while i > 0:
+            if folded[:i] in folded_links:
+                return f"unsafe path in the pinned tree: {p}"
+            i = p.find("/", i + 1)
+
+    # The directories extraction creates: the top and every proper ancestor of an entry.
+    dirs = {""}
+    for p in paths:
+        i = p.find("/")
+        while i > 0:
+            dirs.add(p[:i])
+            i = p.find("/", i + 1)
+    targets = dict(links)
+    resolved_links: dict[str, tuple[str, bool, int]] = {}
+    resolving: set[str] = set()
+
+    # A place is on the map while it is a directory extraction creates. A ``..`` steps
+    # out only of such a directory. Out of any other name, what the name is depends on
+    # the filesystem, so the target is refused. At most 255 links are followed, as the
+    # containment walk follows, and nesting stops at the same depth.
+    def place_of(rel: str) -> tuple[str, bool, int] | None:
+        done = resolved_links.get(rel)
+        if done is not None:
+            return done
+        if rel in resolving or len(resolving) > 255:
+            return None
+        resolving.add(rel)
+        # The place, as a path ('' is the top directory).
+        cur = rel.rpartition("/")[0]
+        on_map = True
+        followed = 0
+        for name in targets[rel].split("/"):
+            if name in ("", "."):
+                continue
+            if name == "..":
+                if cur == "" or not on_map:
+                    return None
+                cur = cur.rpartition("/")[0]
+                continue
+            nxt = f"{cur}/{name}" if cur else name
+            if nxt in targets:
+                r = place_of(nxt)
+                if r is None:
+                    return None
+                followed += 1 + r[2]
+                if followed > 255:
+                    return None
+                cur, on_map = r[0], r[1]
+            elif _ascii_fold(nxt) in folded_links:
+                # A link in another letter case: followed on a filesystem that folds
+                # case and not on one that does not.
+                return None
+            else:
+                cur, on_map = nxt, nxt in dirs
+        resolving.discard(rel)
+        if not _contained_rel_path(cur) or (
+            cur not in projected and not _is_under_any(cur, prefixes)
+        ):
+            return None
+        resolved_links[rel] = (cur, on_map, followed)
+        return resolved_links[rel]
+
+    for rel, _t in links:
+        if place_of(rel) is None:
+            return f"symlink {rel} escapes the projection"
+    return None
+
+
+def extract_projection(
+    repo: str, pin: str, dest_dir: str, *, managed_store: bool = False
+) -> ProjectionResult:
     """Extract the layer projection of the pinned sibling into ``dest_dir``: the
     closure, materialized. Byte limits bind here, where content is actually read."""
-    closure = _compute_closure(repo, pin)
+    closure = _compute_closure(repo, pin, managed_store=managed_store)
     if not closure.ok:
         return ProjectionResult(ok=False, error=closure.error, kind=closure.kind)
 
     total_bytes = 0
     for rel, oid, mode in closure.writes:
-        blob = _cat_blob(repo, oid)
+        blob = _cat_blob(repo, oid, managed_store=managed_store)
         if blob is None:
             return ProjectionResult(ok=False, error=f"unreadable blob for {rel}", kind="safety")
         total_bytes += len(blob)
@@ -1147,10 +1602,13 @@ def extract_projection(repo: str, pin: str, dest_dir: str) -> ProjectionResult:
         fd = os.open(abs_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
         with os.fdopen(fd, "wb") as f:
             f.write(blob)
+    # Every directory is made before any link, so each link is created in a real
+    # directory and none is created through another link. A link at a name the
+    # filesystem already holds fails here, and nothing is published.
+    for rel, _t in closure.symlinks:
+        Path(_join(dest_dir, *rel.split("/"))).parent.mkdir(parents=True, exist_ok=True)
     for rel, link_target in closure.symlinks:
-        abs_path = _join(dest_dir, *rel.split("/"))
-        Path(abs_path).parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(link_target, abs_path)
+        os.symlink(link_target, _join(dest_dir, *rel.split("/")))
 
     return ProjectionResult(
         ok=True,
@@ -1176,11 +1634,12 @@ class SelfProjection:
 
 
 def self_projection(root: str) -> SelfProjection:
-    head = run_git(["-C", root, "rev-parse", "HEAD^{commit}"])
+    at = dir_for_git(root)
+    head = run_git(["-C", at, "rev-parse", "HEAD^{commit}"])
     if not head.ok:
         return SelfProjection(state="no-commit")
     commit = head.stdout.decode("utf-8").strip()
-    closure = _compute_closure(root, commit)
+    closure = _compute_closure(at, commit)
     if not closure.ok:
         return SelfProjection(state="fail", commit=commit, detail=closure.error or "")
     return SelfProjection(
@@ -1210,10 +1669,20 @@ def _projection_dir(root: str, key: str) -> str:
     return _join(mounts_dir(root), "cache", key, "projection")
 
 
-def cache_entry_published(root: str, key: str) -> bool:
+def _marker_published(root: str, projection: str) -> bool:
+    """True when the projection's completion marker stands at the location the walk
+    from the root gives it: the one file test of the role's paths."""
+    marker = resolved_under_root(root, _complete_marker(projection))
+    return marker is not None and os.path.isfile(marker)
+
+
+def cache_entry_published(root: str, key: str, tracked: bool | None = None) -> bool:
     """True when this cache key holds a published entry. The directory existing
-    proves nothing; only the marker inside it does."""
-    return os.path.isfile(_complete_marker(_projection_dir(root, key)))
+    proves nothing; only the marker inside it does. A marker the walk refuses, such as
+    one reached through a link that leaves the root, is an entry that is not there."""
+    if _mounts_tracked(root, tracked):
+        return False
+    return _marker_published(root, _projection_dir(root, key))
 
 
 # ``rename`` onto an existing non-empty directory: POSIX reports ENOTEMPTY or
@@ -1228,8 +1697,28 @@ def _staging_token() -> str:
     return f"{os.getpid()}-{secrets.token_hex(8)}"
 
 
+def _write_resolver_file(directory: str, name: str, data: bytes) -> bool:
+    """Write one of the cache entry's own files. The name is created exclusively: when
+    anything already stands there, nothing is written and nothing is followed. True when
+    the file was written."""
+    return _create_resolver_file_exclusive(_join(directory, name), data)
+
+
+def _create_resolver_file_exclusive(path: str, data: bytes) -> bool:
+    """Create ``path`` exclusively: False, with nothing written, when anything already
+    stands at the name, a link included, whether or not the link's target exists."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags, 0o666)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return True
+
+
 def _publish_cache_entry(
-    cache_dir: str, staging: str, metadata_json: str
+    root: str, cache_dir: str, staging: str, metadata_json: str
 ) -> tuple[str, str | None]:
     """Publish the staged tree as this key's projection.
 
@@ -1244,8 +1733,17 @@ def _publish_cache_entry(
     that decision cannot be made without reintroducing the race this protocol
     removes. Returns (status, detail); detail is set only on error.
     """
-    Path(_join(staging, "metadata.json")).write_text(metadata_json, encoding="utf-8")
-    Path(_complete_marker(staging)).write_text("", encoding="utf-8")
+    written = False
+    try:
+        written = _write_resolver_file(
+            staging, "metadata.json", metadata_json.encode("utf-8")
+        ) and _write_resolver_file(staging, "complete", b"")
+    except OSError:
+        # A filesystem failure on either write is this entry's failure, not the run's.
+        pass
+    if not written:
+        shutil.rmtree(staging, ignore_errors=True)
+        return "error", "the projection could not be published into the cache"
     target = _join(cache_dir, "projection")
     try:
         os.rename(staging, target)
@@ -1254,7 +1752,7 @@ def _publish_cache_entry(
         shutil.rmtree(staging, ignore_errors=True)
         if e.errno not in _DESTINATION_EXISTS:
             return "error", "the projection could not be published into the cache"
-    if os.path.isfile(_complete_marker(target)):
+    if _marker_published(root, target):
         return "cached", None
     return "error", "the cache entry is incomplete and is not repaired automatically"
 
@@ -1271,12 +1769,244 @@ def _declared_mounts(manifest: Manifest) -> list[MountDecl]:
     ]
 
 
-def tracked_cache_files(root: str) -> list[str]:
-    """Reject outright when any file under .leji/mounts/ is git-tracked in the host."""
-    r = run_git(["-C", root, "ls-files", "--", ".leji/mounts"])
+@dataclass(frozen=True)
+class TrackedAnswer:
+    """What the repository holding the role's directory says of it: ``none``, nothing
+    tracked under it; ``tracked``, with a tracked ``path`` (relative to the layer root,
+    with forward slashes); or ``unknown``, a listing that failed, with its ``cause``."""
+
+    state: Literal["none", "tracked", "unknown"]
+    path: str | None = None
+    cause: str | None = None
+
+
+def _repository_top(start: str, root_real: str) -> str | None:
+    """The top of the repository that holds ``start``: the first directory, from
+    ``start`` upward, that holds an entry named ``.git``. A repository cannot carry an
+    entry of that name, so its content cannot add one. Every directory up to the layer
+    root is looked at, as git never passes over the directory it starts in; above the
+    root, a directory ``GIT_CEILING_DIRECTORIES`` names stops the search, as it stops
+    git's own."""
+    ceilings: set[str] = set()
+    for entry in os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep):
+        if os.path.isabs(entry):
+            ceilings.add(guard_root(entry))
+    above_root = False
+    directory = start
+    while True:
+        try:
+            os.lstat(_join(directory, ".git"))
+            return directory
+        except OSError:
+            pass  # An entry that cannot be read is no entry.
+        if directory == root_real:
+            above_root = True
+        parent = os.path.dirname(directory)
+        if parent == directory or (above_root and parent in ceilings):
+            return None
+        directory = parent
+
+
+def _swap_ascii_case(s: str) -> str:
+    return "".join(chr(ord(c) ^ 0x20) if "A" <= c <= "Z" or "a" <= c <= "z" else c for c in s)
+
+
+def folds_case(directory: str, name: str) -> bool:
+    """Whether ``directory`` folds letter case, asked of the file system itself at its
+    entry ``name``: the entry as the directory spells it, with the case of each ASCII
+    letter swapped, finds an entry the listing does not hold. False when the entry or
+    the listing is missing. The directory is asked where it is, rather than git's
+    ``core.ignoreCase``, which records where the repository was made."""
+    try:
+        listing = os.listdir(directory)
+    except OSError:
+        return False
+    held = (
+        name
+        if name in listing
+        else next((n for n in listing if _ascii_fold(n) == _ascii_fold(name)), None)
+    )
+    if held is None:
+        return False
+    swapped = _swap_ascii_case(held)
+    if swapped == held or swapped in listing:
+        return False
+    try:
+        os.lstat(_join(directory, swapped))
+    except OSError:
+        return False
+    return True
+
+
+def kept_by_fold(listed: str, queried: list[str], folds: list[bool]) -> bool:
+    """Whether a path git listed lies under the queried path: each of its components
+    equals the queried one exactly or, where the directory holding that component folds
+    case (``folds``, one flag per queried component), ignoring ASCII case. Git compares a
+    folded pathspec as a whole, so a case variant held by a directory that keeps case
+    apart is another directory and is dropped here. Components below the queried path
+    are not compared."""
+    parts = listed.split("/")
+    return all(
+        i < len(parts)
+        and (
+            parts[i] == q
+            or (i < len(folds) and folds[i] is True and _ascii_fold(parts[i]) == _ascii_fold(q))
+        )
+        for i, q in enumerate(queried)
+    )
+
+
+def tracked_cache_files(root: str, folds: Callable[[str, str], bool] = folds_case) -> TrackedAnswer:
+    """Whether the role's store or cache may have come from a checkout. An answer other
+    than none means nothing under ``.leji/mounts`` is used, and a listing that fails is
+    not read as "nothing tracked".
+
+    The question is asked of the repository that holds the directory, found by its
+    ``.git`` entry and never by letting git search from the layer root: a repository
+    cannot carry ``.git``, but it can carry a directory git would take for a repository.
+    The search starts inside what the containment walk accepted, so it never looks
+    beneath a link the walk refused, and it never starts above the root. The path is
+    matched without regard to case only where a directory on it folds case, as the file
+    system will open it. ``folds`` is the case probe, replaceable so a layout no file
+    system here can make is still asked."""
+    root_real = guard_root(root)
+    spelled = _join(root_real, ".leji", "mounts")
+    located = resolved_under_root(root, mounts_dir(root))
+    below = located is not None and located != root_real
+    start = os.path.dirname(located) if located is not None and below else root_real
+    # Git is handed no inherited location variable (``run_git``), so the repository found
+    # here is the one git reads.
+    found = _repository_top(start, root_real)
+    if found is None:
+        return TrackedAnswer("none")
+    top = found
+
+    def outside(rel: str) -> bool:
+        return rel == ".." or rel.startswith(".." + os.sep) or os.path.isabs(rel)
+
+    def relative(p: str, base: str) -> str | None:
+        try:
+            rel = os.path.relpath(p, base)
+        except ValueError:
+            return None  # another drive
+        return None if outside(rel) else ("" if rel == "." else rel)
+
+    def parts(p: str) -> list[str] | None:
+        rel = relative(p, top)
+        return None if rel is None else ([] if rel == "" else rel.split(os.sep))
+
+    # The directories that may be asked whether they fold: the root's ancestors from the
+    # top down, the root, and the link-free location inside it. None is beneath a link.
+    real: set[str] = set()
+    d = root_real
+    while True:
+        real.add(d)
+        if d == top or os.path.dirname(d) == d or parts(d) is None:
+            break
+        d = os.path.dirname(d)
+    if located is not None and below:
+        d = os.path.dirname(located)
+        while d != root_real and d.startswith(root_real):
+            real.add(d)
+            d = os.path.dirname(d)
+    spellings = (
+        [spelled]
+        if located is None
+        else [spelled, root_real]
+        if located == root_real
+        else [located, spelled]
+    )
+    queried: list[list[str]] = []
+    for i, spelling in enumerate(spellings):
+        q = parts(spelling)
+        if spelling not in spellings[:i] and q is not None:
+            queried.append(q)
+
+    def flag(q: list[str], i: int) -> bool | None:
+        holder = _join(top, *q[:i])
+        return folds(holder, q[i]) if holder in real else None
+
+    flags = [[flag(q, i) for i in range(len(q))] for q in queried]
+    # A component held by a directory that is not asked (one beneath a link) folds when
+    # any directory of the layer that was asked does.
+    inner = any(
+        v is True and relative(_join(top, *queried[n][:i]), root_real) is not None
+        for n, f in enumerate(flags)
+        for i, v in enumerate(f)
+    )
+    resolved = [[inner if v is None else v for v in f] for f in flags]
+    magic = ":(literal,icase)" if any(any(f) for f in resolved) else ":(literal)"
+    specs = [magic + ("/".join(q) or ".") for q in queried]
+    r = run_git(["-C", top, "ls-files", "-z", "--", *specs])
     if not r.ok:
-        return []
-    return [line for line in r.stdout.decode("utf-8").split("\n") if line]
+        if r.missing:
+            return TrackedAnswer("none")
+        if r.overflowed:
+            return TrackedAnswer("unknown", cause="git ls-files printed more than 64 MiB")
+        # A negative status is a signal, which is not an exit.
+        if r.code is not None and r.code >= 0:
+            return TrackedAnswer("unknown", cause=f"git ls-files exited {r.code}")
+        return TrackedAnswer("unknown", cause="git ls-files did not finish")
+    # Each listed path is compared as the file system decodes names, so a name that is
+    # not UTF-8 matches the queried path built from that file system's own spelling.
+    first = next(
+        (
+            listed
+            for listed in map(_listed_name, r.stdout.split(b"\0"))
+            if listed != ""
+            and any(kept_by_fold(listed, q, resolved[n]) for n, q in enumerate(queried))
+        ),
+        None,
+    )
+    if first is None:
+        return TrackedAnswer("none")
+    # Named from the layer root: the root's own prefix from the top is removed by its
+    # component count, so a prefix spelled in another case is removed too.
+    root_parts = parts(root_real)
+    if root_parts is None:
+        named = "/".join([*os.path.relpath(top, root_real).split(os.sep), first])
+    else:
+        named = "/".join(first.split("/")[len(root_parts) :])
+    # One U+FFFD for each byte that is not UTF-8, as the other SDKs show it, so printing it
+    # never raises.
+    return TrackedAnswer("tracked", path=_shown_bytes(os.fsencode(named)))
+
+
+def _shown_bytes(raw: bytes) -> str:
+    """A path's bytes as text, one U+FFFD for each byte outside a valid UTF-8 sequence."""
+    text = raw.decode("utf-8", errors="surrogateescape")
+    return re.sub(r"[\udc80-\udcff]", "\N{REPLACEMENT CHARACTER}", text)
+
+
+def _listed_name(raw: bytes) -> str:
+    """A path git listed, decoded as the file system decodes names. Where that decoding
+    refuses the bytes (Windows holds no such name), it is decoded with replacement."""
+    try:
+        return os.fsdecode(raw)
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _mounts_tracked(root: str, tracked: bool | None = None) -> bool:
+    """The guard's answer: the caller's, when it already asked, else asked now."""
+    return tracked if tracked is not None else tracked_cache_files(root).state != "none"
+
+
+def tracked_mounts_refusal(root: str, answer: TrackedAnswer | None = None) -> str | None:
+    """The refusal for an answer other than none, or None: the one place either
+    sentence is written."""
+    if answer is None:
+        answer = tracked_cache_files(root)
+    if answer.state == "tracked":
+        return (
+            f"git-tracked files under .leji/mounts/ ({answer.path}); the cache is never committed"
+        )
+    if answer.state == "unknown":
+        return (
+            f"could not list git-tracked files under .leji/mounts/ ({answer.cause}); "
+            "the cache is never committed"
+        )
+    return None
 
 
 def _now_iso() -> str:
@@ -1294,13 +2024,9 @@ def hydrate_mounts(
     # One context for the whole run: hydration establishes a store and a staging
     # directory per declared mount, and they are all one invocation.
     ignore_context = ignore_context or new_leji_ignore_context()
-    tracked = tracked_cache_files(root)
-    if tracked:
-        return HydrateResult(
-            outcomes=[],
-            fatal=f"git-tracked files under .leji/mounts/ ({tracked[0]}); "
-            "the cache is never committed",
-        )
+    fatal = tracked_mounts_refusal(root)
+    if fatal is not None:
+        return HydrateResult(outcomes=[], fatal=fatal)
     mounts = [m for m in _declared_mounts(manifest) if names is None or m.name in names]
     outcomes: list[dict[str, object]] = []
     reasons: dict[str, str] = {}
@@ -1350,10 +2076,10 @@ def hydrate_mounts(
 
         key = cache_key_for(identity, mount.pin)
         cache_dir = _join(mounts_dir(root), "cache", key)
-        if cache_entry_published(root, key):
+        if cache_entry_published(root, key, tracked=False):
             outcomes.append(outcome({"name": mount.name, "status": "cached", "cacheKey": key}))
             continue
-        src = find_object_source(root, mount, identity)
+        src = find_object_source(root, mount, identity, tracked=False)
         if src.ambiguous:
             outcomes.append(
                 outcome(
@@ -1399,7 +2125,9 @@ def hydrate_mounts(
             )
             continue
         cache_entry_dir = os.path.dirname(staging)
-        projected = extract_projection(src.repo, mount.pin, staging)
+        projected = extract_projection(
+            src.repo, mount.pin, staging, managed_store=src.kind == "store"
+        )
         if not projected.ok:
             shutil.rmtree(staging, ignore_errors=True)
             # The class the failure was tagged with at its own site decides this,
@@ -1417,7 +2145,7 @@ def hydrate_mounts(
                 )
             )
             continue
-        host_manifest_raw = read_text_within(root, Path(root) / "leji.json") or ""
+        host_manifest_raw = read_text_within(root, rooted(root, "leji.json")) or ""
         metadata: dict[str, object] = {
             "name": mount.name,
             "sourceIdentity": identity,
@@ -1436,7 +2164,10 @@ def hydrate_mounts(
         }
         # The whole tree is extracted and validated before it is publishable.
         status, detail = _publish_cache_entry(
-            cache_entry_dir, staging, json.dumps(metadata, indent=2, ensure_ascii=False) + "\n"
+            root,
+            cache_entry_dir,
+            staging,
+            json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
         )
         if status == "error":
             outcomes.append(outcome({"name": mount.name, "status": "error", "detail": detail}))
@@ -1452,23 +2183,30 @@ def hydrate_mounts(
     return HydrateResult(outcomes=outcomes, reasons=reasons)
 
 
-def verify_projection(root: str, mount: MountDecl) -> bool | None:
+def verify_projection(root: str, mount: MountDecl, tracked: bool | None = None) -> bool | None:
     """Verify a cached projection against a reachable object store: every projected
     file's bytes and mode against the pinned tree. Returns None when a prerequisite
     for verifying is unavailable (no reachable object store, an unresolvable pin,
     no writable temp dir), leaving the projection unverified rather than judged;
-    True/False otherwise."""
+    True/False otherwise. The projection and its sidecar are read at the locations the
+    walk from the root gives them: one the walk refuses does not match, and neither does
+    an entry of the projection that names another location."""
     identity = normalize_source(mount.source)
     if identity is None:
         return False
     key = cache_key_for(identity, mount.pin)
-    if not cache_entry_published(root, key):
+    store_tracked = _mounts_tracked(root, tracked)
+    if not cache_entry_published(root, key, tracked=store_tracked):
         return False
-    proj_dir = _projection_dir(root, key)
-    src = find_object_source(root, mount, identity)
+    proj_dir = resolved_under_root(root, _projection_dir(root, key))
+    if proj_dir is None:
+        return False
+    src = find_object_source(root, mount, identity, tracked=store_tracked)
     if src.repo is None:
         return None
-    commit_r = run_git(["-C", src.repo, "rev-parse", f"{mount.pin}^{{commit}}"])
+    commit_r = run_git(
+        [*git_repo_args(src.repo, src.kind == "store"), "rev-parse", f"{mount.pin}^{{commit}}"]
+    )
     if not commit_r.ok:
         return None
     commit = commit_r.stdout.decode("utf-8").strip()
@@ -1484,20 +2222,46 @@ def verify_projection(root: str, mount: MountDecl) -> bool | None:
     except OSError:
         return None
     try:
-        projected = extract_projection(src.repo, commit, staging)
+        projected = extract_projection(src.repo, commit, staging, managed_store=src.kind == "store")
         if not projected.ok:
             return False
         # The published entry carries two resolver files the pinned tree does not:
         # the completion marker and the sidecar. Staging them too keeps the
         # comparison a comparison of sibling content, rather than one that always
         # finds two extras.
-        Path(_complete_marker(staging)).write_text("", encoding="utf-8")
-        Path(_join(staging, "metadata.json")).write_bytes(
-            Path(_join(proj_dir, "metadata.json")).read_bytes()
-        )
+        # A refusal means the published entry is one the resolver would not publish.
+        if not _write_resolver_file(staging, "complete", b""):
+            return False
+        sidecar = resolved_under_root(root, _join(_projection_dir(root, key), "metadata.json"))
+        if sidecar is None:
+            return False
+        if not _write_resolver_file(staging, "metadata.json", Path(sidecar).read_bytes()):
+            return False
         return _trees_equal(staging, proj_dir)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+#: The containment walk's classifier's reparse tags, by the names ``fsx`` gives them: a
+#: junction, and the name-surrogate bit of a reparse point that names another location.
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+_NAME_SURROGATE = 0x20000000
+
+
+def _entry_kind(st: os.stat_result) -> Literal["link", "elsewhere", "dir", "file"]:
+    """One entry's kind, typed without following it, in the classifier's order. On
+    Windows ``os.lstat`` types a junction, and another name-surrogate directory, as a
+    directory, so the tag is read before the type: a junction is a link, and another
+    name surrogate names another location. On POSIX no entry carries a tag, so every
+    entry types as its mode says."""
+    tag = getattr(st, "st_reparse_tag", 0)
+    if statmod.S_ISLNK(st.st_mode) or tag == _IO_REPARSE_TAG_MOUNT_POINT:
+        return "link"
+    if tag & _NAME_SURROGATE:
+        return "elsewhere"
+    if statmod.S_ISDIR(st.st_mode):
+        return "dir"
+    return "file"
 
 
 def _trees_equal(a: str, b: str) -> bool:
@@ -1510,8 +2274,11 @@ def _trees_equal(a: str, b: str) -> bool:
         fb = _join(b, rel)
         sa = os.lstat(fa)
         sb = os.lstat(fb)
-        a_link = statmod.S_ISLNK(sa.st_mode)
-        b_link = statmod.S_ISLNK(sb.st_mode)
+        kind_b = _entry_kind(sb)
+        if kind_b == "elsewhere":
+            return False
+        a_link = _entry_kind(sa) == "link"
+        b_link = kind_b == "link"
         if a_link != b_link:
             return False
         if a_link:
@@ -1534,7 +2301,7 @@ def _walk_all(directory: str, prefix: str = "") -> list[str]:
     for name in sorted(os.listdir(directory)):
         abs_path = _join(directory, name)
         rel = name if prefix == "" else f"{prefix}/{name}"
-        if statmod.S_ISDIR(os.lstat(abs_path).st_mode):
+        if _entry_kind(os.lstat(abs_path)) == "dir":
             out.extend(_walk_all(abs_path, rel))
         else:
             out.append(rel)
@@ -1566,8 +2333,9 @@ def locate_mount(root: str, manifest: Manifest, name: str) -> dict[str, object]:
         }
     key = cache_key_for(identity, mount.pin)
     proj_dir = _projection_dir(root, key)
-    present = cache_entry_published(root, key)
-    verified = verify_projection(root, mount) is True if present else False
+    tracked = _mounts_tracked(root)
+    present = cache_entry_published(root, key, tracked=tracked)
+    verified = verify_projection(root, mount, tracked=tracked) is True if present else False
     out: dict[str, object] = {
         "name": name,
         "sourceIdentity": identity,
@@ -1598,7 +2366,9 @@ class ComparisonSelection:
     reason: str | None = None
 
 
-def select_comparison(root: str, mount: MountDecl, effective_ref: str) -> ComparisonSelection:
+def select_comparison(
+    root: str, mount: MountDecl, effective_ref: str, tracked: bool | None = None
+) -> ComparisonSelection:
     """The store-first availability matrix, resolved once: the resolver's own witness
     in the managed store first, then the first object source that holds BOTH the pin
     and the compared ref. The pin and the witness always come from the same
@@ -1614,10 +2384,13 @@ def select_comparison(root: str, mount: MountDecl, effective_ref: str) -> Compar
     if not valid_tracking_ref(effective_ref):
         return ComparisonSelection(reason="mount-tracking-ref-invalid")
     # Row 1: the managed store holds the pin and the resolver's own witness.
-    store = _store_dir(root, identity)
+    store_tracked = _mounts_tracked(root, tracked)
+    store = None if store_tracked else _store_location(root, identity)
     managed_tip = (
-        _rev_oid(store, witness_ref_for(identity, effective_ref))
-        if _is_git_repo(store) and _has_commit(store, mount.pin)
+        _rev_oid(store, witness_ref_for(identity, effective_ref), managed_store=True)
+        if store is not None
+        and _is_store_repo(store)
+        and _has_commit(store, mount.pin, managed_store=True)
         else None
     )
     # Row 2: the first pin-holding source that also resolves the ref itself. A
@@ -1626,12 +2399,14 @@ def select_comparison(root: str, mount: MountDecl, effective_ref: str) -> Compar
     candidates: list[ObjectSource] = []
     ambiguous = False
     if managed_tip is None:
-        candidates, ambiguous = object_source_candidates(root, mount, identity)
+        candidates, ambiguous = object_source_candidates(root, mount, identity, store_tracked)
     selected: tuple[str, str, str] | None = (
-        None if managed_tip is None else (store, "store", managed_tip)
+        None if managed_tip is None or store is None else (store, "store", managed_tip)
     )
     for candidate in candidates:
-        tip = _rev_oid(cast("str", candidate.repo), effective_ref)
+        tip = _rev_oid(
+            cast("str", candidate.repo), effective_ref, managed_store=candidate.kind == "store"
+        )
         if tip is not None:
             selected = (cast("str", candidate.repo), cast("str", candidate.kind), tip)
             break
@@ -1666,16 +2441,18 @@ class PinComparison:
     reason: str | None = None
 
 
-def compare_pins(repo: str, pin: str, tip_oid: str) -> PinComparison:
+def compare_pins(
+    repo: str, pin: str, tip_oid: str, *, managed_store: bool = False
+) -> PinComparison:
     """Where the pin stands against ONE witness snapshot, in ONE repository. Shared
     by ``status``, which reports it, and ``update-pin``, which additionally gates on
     it, so the two can never describe the same pair of commits differently."""
     incomplete = PinComparison(reason="mount-ancestry-incomplete")
-    behind = _count_range(repo, pin, tip_oid)
-    ahead = _count_range(repo, tip_oid, pin)
+    behind = _count_range(repo, pin, tip_oid, managed_store=managed_store)
+    ahead = _count_range(repo, tip_oid, pin, managed_store=managed_store)
     if behind is None or ahead is None:
         return incomplete
-    shallow = run_git(["-C", repo, "rev-parse", "--is-shallow-repository"])
+    shallow = run_git([*git_repo_args(repo, managed_store), "rev-parse", "--is-shallow-repository"])
     ancestry_complete = shallow.ok and shallow.stdout.decode("utf-8").strip() == "false"
     # Both counts positive is either divergence or two unrelated histories, and
     # only a merge base tells them apart. Exit 1 is the answer "no merge base";
@@ -1684,7 +2461,7 @@ def compare_pins(repo: str, pin: str, tip_oid: str) -> PinComparison:
     # is a claim only complete ancestry makes.
     disjoint = False
     if behind > 0 and ahead > 0:
-        merge_base = run_git(["-C", repo, "merge-base", pin, tip_oid])
+        merge_base = run_git([*git_repo_args(repo, managed_store), "merge-base", pin, tip_oid])
         if not merge_base.ok and merge_base.code != 1:
             return incomplete
         disjoint = not merge_base.ok
@@ -1721,14 +2498,26 @@ def mount_status(
         else now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     )
     rows: list[dict[str, object]] = []
+    # Asked once for the whole operation, on first need.
+    tracked_answer: list[bool] = []
+
+    def tracked() -> bool:
+        if not tracked_answer:
+            tracked_answer.append(_mounts_tracked(root))
+        return tracked_answer[0]
+
     # Encoding to UTF-8 makes the sort key the one byte order every ordered
     # canonical surface uses across the three SDKs.
     for mount in sorted(_declared_mounts(manifest), key=lambda m: m.name.encode("utf-8")):
         identity = normalize_source(mount.source)
         present = identity is not None and cache_entry_published(
-            root, cache_key_for(identity, mount.pin)
+            root, cache_key_for(identity, mount.pin), tracked=tracked()
         )
-        verified = verify_projection(root, mount) if (check_integrity and present) else None
+        verified = (
+            verify_projection(root, mount, tracked=tracked())
+            if (check_integrity and present)
+            else None
+        )
         base: dict[str, object] = {
             "name": mount.name,
             "sourceIdentity": identity,
@@ -1768,7 +2557,7 @@ def mount_status(
             rows.append(unknown("mount-tracking-ref-invalid"))
             continue
 
-        selection = select_comparison(root, mount, mount.tracking_ref)
+        selection = select_comparison(root, mount, mount.tracking_ref, tracked=tracked())
         if selection.reason is not None:
             rows.append(unknown(selection.reason))
             continue
@@ -1777,7 +2566,9 @@ def mount_status(
         comparison_repository = selection.comparison_repository
         witness_provenance = selection.witness_provenance
 
-        comparison = compare_pins(repo, mount.pin, tip_oid)
+        comparison = compare_pins(
+            repo, mount.pin, tip_oid, managed_store=comparison_repository == "managed-store"
+        )
         if comparison.reason is not None:
             rows.append(unknown(comparison.reason, comparison_repository, witness_provenance))
             continue
@@ -1799,10 +2590,14 @@ def mount_status(
     return rows
 
 
-def _count_range(repo: str, from_ref: str, to_ref: str) -> int | None:
+def _count_range(
+    repo: str, from_ref: str, to_ref: str, *, managed_store: bool = False
+) -> int | None:
     """Commits in ``from..to``, or None when the range cannot be counted
     (missing objects)."""
-    r = run_git(["-C", repo, "rev-list", "--count", f"{from_ref}..{to_ref}"])
+    r = run_git(
+        [*git_repo_args(repo, managed_store), "rev-list", "--count", f"{from_ref}..{to_ref}"]
+    )
     if not r.ok:
         return None
     try:
@@ -1892,6 +2687,12 @@ def check_pin_reachability(
     tip = line.split("\t")[0]
     # Establish ancestry in the resolver store: fetch the witness ref (full history,
     # no promisor state), then ask whether the pin is an ancestor of its tip.
+    if _mounts_tracked(root):
+        return ReachabilityResult(
+            state="unknown",
+            witness_ref=witness_ref,
+            detail="the managed store could not be initialized",
+        )
     store = _establish_mounts_dir(
         root, _join(mounts_dir(root), "store", sha256_hex(identity)), ignore_context
     )
@@ -1901,16 +2702,22 @@ def check_pin_reachability(
             witness_ref=witness_ref,
             detail="the managed store could not be initialized",
         )
-    if not _is_git_repo(store):
-        init = run_git(["init", "--bare", "-q", store])
-        if not init.ok:
-            return ReachabilityResult(
-                state="unknown",
-                witness_ref=witness_ref,
-                detail="the managed store could not be initialized",
-            )
+    if not _ensure_store_repo(store):
+        return ReachabilityResult(
+            state="unknown",
+            witness_ref=witness_ref,
+            detail="the managed store could not be initialized",
+        )
     fetch = run_git(
-        ["-C", store, "-c", "fetch.recurseSubmodules=no", "fetch", "-q", mount.source, witness_ref]
+        [
+            *git_repo_args(store, True),
+            "-c",
+            "fetch.recurseSubmodules=no",
+            "fetch",
+            "-q",
+            mount.source,
+            witness_ref,
+        ]
     )
     if not fetch.ok:
         return ReachabilityResult(
@@ -1918,11 +2725,11 @@ def check_pin_reachability(
             witness_ref=witness_ref,
             detail="the witness ref could not be fetched from the source",
         )
-    anc = run_git(["-C", store, "merge-base", "--is-ancestor", mount.pin, tip])
+    anc = run_git([*git_repo_args(store, True), "merge-base", "--is-ancestor", mount.pin, tip])
     if anc.ok:
         return ReachabilityResult(state="reachable", witness_ref=witness_ref)
     # is-ancestor distinguishes "no" (exit 1) from "cannot answer" (missing objects).
-    if not _has_commit(store, mount.pin):
+    if not _has_commit(store, mount.pin, managed_store=True):
         return ReachabilityResult(
             state="unreachable",
             witness_ref=witness_ref,
@@ -1957,6 +2764,14 @@ def federation_enforcement(
     ``requiredWhen`` stays the agent's judgment. Never mutates; run
     ``mounts hydrate`` first."""
     out: list[EnforcementFinding] = []
+    # Asked once for the whole operation, on first need.
+    tracked_answer: list[bool] = []
+
+    def tracked() -> bool:
+        if not tracked_answer:
+            tracked_answer.append(_mounts_tracked(root))
+        return tracked_answer[0]
+
     for mount in _declared_mounts(manifest):
         if mode == "required" and (task_mount_names is None or mount.name not in task_mount_names):
             continue
@@ -1966,7 +2781,7 @@ def federation_enforcement(
         # The completion marker, never the directory: an entry without one was
         # never published, so it is poison rather than evidence and enforcement
         # must not accept it as hydrated.
-        if not cache_entry_published(root, cache_key_for(identity, mount.pin)):
+        if not cache_entry_published(root, cache_key_for(identity, mount.pin), tracked=tracked()):
             required_by = "by this task" if mode == "required" else "by --federation=available"
             out.append(
                 EnforcementFinding(
@@ -1978,7 +2793,7 @@ def federation_enforcement(
                 )
             )
             continue
-        verified = verify_projection(root, mount)
+        verified = verify_projection(root, mount, tracked=tracked())
         if verified is not True:
             message = (
                 f'mount "{mount.name}" projection does not match its pin; '

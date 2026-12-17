@@ -197,7 +197,7 @@ func TestGeneratedIndexContentExact(t *testing.T) {
 	wants := []want{
 		{"adopt-leji", "docs/decisions/0001-adopt-leji.md", "Adopt the Leji context layer", "decisions", "record", "2026-06-10", "", ""},
 		{"glossary", "docs/domain/glossary.md", "Glossary", "domain", "intent", "", "What invoice, credit note, and settlement mean at Acme.", ""},
-		{"system-invariants", "docs/system/invariants.md", "System Invariants", "system", "intent", "", "Money handling, ledger append-only rule, service boundaries.", "2026-12-10"},
+		{"system-invariants", "docs/system/invariants.md", "System Invariants", "system", "intent", "", "Money handling, ledger append-only rule, service boundaries.", "2999-01-01"},
 	}
 	for i, w := range wants {
 		e := got[i]
@@ -217,7 +217,7 @@ func TestFreshnessExpired(t *testing.T) {
 	dir := copyTree(t, exampleDir(t))
 	inv := filepath.Join(dir, "docs", "system", "invariants.md")
 	b, _ := os.ReadFile(inv)
-	os.WriteFile(inv, []byte(replace(string(b), "reviewAfter: 2026-12-10", "reviewAfter: 2020-01-01")), 0o644)
+	os.WriteFile(inv, []byte(regexp.MustCompile(`reviewAfter: [0-9-]+`).ReplaceAllString(string(b), "reviewAfter: 2020-01-01")), 0o644)
 	m := loadM(t, dir)
 	report := freshness.FreshnessReport(dir, m, false)
 	if len(report.Expired) != 1 {
@@ -239,7 +239,7 @@ func TestConformanceOverClaimFails(t *testing.T) {
 	os.WriteFile(mp, []byte(replace(string(b), `"claimedLevel": "indexed"`, `"claimedLevel": "governed"`)), 0o644)
 	inv := filepath.Join(dir, "docs", "system", "invariants.md")
 	ib, _ := os.ReadFile(inv)
-	os.WriteFile(inv, []byte(replace(string(ib), "freshness:\n  reviewAfter: 2026-12-10\n", "")), 0o644)
+	os.WriteFile(inv, []byte(regexp.MustCompile(`freshness:\n  reviewAfter: [0-9-]+\n`).ReplaceAllString(string(ib), "")), 0o644)
 	m := loadM(t, dir)
 	mustWriteIndex(t, dir, m)
 	result, err := conformance.Report(dir, false)
@@ -275,6 +275,7 @@ func TestGovernedVerifiesWithProfiles(t *testing.T) {
 
 func TestViewerGeneratesSidebar(t *testing.T) {
 	dir := copyTree(t, exampleDir(t))
+	os.Remove(filepath.Join(dir, "docs", "overview.md")) // drop the example's own overview so the seed runs
 	m := loadM(t, dir)
 	result, err := viewer.GenerateViewer(dir, m)
 	if err != nil {
@@ -315,6 +316,8 @@ func TestViewerGeneratesSidebar(t *testing.T) {
 		"docs/overview.md",
 		".leji/viewer/_manifest.md",
 		".leji/viewer/_decisions.md",
+		".leji/viewer/_routes.json",
+		".leji/viewer/_404.md",
 	}
 	if len(result.Written) != len(wantWritten) {
 		t.Fatalf("unexpected written: %v", result.Written)

@@ -33,8 +33,9 @@ prose shapes. ``adoption/rendering.md`` is the profile these rules serve.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Iterator, NamedTuple, Optional
+from typing import NamedTuple
 
 from .findings import Finding
 from .frontmatter import parse_frontmatter
@@ -68,19 +69,79 @@ class RenderHit:
 # is CommonMark's, verbatim, so a `</div>` closing a block on a later line is block
 # content rather than a second construct.
 _BLOCK_TAGS = frozenset(
-    (
-        "address article aside base basefont blockquote body caption center col colgroup dd "
-        "details dialog dir div dl dt fieldset figcaption figure footer form frame frameset "
-        "h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav "
-        "noframes ol optgroup option p param search section summary table tbody td tfoot th "
-        "thead title tr track ul"
-    ).split(" ")
+    [
+        "address",
+        "article",
+        "aside",
+        "base",
+        "basefont",
+        "blockquote",
+        "body",
+        "caption",
+        "center",
+        "col",
+        "colgroup",
+        "dd",
+        "details",
+        "dialog",
+        "dir",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "frame",
+        "frameset",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "header",
+        "hr",
+        "html",
+        "iframe",
+        "legend",
+        "li",
+        "link",
+        "main",
+        "menu",
+        "menuitem",
+        "nav",
+        "noframes",
+        "ol",
+        "optgroup",
+        "option",
+        "p",
+        "param",
+        "search",
+        "section",
+        "summary",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "title",
+        "tr",
+        "track",
+        "ul",
+    ]
 )
 
 # CommonMark HTML block type 1: these run to a line carrying a closing tag rather
-# than to a blank line, because their content is raw text.
-_RAW_TEXT_OPEN = re.compile(r"<(script|pre|style|textarea)([ \t>]|$)", re.IGNORECASE)
-_RAW_TEXT_CLOSE = re.compile(r"</(script|pre|style|textarea)>", re.IGNORECASE)
+# than to a blank line, because their content is raw text. A tag name matches in
+# ASCII letters of either case and in nothing else, which is what `re.ASCII` adds:
+# without it `re.IGNORECASE` also takes U+017F for `s` and U+0130 and U+0131 for
+# `i`, letters that spell no HTML tag and that the Node SDK's pattern never takes.
+_RAW_TEXT_OPEN = re.compile(r"<(script|pre|style|textarea)([ \t>]|$)", re.IGNORECASE | re.ASCII)
+_RAW_TEXT_CLOSE = re.compile(r"</(script|pre|style|textarea)>", re.IGNORECASE | re.ASCII)
 
 # Inline raw HTML, as CommonMark defines it: an open tag, a closing tag, a
 # processing instruction, a declaration, or a CDATA section. (A comment is the
@@ -113,6 +174,15 @@ _LINE_TAG = re.compile(r"</?([A-Za-z][A-Za-z0-9-]*)([ \t]|/?>|$)")
 _ESCAPABLE = re.compile(r"[!-/:-@\[-`{-~]")
 # A declaration opener, `<!` plus an ASCII letter of either case.
 _DECL_OPEN = re.compile(r"<![A-Za-z]")
+# The characters the reference's String.prototype.trim strips: ECMAScript's WhiteSpace
+# and LineTerminator, written out so a blank line is the same line in the three SDKs
+# whatever Unicode tables a runtime ships. str.strip() also strips U+0085 and U+001C
+# to U+001F, and leaves U+FEFF.
+_REFERENCE_WHITESPACE = (
+    "\t\n\x0b\x0c\r \xa0\u1680"
+    + "".join(chr(c) for c in range(0x2000, 0x200B))
+    + "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 
 @dataclass
@@ -123,7 +193,7 @@ class _Region:
 
     start: int
     end: int
-    construct: Optional[str] = None
+    construct: str | None = None
 
 
 def _line_starts_of(text: str) -> list[int]:
@@ -151,9 +221,8 @@ def _line_text_at(text: str, starts: list[int], li: int) -> str:
     """One line's text, without its line terminator (CRLF included)."""
     end = starts[li + 1] if li + 1 < len(starts) else len(text)
     line = text[starts[li] : end]
-    if line.endswith("\n"):
-        line = line[:-1]
-    return line[:-1] if line.endswith("\r") else line
+    line = line.removesuffix("\n")
+    return line.removesuffix("\r")
 
 
 def _line_end_of(text: str, starts: list[int], li: int) -> int:
@@ -175,7 +244,12 @@ def escapable(text: str, i: int) -> bool:
     return i < len(text) and _ESCAPABLE.match(text, i) is not None
 
 
-def _fence_open(rest: str) -> Optional[re.Match[str]]:
+def _is_blank(text: str) -> bool:
+    """True when ``text`` holds nothing but the reference's whitespace."""
+    return text.strip(_REFERENCE_WHITESPACE) == ""
+
+
+def _fence_open(rest: str) -> re.Match[str] | None:
     """A fence opener on a line already stripped of its indent, or None."""
     fence = _FENCE_OPEN.match(rest)
     if fence is None or (fence.group(1)[0] != "~" and "`" in fence.group(2)):
@@ -251,7 +325,7 @@ def _block_regions(text: str, starts: list[int]) -> list[_Region]:
         # Type 4 takes an ASCII letter of either case, so `<!foo` opens a block
         # exactly as `<!DOCTYPE` does: everything through the next `>` disappears
         # from the page.
-        terminator: Optional[str] = None
+        terminator: str | None = None
         if rest.startswith("<?"):
             terminator = "?>"
         elif rest.startswith("<![CDATA["):
@@ -280,13 +354,13 @@ def _block_regions(text: str, starts: list[int]) -> list[_Region]:
         # alone on a line, which cannot interrupt a paragraph). Both run to the next
         # blank line, so the tags closing them are block content.
         tag = _LINE_TAG.match(rest)
-        previous_blank = li == 0 or _line_text_at(text, starts, li - 1).strip() == ""
+        previous_blank = li == 0 or _is_blank(_line_text_at(text, starts, li - 1))
         is_block = (tag is not None and tag.group(1).lower() in _BLOCK_TAGS) or (
             previous_blank and _whole_line_is_tag(rest)
         )
         if is_block:
             close = li + 1
-            while close < len(starts) and _line_text_at(text, starts, close).strip() != "":
+            while close < len(starts) and not _is_blank(_line_text_at(text, starts, close)):
                 close += 1
             regions.append(
                 _Region(
@@ -303,7 +377,7 @@ def _whole_line_is_tag(rest: str) -> bool:
     """True when the line is one complete open or closing tag and nothing else."""
     for pattern in (_OPEN_TAG, _CLOSE_TAG):
         m = pattern.match(rest)
-        if m is not None and rest[m.end() :].strip() == "":
+        if m is not None and _is_blank(rest[m.end() :]):
             return True
     return False
 

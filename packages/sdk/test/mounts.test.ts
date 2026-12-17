@@ -2,9 +2,10 @@ import { strict as assert } from 'node:assert';
 import * as crypto from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import {
@@ -34,9 +35,17 @@ const cliPath = path.join(pkgRoot, 'dist', 'cli.js');
 const siblingExample = path.join(repoRoot, 'examples', 'multi-repo', 'product-context');
 const hostExample = path.join(repoRoot, 'examples', 'multi-repo', 'core-context');
 
+const temps: string[] = [];
+
 function tmpdir(prefix: string): string {
-   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   temps.push(dir);
+   return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 function git(cwd: string, ...args: string[]): string {
    return execFileSync('git', args, {
@@ -84,7 +93,7 @@ function storeFor(host: string, identity: string): string {
 
 const ACME_IDENTITY = normalizeSource('https://github.com/acme/product-context')!;
 
-/** In-process CLI run (cli.js is `process.exit(await run(argv))`), for the exit
+/** In-process CLI run (cli.js sets the exit code from `run(argv)`), for the exit
  * code and the JSON envelope the library alone does not decide. */
 async function runCli(args: string[]): Promise<{ code: number; stdout: string }> {
    const lines: string[] = [];
@@ -1327,27 +1336,44 @@ test('mounts: the status projection is ok on a committed layer and no-commit bef
 });
 
 /**
- * A `reference-transaction` hook in the managed store, firing only on the
- * canonical witness ref. `abort` fails the swap the way a lock, a permission
- * error or a full disk does. `publish` writes `oid` into the ref and then fails,
- * which is the state a run finds when another writer published between its read
- * of <oldvalue> and its own swap; the interleaving itself is not reachable in a
- * single process, so the fixture reproduces what it leaves behind.
+ * Run `fn` with another writer that publishes `oid` onto the canonical witness ref
+ * just before this process's compare-and-swap on it: the state a run finds when
+ * another writer published between its read of <oldvalue> and its own swap. No hook
+ * runs on the resolver's git commands, so the other writer acts where this process
+ * starts the swap's git, and the swap itself is git's own.
  */
-function witnessTransactionHook(store: string, witnessRef: string, mode: 'abort' | 'publish', oid?: string): void {
-   const hooks = path.join(store, 'hooks');
-   fs.mkdirSync(hooks, { recursive: true });
-   const publish =
-      mode === 'publish'
-         ? `mkdir -p "$(dirname "${store}/${witnessRef}")"\nprintf '%s\\n' '${oid}' > "${store}/${witnessRef}"\n`
-         : '';
-   fs.writeFileSync(
-      path.join(hooks, 'reference-transaction'),
-      // Each stdin line is "<old> <new> <ref>"; every other ref (the fetched
-      // temporary, the pin ref) passes through untouched.
-      `#!/bin/sh\n[ "$1" = prepared ] || exit 0\ngrep -q " ${witnessRef}$" || exit 0\n${publish}exit 1\n`,
-      { mode: 0o755 },
-   );
+function withAnotherWriter<T>(
+   store: string,
+   witnessRef: string,
+   oid: string,
+   fn: () => T,
+): { result: T; swapsLost: number } {
+   const childProcess = createRequire(import.meta.url)('node:child_process') as {
+      execFileSync: (...args: unknown[]) => unknown;
+   };
+   const original = childProcess.execFileSync;
+   let swapsLost = 0;
+   childProcess.execFileSync = (...args: unknown[]): unknown => {
+      // The swap is `update-ref <ref> <new> <old>`; the temporary's delete and every
+      // other ref pass through untouched.
+      const argv = args[1] as string[];
+      const at = argv.indexOf('update-ref');
+      if (at === -1 || argv[at + 1] !== witnessRef || argv.length !== at + 4) return original(...args);
+      original('git', ['-C', store, 'update-ref', witnessRef, oid]);
+      try {
+         return original(...args);
+      } catch (e) {
+         swapsLost += 1;
+         throw e;
+      }
+   };
+   syncBuiltinESMExports();
+   try {
+      return { result: fn(), swapsLost };
+   } finally {
+      childProcess.execFileSync = original;
+      syncBuiltinESMExports();
+   }
 }
 
 test('mounts: a lost compare-and-swap is a confirmed mismatch; an operational failure never reads as success', async () => {
@@ -1361,21 +1387,30 @@ test('mounts: a lost compare-and-swap is a confirmed mismatch; an operational fa
    // a failure: the published witness stands and nothing is reported.
    fs.mkdirSync(store, { recursive: true });
    assert.ok(runGit(['init', '--bare', '-q', store]).ok);
-   witnessTransactionHook(store, witnessRef, 'publish', pin);
-   let r = withSourceRewrite(sibling, () => hydrateMounts(host, manifest!, { fetch: true }));
+   const raced = withAnotherWriter(store, witnessRef, pin, () =>
+      withSourceRewrite(sibling, () => hydrateMounts(host, manifest!, { fetch: true })),
+   );
+   assert.equal(raced.swapsLost, 1, 'git refused the swap: the ref no longer held what this run read');
+   let r = raced.result;
    assert.equal(r.outcomes[0].witnessRefreshFailed, undefined, 'another writer publishing is a valid outcome');
    assert.equal(git(store, 'rev-parse', witnessRef), pin, "the other writer's witness stands");
    // The same failed swap, with the ref holding exactly what this run expected: no
    // one published, so this is the disk, the permissions or a lock, and it may not
-   // pass as a refresh that happened.
-   witnessTransactionHook(store, witnessRef, 'abort');
-   r = withSourceRewrite(sibling, () => hydrateMounts(host, manifest!, { fetch: true }));
+   // pass as a refresh that happened. Here it is a lock: git takes no ref whose lock
+   // file is already there.
+   const lock = path.join(store, `${witnessRef}.lock`);
+   fs.mkdirSync(path.dirname(lock), { recursive: true });
+   fs.writeFileSync(lock, '');
+   let cli: { code: number; stdout: string };
+   try {
+      r = withSourceRewrite(sibling, () => hydrateMounts(host, manifest!, { fetch: true }));
+      cli = await withSourceRewrite(sibling, () => runCli(['mounts', 'hydrate', '--fetch', '--json', '--root', host]));
+   } finally {
+      fs.rmSync(lock, { force: true });
+   }
    assert.equal(r.outcomes[0].storeFetched, true, 'the store was established; only the swap failed');
    assert.equal(r.outcomes[0].witnessRefreshFailed, true);
    assert.equal(git(store, 'rev-parse', witnessRef), pin, 'the previous witness stays in place');
-   const cli = await withSourceRewrite(sibling, () =>
-      runCli(['mounts', 'hydrate', '--fetch', '--json', '--root', host]),
-   );
    assert.equal(cli.code, 0);
    assert.deepEqual(
       JSON.parse(cli.stdout).findings.map((f: { rule: string; severity: string }) => [f.rule, f.severity]),
@@ -1864,10 +1899,19 @@ function walkSnapshot(dir: string, prefix = ''): string[] {
    return out;
 }
 
-/** Staging directories left behind in the OS temp dir. Compared as a delta, since
- * the suite's other files run in sibling processes against the same temp dir. */
-function verifyResidue(): string[] {
-   return fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('leji-verify-'));
+/** Staging directories left behind in `dir`. */
+function verifyResidue(dir: string): string[] {
+   return fs.readdirSync(dir).filter((n) => n.startsWith('leji-verify-'));
+}
+
+/** A temp directory of the test's own, and the variables that point the runtime at it
+ * (TMPDIR on POSIX; TEMP, then TMP, on Windows). The suite's other files run in
+ * sibling processes and stage in the machine's temp dir at the same time, so a residue
+ * check there would count their staging as this test's. */
+function ownTemp(): { dir: string; env: Record<string, string> } {
+   const dir = tmpdir('leji-own-tmp-');
+   const vars = process.platform === 'win32' ? ['TEMP', 'TMP'] : ['TMPDIR'];
+   return { dir, env: Object.fromEntries(vars.map((v) => [v, dir])) };
 }
 
 test('mounts: --check-integrity verifies a write-denied host tree, twice, without touching it', () => {
@@ -1877,7 +1921,10 @@ test('mounts: --check-integrity verifies a write-denied host tree, twice, withou
    const { host } = mountedPair();
    const { manifest } = loadManifest(host);
    hydrateMounts(host, manifest!, {});
+   const own = ownTemp();
+   const saved = Object.keys(own.env).map((v) => [v, process.env[v]] as const);
    const restore = denyWrites(host);
+   Object.assign(process.env, own.env);
    try {
       // Where a write CAN be refused, refusing it proves the extra half the defect
       // had: that the diagnostic runs at all against a tree it cannot write. Where it
@@ -1888,7 +1935,6 @@ test('mounts: --check-integrity verifies a write-denied host tree, twice, withou
          assertWriteDenied(host, 'the host root');
       }
       const before = treeSnapshot(host);
-      const residueBefore = new Set(verifyResidue());
       // Twice: once proves it runs, twice proves the second run is not consuming
       // residue the first left behind.
       assert.equal(mountStatus(host, manifest!, { checkIntegrity: true })[0].verified, true);
@@ -1899,13 +1945,13 @@ test('mounts: --check-integrity verifies a write-denied host tree, twice, withou
       assert.equal(loc.verified, true);
       assert.deepEqual(federationEnforcement(host, manifest!, 'available', null), []);
       assert.deepEqual(treeSnapshot(host), before, 'verification wrote into the host tree');
-      assert.deepEqual(
-         verifyResidue().filter((n) => !residueBefore.has(n)),
-         [],
-         'staging outlived the verification that allocated it',
-      );
+      assert.deepEqual(verifyResidue(own.dir), [], 'staging outlived the verification that allocated it');
    } finally {
       restore();
+      for (const [v, value] of saved) {
+         if (value === undefined) delete process.env[v];
+         else process.env[v] = value;
+      }
    }
 });
 
@@ -1920,7 +1966,13 @@ test('mounts: --check-integrity verifies a write-denied host tree, twice, withou
  * survive is one thread starting while the other is mid-verification. Worker threads,
  * so "the same process" is literal: a staging name derived from the pid is one name
  * for both of them. */
-function verifyInWorker(host: string, rounds: number, gate: SharedArrayBuffer, lag: boolean): Promise<unknown[]> {
+function verifyInWorker(
+   host: string,
+   rounds: number,
+   gate: SharedArrayBuffer,
+   lag: boolean,
+   env: Record<string, string>,
+): Promise<unknown[]> {
    const code = `
       const { parentPort, workerData } = require('node:worker_threads');
       const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -1952,6 +2004,7 @@ function verifyInWorker(host: string, rounds: number, gate: SharedArrayBuffer, l
    return new Promise((resolve, reject) => {
       const worker = new Worker(code, {
          eval: true,
+         env: { ...process.env, ...env },
          workerData: {
             host,
             rounds,
@@ -1974,22 +2027,19 @@ test('mounts: two verifications running at once in one process do not collide', 
    const { host } = mountedPair();
    const { manifest } = loadManifest(host);
    hydrateMounts(host, manifest!, {});
-   const residueBefore = new Set(verifyResidue());
+   const own = ownTemp();
    const rounds = 8;
    const gate = new SharedArrayBuffer(4);
    const [a, b] = await Promise.all([
-      verifyInWorker(host, rounds, gate, false),
-      verifyInWorker(host, rounds, gate, true),
+      verifyInWorker(host, rounds, gate, false, own.env),
+      verifyInWorker(host, rounds, gate, true, own.env),
    ]);
    // Every one of them verified: a shared staging path has one thread deleting or
    // half-writing the tree the other is comparing, which surfaces as ENOENT,
    // ENOTEMPTY, or a false verdict on content nobody tampered with.
    assert.deepEqual(a, new Array(rounds).fill(true));
    assert.deepEqual(b, new Array(rounds).fill(true));
-   assert.deepEqual(
-      verifyResidue().filter((n) => !residueBefore.has(n)),
-      [],
-   );
+   assert.deepEqual(verifyResidue(own.dir), []);
 });
 
 test('mounts: an unusable temp directory makes verification unverifiable, never in-tree', () => {

@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { effectiveRoot, run } from '../dist/index.js';
 import {
@@ -35,9 +35,17 @@ const HOST: NodeJS.Platform = process.platform;
  * real one in its own case. */
 const NOT_SELF = path.join(os.tmpdir(), 'leji-not-the-running-entry.js');
 
+const temps: string[] = [];
+
 function tmpdir(prefix = 'leji-handoff-'): string {
-   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   temps.push(dir);
+   return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /**
  * The marker the hand-off must reach. It prints its own argv JSON-ENCODED, so
@@ -563,6 +571,15 @@ function launched(outcome: LaunchOutcome, platform: NodeJS.Platform = 'linux'): 
    return log;
 }
 
+/** A failure row returns 2 for the entry point to end with, and exits nothing itself:
+ * an exit here could drop its line behind a full standard error pipe. */
+function failedClosed(outcome: LaunchOutcome): Recorded {
+   const { io, log } = recorder(outcome);
+   assert.equal(launchLocalCli(HANDOFF, io), 2, 'a failed hand-off returns 2');
+   assert.deepEqual(log.exits, [], 'a failed hand-off must not exit itself');
+   return log;
+}
+
 test('launch: an integer status is the status this process exits with', () => {
    for (const status of [0, 1, 2, 3, 127]) {
       const log = launched({ status, signal: null });
@@ -588,21 +605,38 @@ test('launch: a signal on Windows is named and exits 1, the documented limitatio
 
 test('launch: a failed spawn fails closed, never falling through to the global', () => {
    const error = Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
-   const log = launched({ status: null, signal: null, error });
+   const log = failedClosed({ status: null, signal: null, error });
    assert.deepEqual(log.stderr, ["leji: cannot run the repository's Leji CLI at node_modules/.bin/leji: ENOENT"]);
-   assert.deepEqual(log.exits, [2]);
 });
 
 test('launch: a spawn error without an errno code still names the failure', () => {
-   const log = launched({ status: null, signal: null, error: new Error('no code here') });
+   const log = failedClosed({ status: null, signal: null, error: new Error('no code here') });
    assert.deepEqual(log.stderr, ["leji: cannot run the repository's Leji CLI at node_modules/.bin/leji: no code here"]);
-   assert.deepEqual(log.exits, [2]);
 });
 
 test('launch: neither a status nor a signal is never accidental success', () => {
-   const log = launched({ status: null, signal: null });
+   const log = failedClosed({ status: null, signal: null });
    assert.deepEqual(log.stderr, [
       "leji: cannot run the repository's Leji CLI at node_modules/.bin/leji: no exit status",
    ]);
-   assert.deepEqual(log.exits, [2]);
+});
+
+test('the launcher line: a declared entry holding control characters is named as escapes', () => {
+   // On Windows the target is named from the installed package's own `bin` entry.
+   const dir = tmpdir();
+   copyTree(path.join(fixturesDir, 'node-eligible'), dir);
+   const pkgDir = install(dir, { bin: { leji: 'dist/cl\u007f\u009bi.js' } });
+   fs.writeFileSync(path.join(pkgDir, 'dist', 'cl\u007f\u009bi.js'), MARKER, { mode: 0o755 });
+   const resolved = resolveLocalCli(['--root', dir], {}, 'win32', NOT_SELF);
+   assert.equal(resolved.kind, 'handoff');
+   if (resolved.kind !== 'handoff') return;
+   const { io, log } = recorder({
+      status: null,
+      signal: null,
+      error: Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }),
+   });
+   assert.equal(launchLocalCli(resolved, io), 2);
+   assert.deepEqual(log.stderr, [
+      "leji: cannot run the repository's Leji CLI at node_modules/@leji-org/leji/dist/cl\\u007f\\u009bi.js: ENOENT",
+   ]);
 });

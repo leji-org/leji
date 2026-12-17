@@ -14,7 +14,7 @@ import { translationStrings } from '../../data/i18n';
 import githubIcon from '../../assets/github.svg?raw';
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 
-const source = '2eed9882fa772b20bb25669b164ba230b71d341a';
+const source = '2c7f586e9ddae632af8b87cb3a241ff065408e4c';
 const strings = translationStrings('ja');
 
 // Captured verbatim from a real run, so the transcript stays exactly as captured:
@@ -120,7 +120,9 @@ const peekJson = `{
                <h2 class="section-title levels-title">いまあるリポジトリから始める。</h2>
                <p class="levels-lede">
                   CLI
-                  は、既存のツリーにコンテキストレイヤーをスキャフォールドします。ファイルは一切移動せず、エントリポイントが変わるのは、明示的に
+                  は、既存のツリーにコンテキストレイヤーをスキャフォールドします。ファイルは一切移動せず、エントリポイントが変わるのは、明示的に{
+                     ' '
+                  }
                   <code>--wire-adapters</code> を指定した場合だけです。
                </p>
                <ol class="adopt-flow">
@@ -128,7 +130,7 @@ const peekJson = `{
                      <span class="step-when">まず</span>
                      <h3>既存ツリーにスキャフォールドする</h3>
                      <p>
-                        <code>adopt</code>
+                        <code>adopt</code>{' '}
                         は、既存のドキュメントルートを再利用し、カテゴリインデックスファイルのひな型を配置して、エージェントのエントリポイントに書かれている内容をコンテキストレイヤーへコピーします。既存ファイルは移動されず、<code
                            >--wire-adapters</code
                         > を指定するまで、エントリポイントも書き換えられません。
@@ -298,18 +300,18 @@ const peekJson = `{
                <p>
                   既存の <code>docs/</code> ツリーは、名前を変えずに<em>割り当てる</em
                   >ことで適合します。リポジトリルートのひとつの{' '}
-                  <code>leji.json</code>
+                  <code>leji.json</code>{' '}
                   で、コンテキストルート、ブートプロファイル、カテゴリの割り当て、適合性の宣言を記述します。
                </p>
                <p>
                   十分に整備されたコンテキストレイヤーには、ベンダーファイルは不要です。invocation
-                  でエージェントホストをブートプロファイルへ直接誘導するか、<code>leji start</code>
+                  でエージェントホストをブートプロファイルへ直接誘導するか、<code>leji start</code>{' '}
                   で検出したホストをそこで起動します。
                </p>
                <p>
                   エントリポイントファイルは参照先を示すポインタであり、コンテキストそのものを置く場所ではありません。<code
                      >AGENTS.md</code
-                  >
+                  >{' '}
                   は、多くのエージェントホストが読み込める移植可能な形式です。詳しくは<a href="/ja/adoption/"
                      >導入ガイド</a
                   >を参照してください。
@@ -474,7 +476,8 @@ const peekJson = `{
       max-width: 50ch;
       margin: 1.7rem 0 2.1rem;
    }
-   .lede code {
+   .lede code,
+   .why-band code {
       font-size: 0.84em;
       color: var(--white-strong);
       background: rgba(255, 255, 255, 0.09);

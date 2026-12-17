@@ -6,11 +6,9 @@ import datetime as dt
 import json
 import re
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Optional
 
 from .findings import Finding
-from .fsx import guard_root, verified_target_read, write_file_guarded
+from .fsx import guard_root, rooted, verified_target_read, write_file_guarded
 from .manifest import Manifest, claimed_level, effective_changelog_path, level_at_least
 
 
@@ -75,7 +73,7 @@ def _today() -> str:
     return dt.datetime.now(dt.timezone.utc).date().isoformat()
 
 
-def seed_changelog_if_missing(root: str, manifest: Manifest) -> Optional[str]:
+def seed_changelog_if_missing(root: str, manifest: Manifest) -> str | None:
     """Seed the machine changelog when the layer claims ``indexed``+ and the file is
     missing (lets ``leji index`` complete the indexed surface for a layer upgraded
     from core). Returns the seeded path, or ``None`` when nothing was written (not
@@ -89,7 +87,7 @@ def seed_changelog_if_missing(root: str, manifest: Manifest) -> Optional[str]:
     if not level_at_least(claimed_level(manifest), "indexed"):
         return None
     rel = effective_changelog_path(manifest)
-    abs_path = Path(root) / rel
+    abs_path = rooted(guard_root(root), rel)
     log = {
         "$schema": "https://leji.org/schemas/v1.0/context-changelog.schema.json",
         "schemaVersion": "1.0",
@@ -115,8 +113,8 @@ def seed_changelog_if_missing(root: str, manifest: Manifest) -> Optional[str]:
 def compact_changelog(
     root: str,
     manifest: Manifest,
-    keep: Optional[int] = None,
-    before: Optional[str] = None,
+    keep: int | None = None,
+    before: str | None = None,
 ) -> CompactResult:
     """Compact the oldest entries of the changelog.
 
@@ -153,7 +151,7 @@ def compact_changelog(
     # (outside the layer root, a private role, an entry that is not a regular file) is
     # reported exactly as an unreadable artifact, and nothing is written.
     root_real = guard_root(root)
-    read = verified_target_read(root_real, str(Path(root) / rel), None)
+    read = verified_target_read(root_real, str(rooted(root_real, rel)), None)
     if read.status == "refused":
         return CompactResult(
             findings=[
@@ -242,7 +240,7 @@ def compact_changelog(
 
     nxt = {**log, "entries": [*survivors, compaction]}
 
-    abs_path = Path(root) / rel
+    abs_path = rooted(root_real, rel)
     if not write_file_guarded(root_real, str(abs_path), None, serialize_changelog(nxt)).ok:
         return CompactResult(
             findings=[

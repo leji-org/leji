@@ -3,19 +3,12 @@
 // the page of record; `source` is its git blob sha at the revision this translation
 // follows.
 //
-// Two things differ from the English page, both forced by what a locale may own.
-// The layout is `Doc.astro`'s, written out here because that layout takes no `lang`
-// and a translated page has to declare its own. And the prose is held here rather
-// than read from a collection: the `rationale` collection is the repository's single
-// English source (`rationale/README.md`), and a translation of it is site content
-// that belongs to this locale. It goes through the same markdown pipeline, split at
-// the same heading so the circle figure sits where it does in English.
+// The prose is held here rather than read from a collection: the `rationale` collection
+// is the repository's single English source (`rationale/README.md`), and a translation of
+// it is site content that belongs to this locale. It goes through the same markdown
+// pipeline, split at the same heading so the circle figure sits where it does in English.
 import { createSatteriMarkdownProcessor } from '@astrojs/markdown-satteri';
-import Base from '../../layouts/Base.astro';
-import SiteHeader from '../../components/SiteHeader.astro';
-import SiteFooter from '../../components/SiteFooter.astro';
-import SectionNav from '../../components/SectionNav.astro';
-import PageHeader from '../../components/PageHeader.astro';
+import Doc from '../../layouts/Doc.astro';
 import CircleChart from '../../components/CircleChart.astro';
 import TranslationNote from '../../components/TranslationNote.astro';
 import { translationStrings } from '../../data/i18n';
@@ -91,35 +84,27 @@ const beforeHtml = (await processor.render(before)).code;
 const afterHtml = after ? (await processor.render(after)).code : '';
 ---
 
-<Base
+<Doc
    lang="pt-br"
+   kind="background"
    title="Justificativa · Leji"
    description="Por que Leji é construído assim: intenção duradoura acima de instruções por fornecedor, um círculo de pessoas e agentes em vez de um degrau, intenção e registros, e por que isto não é um wiki."
 >
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current="/rationale/" />
-         <main id="content" class="prose">
-            <PageHeader kind="background" />
-            <h1>Justificativa</h1>
-            <TranslationNote strings={strings.note} href="/rationale/" />
-            <Fragment set:html={beforeHtml} />
-            <figure class="rationale-figure">
-               <CircleChart />
-               <figcaption class="figure-note">
-                  <span class="flows">humano para humano · humano para IA · humano para IA para humano</span>
-                  Todo mundo lê. Qualquer um propõe. Pessoas aprovam. O contexto que passou do horizonte de revisão é apontado
-                  por{' '}
-                  <code>leji freshness</code> e <code>leji route</code>, e não apresentado como atual.
-               </figcaption>
-            </figure>
-            <Fragment set:html={afterHtml} />
-         </main>
-      </div>
-   </div>
-   <SiteFooter />
-</Base>
+   <h1>Justificativa</h1>
+   <TranslationNote strings={strings.note} href="/rationale/" />
+   <Fragment set:html={beforeHtml} />
+   <figure class="rationale-figure">
+      <CircleChart />
+      <figcaption class="figure-note">
+         <span class="flows">humano para humano · humano para IA · humano para IA para humano</span>
+         Todo mundo lê. Qualquer um propõe. Pessoas aprovam. O contexto que passou do horizonte de revisão é apontado por{
+            ' '
+         }
+         <code>leji freshness</code> e <code>leji route</code>, e não apresentado como atual.
+      </figcaption>
+   </figure>
+   <Fragment set:html={afterHtml} />
+</Doc>
 
 <style>
    .rationale-figure {

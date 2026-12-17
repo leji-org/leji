@@ -24,7 +24,7 @@ const goldenName = (command: string) => command.replace(/ /g, '-') + '.txt';
 const exampleDir = path.join(repoRoot, 'examples', 'monorepo');
 
 /** U+2013 and U+2014: the house rule is that no line the CLI prints carries either. */
-const DASHES = /[–—]/;
+const DASHES = /[\u2013\u2014]/;
 
 async function stdoutOf<T>(fn: () => T | Promise<T>): Promise<string> {
    const chunks: string[] = [];

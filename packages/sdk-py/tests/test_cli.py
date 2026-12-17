@@ -9,9 +9,10 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from helpers.copytree import copy_tree
+
 from leji.cli import main
+from leji.frontmatter import parse_frontmatter
 from leji.schemas import display_version, load_cli_spec
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -37,7 +38,7 @@ def run_cli(capsys, argv: list[str]) -> tuple[int, str, str]:
 
 def test_version_prints_sdk_version() -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "leji.cli", "--version"], capture_output=True, text=True
+        [sys.executable, "-m", "leji.cli", "--version"], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0
     assert result.stdout.strip() == display_version()
@@ -184,7 +185,22 @@ def test_changelog_check_strict_makes_unverifiable_error(tmp_path, capsys) -> No
     assert code == 1
 
 
-def test_freshness_json_carries_lists(capsys) -> None:
+def test_freshness_json_carries_lists(capsys, monkeypatch) -> None:
+    import datetime as dt
+    from types import SimpleNamespace
+
+    # The example declares a fixed review date, so the clock is pinned to a day well before it.
+    pinned = dt.datetime(2026, 6, 1, tzinfo=dt.timezone.utc)
+
+    class PinnedDatetime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return pinned
+
+    monkeypatch.setattr(
+        "leji.freshness.dt",
+        SimpleNamespace(datetime=PinnedDatetime, timezone=dt.timezone, timedelta=dt.timedelta),
+    )
     code, out, _ = run_cli(capsys, ["freshness", "--root", str(EXAMPLE), "--json"])
     assert code == 0
     payload = json.loads(out)
@@ -350,6 +366,359 @@ def test_init_interactive_prompts(tmp_path, monkeypatch, capsys) -> None:
     assert code == 0
 
 
+def test_init_asks_its_questions_on_standard_output_when_standard_input_is_piped(
+    tmp_path: Path,
+) -> None:
+    """With the answers on a pipe, each question is written to standard output and
+    nothing to standard error, in the words the Node and Go CLIs write."""
+    layer = tmp_path / "layer"
+    layer.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    # No git is reachable, so the owner's name falls back to its placeholder.
+    empty = tmp_path / "empty-path"
+    empty.mkdir()
+    env = {
+        "PATH": str(empty),
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "LEJI_NO_LOCAL": "1",
+        "NO_COLOR": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for name in ("SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "PYTHONPATH"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    result = subprocess.run(
+        [sys.executable, "-m", "leji.cli", "init", "--name", "pin"],
+        cwd=layer,
+        env=env,
+        input=b"\n" * 10,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    questions = (
+        "Layer name (pin): "
+        "One-line description (Shared context layer for this repository.): "
+        "Context root (docs/): "
+        "Primary owner (name) (<named owner>): "
+        "Primary owner (contact): "
+        "Map domain (business language, product semantics)? [Y/n]: "
+        "Map system (architecture, invariants)? [Y/n]: "
+        "Map practice (conventions, proven patterns)? [y/N]: "
+        "Map governance (agent guardrails, operating rules)? [y/N]: "
+        "Claim the indexed level (adds the machine changelog)? [y/N]: "
+    )
+    assert (result.returncode, result.stderr) == (0, b""), result.stderr
+    assert result.stdout.decode("utf-8").startswith(questions), result.stdout
+    assert json.loads((layer / "leji.json").read_text(encoding="utf-8"))["name"] == "pin"
+
+
+# --- --level as the default answer to the level question ---
+
+
+def _init_level(tmp_path: Path, flags: list[str], last: str) -> tuple[Path, str, str]:
+    """A piped ``leji init --name pin`` with ``flags``, no git reachable: nine empty
+    answers, then ``last`` for the level question. Returns the new directory, the claimed
+    level and the run's standard output."""
+    layer, home, empty = tmp_path / "layer", tmp_path / "home", tmp_path / "empty-path"
+    for d in (layer, home, empty):
+        d.mkdir()
+    env = {"PATH": str(empty), "HOME": str(home), "USERPROFILE": str(home)}
+    env.update({"LEJI_NO_LOCAL": "1", "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+    for name in ("SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "PYTHONPATH"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    result = subprocess.run(
+        [sys.executable, "-m", "leji.cli", "init", "--name", "pin", *flags],
+        cwd=layer,
+        env=env,
+        input=("\n" * 9 + last + "\n").encode(),
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert (result.returncode, result.stderr) == (0, b""), result.stderr
+    manifest = json.loads((layer / "leji.json").read_text(encoding="utf-8"))
+    return layer, manifest["conformance"]["claimedLevel"], result.stdout.decode("utf-8")
+
+
+def _ten_questions(marker: str) -> str:
+    """The ten questions a piped run shows, in order, the level question ending in marker."""
+    return (
+        "Layer name (pin): "
+        "One-line description (Shared context layer for this repository.): "
+        "Context root (docs/): "
+        "Primary owner (name) (<named owner>): "
+        "Primary owner (contact): "
+        "Map domain (business language, product semantics)? [Y/n]: "
+        "Map system (architecture, invariants)? [Y/n]: "
+        "Map practice (conventions, proven patterns)? [y/N]: "
+        "Map governance (agent guardrails, operating rules)? [y/N]: "
+        f"Claim the indexed level (adds the machine changelog)? [{marker}]: "
+    )
+
+
+def test_init_level_indexed_makes_indexed_the_default_answer_to_the_level_question(
+    tmp_path: Path,
+) -> None:
+    layer, level, out = _init_level(tmp_path, ["--level", "indexed"], "")
+    assert level == "indexed"
+    assert (layer / "docs" / "context-changelog.json").is_file(), "the machine changelog"
+    assert out.startswith(_ten_questions("Y/n")), out
+
+
+def test_init_level_indexed_an_answer_of_n_at_the_level_question_claims_core(
+    tmp_path: Path,
+) -> None:
+    assert _init_level(tmp_path, ["--level", "indexed"], "n")[1] == "core"
+
+
+def test_init_level_core_keeps_no_as_the_default_answer_to_the_level_question(
+    tmp_path: Path,
+) -> None:
+    _, level, out = _init_level(tmp_path, ["--level", "core"], "")
+    assert level == "core"
+    assert out.startswith(_ten_questions("y/N")), out
+
+
+# --- the context root given at the prompt, as the core profile lists it ---
+
+
+def _init_with_root(dir_: Path, monkeypatch, capsys, root: str, governance: bool) -> Path:
+    """``leji init`` in a new directory, the context root answered at the prompt: domain
+    and system mapped, practice not, governance as asked, the core level."""
+    dir_.mkdir(parents=True)
+    answers = iter(
+        ["demo-context", "A demo layer.", root, "Jo", "jo@acme.example", "y", "y", "n"]
+        + ["y" if governance else "n", "n"]
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
+    code, _, err = run_cli(capsys, ["init", "--dir", str(dir_)])
+    assert code == 0, err
+    return dir_
+
+
+def _core_reads(dir_: Path, root: str) -> str:
+    """The core profile's ``requiredRead`` block, as written."""
+    block = re.search(
+        r"^requiredRead:\n((?: {2}- .*\n)*)",
+        (dir_ / root / "agents" / "core.md").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert block, "the core profile has a requiredRead block"
+    return block.group(1)
+
+
+def _assert_plain_index_lines(dir_: Path, root: str) -> None:
+    """Each category index names its directory plain: the index grammar has no quoted form."""
+    manifest = json.loads((dir_ / "leji.json").read_text(encoding="utf-8"))
+    for category, entry in manifest["categories"].items():
+        text = (dir_ / entry["indexes"][0]).read_text(encoding="utf-8")
+        assert f"- path: {root}/{category}/" in text.split("\n"), text
+
+
+# Mirrors cli.test.ts "init: a context root YAML cannot carry plain is written
+# double-quoted in the core profile, and the layer validates".
+def test_init_root_yaml_cannot_carry_plain_is_double_quoted_and_the_layer_validates(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    # Written plain, `&ctx/...` opens an anchor, and the profile's frontmatter fails.
+    for governance, second in ((True, "governance/"), (False, "decisions/")):
+        dir_ = _init_with_root(tmp_path / second, monkeypatch, capsys, "&ctx", governance)
+        assert _core_reads(dir_, "&ctx") == f'  - "&ctx/boot-profile.md"\n  - "&ctx/{second}"\n'
+        _assert_plain_index_lines(dir_, "&ctx")
+        _, out, _ = run_cli(capsys, ["validate", "--root", str(dir_), "--json"])
+        assert json.loads(out)["summary"]["errors"] == 0, out
+
+
+# Mirrors cli.test.ts "init: the core profile's entries are the root as given, whatever
+# replacement patterns it holds".
+def test_init_core_profile_entries_are_the_root_as_given_whatever_patterns_it_holds(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    for i, root in enumerate(["my$docs", "a$$b"]):
+        dir_ = _init_with_root(tmp_path / str(i), monkeypatch, capsys, root, False)
+        assert _core_reads(dir_, root) == f"  - {root}/boot-profile.md\n  - {root}/decisions/\n"
+
+
+# Mirrors cli.test.ts "init: a root that reads back plain and holds no $ is written plain".
+def test_init_root_that_reads_back_plain_and_holds_no_dollar_is_written_plain(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    for i, root in enumerate(["my docs", "it's ctx"]):
+        dir_ = _init_with_root(tmp_path / str(i), monkeypatch, capsys, root, True)
+        assert _core_reads(dir_, root) == f"  - {root}/boot-profile.md\n  - {root}/governance/\n"
+        _assert_plain_index_lines(dir_, root)
+
+
+# --- a context root no index entry can name ---
+
+
+def _init_in_new_dir(
+    parent: Path, monkeypatch, capsys, root: str, flags: tuple[str, ...] = ()
+) -> tuple[int, str, bool]:
+    """``leji init`` into a directory that does not exist yet, the context root answered
+    at the prompt: the exit code, stderr, and whether the directory was created."""
+    dir_ = parent / "repo"
+    answers = iter(
+        ["demo-context", "A demo layer.", root, "Jo", "jo@acme.example", "y", "y", "y", "y", "y"]
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
+    code, _, err = run_cli(capsys, ["init", "--dir", str(dir_), *flags])
+    return code, err, dir_.exists()
+
+
+# Mirrors cli.test.ts "init: a context root no index entry can name is refused before
+# anything is written".
+def test_init_a_context_root_no_index_entry_can_name_is_refused_before_anything_is_written(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    # The root is written as a JSON string, so a tab shows as \t.
+    rows: list[tuple[str, tuple[str, ...], str]] = [
+        (
+            "ctx #1",
+            (),
+            (
+                'leji: context root "ctx #1/" is not a path a leji-index entry can name: '
+                'an entry\'s path ends at a "#" that follows a space or a tab\n'
+            ),
+        ),
+        (
+            "ctx\t#1",
+            (),
+            (
+                'leji: context root "ctx\\t#1/" is not a path a leji-index entry can name: '
+                'an entry\'s path ends at a "#" that follows a space or a tab\n'
+            ),
+        ),
+        (
+            "a/b #c",
+            (),
+            (
+                'leji: context root "a/b #c/" is not a path a leji-index entry can name: '
+                'an entry\'s path ends at a "#" that follows a space or a tab\n'
+            ),
+        ),
+        (
+            "ctx #1",
+            ("--dry-run",),
+            (
+                'leji: context root "ctx #1/" is not a path a leji-index entry can name: '
+                'an entry\'s path ends at a "#" that follows a space or a tab\n'
+            ),
+        ),
+        (
+            "ctx #1",
+            ("--json",),
+            (
+                'leji: context root "ctx #1/" is not a path a leji-index entry can name: '
+                'an entry\'s path ends at a "#" that follows a space or a tab\n'
+            ),
+        ),
+    ]
+    for i, (root, flags, stderr) in enumerate(rows):
+        label = repr((root, *flags))
+        code, err, created = _init_in_new_dir(tmp_path / str(i), monkeypatch, capsys, root, flags)
+        assert code == 2, label
+        assert err == stderr, label
+        assert not created, label
+
+
+# Mirrors cli.test.ts "init: a root that is unsafe and cannot be named keeps the path
+# refusal".
+def test_init_a_root_that_is_unsafe_and_cannot_be_named_keeps_the_path_refusal(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    code, err, created = _init_in_new_dir(tmp_path, monkeypatch, capsys, "../x #1")
+    assert code == 2
+    assert err == (
+        "leji: context root '../x #1/' is not a safe relative path "
+        "(no absolute paths, '..', './', or backslashes)\n"
+    )
+    assert not created
+
+
+# Mirrors cli.test.ts 'init: a "#" that begins no comment is part of the root'.
+def test_init_a_hash_that_begins_no_comment_is_part_of_the_root(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    for i, root in enumerate(["ctx#1", "my docs"]):
+        dir_ = _init_with_root(tmp_path / str(i), monkeypatch, capsys, root, True)
+        _assert_plain_index_lines(dir_, root)
+        _, out, _ = run_cli(capsys, ["validate", "--root", str(dir_), "--json"])
+        assert json.loads(out)["summary"]["errors"] == 0, out
+
+
+# --- the owner's name given at the prompt, as the first decision record lists it ---
+
+
+def _init_with_owner(dir_: Path, monkeypatch, capsys, owner: str) -> Path:
+    """``leji init`` in a new directory, the owner's name answered at the prompt: domain
+    and system mapped, practice and governance not, the core level."""
+    dir_.mkdir(parents=True)
+    answers = iter(
+        ["demo-context", "A demo layer.", "docs", owner, "jane@example.invalid"]
+        + ["y", "y", "n", "n", "n"]
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
+    code, _, err = run_cli(capsys, ["init", "--dir", str(dir_)])
+    assert code == 0, err
+    return dir_
+
+
+def _first_decision(dir_: Path) -> str:
+    return (dir_ / "docs" / "decisions" / "0001-adopt-leji.md").read_text(encoding="utf-8")
+
+
+def _assert_validates(dir_: Path, capsys) -> None:
+    _, out, _ = run_cli(capsys, ["validate", "--root", str(dir_), "--json"])
+    assert json.loads(out)["summary"]["errors"] == 0, out
+
+
+# Mirrors cli.test.ts "init: an owner name YAML cannot carry plain is written
+# double-quoted in the first decision record, and the layer validates".
+def test_init_owner_name_yaml_cannot_carry_plain_is_double_quoted_and_the_layer_validates(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    # Written plain, `@jane` cannot start a scalar, so the record does not parse, and
+    # `Jane Doe #1` reads back as `Jane Doe`, since a space before `#` opens a comment.
+    for i, owner in enumerate(["@jane", "Jane Doe #1"]):
+        dir_ = _init_with_owner(tmp_path / str(i), monkeypatch, capsys, owner)
+        record = _first_decision(dir_)
+        assert f'\ndeciders:\n  - "{owner}"\n---\n' in record, record
+        assert (parse_frontmatter(record).data or {}).get("deciders") == [owner]
+        assert f"and {owner} owns the layer" in record, record
+        manifest = json.loads((dir_ / "leji.json").read_text(encoding="utf-8"))
+        assert manifest["owners"]["primary"]["name"] == owner
+        _assert_validates(dir_, capsys)
+
+
+# Mirrors cli.test.ts "a name that reads back plain is written plain".
+def test_a_name_that_reads_back_plain_is_written_plain(tmp_path, monkeypatch, capsys) -> None:
+    layers: list[Path] = []
+    for i, owner in enumerate(["Jane Doe", "yes", "O'Brien"]):
+        dir_ = _init_with_owner(tmp_path / str(i), monkeypatch, capsys, owner)
+        assert f"\ndeciders:\n  - {owner}\n---\n" in _first_decision(dir_), _first_decision(dir_)
+        _assert_validates(dir_, capsys)
+        layers.append(dir_)
+    dir_ = layers[0]
+    for args, file, head in (
+        (["--name", "yes"], "yes.md", "id: yes\nname: yes\nrole: reviewer\n"),
+        (
+            ["--name", "porter", "--role", "advisor"],
+            "porter.md",
+            "id: porter\nname: porter\nrole: advisor\n",
+        ),
+    ):
+        code, _, err = run_cli(capsys, ["agent", *args, "--root", str(dir_)])
+        assert code == 0, err
+        profile = (dir_ / "docs" / "agents" / file).read_text(encoding="utf-8")
+        assert profile.startswith(f"---\n{head}inherits: core\n"), profile
+    _assert_validates(dir_, capsys)
+
+
 def test_init_refusal_exits_2(tmp_path, capsys) -> None:
     assert run_cli(capsys, ["init", "--dir", str(tmp_path), "--yes"])[0] == 0
     code, _, err = run_cli(capsys, ["init", "--dir", str(tmp_path), "--yes"])
@@ -485,15 +854,14 @@ def test_init_forces_domain_when_both_declined(tmp_path, monkeypatch, capsys) ->
 
 
 def test_clijson_documents_exactly_the_accepted_commands(capsys, tmp_path) -> None:
-    import tempfile
-
     cli = json.loads((REPO_ROOT / "packages" / "sdk" / "cli.json").read_text())
     documented = sorted(c["name"] for c in cli["commands"])
     # Each runs against a fresh empty dir so init bootstraps cleanly while the
     # read commands report a missing manifest, never a usage error.
     for name in documented:
-        d = tempfile.mkdtemp(prefix="leji-cmd-")
-        argv = name.split(" ") + ["--root", d]
+        d = tmp_path / name.replace(" ", "-")
+        d.mkdir()
+        argv = name.split(" ") + ["--root", str(d)]
         if name in ("init", "adopt"):
             argv.append("--yes")  # these prompt otherwise
         elif name == "changelog compact":
@@ -754,3 +1122,60 @@ def test_agent_default_binding_prints_selects_vs_loads_guidance(capsys, tmp_path
     )
     assert code == 0, out + err
     assert "note" not in json.loads(out)
+
+
+_UNSAFE_ROOT = "is not a safe relative path (no absolute paths, '..', './', or backslashes)\n"
+
+
+# The manifest schema's path pattern refuses a root holding a line feed, a carriage
+# return, U+2028 or U+2029, and the Node CLI's prompt ends an answer at each, so its
+# path guard never sees one. The root is shown by repr, so the stderr line stays one
+# line; each character is an escape in the source.
+@pytest.mark.parametrize(
+    ("root", "shown"),
+    [
+        pytest.param("a\rb", "'a\\rb/'", id="a carriage return"),
+        pytest.param("a\u2028b", "'a\\u2028b/'", id="U+2028"),
+        pytest.param("a\u2029b", "'a\\u2029b/'", id="U+2029"),
+        pytest.param("a\nb", "'a\\nb/'", id="pin: a line feed, which the path pattern refuses"),
+    ],
+)
+def test_init_refuses_a_context_root_holding_a_line_break(
+    tmp_path, monkeypatch, capsys, root: str, shown: str
+) -> None:
+    code, err, created = _init_in_new_dir(tmp_path, monkeypatch, capsys, root)
+    assert code == 2
+    assert err == f"leji: context root {shown} {_UNSAFE_ROOT}"
+    assert not created and list(tmp_path.iterdir()) == [], "a refused root writes nothing"
+
+
+def test_init_dry_run_refuses_a_context_root_holding_a_carriage_return(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    code, err, created = _init_in_new_dir(tmp_path, monkeypatch, capsys, "a\rb", ("--dry-run",))
+    assert code == 2
+    assert err == f"leji: context root 'a\\rb/' {_UNSAFE_ROOT}"
+    assert not created and list(tmp_path.iterdir()) == [], "a refused root writes nothing"
+
+
+def test_a_root_both_checks_refuse_gets_the_path_pattern_refusal(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    # The path pattern and the line-break test both refuse this root, in one sentence
+    # word for word, so this pins that sentence and the exit; which of the two runs
+    # first cannot show here.
+    code, err, created = _init_in_new_dir(tmp_path, monkeypatch, capsys, "../a\rb")
+    assert code == 2
+    assert err == f"leji: context root '../a\\rb/' {_UNSAFE_ROOT}"
+    assert not created and list(tmp_path.iterdir()) == [], "a refused root writes nothing"
+
+
+def test_a_root_holding_a_line_break_and_no_nameable_path_gets_the_line_break_refusal(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    # The line-break test runs before the index-name check, so a root both refuse (a
+    # carriage return, and a "#" after a space) gets the unsafe-root refusal.
+    code, err, created = _init_in_new_dir(tmp_path, monkeypatch, capsys, "a\rb #1")
+    assert code == 2
+    assert err == f"leji: context root 'a\\rb #1/' {_UNSAFE_ROOT}"
+    assert not created and list(tmp_path.iterdir()) == [], "a refused root writes nothing"

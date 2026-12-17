@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -468,9 +470,13 @@ func runExport(f flags, ignoreContext *lejiignore.Context) int {
 		}
 		return reportExport(f, export.BuildResult{Out: declared, Findings: load.Findings})
 	}
-	r, err := export.BuildViewer(f.root, load.Manifest, out, export.Options{Strict: f.strict, IgnoreContext: ignoreContext})
+	r, err := export.BuildViewer(f.root, load.Manifest, out, export.Options{
+		Strict:        f.strict,
+		IgnoreContext: ignoreContext,
+		PrintLine:     func(line string) { fmt.Fprintln(os.Stderr, escapeControls(line)) },
+	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+		errorLine(err.Error())
 		return 2
 	}
 	return reportExport(f, r)
@@ -512,14 +518,14 @@ func reportExport(f flags, r export.BuildResult) int {
 		}
 		strictNote := ""
 		if f.strict {
-			strictNote = "; strict, nothing written"
+			strictNote = "; strict, the export is not written"
 		}
 		fmt.Printf("failed (%d %s, %d %s%s)\n", s.Errors, errWord, s.Warnings, warnWord, strictNote)
 		return 1
 	}
 	// Human mode says where the export went and repeats the protect-your-context
 	// warning, which is the part a person must act on before hosting it.
-	fmt.Printf("Exported the static viewer to %s/\n", r.Out)
+	fmt.Println(escapeControls(fmt.Sprintf("Exported the static viewer to %s/", r.Out)))
 	fmt.Printf("\n%s\n", export.ProtectWarning)
 	return 0
 }
@@ -563,12 +569,12 @@ func reportBadge(f flags, r badge.Result) int {
 		extra.set("action", nullEmpty(r.Action))
 		fmt.Println(emitJSON("badge", ok, sorted, summary, extra))
 		if r.Refusal != "" {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", r.Refusal)
+			errorLine(r.Refusal)
 		}
 		return code
 	}
 	if r.Refusal != "" {
-		fmt.Fprintf(os.Stderr, "leji: %s\n", r.Refusal)
+		errorLine(r.Refusal)
 		return 2
 	}
 	if !ok {
@@ -630,7 +636,7 @@ func emit(command string, fs []findings.Finding, asJSON bool, extra *orderedExtr
 		if len(parts) > 0 {
 			extras = "; " + strings.Join(parts, ", ")
 		}
-		fmt.Printf("%s (%d %s, %d %s%s)\n", status, summary.Errors, errWord, summary.Warnings, warnWord, extras)
+		fmt.Println(escapeControls(fmt.Sprintf("%s (%d %s, %d %s%s)", status, summary.Errors, errWord, summary.Warnings, warnWord, extras)))
 	}
 	if ok {
 		return 0
@@ -661,6 +667,86 @@ func reportScaffoldIndex(fs []findings.Finding) int {
 	return 1
 }
 
+// escapeControls is a finding line with every control character written as an escape.
+// A finding's path, message and detail can hold text taken from a file or a file name,
+// and a terminal obeys a control character it is sent, so one printed as it is could
+// hide or rewrite the lines around it. The control characters are U+0000 to U+001F,
+// U+007F and U+0080 to U+009F, and each is written as JSON.stringify writes it: the five
+// short forms, and \u00xx for every other, U+007F and U+0080 to U+009F included, which
+// JSON leaves as they are. A byte that is not UTF-8 is written as U+FFFD, as the other
+// two CLIs write it: a byte from 0x80 to 0x9F would otherwise reach a terminal that
+// reads it as a control. Nothing else changes: a backslash already in the text stays one
+// backslash, so the line is for a person to read, and the --json document carries the
+// exact string. It runs on the whole composed line, so a field added to the line later
+// is escaped too.
+func escapeControls(line string) string {
+	var b strings.Builder
+	// Ranging over a string gives utf8.RuneError, U+FFFD, for each byte that is not
+	// UTF-8, so WriteRune writes U+FFFD in its place.
+	for _, r := range line {
+		switch r {
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+				fmt.Fprintf(&b, "\\u%04x", r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
+}
+
+// errorLine writes one "leji: <message>" line on standard error. The message can hold
+// text taken from a file, a file name or leji.json, so the whole line is written with
+// its control characters as escapes.
+func errorLine(message string) {
+	fmt.Fprintln(os.Stderr, escapeControls("leji: "+message))
+}
+
+// adoptedForDisplay is the adoption result as text output shows it: each path and each
+// manifest value with its control characters written as escapes. The --json document
+// is built from the result as it is.
+func adoptedForDisplay(result initcmd.AdoptResult) initcmd.AdoptResult {
+	escapeAll := func(list []string) []string {
+		if list == nil {
+			return nil
+		}
+		out := make([]string, len(list))
+		for i, s := range list {
+			out[i] = escapeControls(s)
+		}
+		return out
+	}
+	shown := result
+	if result.Manifest != nil {
+		m := *result.Manifest
+		m.BootProfilePath = escapeControls(m.BootProfilePath)
+		m.RootPath = escapeControls(m.RootPath)
+		shown.Manifest = &m
+	}
+	shown.Plan = make([]writeplan.PlanEntry, len(result.Plan))
+	for i, e := range result.Plan {
+		e.Rel = escapeControls(e.Rel)
+		shown.Plan[i] = e
+	}
+	shown.Wired = escapeAll(result.Wired)
+	shown.Recorded = escapeAll(result.Recorded)
+	shown.Migrated = escapeAll(result.Migrated)
+	shown.GovernanceIndex = escapeControls(result.GovernanceIndex)
+	shown.ArchivesOutsideLayer = escapeAll(result.ArchivesOutsideLayer)
+	return shown
+}
+
 func printFindings(fs []findings.Finding) {
 	for _, f := range fs {
 		where := ""
@@ -680,7 +766,7 @@ func printFindings(fs []findings.Finding) {
 		if f.Detail != "" {
 			detail = " (detail: " + f.Detail + ")"
 		}
-		fmt.Printf("%s %s%s: %s%s\n", sev, f.Rule, where, f.Message, detail)
+		fmt.Println(escapeControls(fmt.Sprintf("%s %s%s: %s%s", sev, f.Rule, where, f.Message, detail)))
 	}
 }
 
@@ -860,17 +946,18 @@ func setupReport(command string, f flags, interactive bool) (*setupResult, int) 
 			o.encode(&buf, "", "  ")
 			fmt.Println(buf.String())
 		} else {
-			fmt.Fprintf(os.Stderr, "leji: boot profile %s is missing or invalid; run leji validate\n", load.Manifest.BootProfilePath)
+			fmt.Fprintln(os.Stderr, escapeControls("leji: boot profile "+load.Manifest.BootProfilePath+" is missing or invalid; run leji validate"))
 		}
 		return nil, 1
 	}
 	hio := initcmd.DefaultHandoffIO(os.Stdin, os.Stdout)
+	hio.PrintLine = func(out io.Writer, line string) { fmt.Fprintln(out, escapeControls(line)) }
 	// The host is resolved BEFORE the report, so the MCP rows answer for the host this
 	// run actually targets. An --agent naming no launchable host errors here, exactly
 	// as it did inside EnterLayer: a usage error.
 	host, err := initcmd.ResolveStartHost(detected, f.agent, interactive, hio, os.Stdout)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+		errorLine(err.Error())
 		return nil, 2
 	}
 	preflight := initcmd.RunPreflight(initcmd.PreflightOptions{
@@ -879,7 +966,42 @@ func setupReport(command string, f flags, interactive bool) (*setupResult, int) 
 	return &setupResult{manifest: load.Manifest, detected: detected, eco: eco, hio: hio, host: host, preflight: preflight}, 0
 }
 
+// printSetup prints the Setup block as a terminal shows it: each detail and each fix
+// line with its control characters written as escapes. The --json document is built
+// from the checks as they are.
+func printSetup(checks []initcmd.Check, color, launch bool) {
+	shown := make([]initcmd.Check, len(checks))
+	for i, c := range checks {
+		c.Detail = escapeControls(c.Detail)
+		if c.Fix != nil {
+			fix := make([]string, len(c.Fix))
+			for j, line := range c.Fix {
+				fix[j] = escapeControls(line)
+			}
+			c.Fix = fix
+		}
+		shown[i] = c
+	}
+	fmt.Println("\n" + initcmd.RenderPreflight(shown, color, launch))
+}
+
+// closedReader is the channel Run names when it asks to be told of SIGPIPE. Nothing
+// reads it: the signal package never blocks on a full channel, and the request's whole
+// effect is that a failed write returns its error.
+var closedReader = make(chan os.Signal, 1)
+
 func Run(argv []string) int {
+	// A reader that closes the pipe early (`leji validate --json | head -c 100`) has
+	// chosen what it reads, and that is not an error of the command. Go ends a program
+	// by SIGPIPE on a failed write to standard output or standard error unless the
+	// program asks to be told of the signal; asking turns the write into an error
+	// return that no caller reads, so the command finishes and its own exit status
+	// stands, as in the Node and Python CLIs. A question is the exception, at the
+	// question (initcmd's showQuestion). Notify rather than Ignore: Reset undoes a
+	// Notify, which the question relies on, and a program the CLI starts inherits an
+	// ignored signal but gets the default back for a notified one. First, so the usage
+	// and help written before a command is known are covered too.
+	signal.Notify(closedReader, syscall.SIGPIPE)
 	f, rest, perr := parseFlags(argv)
 	usage := BuildUsage()
 	if perr != "" {
@@ -986,7 +1108,7 @@ func Run(argv []string) int {
 	case "validate":
 		result, verr := validate.ValidateLayer(f.root, f.content)
 		if verr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", verr.Error())
+			errorLine(verr.Error())
 			return 2
 		}
 		if f.federation == "" {
@@ -1017,7 +1139,7 @@ func Run(argv []string) int {
 			}
 			routed, rerr := layer.Route(f.root, load.Manifest, layer.RouteInput{Paths: paths})
 			if rerr != nil {
-				fmt.Fprintf(os.Stderr, "leji: %s\n", rerr.Error())
+				errorLine(rerr.Error())
 				return 2
 			}
 			taskMounts = map[string]bool{}
@@ -1027,7 +1149,7 @@ func Run(argv []string) int {
 		}
 		enforcement, eerr := mounts.FederationEnforcement(f.root, load.Manifest, f.federation, taskMounts)
 		if eerr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", eerr.Error())
+			errorLine(eerr.Error())
 			return 2
 		}
 		all := append([]findings.Finding{}, result.Findings...)
@@ -1043,7 +1165,7 @@ func Run(argv []string) int {
 		if f.check {
 			result, cerr := indexgen.CheckIndex(f.root, load.Manifest)
 			if cerr != nil {
-				fmt.Fprintf(os.Stderr, "leji: %s\n", cerr.Error())
+				errorLine(cerr.Error())
 				return 2
 			}
 			extra := newExtra()
@@ -1056,7 +1178,7 @@ func Run(argv []string) int {
 		}
 		result, werr := indexgen.WriteIndex(f.root, load.Manifest)
 		if werr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", werr.Error())
+			errorLine(werr.Error())
 			return 2
 		}
 		extra := newExtra()
@@ -1077,7 +1199,7 @@ func Run(argv []string) int {
 			// (otherwise only `init --level indexed` does).
 			seeded, err := changelog.SeedChangelogIfMissing(f.root, load.Manifest)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+				errorLine(err.Error())
 				return 2
 			}
 			if seeded != "" {
@@ -1125,7 +1247,7 @@ func Run(argv []string) int {
 				Keep: f.keep, HasKeep: f.hasKeep, Before: f.before, HasBefore: f.hasBefore,
 			})
 			if cerr != nil {
-				fmt.Fprintf(os.Stderr, "leji: %s\n", cerr.Error())
+				errorLine(cerr.Error())
 				return 2
 			}
 			extra := newExtra()
@@ -1147,7 +1269,7 @@ func Run(argv []string) int {
 		report := freshness.FreshnessReport(f.root, load.Manifest, f.strict)
 		if !f.json {
 			for _, item := range report.Upcoming {
-				fmt.Printf("upcoming %s: review after %s\n", item.Path, item.ReviewAfter)
+				fmt.Println(escapeControls(fmt.Sprintf("upcoming %s: review after %s", item.Path, item.ReviewAfter)))
 			}
 		}
 		extra := newExtra()
@@ -1167,7 +1289,7 @@ func Run(argv []string) int {
 		}
 		report, serr := status.StatusReport(f.root, load.Manifest)
 		if serr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", serr.Error())
+			errorLine(serr.Error())
 			return 2
 		}
 		flagged := len(report.Unindexed) + len(report.Dangling) + len(report.Stale) + len(report.Pending)
@@ -1237,30 +1359,33 @@ func Run(argv []string) int {
 		}
 		fmt.Printf("Unindexed (present, in no category index; reference): %d\n", len(report.Unindexed))
 		for _, p := range report.Unindexed {
-			fmt.Printf("  %s\n", p)
+			// A file's path under the root path, from the disk.
+			fmt.Println(escapeControls("  " + p))
 		}
 		fmt.Printf("Dangling index entries (listed but unresolved): %d\n", len(report.Dangling))
 		for _, d := range report.Dangling {
-			fmt.Printf("  %s: %s\n", d.IndexFile, d.Detail)
+			// The index file's path, from leji.json, and a finding's message, which quotes the entry.
+			fmt.Println(escapeControls(fmt.Sprintf("  %s: %s", d.IndexFile, d.Detail)))
 		}
 		fmt.Printf("Stale index entries (in stored index, no longer resolved): %d\n", len(report.Stale))
 		for _, p := range report.Stale {
-			fmt.Printf("  %s\n", p)
+			fmt.Println(escapeControls("  " + p))
 		}
 		fmt.Printf("Pending index entries (governed, not yet in the stored index; run `leji index`): %d\n", len(report.Pending))
 		for _, p := range report.Pending {
-			fmt.Printf("  %s\n", p)
+			// A governed file's path, from the disk.
+			fmt.Println(escapeControls("  " + p))
 		}
 		// Informational only: shadowed selectors never count toward strict.
 		fmt.Printf("Shadowed selectors (fully displaced by more-specific ones): %d\n", len(report.Shadowed))
 		for _, s := range report.Shadowed {
-			fmt.Printf("  %s: %s\n", s.IndexFile, s.Path)
+			fmt.Println(escapeControls(fmt.Sprintf("  %s: %s", s.IndexFile, s.Path)))
 		}
 		// Informational only: directory expansion skips READMEs by rule; this
 		// surfaces each skip so governing one is a decision, not an accident.
 		fmt.Printf("READMEs skipped by directory expansion (govern with an explicit entry, or leave as reference): %d\n", len(report.SkippedReadmes))
 		for _, s := range report.SkippedReadmes {
-			fmt.Printf("  %s: %s\n", s.IndexFile, s.Path)
+			fmt.Println(escapeControls(fmt.Sprintf("  %s: %s", s.IndexFile, s.Path)))
 		}
 		// Report-only: judged against HEAD's object store, so it sees what a host's
 		// hydrate would see, including untracked-but-bound files.
@@ -1276,7 +1401,7 @@ func Run(argv []string) int {
 			fmt.Printf("Projection (as a mounted sibling, at %s): closure enumerates completely (%d %s)\n",
 				shortCommit(proj.Commit), proj.Files, fileWord)
 		default:
-			fmt.Printf("Projection (as a mounted sibling, at %s): FAILS: %s\n", shortCommit(proj.Commit), proj.Detail)
+			fmt.Println(escapeControls(fmt.Sprintf("Projection (as a mounted sibling, at %s): FAILS: %s", shortCommit(proj.Commit), proj.Detail)))
 		}
 		statusWord := "ok"
 		if exit != 0 {
@@ -1354,7 +1479,7 @@ func Run(argv []string) int {
 			Paths: splitList(f.paths), Categories: requestedCategories, Topics: requestedTopics, AsOf: asOf,
 		})
 		if routeErr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", routeErr.Error())
+			errorLine(routeErr.Error())
 			return 2
 		}
 		nullable := func(p *string) any {
@@ -1440,7 +1565,7 @@ func Run(argv []string) int {
 				}
 				fr = fmt.Sprintf(" (review after %s%s)", *d.ReviewAfter, exp)
 			}
-			fmt.Printf("   %s [%s]%s\n", d.Path, d.Category, fr)
+			fmt.Println(escapeControls(fmt.Sprintf("   %s [%s]%s", d.Path, d.Category, fr)))
 		}
 		fmt.Printf("Records (%d; dated candidates, never current intent):\n", len(result.Records))
 		for _, r := range result.Records {
@@ -1452,15 +1577,15 @@ func Run(argv []string) int {
 			if r.Required {
 				req = ", required by task path"
 			}
-			fmt.Printf("   %s [%s] (%s%s)\n", r.Path, r.Category, dated, req)
+			fmt.Println(escapeControls(fmt.Sprintf("   %s [%s] (%s%s)", r.Path, r.Category, dated, req)))
 		}
 		fmt.Printf("Decisions (%d):\n", len(result.Decisions))
 		for _, dec := range result.Decisions {
-			fmt.Printf("   %s [%s] (%s)\n", dec.ID, dec.Status, dec.MatchedBy)
+			fmt.Println(escapeControls(fmt.Sprintf("   %s [%s] (%s)", dec.ID, dec.Status, dec.MatchedBy)))
 		}
 		fmt.Printf("Mounts (%d):\n", len(result.Mounts))
 		for _, mt := range result.Mounts {
-			fmt.Printf("   %s @ %s\n", mt.Name, mt.Pin)
+			fmt.Println(escapeControls(fmt.Sprintf("   %s @ %s", mt.Name, mt.Pin)))
 		}
 		if !result.PathScoped {
 			fmt.Println("Note: no task paths given; path-scoped routing was not evaluated.")
@@ -1474,7 +1599,7 @@ func Run(argv []string) int {
 		}
 		result, rerr := conformance.Report(f.root, f.federation == "verify", ignoreContext)
 		if rerr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", rerr.Error())
+			errorLine(rerr.Error())
 			return 2
 		}
 		if !f.json {
@@ -1494,11 +1619,19 @@ func Run(argv []string) int {
 				if item.Detail != "" {
 					detail = ": " + item.Detail
 				}
-				fmt.Printf("%s [%s] %s%s\n", mark, item.Level, item.Description, detail)
+				// An item's detail: a finding's message, or a sentence quoting a name or a path from leji.json.
+				fmt.Println(escapeControls(fmt.Sprintf("%s [%s] %s%s", mark, item.Level, item.Description, detail)))
 			}
 			fmt.Println("")
 			if f.explain {
-				fmt.Println(conformance.RenderExplain(result) + "\n")
+				// Every item's detail is escaped, in a copy, before the text is built: the text's own line feeds are leji's.
+				shown := result
+				shown.Items = make([]conformance.ChecklistItem, len(result.Items))
+				for i, it := range result.Items {
+					it.Detail = escapeControls(it.Detail)
+					shown.Items[i] = it
+				}
+				fmt.Println(conformance.RenderExplain(shown) + "\n")
 			}
 		}
 		extra := newExtra()
@@ -1524,7 +1657,7 @@ func Run(argv []string) int {
 		}
 		result, berr := badge.Run(f.root, out)
 		if berr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", berr.Error())
+			errorLine(berr.Error())
 			return 2
 		}
 		// A rejected `--out` is a usage error, in the CLI's usage-error form and ahead
@@ -1559,7 +1692,19 @@ func Run(argv []string) int {
 		if load.Manifest == nil {
 			return emit("mounts "+sub, load.Findings, f.json, nil)
 		}
+		// A store or cache the repository tracks, or whose tracking git cannot list, is
+		// refused as `hydrate` refuses it, before any of these reads it.
+		refused := func() bool {
+			refusal := mounts.TrackedMountsRefusal(f.root)
+			if refusal != "" {
+				errorLine(refusal)
+			}
+			return refusal != ""
+		}
 		if sub == "update-pin" {
+			if refused() {
+				return 1
+			}
 			r, uerr := updatepin.Run(f.root, load.Manifest, updatepin.Options{
 				Name:                rest[2],
 				To:                  f.to,
@@ -1570,7 +1715,7 @@ func Run(argv []string) int {
 				IgnoreContext:       ignoreContext,
 			})
 			if uerr != nil {
-				fmt.Fprintf(os.Stderr, "leji: %s\n", uerr.Error())
+				errorLine(uerr.Error())
 				return 2
 			}
 			return reportUpdatePin(f, r)
@@ -1578,11 +1723,11 @@ func Run(argv []string) int {
 		if sub == "hydrate" {
 			r, err := mounts.HydrateMounts(f.root, load.Manifest, mounts.HydrateOptions{Fetch: f.fetch, IgnoreContext: ignoreContext})
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+				errorLine(err.Error())
 				return 2
 			}
 			if r.Fatal != "" {
-				fmt.Fprintf(os.Stderr, "leji: %s\n", r.Fatal)
+				errorLine(r.Fatal)
 				return 1
 			}
 			rows := make([]mountFindingRow, 0, len(r.Outcomes))
@@ -1612,7 +1757,7 @@ func Run(argv []string) int {
 					if o.Detail != "" {
 						detail = ": " + o.Detail
 					}
-					fmt.Printf("%-11s %s%s\n", o.Status, o.Name, detail)
+					fmt.Println(escapeControls(fmt.Sprintf("%-11s %s%s", o.Status, o.Name, detail)))
 					if o.Status == "hydrated" || o.Status == "cached" {
 						available++
 					}
@@ -1645,20 +1790,23 @@ func Run(argv []string) int {
 				fmt.Fprint(os.Stderr, "leji: usage: leji mounts locate <name>\n\n")
 				return 2
 			}
+			if refused() {
+				return 1
+			}
 			r, err := mounts.LocateMount(f.root, load.Manifest, name)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+				errorLine(err.Error())
 				return 2
 			}
 			if f.json {
 				fmt.Println(mountsLocateJSON(r))
 			} else {
-				fmt.Printf("name: %s\n", r.Name)
-				fmt.Printf("pin: %s\n", strOr(r.Pin, "(undeclared)"))
+				fmt.Println(escapeControls(fmt.Sprintf("name: %s", r.Name)))
+				fmt.Println(escapeControls(fmt.Sprintf("pin: %s", strOr(r.Pin, "(undeclared)"))))
 				fmt.Printf("present: %t · verified: %t\n", r.Present, r.Verified)
-				fmt.Printf("path: %s\n", strOr(r.Path, "(not hydrated)"))
+				fmt.Println(escapeControls(fmt.Sprintf("path: %s", strOr(r.Path, "(not hydrated)"))))
 				if r.Detail != "" {
-					fmt.Printf("note: %s\n", r.Detail)
+					fmt.Println(escapeControls(fmt.Sprintf("note: %s", r.Detail)))
 				}
 			}
 			if r.Present {
@@ -1666,9 +1814,12 @@ func Run(argv []string) int {
 			}
 			return 1
 		}
+		if refused() {
+			return 1
+		}
 		rows, err := mounts.MountStatus(f.root, load.Manifest, mounts.StatusOptions{CheckIntegrity: f.checkIntegr})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+			errorLine(err.Error())
 			return 2
 		}
 		// No per-row findings here: `status` never fetches, so it has nothing of
@@ -1696,7 +1847,8 @@ func Run(argv []string) int {
 				if len(pin) > 12 {
 					pin = pin[:12]
 				}
-				fmt.Printf("%s @ %s · present: %t%s · pin: %s\n", row.Name, pin, row.Present, ver, pinLine)
+				// A mount's name, from leji.json, and in three states the ref its pin is compared with.
+				fmt.Println(escapeControls(fmt.Sprintf("%s @ %s \u00b7 present: %t%s \u00b7 pin: %s", row.Name, pin, row.Present, ver, pinLine)))
 				if rep.Reason != "" {
 					prose := mountReasons[rep.Reason]
 					if prose == "" {
@@ -1738,7 +1890,7 @@ func Run(argv []string) int {
 		}
 		result, err := viewer.GenerateViewer(f.root, load.Manifest, ignoreContext)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+			errorLine(err.Error())
 			return 2
 		}
 		// Terse by design: findings when something needs attention, one status
@@ -1772,7 +1924,7 @@ func Run(argv []string) int {
 		ln, srv, err := serve.Serve(f.root, port, load.Manifest.RootPath, logf,
 			serve.Options{Entries: result.IndexEntries})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+			errorLine(err.Error())
 			return 2
 		}
 		actual := port
@@ -1784,7 +1936,13 @@ func Run(argv []string) int {
 		// at the web root, so the URL is just `/`.
 		url := fmt.Sprintf("http://localhost:%d/", actual)
 		title := manifest.EffectiveViewerTitle(load.Manifest)
-		fmt.Printf("%s viewer → %s   (Ctrl+C to stop)\n", title, url)
+		// Under --json this run's standard output is its document alone, so the serving
+		// line, the one report of a port picked by --port 0, goes to standard error.
+		servingTo := os.Stdout
+		if f.json {
+			servingTo = os.Stderr
+		}
+		fmt.Fprintln(servingTo, escapeControls(fmt.Sprintf("%s viewer → %s   (Ctrl+C to stop)", title, url)))
 		if wantOpen {
 			serve.OpenBrowser(url)
 		}
@@ -1800,7 +1958,7 @@ func Run(argv []string) int {
 			return 0
 		case err := <-serveErr:
 			if err != nil && !errors.Is(err, http.ErrServerClosed) {
-				fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+				errorLine(err.Error())
 				return 2
 			}
 			return 0
@@ -1825,12 +1983,13 @@ func Run(argv []string) int {
 		}
 		result, err := initcmd.AdoptLayer(opts)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+			errorLine(err.Error())
 			return 2
 		}
 		// The repository's own dependency ecosystem, read once and reported by every
 		// output mode: the human block, the JSON document, and the offer.
 		adoptEco := ecosystem.Detect(result.Root)
+		shown := adoptedForDisplay(result)
 		if result.DryRun {
 			if f.json {
 				return emitScaffold("adopt", result.Findings, nil, adoptEco, true)
@@ -1838,12 +1997,13 @@ func Run(argv []string) int {
 			// A wire-only run scaffolds nothing, so "Adopting the existing
 			// repository" misnames it: the layer is already there and the plan
 			// beneath is entrypoint conversions.
+			fmt.Println()
 			if result.WiredOnly {
-				fmt.Printf("\nWiring vendor entrypoints into the existing layer (context root: %s).\n", result.DetectedRoot)
+				fmt.Println(escapeControls(fmt.Sprintf("Wiring vendor entrypoints into the existing layer (context root: %s).", result.DetectedRoot)))
 			} else {
-				fmt.Printf("\nAdopting the existing repository (context root: %s).\n", result.DetectedRoot)
+				fmt.Println(escapeControls(fmt.Sprintf("Adopting the existing repository (context root: %s).", result.DetectedRoot)))
 			}
-			fmt.Println("\n" + writeplan.Render(result.Plan))
+			fmt.Println("\n" + writeplan.Render(shown.Plan))
 			fmt.Println("\nNo files written (--dry-run). Re-run without --dry-run to apply.")
 			fmt.Println("\n" + ecosystem.RenderBlock(adoptEco))
 			return 0
@@ -1851,14 +2011,15 @@ func Run(argv []string) int {
 		if f.json {
 			return emitScaffold("adopt", result.Findings, result.Written, adoptEco, false)
 		}
-		fmt.Printf("\nWrote %d files (context root: %s):\n", len(result.Written), result.DetectedRoot)
+		fmt.Println()
+		fmt.Println(escapeControls(fmt.Sprintf("Wrote %d files (context root: %s):", len(result.Written), result.DetectedRoot)))
 		for _, rel := range result.Written {
-			fmt.Printf("   %s\n", rel)
+			fmt.Println(escapeControls("   " + rel))
 		}
 		indexFailed := reportScaffoldIndex(result.Findings)
 		hio := initcmd.DefaultHandoffIO(os.Stdin, os.Stdout)
-		// --json is a single-document mode, so it is never interactive: nothing
-		// prompts, and no package manager can run under it.
+		// Under --json this run returned above, so the offers below never run in it:
+		// none prompts, and no package manager runs.
 		interactive := !f.yes && !f.json && stdinIsTTY()
 		// A wire-only run scaffolds no layer, so it makes no declaration offer.
 		dependencyFailed := false
@@ -1870,16 +2031,16 @@ func Run(argv []string) int {
 		}
 		mcp := initcmd.OfferMcpInstall(initcmd.McpOfferOptions{Root: result.Root, Detected: result.Detected, Interactive: interactive, Agent: f.agent}, hio, os.Stdout)
 		if gerr := initcmd.OfferApprovalGuard(initcmd.GuardOfferOptions{Root: result.Root, RootPath: result.Manifest.RootPath, Detected: result.Detected, Interactive: interactive, Agent: f.agent, IgnoreContext: ignoreContext}, hio, os.Stdout); gerr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", gerr.Error())
+			errorLine(gerr.Error())
 			return 2
 		}
 		launched, herr := initcmd.HandoffOffer(result.Manifest, result.Detected, interactive, hio, os.Stdout, f.agent, result.Root, mcp)
 		if herr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", herr.Error())
+			errorLine(herr.Error())
 			return 2
 		}
 		if !launched {
-			fmt.Println(initcmd.EnteringAdopted(result))
+			fmt.Println(initcmd.EnteringAdopted(shown))
 		}
 		// The layer is written either way; a consented add that failed means the
 		// durable setup this run promised was not reached, and the exit says so.
@@ -1894,13 +2055,13 @@ func Run(argv []string) int {
 		}
 		// StdinTTY gates the interactive mode question the same way the handoff
 		// offer is gated: piped/CI runs never see it.
-		opts := initcmd.Options{Dir: dir, Yes: f.yes, Level: f.level, DryRun: f.dryRun, NoAgents: f.noAgents, Agent: f.agent, Mode: f.mode, StdinTTY: stdinIsTTY(), IgnoreContext: ignoreContext}
+		opts := initcmd.Options{Dir: dir, Yes: f.yes, Level: f.level, DryRun: f.dryRun, NoAgents: f.noAgents, Agent: f.agent, Mode: f.mode, StdinTTY: stdinIsTTY(), IgnoreContext: ignoreContext, QuestionText: escapeControls}
 		if f.hasName {
 			opts.Name = f.name
 		}
 		result, err := initcmd.InitLayer(opts)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+			errorLine(err.Error())
 			return 2
 		}
 		initEco := ecosystem.Detect(result.Root)
@@ -1928,12 +2089,12 @@ func Run(argv []string) int {
 		}, os.Stdout)
 		mcp := initcmd.OfferMcpInstall(initcmd.McpOfferOptions{Root: result.Root, Detected: result.Detected, Interactive: interactive, Agent: f.agent}, hio, os.Stdout)
 		if gerr := initcmd.OfferApprovalGuard(initcmd.GuardOfferOptions{Root: result.Root, RootPath: result.Manifest.RootPath, Detected: result.Detected, Interactive: interactive, Agent: f.agent, IgnoreContext: ignoreContext}, hio, os.Stdout); gerr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", gerr.Error())
+			errorLine(gerr.Error())
 			return 2
 		}
 		launched, herr := initcmd.HandoffOffer(result.Manifest, result.Detected, interactive, hio, os.Stdout, f.agent, result.Root, mcp)
 		if herr != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", herr.Error())
+			errorLine(herr.Error())
 			return 2
 		}
 		if !launched {
@@ -1944,8 +2105,8 @@ func Run(argv []string) int {
 		}
 		return 0
 	case "start":
-		// --json is a single-document mode, so it is never interactive: nothing
-		// prompts, nothing launches, and no repair can run under it.
+		// Under --json this run is not interactive: it prompts for nothing, launches
+		// nothing, and runs no repair.
 		interactive := !f.yes && !f.json && stdinIsTTY()
 		report, code := setupReport("start", f, interactive)
 		if report == nil {
@@ -1953,9 +2114,9 @@ func Run(argv []string) int {
 		}
 		startEco, hio, host, preflight := report.eco, report.hio, report.host, report.preflight
 		if f.json {
-			// Report only: the launch-selection arguments are accepted and have no
-			// effect, and a gap is reported rather than blocking (`ready` is the
-			// scriptable signal).
+			// Report only: nothing launches, and a gap is reported rather than
+			// blocking (`ready` is the scriptable signal). `--agent` chooses the host
+			// the MCP checks report on.
 			o := newJSONObj()
 			o.set("command", "start")
 			o.set("ok", true)
@@ -1970,7 +2131,7 @@ func Run(argv []string) int {
 		// The one place color is decided: a terminal question, asked at the boundary and
 		// injected, so the block itself never consults the process.
 		color := initcmd.ColorDecision(stdoutIsTTY(), os.LookupEnv)
-		fmt.Println("\n" + initcmd.RenderPreflight(preflight.Checks, color, true))
+		printSetup(preflight.Checks, color, true)
 		initcmd.OfferPreflightFixes(initcmd.PreflightOfferOptions{
 			Root: f.root, Host: host, Result: preflight, Runner: ecosystem.RunnerArgv(startEco),
 			Interactive: interactive,
@@ -1980,11 +2141,17 @@ func Run(argv []string) int {
 			HostArgs: f.hostArgs, Host: host, HostResolved: true,
 		}, hio, os.Stdout)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+			errorLine(err.Error())
 			return 2
 		}
 		if outcome == initcmd.StartFallback {
-			fmt.Println(initcmd.EnteringViaBoot(report.manifest, f.hostArgs))
+			shown := *report.manifest
+			shown.BootProfilePath = escapeControls(shown.BootProfilePath)
+			hostArgs := make([]string, len(f.hostArgs))
+			for i, a := range f.hostArgs {
+				hostArgs[i] = escapeControls(a)
+			}
+			fmt.Println(initcmd.EnteringViaBoot(&shown, hostArgs))
 		}
 		return 0
 	case "doctor":
@@ -2008,7 +2175,7 @@ func Run(argv []string) int {
 			fmt.Println(buf.String())
 		} else {
 			color := initcmd.ColorDecision(stdoutIsTTY(), os.LookupEnv)
-			fmt.Println("\n" + initcmd.RenderPreflight(report.preflight.Checks, color, false))
+			printSetup(report.preflight.Checks, color, false)
 		}
 		if report.preflight.Ready {
 			return 0
@@ -2025,7 +2192,7 @@ func Run(argv []string) int {
 			}
 			h, err := initcmd.EnsureLocalHook(f.root, ecosystem.RunnerArgv(ecoReport))
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+				errorLine(err.Error())
 				return 2
 			}
 			if f.json {
@@ -2036,6 +2203,9 @@ func Run(argv []string) int {
 				o.set("action", h.Action)
 				if h.Action == "manual" {
 					o.set("reason", h.Reason)
+					if h.Reason == "non-shell-hook" {
+						o.set("interpreter", h.Interpreter)
+					}
 					o.set("snippet", h.Snippet)
 				}
 				o.set("ecosystem", ecosystemJSON(ecoReport))
@@ -2043,11 +2213,19 @@ func Run(argv []string) int {
 				o.encode(&buf, "", "  ")
 				fmt.Println(buf.String())
 			} else if h.Action == "manual" {
-				lead := fmt.Sprintf("%s was not modified (not leji-managed); add this yourself:", h.Path)
-				if h.Reason == "outside-root" {
+				// A hooks dir outside the repository, or a hook that is not a POSIX shell
+				// script (a binary one names no interpreter): the block is printed for the
+				// hook to run itself.
+				var lead string
+				switch {
+				case h.Reason == "outside-root":
 					lead = fmt.Sprintf("%s resolves outside the repository (core.hooksPath); add this yourself where your hooks run:", h.Path)
+				case h.Interpreter != "":
+					lead = fmt.Sprintf("%s was not modified (its #! line runs %s, not a POSIX shell leji recognizes); have the hook run these two checks itself:", h.Path, h.Interpreter)
+				default:
+					lead = fmt.Sprintf("%s was not modified (it is a binary file, not a shell script); have the hook run these two checks itself:", h.Path)
 				}
-				fmt.Printf("%s\n\n%s\n", lead, h.Snippet)
+				fmt.Printf("%s\n\n%s\n", escapeControls(lead), h.Snippet)
 			} else if h.Managed == "block" {
 				var lead string
 				switch h.Action {
@@ -2058,13 +2236,13 @@ func Run(argv []string) int {
 				default:
 					lead = fmt.Sprintf("Merged leji hook block into %s", h.Path)
 				}
-				fmt.Printf("%s (validate + index --check before every commit; remove the leji block to opt out).\n", lead)
+				fmt.Println(escapeControls(fmt.Sprintf("%s (validate + index --check before every commit; remove the leji block to opt out).", lead)))
 			} else {
 				verb := "Wrote"
 				if h.Action == "unchanged" {
 					verb = "Hook already current"
 				}
-				fmt.Printf("%s %s (validate + index --check before every commit; per-clone, delete to opt out).\n", verb, h.Path)
+				fmt.Println(escapeControls(fmt.Sprintf("%s %s (validate + index --check before every commit; per-clone, delete to opt out).", verb, h.Path)))
 			}
 			if !f.json {
 				fmt.Println(ecosystem.RenderLine(ecoReport))
@@ -2083,7 +2261,7 @@ func Run(argv []string) int {
 			}
 			if !f.json {
 				if inferred != "" {
-					fmt.Printf("No --provider given; origin remote (%s) → %s.\n", origin, inferred)
+					fmt.Println(escapeControls(fmt.Sprintf("No --provider given; origin remote (%s) → %s.", origin, inferred)))
 				} else {
 					fmt.Println("No --provider given and no recognizable origin remote; defaulting to github.")
 				}
@@ -2099,7 +2277,7 @@ func Run(argv []string) int {
 		}
 		r, err := initcmd.EnsureCiWorkflow(f.root, provider, &ecoReport)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+			errorLine(err.Error())
 			return 2
 		}
 		if f.json {
@@ -2111,6 +2289,7 @@ func Run(argv []string) int {
 			o.set("action", r.Action)
 			o.set("created", r.Action == "created")
 			if r.Action == "manual" {
+				o.set("reason", r.Reason)
 				o.set("snippet", r.Snippet)
 			}
 			if r.Note != "" {
@@ -2129,9 +2308,13 @@ func Run(argv []string) int {
 			case "unchanged":
 				fmt.Printf("%s already present; nothing to do.\n", r.Path)
 			case "manual":
-				// Not leji's file: it was written by hand, or a generated one was edited.
-				// Either way the edit is the opt-out, and it is honored.
-				fmt.Printf("%s already exists and was not generated by leji; not modifying it. Add this yourself:\n\n%s\n", r.Path, r.Snippet)
+				// Not leji's to replace: a generated file was edited, or it was written by
+				// hand. Either way it is left alone, and the sentence says which one it is.
+				lead := r.Path + " already exists and was not generated by leji; not modifying it. Add this yourself:"
+				if r.Reason == "edited" {
+					lead = r.Path + " was generated by leji and edited since; not modifying it. Merge this yourself:"
+				}
+				fmt.Printf("%s\n\n%s\n", lead, r.Snippet)
 			}
 			if r.Note != "" {
 				fmt.Println(r.Note)
@@ -2151,7 +2334,7 @@ func Run(argv []string) int {
 		}
 		r, err := initcmd.AddAgent(f.root, load.Manifest, initcmd.AgentOptions{Host: f.host, Name: f.name, Role: f.role})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+			errorLine(err.Error())
 			return 2
 		}
 		if f.json {
@@ -2195,6 +2378,9 @@ func Run(argv []string) int {
 			if r.Note != "" {
 				lines = append(lines, r.Note)
 			}
+			for i, l := range lines {
+				lines[i] = escapeControls(l)
+			}
 			fmt.Println(strings.Join(lines, "\n"))
 		}
 		return 0
@@ -2207,8 +2393,8 @@ func Run(argv []string) int {
 
 // emitScaffold is the one --json document init and adopt emit: a single object,
 // like every other command's, carrying what the run wrote and the repository's
-// dependency ecosystem. --json is non-interactive by construction, so nothing here
-// can have prompted or run a package manager.
+// dependency ecosystem. The run returns here before any offer, so no package manager
+// has run, and init without --yes has already asked its questions on standard output.
 func emitScaffold(command string, fnds []findings.Finding, written []string, eco ecosystem.Report, dryRun bool) int {
 	sorted := findings.Sort(fnds)
 	summary := findings.Summarize(sorted)
@@ -2468,7 +2654,7 @@ func reportUpdatePin(f flags, r updatepin.Result) int {
 	// An internal refusal after validation carries no document at all: there is no
 	// outcome to report, only the act this run would not perform.
 	if r.WriteError != "" {
-		fmt.Fprintf(os.Stderr, "leji: %s\n", r.WriteError)
+		errorLine(r.WriteError)
 		return 2
 	}
 	sorted := findings.Sort(r.Findings)
@@ -2507,9 +2693,9 @@ func reportUpdatePin(f flags, r updatepin.Result) int {
 		if f.fetch {
 			observed = ""
 		}
-		fmt.Printf("%s @ %s → %s · pin: %s (behind %d, ahead %d) · via %s%s\n",
+		fmt.Println(escapeControls(fmt.Sprintf("%s @ %s → %s · pin: %s (behind %d, ahead %d) · via %s%s",
 			r.Mount.Name, updatepin.ShortOid(*r.Mount.From), updatepin.ShortOid(*r.Mount.To),
-			rep.State, *rep.Behind, *rep.Ahead, strOr(rep.ComparisonRepository, "null"), observed)
+			rep.State, *rep.Behind, *rep.Ahead, strOr(rep.ComparisonRepository, "null"), observed)))
 	}
 	overridden := ""
 	if r.Override {
@@ -2524,7 +2710,7 @@ func reportUpdatePin(f flags, r updatepin.Result) int {
 	}
 	switch r.Action {
 	case updatepin.ActionUpdated:
-		fmt.Printf("Updated leji.json: %s pin %s → %s%s\n", r.Mount.Name, from12, to12, overridden)
+		fmt.Println(escapeControls(fmt.Sprintf("Updated leji.json: %s pin %s → %s%s", r.Mount.Name, from12, to12, overridden)))
 		// Moving the pin is one act; materializing the new projection is another.
 		hydrate := " --fetch"
 		if f.fetch {
@@ -2532,9 +2718,9 @@ func reportUpdatePin(f flags, r updatepin.Result) int {
 		}
 		fmt.Printf("Run leji mounts hydrate%s to hydrate the new pin.\n", hydrate)
 	case updatepin.ActionUnchanged:
-		fmt.Printf("Unchanged: %s pin %s is already the target\n", r.Mount.Name, from12)
+		fmt.Println(escapeControls(fmt.Sprintf("Unchanged: %s pin %s is already the target", r.Mount.Name, from12)))
 	case updatepin.ActionDryRun:
-		fmt.Printf("Would update leji.json: %s pin %s → %s (dry run)%s\n", r.Mount.Name, from12, to12, overridden)
+		fmt.Println(escapeControls(fmt.Sprintf("Would update leji.json: %s pin %s → %s (dry run)%s", r.Mount.Name, from12, to12, overridden)))
 	case updatepin.ActionRefused:
 		// The refusal's own finding is what the document carries, so the human line
 		// is read off it rather than looked up a second time: one sentence, and the
@@ -2555,7 +2741,7 @@ func reportUpdatePin(f flags, r updatepin.Result) int {
 		if detail != "" {
 			detail = " (detail: " + detail + ")"
 		}
-		fmt.Printf("Refused: %s%s\n", prose, detail)
+		fmt.Println(escapeControls(fmt.Sprintf("Refused: %s%s", prose, detail)))
 	}
 	if ok {
 		return 0

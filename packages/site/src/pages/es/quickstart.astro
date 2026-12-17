@@ -14,7 +14,7 @@ import TranslationNote from '../../components/TranslationNote.astro';
 import { translationStrings } from '../../data/i18n';
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 
-const source = 'b0b0cac2e8a7af68d6ece52a9b80e8a7c07b2702';
+const source = 'd1bc691c891a44628c0c6b97202c6dbd08cb719a';
 const strings = translationStrings('es');
 
 // Commands and code stay in the source language: they are typed, not read.
@@ -91,8 +91,9 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                   <div class="step-text">
                      <h2><span class="step-num">01</span>Instale el utillaje</h2>
                      <p>
-                        Las tres superan el mismo conjunto de fixtures, por lo que las opciones, la salida JSON y los
-                        códigos de salida son idénticos, con independencia de cuál instale en su integración continua.
+                        Las tres se prueban con un mismo conjunto compartido de fixtures. Dan los mismos resultados en
+                        cada caso que ese conjunto comprueba, con independencia de cuál instale en su integración
+                        continua.
                      </p>
                      <p>
                         Al declararla como dependencia de desarrollo, la integración continua, el hook de pre-commit y
@@ -105,7 +106,7 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                         <code>npm</code>, <code>pnpm</code>, <code>yarn</code> y <code>bun</code>;{' '}
                         <code>uv</code>, <code>poetry</code>, <code>pdm</code> y <code>pipenv</code>; y{' '}
                         <code>go get -tool</code>, que necesita Go 1.24 o posterior, mientras que compilar la propia CLI
-                        de Go necesita Go 1.26.6 o posterior. Con pip, leji imprime la línea que hay que añadir en vez
+                        de Go necesita Go 1.26.12 o posterior. Con pip, leji imprime la línea que hay que añadir en vez
                         de ejecutar nada. Una instalación global no estorba: dentro de un repositorio que fija su propia
                         copia, las CLI de Node y de Python ejecutan esa copia en cada invocación (<a
                            href="/es/cli/#pinned-cli">la CLI que fija un repositorio</a
@@ -142,8 +143,9 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                         y el material en bruto se queda en el espacio de trabajo ignorado por git que hay en el <code
                            >.leji/</code
                         > de la raíz del repositorio: <code>init</code> y <code>adopt</code> escriben esa regla de exclusión,
-                        y ambos se niegan a ejecutarse mientras algo de lo que hay dentro esté bajo seguimiento de git. El
-                        agente borra esos artefactos una vez que la capa de contexto tiene contenido.
+                        y la ejecución de cualquiera de los dos que crea el andamiaje de la capa de contexto se niega a continuar
+                        mientras algo dentro de <code>.leji/</code> esté bajo seguimiento de git. El agente borra esos artefactos
+                        una vez que la capa de contexto tiene contenido.
                      </p>
                      <aside class="map-note">
                         <strong>¿Ya tiene un árbol <code>docs/</code>?</strong>{' '}

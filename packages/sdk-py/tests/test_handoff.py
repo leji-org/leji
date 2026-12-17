@@ -63,11 +63,14 @@ def test_ignores_hosts_not_on_path() -> None:
     assert launches == []
 
 
-def test_single_host_accepts_default_and_yes() -> None:
-    for ans in ("", "y", "yes", "Y"):
+def test_single_host_accepts_yes_and_declines_the_default() -> None:
+    for ans in ("y", "yes", "Y"):
         io, launches = fake_io(ans)
         assert handoff_offer(M, [CLAUDE], True, io) is True, ans
         assert launches == [("claude", BRIEF)], ans
+    io, launches = fake_io("")
+    assert handoff_offer(M, [CLAUDE], True, io) is False
+    assert launches == []
 
 
 def test_single_host_declines_on_n() -> None:

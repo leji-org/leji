@@ -16,15 +16,14 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Union
 
 from helpers.copytree import copy_tree
+from test_mounts import SIBLING_EXAMPLE, git, mounted_pair
+
 from leji.cli import main
 from leji.manifest import load_manifest
 from leji.mounts import cache_key_for, hydrate_mounts, normalize_source, self_projection
 from leji.validate import validate_layer
-
-from test_mounts import SIBLING_EXAMPLE, git, mounted_pair
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ACME_SOURCE = "https://github.com/acme/product-context"
@@ -36,7 +35,7 @@ BAD_PATH_BYTES = b"\xff.md"
 
 
 def custom_sibling(
-    tmp_path: Path, manifest: Union[dict, str], files: dict[str, str]
+    tmp_path: Path, manifest: dict | str, files: dict[str, str]
 ) -> tuple[str, Path, str]:
     """A sibling built from an explicit manifest and file set, plus the
     ``mounted_pair`` host re-pinned and re-hinted at it. Every closure fixture
@@ -322,7 +321,7 @@ def test_structurally_malformed_pinned_content_is_unavailable_never_a_raise(
     # defects, so all are unavailability.
     base = sibling_manifest(rootPath="docs/", bootProfilePath="docs/boot-profile.md")
     boot = {**SIBLING_INDEX_FILES, "docs/boot-profile.md": "# Boot\n"}
-    cases: list[tuple[str, Union[dict, str], dict[str, str], str]] = [
+    cases: list[tuple[str, dict | str, dict[str, str], str]] = [
         (
             "a manifest that parses to null",
             "null\n",

@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import { type Finding, finding } from './findings.js';
-import { exists, isFile, joinUnderRoot, readTextWithin } from './fsx.js';
+import { isDir, isFile, joinUnderRoot, readTextWithin, resolvedWithinRoot } from './fsx.js';
 import { SUPPORTED_LINES, schemaErrors } from './schemas.js';
 import { isScalarString } from './text.js';
 
@@ -82,8 +82,25 @@ export const MANIFEST_FILENAME = 'leji.json';
  * live in the validate command.
  */
 export function loadManifest(root: string): ManifestLoad {
-   const abs = path.join(root, MANIFEST_FILENAME);
-   if (!exists(abs) || !isFile(abs)) {
+   const rootAbs = path.resolve(root);
+   const abs = path.join(rootAbs, MANIFEST_FILENAME);
+   // Containment first, so a leji.json linked out of the tree is the escape even when
+   // its target is missing. Only over a root that is a directory: containment fails
+   // closed on a root it cannot resolve, and nothing stands in a root that is not one.
+   if (isDir(rootAbs) && !resolvedWithinRoot(rootAbs, abs)) {
+      return {
+         manifest: null,
+         findings: [
+            finding(
+               'manifest-parse',
+               'error',
+               `${MANIFEST_FILENAME} resolves outside the layer root`,
+               MANIFEST_FILENAME,
+            ),
+         ],
+      };
+   }
+   if (!isFile(abs)) {
       return {
          manifest: null,
          findings: [
@@ -262,7 +279,7 @@ export function bindAgentInManifestText(
 ): { text: string; changed: boolean } {
    const agents = (JSON.parse(text) as { agents?: Record<string, unknown> }).agents;
    if (agents && typeof agents === 'object' && name in agents) return { text, changed: false };
-   const entry = `"${name}": "${profileRel}"`;
+   const entry = `${JSON.stringify(name)}: ${JSON.stringify(profileRel)}`;
    if (!agents) {
       return { text: insertBeforeOwners(text, ['  "agents": {', `    ${entry}`, '  },']), changed: true };
    }

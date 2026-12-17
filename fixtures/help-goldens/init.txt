@@ -18,8 +18,10 @@ Details:
      starters, maps the practice category, routes identity and writing work in
      the boot profile, and points the onboarding brief at the owner interview
      (answer in text or with dropped files).
-   - Refuses to overwrite an existing `leji.json`, and refuses when the git tree
-     has uncommitted changes; never overwrites individual files.
+   - Refuses to overwrite an existing `leji.json`, `--dry-run` included. Also
+     refuses when the git tree has uncommitted changes, which `--dry-run` is
+     exempt from because it writes nothing. Overwrites no existing file except
+     the generated index, which it regenerates.
    - Reports the repository's dependency ecosystem (its package manager, from
      the manifest and lockfiles present) and how to declare the Leji CLI as a
      dev dependency there, so a clean install brings `leji`; on a real terminal
@@ -34,8 +36,9 @@ Options:
    --yes, -y           Accept all defaults; run non-interactively.
    --mode <mode>       Working mode: solo (team of one; seeds identity +
                        writing-style starters) or team (default).
-   --level <level>     Conformance level to claim: core or indexed (default:
-                       core).
+   --level <level>     Conformance level, core or indexed (default: core):
+                       claimed under --yes, and otherwise the default answer to
+                       the level question.
    --name <name>       Context layer name (default: derived from the directory).
    --agent <name>      Host to open in the context layer after the command
                        (claude-code or codex). Selects the handoff host; the

@@ -14,7 +14,7 @@ import TranslationNote from '../../components/TranslationNote.astro';
 import { translationStrings } from '../../data/i18n';
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 
-const source = 'b0b0cac2e8a7af68d6ece52a9b80e8a7c07b2702';
+const source = 'd1bc691c891a44628c0c6b97202c6dbd08cb719a';
 const strings = translationStrings('pt-br');
 
 // Commands and code stay in the source language: they are typed, not read.
@@ -91,8 +91,9 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                   <div class="step-text">
                      <h2><span class="step-num">01</span>Instale as ferramentas</h2>
                      <p>
-                        As três implementações passam pelo mesmo conjunto de fixtures. Por isso, as flags, a saída JSON
-                        e os códigos de saída são idênticos, independentemente daquela que o seu CI instalar.
+                        As três implementações são testadas com um mesmo conjunto compartilhado de fixtures. Elas dão os
+                        mesmos resultados em cada caso que esse conjunto verifica, independentemente daquela que o seu
+                        CI instalar.
                      </p>
                      <p>
                         Declarar a CLI como dependência de desenvolvimento garante que o CI, o hook de pre-commit e
@@ -104,9 +105,9 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                         <code>npm</code>, <code>pnpm</code>, <code>yarn</code> e <code>bun</code>;{' '}
                         <code>uv</code>, <code>poetry</code>, <code>pdm</code> e <code>pipenv</code>; e{' '}
                         <code>go get -tool</code>, que precisa de Go 1.24 ou mais novo, enquanto construir a própria CLI
-                        Go precisa de Go 1.26.6 ou mais novo. Com pip, leji exibe a linha que deve ser acrescentada, sem
-                        executar nada. Uma instalação global não interfere: dentro de um repositório que fixa a própria
-                        cópia, as CLIs Node e Python usam essa cópia em todas as invocações (<a
+                        Go precisa de Go 1.26.12 ou mais novo. Com pip, leji exibe a linha que deve ser acrescentada,
+                        sem executar nada. Uma instalação global não interfere: dentro de um repositório que fixa a
+                        própria cópia, as CLIs Node e Python usam essa cópia em todas as invocações (<a
                            href="/pt-br/cli/#pinned-cli">a CLI que um repositório fixa</a
                         >).
                      </p>
@@ -141,9 +142,10 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                         fica no espaço de trabalho ignorado pelo git em <code>.leji/</code>, na raiz do repositório:{
                            ' '
                         }
-                        <code>init</code> e <code>adopt</code> criam essa entrada no <code>.gitignore</code>, e ambos se
-                        recusam a rodar enquanto qualquer coisa sob ele estiver rastreada. O agente apaga os artefatos
-                        assim que a camada de contexto estiver preenchida.
+                        <code>init</code> e <code>adopt</code> criam essa entrada no <code>.gitignore</code>, e uma
+                        execução de qualquer um dos dois que gera a estrutura inicial da camada de contexto se recusa a
+                        continuar enquanto qualquer coisa sob ele estiver rastreada. O agente apaga os artefatos assim
+                        que a camada de contexto estiver preenchida.
                      </p>
                      <aside class="map-note">
                         <strong>Já tem uma árvore <code>docs/</code>?</strong>{' '}

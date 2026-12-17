@@ -28,7 +28,7 @@ GOLDENS = REPO_ROOT / "fixtures" / "help-goldens"
 EXAMPLE = REPO_ROOT / "examples" / "monorepo"
 
 #: U+2013 and U+2014: the house rule is that no line the CLI prints carries either.
-DASHES = ("–", "—")
+DASHES = ("\u2013", "\u2014")
 
 
 def golden(name: str) -> str:
@@ -121,9 +121,9 @@ def test_row_pads_by_code_points() -> None:
 
 
 def test_every_label_class_resolves_a_bounded_column() -> None:
-    opt = lambda *flags: _option_column([{"flags": f, "summary": ""} for f in flags])  # noqa: E731
-    name = lambda *names: _name_column([{"name": n} for n in names])  # noqa: E731
-    code = lambda *codes: _exit_code_column([{"code": c} for c in codes])  # noqa: E731
+    opt = lambda *flags: _option_column([{"flags": f, "summary": ""} for f in flags])
+    name = lambda *names: _name_column([{"name": n} for n in names])
+    code = lambda *codes: _exit_code_column([{"code": c} for c in codes])
     assert opt("--json") == 23  # below the floor: [20, 30]
     assert opt("--a-flag-of-thirty-plus-characters <value>") == 33  # above the ceiling
     assert name("leji") == 15  # below the floor: [12, 30]

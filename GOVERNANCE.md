@@ -60,7 +60,7 @@ Decisions are recorded where the discussion happened, in the issue or pull reque
 The steward also builds commercial products on Leji, so some of its own proposals touch areas those products depend on. Those proposals are labeled and slowed down, publicly:
 
 - A steward-authored proposal touching an area a steward product depends on is labeled `steward-proposal` on the issue and the pull request, and says which product interest it touches.
-- The ordinary comment period for a normative proposal is 14 days. A labeled steward proposal stays open for 28 days instead, and is not merged before that period ends.
+- The ordinary comment period for a normative proposal is 14 days. A proposal is normative when it changes normative text under `spec/`, or changes anything under `schemas/` other than adding an optional field. An additive optional field, which the spec's versioning rules allow within a line and which no conformance level requires, ships with its release under its changelog entry and needs no comment period, unless it is a labeled steward proposal, which keeps its 28 days whatever its shape. A labeled steward proposal stays open for 28 days instead, and is not merged before that period ends.
 - The label and the dates are visible in public history, which is what makes "no conformance advantage" checkable rather than asserted.
 
 ## Decision-making, today and later

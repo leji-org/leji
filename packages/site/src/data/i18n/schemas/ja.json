@@ -104,7 +104,7 @@
       "/properties/mounts/items/properties/requiredWhen/description": "読み手がこのマウントを解決しなければならない、さもなければフェイルクローズする、という作業の条件です。"
     },
     "example": {
-      "source": "1fccbf70bba6d629e338183ef7f1ddae193eb5f8",
+      "source": "83a6b6af79705bc23987d8a2b9a1bd3aeba902ce",
       "strings": {
         "/entries/0/title": "Leji コンテキストレイヤーの導入",
         "/entries/1/title": "用語集",
@@ -115,7 +115,7 @@
     }
   },
   "context-manifest": {
-    "source": "dbf1d5fc26c5c68854e503831edc76143697ab43",
+    "source": "099fda48ac13af8ed19bb8f2bb4e78889da8778a",
     "strings": {
       "/title": "Leji コンテキストマニフェスト（leji.json）",
       "/description": "Leji コンテキストレイヤーの、機械向けエントリポイントです。リポジトリルートに leji.json として置かれます。",
@@ -168,10 +168,10 @@
       "/properties/viewer/properties/pins/description": "サイドバーの先頭にピン留めするページです。リポジトリルートからの相対の markdown パスか、ラベルを自分で決めたい場合は {path, label} を指定します。ブートプロファイルをピン留めすると、その既定の行が置き換わります。",
       "/properties/viewer/properties/groupOrder/description": "サイドバーのグループの並び順を、自分で決めるための設定です。グループのラベル（インデックスファイルの H1）と正確に一致させて指定します。挙げたグループがこの順で先に並び、挙げなかったグループは導出された順で続きます。",
       "/properties/viewer/properties/theme/description": "ビューアーのテーマの上書きです。",
-      "/properties/viewer/properties/theme/properties/primary/description": "基調色・アクセント色を、16 進の CSS カラーで指定します（たとえば \"#009F71\"）。ビューアーの外枠、選択中の状態、図のアクセントに効きます。本文のリンクとインラインコードは、viewer.theme.link がコントラストの基準を満たす色を与えないかぎり、アクセシビリティに配慮した固定の色調を使います。",
-      "/properties/viewer/properties/theme/properties/link/description": "リンクの色を、16 進の CSS カラーで指定します（たとえば \"#5A50F9\"）。本文のリンクとインラインコードに適用されるのは、それらが載る 2 つの背景のうち条件の厳しいインラインコードの背景に対して、4.5:1 に達したときだけです。届かない場合は、アクセシビリティに配慮した固定の色調がそのまま使われ、`leji view` と `leji export` が警告します。",
+      "/properties/viewer/properties/theme/properties/primary/description": "基調色・アクセント色を、16 進の CSS カラーで指定します（たとえば \"#009F71\"）。ビューアーの外枠、選択中の状態、図のアクセントに効きます。指定すると、本文のリンク、インラインコード、見出しにも、この色の色相から導いた色調が使われます。ライトの配色では、それらが載る明るい背景のすべてに対して 4.5:1 に達するまでその色調を暗くし（インラインコードは、同じ色相の淡い色の背景に載ります）、ダークの配色では、暗い背景に合わせて明るくします。指定しない場合、ビューアーは Leji の固定の色調を保ちます。",
+      "/properties/viewer/properties/theme/properties/link/description": "リンクの色を、16 進の CSS カラーで指定します（たとえば \"#5A50F9\"）。本文のリンクとインラインコードに適用されるのはライトの配色だけで、しかもそれらが載る明るい背景のすべてに対して 4.5:1 に達したときに限ります。届かない場合は、viewer.theme.primary から導かれた色調がそのまま使われ（primary を指定していなければ、アクセシビリティに配慮した固定の色調）、`leji view` と `leji export` が警告します。ダークの配色では、指定したリンクの色は使われません。",
       "/properties/viewer/properties/theme/properties/appearance/description": "ビューアーがどの配色で表示するかです。`system`（既定）は読み手のオペレーティングシステムに従います。`light` と `dark` は、どのシステムでもその配色で表示します。読み手が切り替える手段はありません。選ぶのはレイヤーの側です。",
-      "/properties/viewer/properties/mermaid/description": "フェンス付きの ```mermaid コードブロックを、ビューアーで図として描画します。既定は true です。",
+      "/properties/viewer/properties/mermaid/description": "フェンス付きの mermaid コードブロックを、ビューアーで図として描画します。既定は true です。",
       "/properties/viewer/properties/poweredBy/description": "ビューアーの隅に、小さな \"Powered by Leji\" の表示を出します。既定は true で、false にすると消えます。",
       "/properties/viewer/properties/categoryEmojis/description": "生成されるレイヤーマップで、各カテゴリの横に表示される既定の絵文字を上書きします。（サイドバーのグループのラベルは、各インデックスファイル自身の H1 です。）"
     },

@@ -15,15 +15,14 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 
 from .conformance import conformance_report
 from .findings import Finding, sort_findings
 from .fsx import (
     guard_root,
-    resolved_path,
-    resolved_within_root,
+    guarded_write,
+    resolved_under_root,
     verified_target_read,
     write_file_guarded,
 )
@@ -111,16 +110,17 @@ def badge_markdown(level: str, out: str) -> str:
 
 
 #: Every canonical badge of this contract, which is exactly what an existing file is
-#: recognized against: its own bytes, and no marker, sidecar, or state. Compared as
-#: BYTES: the target's bytes are whatever somebody left there, and a file that is not
-#: valid UTF-8 is a foreign file to refuse rather than a decoding failure to raise.
+#: recognized against: its own bytes with CRLF read as LF, and no marker, sidecar, or
+#: state. Compared as BYTES: the target's bytes are whatever somebody left there, and a
+#: file that is not valid UTF-8 is a foreign file to refuse rather than a decoding
+#: failure to raise.
 _CANONICAL_BADGES: list[bytes] = [
     render_badge(level).encode("utf-8") for level in CONFORMANCE_LEVELS
 ]
 
 #: What the run did to the target file: ``wrote`` it (absent), left it ``unchanged`` (it
-#: already held these exact bytes), or ``overwrote`` another canonical badge of this
-#: contract, which is how a level change regenerates.
+#: already held these bytes, with CRLF read as LF), or ``overwrote`` another canonical
+#: badge of this contract, which is how a level change regenerates.
 BadgeAction = Literal["wrote", "unchanged", "overwrote"]
 
 
@@ -131,19 +131,19 @@ class BadgeResult:
     why in ``findings``; ``claimed_level`` and ``verified_level`` are reported whatever
     the outcome, so a refusal is still honest about what the layer claims."""
 
-    out: Optional[str] = None
-    level: Optional[str] = None
-    claimed_level: Optional[str] = None
-    verified_level: Optional[str] = None
-    markdown: Optional[str] = None
-    action: Optional[BadgeAction] = None
+    out: str | None = None
+    level: str | None = None
+    claimed_level: str | None = None
+    verified_level: str | None = None
+    markdown: str | None = None
+    action: BadgeAction | None = None
     findings: list[Finding] = field(default_factory=list)
     #: ``--out`` was rejected at argument parsing, before conformance ran: the caller
     #: prints this in the CLI's usage-error form and exits 2, reporting no level.
-    usage_error: Optional[str] = None
+    usage_error: str | None = None
     #: The target exists and is not a badge of this contract: exit 2, the file untouched.
     #: Reported after conformance, so the levels above are populated.
-    refusal: Optional[str] = None
+    refusal: str | None = None
 
 
 #: The accepted ``--out`` charset. Matched with ``fullmatch``: Python's ``$`` also
@@ -171,26 +171,29 @@ class _CheckedOut:
     """The ``--out`` verdict: the usage-error text, or the canonical relative path and
     the resolved absolute one."""
 
-    error: Optional[str] = None
+    error: str | None = None
     rel: str = ""
     abs_path: str = ""
 
 
 def _check_out(root_abs: str, out: str) -> _CheckedOut:
     """The ``--out`` check, run at argument parsing and BEFORE conformance: the syntax
-    rule above, then containment of the RESOLVED path: inside the repository, never
-    under ``.leji/`` at any depth (that tree is the tool's own domain and the badge is
-    user content), and not a directory. Returns the usage-error text on a rejection, else
-    the canonical relative path and the resolved absolute one."""
+    rule above, then containment of the RESOLVED path, walked from the root: inside the
+    repository, never under ``.leji/`` at any depth (that tree is the tool's own domain
+    and the badge is user content), and not a directory. A walk that leaves the root or
+    cannot settle has no location; the guarded write, handed the same root and path,
+    says which of the two it was, its operation never running. Returns the usage-error
+    text on a rejection, else the canonical relative path and the resolved absolute
+    one."""
     if not _accepted_out_syntax(out):
         return _CheckedOut(error=f'{OUT_RULE} (got "{out}")')
     rel = _canonical_out(out)
     abs_path = os.path.abspath(os.path.join(root_abs, *rel.split("/")))
-    resolved = resolved_path(abs_path)
+    resolved = resolved_under_root(root_abs, abs_path)
     if resolved is None:
+        if guarded_write(root_abs, abs_path, None, lambda _p: None).outside_root:
+            return _CheckedOut(error=f'--out "{rel}" must resolve inside the repository')
         return _CheckedOut(error=f'--out "{rel}" cannot be resolved (permission or I/O error)')
-    if not resolved_within_root(root_abs, Path(abs_path)):
-        return _CheckedOut(error=f'--out "{rel}" must resolve inside the repository')
     # No own role: the badge has no legitimate `.leji/` landing at any depth.
     if not writable_target(root_abs, resolved, None).ok:
         return _CheckedOut(
@@ -216,7 +219,7 @@ def badge_run(root: str, out: str = DEFAULT_BADGE_OUT) -> BadgeResult:
     # which is why it can sit below the claim and never above it.
     report = conformance_report(root)
 
-    def reported(extra: Optional[Finding] = None, refusal: Optional[str] = None) -> BadgeResult:
+    def reported(extra: Finding | None = None, refusal: str | None = None) -> BadgeResult:
         """A run with nothing to write: the levels this run established, the conformance
         findings, and (when the target itself is what stopped it) one more finding and
         the refusal line."""
@@ -270,7 +273,9 @@ def badge_run(root: str, out: str = DEFAULT_BADGE_OUT) -> BadgeResult:
     read = verified_target_read(root_abs, checked.abs_path, None)
     if read.status == "refused":
         return refuse_target()
-    existing = read.data if read.status == "regular" else None
+    # Read with each CRLF as LF: a checkout that converts line endings hands the badge back
+    # with CRLF, and it is still that badge. A CR with no LF after it stays.
+    existing = read.data.replace(b"\r\n", b"\n") if read.status == "regular" else None
     if existing is not None and existing not in _CANONICAL_BADGES:
         return reported(
             Finding(
@@ -285,14 +290,13 @@ def badge_run(root: str, out: str = DEFAULT_BADGE_OUT) -> BadgeResult:
         if existing == svg.encode("utf-8")
         else "overwrote"
     )
-    if action != "unchanged":
-        # The guarded-write chokepoint re-resolves the target immediately before the write
-        # and answers the whole boundary (inside the repository, outside `.leji/`), so
-        # nothing here is inherited from the parse-time verdict. Parent directories are
-        # created only inside a write that happens: a run that writes nothing (a refusal,
-        # an unchanged target) establishes no directory either.
-        if not write_file_guarded(root_abs, checked.abs_path, None, svg).ok:
-            return refuse_target()
+    # The guarded-write chokepoint re-resolves the target immediately before the write
+    # and answers the whole boundary (inside the repository, outside `.leji/`), so
+    # nothing here is inherited from the parse-time verdict. Parent directories are
+    # created only inside a write that happens: a run that writes nothing (a refusal,
+    # an unchanged target) establishes no directory either.
+    if action != "unchanged" and not write_file_guarded(root_abs, checked.abs_path, None, svg).ok:
+        return refuse_target()
     return BadgeResult(
         out=checked.rel,
         level=level,

@@ -18,15 +18,15 @@ import os
 import posixpath
 import shutil
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 import pytest
-
 from helpers.copytree import copy_tree
+from helpers.seeds import assert_seedable_fixture
 from helpers.snapshot import snapshot_tree
+
 from leji import build_viewer, generate_viewer, load_manifest
-from leji import export_cmd, fsx
 from leji.serve_cmd import serve_viewer
 
 LAYOUT_FIXTURES = [
@@ -82,7 +82,11 @@ def _copy_seed(src: Path, dest: Path) -> None:
 
 
 def _materialize(factory: pytest.TempPathFactory, name: str, seeds: list[dict]) -> Path:
-    """A pristine working copy of the fixture with every declared seed materialized."""
+    """A pristine working copy of the fixture with every declared seed materialized. A
+    fixture that declares seeds is refused before anything is copied if it carries a
+    link or a root `.git`, for the reasons `helpers/seeds.py` gives."""
+    if seeds:
+        assert_seedable_fixture(FIXTURES / name)
     directory = factory.mktemp("leji-canary")
     copy_tree(FIXTURES / name, directory, dirs_exist_ok=True)
     targets: list[str] = []
@@ -249,6 +253,12 @@ def test_layout_fixture_canary_and_idempotency(
             assert (out / "content").joinpath(*rel.split("/")).read_bytes() == content_dir.joinpath(
                 *rel.split("/")
             ).read_bytes(), f"{name}: exported bytes differ from the golden for content/{rel}"
+        # The route list the boot script reads names exactly the markdown the content
+        # tree carries, so live and exported cannot disagree about what exists.
+        listed = json.loads((content_dir / "_routes.json").read_text(encoding="utf-8"))["routes"]
+        assert sorted(listed) == [
+            rel for rel in _files_under(content_dir) if posixpath.splitext(rel)[1].lower() == ".md"
+        ], f"{name}: content/_routes.json lists exactly the markdown under content/"
 
         # Everything else (chrome, vendored assets, fonts) by digest and size. The two
         # sets are disjoint by construction and exhaustive by this comparison.
@@ -283,7 +293,7 @@ def test_layout_fixture_canary_and_idempotency(
             for want in canary["serve"]["requests"]:
                 status, body = _request(port, want["path"])
                 assert status == want["status"], (
-                    f"{want['path']}{' — ' + want['note'] if want.get('note') else ''}"
+                    f"{want['path']}{': ' + want['note'] if want.get('note') else ''}"
                 )
                 if status == 200 and scan_bodies is not False:
                     assert TOKEN not in body, f"no canary byte in the 200 body of {want['path']}"
@@ -378,21 +388,18 @@ def test_whitelist_refuses_bound_profile_in_private_role(
     # overlay answers before the content mount ever judges the path.
     (directory / "agents").mkdir(parents=True, exist_ok=True)
     (directory / "agents" / "core.md").write_text(
-        "\n".join(
-            [
-                "---",
-                "id: core",
-                "name: Core",
-                "role: core",
-                "requiredRead:",
-                "  - boot-profile.md",
-                "mustAskWhen:",
-                "  - anything is unclear",
-                "---",
-                "",
-                "Base body.",
-                "",
-            ]
+        (
+            "---\n"
+            "id: core\n"
+            "name: Core\n"
+            "role: core\n"
+            "requiredRead:\n"
+            "  - boot-profile.md\n"
+            "mustAskWhen:\n"
+            "  - anything is unclear\n"
+            "---\n"
+            "\n"
+            "Base body.\n"
         ),
         encoding="utf-8",
     )
@@ -877,6 +884,31 @@ class _ListedScan:
         pass
 
 
+def _arm_after_generation(monkeypatch: pytest.MonkeyPatch, viewer_dir: Path) -> Callable[[], bool]:
+    """Tells the export's check-before-act canaries when generation is over: armed once
+    the export walks to the viewer location to read the chrome, the first thing the
+    pipeline does after generating. Generation walks to the viewer location as well, but
+    each of its walks goes on to a file below it, and an ``lstat`` of a path below the
+    viewer location disarms again. It patches ``os.lstat``, which the caller's
+    ``monkeypatch.undo()`` restores."""
+    real_lstat = os.lstat
+    viewer = str(viewer_dir)
+    state = {"armed": False}
+
+    def watching_lstat(path, *args, **kwargs):
+        spelled = os.fspath(path) if isinstance(path, os.PathLike) else path
+        if isinstance(spelled, str):
+            p = os.path.abspath(spelled)
+            if p == viewer:
+                state["armed"] = True
+            elif p.startswith(viewer + os.sep):
+                state["armed"] = False
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", watching_lstat)
+    return lambda: state["armed"]
+
+
 def _swap_into_private_role(directory: Path, name: str) -> None:
     """Replace the content directory `name` with a symlink into `.leji/work/swapped`,
     where the planted bytes already sit."""
@@ -930,28 +962,21 @@ def test_check_before_act_ancestor_swapped_after_enumeration_is_never_followed(
 
     # The swap, at the one moment that matters: after the walk has read `domain/`'s
     # entries and before it uses any of them. Generation runs first over the same tree,
-    # so the hook arms only once the export resolves its own output target, the first
-    # thing the pipeline does after generating.
+    # so the hook arms only once the export walks to the viewer location to read the
+    # chrome, the first thing the pipeline does after generating.
     domain_dir = directory / "domain"
-    dist_abs = directory / ".leji" / "dist"
-    state = {"armed": False, "swapped": False}
+    state = {"swapped": False}
     real_scandir = os.scandir
-    real_resolver = export_cmd.resolved_path_under
-
-    def arming_resolver(base: str, abs_path: str):
-        if os.path.abspath(abs_path) == str(dist_abs):
-            state["armed"] = True
-        return real_resolver(base, abs_path)
+    armed = _arm_after_generation(monkeypatch, directory / ".leji" / "viewer")
 
     def swapping_scandir(path):
         with real_scandir(path) as it:
             entries = list(it)
-        if state["armed"] and not state["swapped"] and os.path.abspath(path) == str(domain_dir):
+        if armed() and not state["swapped"] and os.path.abspath(path) == str(domain_dir):
             state["swapped"] = True
             _swap_into_private_role(directory, "domain")
         return _ListedScan(entries)
 
-    monkeypatch.setattr(export_cmd, "resolved_path_under", arming_resolver)
     monkeypatch.setattr(os, "scandir", swapping_scandir)
     build_viewer(str(directory), manifest, None)
     monkeypatch.undo()
@@ -967,43 +992,42 @@ def test_check_before_act_ancestor_swapped_after_enumeration_is_never_followed(
 def test_check_before_act_ancestor_swapped_between_check_and_open_is_caught_by_the_recheck(
     tmp_path_factory: pytest.TempPathFactory, capsys: pytest.CaptureFixture[str], monkeypatch
 ) -> None:
-    # The residual the descriptor pinning left: the swap lands AFTER the resolve that
-    # authorized the source and BEFORE the open on it, so the open follows the new link
-    # and the descriptor holds planted bytes while every check has already passed on the
-    # authorized path. fstat cannot see it: the decoy is a perfectly ordinary regular
-    # file. The recheck after the open resolves the source once more and requires the
-    # same location AND the same file identity, so the bytes about to be read are proved
-    # to be the ones the check judged. Mutation that reddens: drop the recheck in
-    # open_verified_source and trust fstat alone: the planted bytes land in the export.
+    # The swap lands AFTER the walk that authorized the source and BEFORE the open on it,
+    # so the open follows the new link and the descriptor holds planted bytes while every
+    # check has already passed on the authorized path. fstat cannot see it: the decoy is
+    # a perfectly ordinary regular file. The recheck after the open resolves the source
+    # once more and requires the same location AND the same file identity, so the bytes
+    # about to be read are proved to be the ones the check judged. The test proves the
+    # recheck in open_verified_source drops the source: none of the planted bytes lands
+    # in the export.
     directory = _canary_layer(tmp_path_factory)
     _plant_decoy(directory)
     manifest = _load(directory)
 
+    # The swap, at the one moment the recheck exists for: the source's location has just
+    # been walked and authorized, and the ancestor becomes a symlink as the open on that
+    # location begins, so the open follows the new link. The patched open performs the
+    # swap inline, so every run exercises it. Generation runs first over the same tree,
+    # so (as in the enumeration canary) the hook arms only once the export walks to the
+    # viewer location.
     domain_dir = directory / "domain"
-    dist_abs = directory / ".leji" / "dist"
-    state = {"armed": False, "swapped": False}
-    real_resolver = fsx.resolved_path_under
-    export_resolver = export_cmd.resolved_path_under
+    state = {"swapped": False}
+    real_open = os.open
+    armed = _arm_after_generation(monkeypatch, directory / ".leji" / "viewer")
 
-    def arming_resolver(base: str, abs_path: str):
-        if os.path.abspath(abs_path) == str(dist_abs):
-            state["armed"] = True
-        return export_resolver(base, abs_path)
-
-    def swapping_resolver(base: str, abs_path: str):
-        real = real_resolver(base, abs_path)
+    def swapping_open(path, *args, **kwargs):
+        spelled = os.fspath(path) if isinstance(path, os.PathLike) else path
         if (
-            state["armed"]
+            armed()
             and not state["swapped"]
-            and real is not None
-            and os.path.dirname(real) == str(domain_dir)
+            and isinstance(spelled, str)
+            and os.path.dirname(os.path.abspath(spelled)) == str(domain_dir)
         ):
             state["swapped"] = True
             _swap_into_private_role(directory, "domain")
-        return real
+        return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(export_cmd, "resolved_path_under", arming_resolver)
-    monkeypatch.setattr(fsx, "resolved_path_under", swapping_resolver)
+    monkeypatch.setattr(os, "open", swapping_open)
     build_viewer(str(directory), manifest, None)
     monkeypatch.undo()
 
@@ -1046,3 +1070,18 @@ def test_export_refuses_a_dangling_output_entry_and_creates_nothing(
     assert not (directory / "site").exists(), "the default link destination was never created"
     assert not (directory / "elsewhere").exists(), "the --out link destination was never created"
     assert snapshot_tree(directory, repo_root=directory) == before, "and the tree is byte-identical"
+
+
+def test_materialize_refuses_a_seed_carrying_a_symbolic_link(
+    tmp_path_factory: pytest.TempPathFactory, tmp_path: Path
+) -> None:
+    (tmp_path / ".leji-seed").mkdir()
+    (tmp_path / ".leji-seed" / "s.md").write_text("s\n", encoding="utf-8")
+    # Dangling: a copy made before the refusal fails on it with shutil.Error instead.
+    (tmp_path / ".leji-seed" / "link").symlink_to("missing.md")
+    with pytest.raises(AssertionError) as raised:
+        _materialize(tmp_path_factory, str(tmp_path), [{"from": ".leji-seed", "to": ".leji"}])
+    assert str(raised.value) == (
+        "a fixture that declares seeds carries regular files and directories only, "
+        "and no .git at its root; refused: .leji-seed/link"
+    )

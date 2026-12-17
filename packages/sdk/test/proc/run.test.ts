@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { run, serveViewer, generateViewer, loadManifest } from '../../dist/index.js';
 import { displayVersion } from '../../dist/lib/schemas.js';
@@ -11,6 +11,12 @@ import { copyTree } from '../helpers/copytree.ts';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const exampleDir = path.join(repoRoot, 'examples', 'monorepo');
 const fixture = (name: string) => path.join(repoRoot, 'fixtures', name);
+
+const temps: string[] = [];
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 interface Captured {
    code: number;
@@ -58,6 +64,7 @@ test('-v short-circuits before a command runs (no side effects)', async () => {
    // -v anywhere wins over the command, so `init -v` prints the version and never
    // scaffolds. Run in a temp dir and assert nothing was written.
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-vflag-'));
+   temps.push(dir);
    const r = await runInProcess(['init', '--dir', dir, '-v']);
    assert.equal(r.code, 0);
    assert.equal(r.out, displayVersion());
@@ -88,6 +95,7 @@ test('run validate on a missing manifest', async () => {
 
 test('run index and index --check against a temp copy', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    const gen = await runInProcess(['index', '--root', dir, '--json']);
    assert.equal(gen.code, 0);
@@ -99,6 +107,7 @@ test('run index and index --check against a temp copy', async () => {
 
 test('index auto-seeds the changelog when the layer claims indexed', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-idxcl-'));
+   temps.push(dir);
    await runInProcess(['init', '--dir', dir, '--yes', '--name', 'demo-context']);
    // core init writes no changelog
    assert.equal(fs.existsSync(path.join(dir, 'docs', 'context-changelog.json')), false);
@@ -116,6 +125,7 @@ test('index auto-seeds the changelog when the layer claims indexed', async () =>
 
 test('index does not seed a changelog on a core layer, and --check never seeds', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-idxcore-'));
+   temps.push(dir);
    await runInProcess(['init', '--dir', dir, '--yes', '--name', 'demo-context']);
    const core = await runInProcess(['index', '--root', dir, '--json']);
    assert.equal(JSON.parse(core.out).changelog, undefined, 'core layer: no changelog');
@@ -129,7 +139,9 @@ test('index does not seed a changelog on a core layer, and --check never seeds',
 
 test('index refuses to write through a symlinked ancestor that escapes the root', async () => {
    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-outside-'));
+   temps.push(outside);
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-symesc-'));
+   temps.push(dir);
    await runInProcess(['init', '--dir', dir, '--yes', '--level', 'indexed', '--name', 'demo']);
    // Point machine.indexPath under docs/evil, a symlink that escapes the layer root.
    fs.symlinkSync(outside, path.join(dir, 'docs', 'evil'));
@@ -160,6 +172,7 @@ test('run changelog check without a declared changelog path', async () => {
 
 test('run index on a core layer with no machine.indexPath writes the default and reports it', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-coreidx-'));
+   temps.push(dir);
    copyTree(fixture('valid-minimal-core'), dir);
    const r = await runInProcess(['index', '--root', dir, '--json']);
    assert.equal(r.code, 0, r.out + r.err);
@@ -193,6 +206,7 @@ test('run changelog compact without --keep or --before exits 2', async () => {
 
 test('run changelog compact --keep folds the oldest and reports counts', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-compact-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    const source = JSON.parse(fs.readFileSync(path.join(exampleDir, 'docs', 'context-changelog.json'), 'utf8'));
    const n = source.entries.length;
@@ -213,11 +227,12 @@ test('run changelog check on the example layer', async () => {
 
 test('run freshness human output and strict', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-fresh-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    const invariants = path.join(dir, 'docs', 'system', 'invariants.md');
    fs.writeFileSync(
       invariants,
-      fs.readFileSync(invariants, 'utf8').replace('reviewAfter: 2026-12-10', 'reviewAfter: 2020-01-01'),
+      fs.readFileSync(invariants, 'utf8').replace(/reviewAfter: [0-9-]+/, 'reviewAfter: 2020-01-01'),
    );
    const lax = await runInProcess(['freshness', '--root', dir]);
    assert.equal(lax.code, 0);
@@ -243,6 +258,7 @@ test('run conformance against a missing manifest', async () => {
 
 test('run init --yes then validate through the dispatcher', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-init-'));
+   temps.push(dir);
    const init = await runInProcess(['init', '--dir', dir, '--yes', '--name', 'demo-context']);
    assert.equal(init.code, 0);
    assert.match(init.out, /Wrote 12 files/);
@@ -261,6 +277,7 @@ test('run init --yes then validate through the dispatcher', async () => {
 test('a default scaffold satisfies the CI the generator writes', async () => {
    for (const level of ['core', 'indexed'] as const) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), `leji-ci-ready-${level}-`));
+      temps.push(dir);
       const init = await runInProcess(['init', '--dir', dir, '--yes', '--level', level, '--name', 'demo-context']);
       assert.equal(init.code, 0);
 
@@ -291,6 +308,7 @@ test('a default scaffold satisfies the CI the generator writes', async () => {
 // layer whose generated CI fails, which is the defect this change removes.
 test('a scaffold that cannot be indexed reports it and fails', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-unindexable-'));
+   temps.push(dir);
    fs.mkdirSync(path.join(dir, 'docs', 'domain'), { recursive: true });
    fs.writeFileSync(path.join(dir, 'README.md'), '# P\n');
    // A frontmatter id that is not lowercase-hyphen: generation rejects it.
@@ -326,6 +344,7 @@ test('conformance marks failing core items', async () => {
 
 test('run viewer generates the viewer and prints the serve hint', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-viewer-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    const r = await runInProcess(['viewer', '--root', dir]);
    assert.equal(r.code, 0);
@@ -345,6 +364,7 @@ test('run viewer against a missing manifest', async () => {
 // contention. (The CLI-process + SIGINT path is the separate test below.)
 test('viewer serve binds an in-process server that serves the viewer chrome', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-serve-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    const { manifest } = loadManifest(dir);
    assert.ok(manifest);
@@ -369,6 +389,7 @@ test('viewer serve binds an in-process server that serves the viewer chrome', as
 // so the spawned CLI does the least possible work.
 test('viewer serve runs as a CLI process that stays up and exits on SIGINT', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-sigint-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    const manifestPath = path.join(dir, 'leji.json');
    const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -377,30 +398,106 @@ test('viewer serve runs as a CLI process that stays up and exits on SIGINT', asy
    const { execFile } = await import('node:child_process');
    const cliPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'cli.js');
    const child = execFile('node', [cliPath, 'viewer', 'serve', '--port', '0', '--root', dir]);
-   // Wait until it is actually serving. Generous ceiling: a readiness wait that only
-   // trips on a genuine hang (the child cold-starts node under full-suite concurrency).
-   await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('timed out waiting for serve line')), 60000);
-      child.stdout!.on('data', (chunk: Buffer) => {
-         if (/viewer → http:\/\/localhost:\d+\//.test(chunk.toString())) {
+   const gone = new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      child.once('error', () => resolve());
+   });
+   try {
+      // Wait until it is actually serving. Generous ceiling: a readiness wait that only
+      // trips on a genuine hang (the child cold-starts node under full-suite concurrency).
+      await new Promise<void>((resolve, reject) => {
+         const timer = setTimeout(() => reject(new Error('timed out waiting for serve line')), 60000);
+         child.stdout!.on('data', (chunk: Buffer) => {
+            if (/viewer → http:\/\/localhost:\d+\//.test(chunk.toString())) {
+               clearTimeout(timer);
+               resolve();
+            }
+         });
+      });
+      // The process is otherwise indefinite; SIGINT must terminate it.
+      await new Promise<void>((resolve, reject) => {
+         const timer = setTimeout(() => reject(new Error('process did not exit after SIGINT')), 10000);
+         child.once('exit', () => {
             clearTimeout(timer);
             resolve();
-         }
+         });
+         child.kill('SIGINT');
       });
+   } finally {
+      // The child serves `dir`, which this file removes after its tests, so on a path
+      // where it is still running it is stopped, and its exit awaited, first.
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await gone;
+   }
+});
+
+// Under --json a reader of the pipe has the whole document while the server runs, and
+// standard output carries nothing else: the serving line, which gives the address, is on
+// standard error. No order between the two streams is asserted.
+test('viewer serve --json: standard output is the whole JSON document while serving, the serving line on standard error', async () => {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-json-serve-'));
+   temps.push(dir);
+   copyTree(exampleDir, dir);
+   const manifestPath = path.join(dir, 'leji.json');
+   const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+   m.viewer = { ...m.viewer, mermaid: false };
+   fs.writeFileSync(manifestPath, JSON.stringify(m));
+   const { execFile } = await import('node:child_process');
+   const cliPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'cli.js');
+   const child = execFile('node', [cliPath, 'viewer', 'serve', '--json', '--port', '0', '--root', dir]);
+   let out = '';
+   let err = '';
+   child.stdout!.on('data', (chunk: Buffer) => (out += chunk.toString()));
+   child.stderr!.on('data', (chunk: Buffer) => (err += chunk.toString()));
+   let closed = false;
+   const gone = new Promise<void>((resolve) => {
+      child.once('close', () => resolve());
+      child.once('error', () => resolve());
+   }).then(() => {
+      closed = true;
    });
-   // The process is otherwise indefinite; SIGINT must terminate it.
-   await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('process did not exit after SIGINT')), 10000);
-      child.once('exit', () => {
-         clearTimeout(timer);
-         resolve();
-      });
+   const running = (): boolean => child.exitCode === null && child.signalCode === null;
+   /** Polls until `ready()` holds (true) or `ms` pass (false). */
+   const until = async (ready: () => boolean, ms: number): Promise<boolean> => {
+      const end = Date.now() + ms;
+      while (!ready()) {
+         if (Date.now() > end) return false;
+         await new Promise((r) => setTimeout(r, 20));
+      }
+      return true;
+   };
+   const document = (): { command?: unknown } | null => {
+      try {
+         return JSON.parse(out);
+      } catch {
+         return null;
+      }
+   };
+   const serving = /viewer → http:\/\/localhost:\d+\//;
+   try {
+      // Generous ceiling, as above: the child cold-starts node under full-suite concurrency.
+      assert.ok(await until(() => serving.test(out) || serving.test(err), 60000), 'the server never reported serving');
+      assert.ok(running(), 'the server is running');
+      const whole = await until(() => document()?.command === 'viewer', 5000);
+      assert.ok(running(), 'the server is still running after standard output was read');
+      assert.ok(whole, `standard output is one JSON document while the server runs:\n${out}`);
+      assert.match(err, serving);
+      const served = document();
       child.kill('SIGINT');
-   });
+      await until(() => closed, 10000);
+      if (running()) child.kill('SIGKILL');
+      await gone;
+      // Read to its end, standard output is still that document and nothing after it.
+      assert.deepEqual(JSON.parse(out), served);
+   } finally {
+      if (running()) child.kill('SIGKILL');
+      await gone;
+   }
 });
 
 test('bare viewer rejects --open (a serve-only flag)', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-open-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    // --open belongs to `viewer serve`/`view`, not bare `viewer` (which only generates).
    const r = await runInProcess(['viewer', '--open', '--root', dir]);
@@ -418,6 +515,7 @@ test('view is a recognized command (dispatches; no manifest exits 1, never hangs
 
 test('ci: writes the workflow when absent, is idempotent, and exits 1 with no manifest', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-ci-'));
+   temps.push(dir);
    await runInProcess(['init', '--dir', dir, '--yes', '--name', 'demo']);
    const wf = path.join(dir, '.github', 'workflows', 'leji.yml');
    assert.equal(fs.existsSync(wf), false, 'core init writes no CI workflow');
@@ -494,6 +592,7 @@ steps:
 
 async function seededCiDir(prefix: string): Promise<string> {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   temps.push(dir);
    await runInProcess(['init', '--dir', dir, '--yes', '--name', 'demo']);
    return dir;
 }
@@ -666,21 +765,6 @@ test('ci: refuses to write through a symlink that escapes the root', async () =>
       assert.equal(r.code, 2, `${provider}: escaping parent dir refused`);
       assert.match(r.err, /refusing to write through a symlink that escapes the target/);
    }
-   // The atomic-write sibling temp path (`<target>.leji-tmp`) must also be guarded.
-   for (const [provider, targetRel] of [
-      ['github', '.github/workflows/leji.yml'],
-      ['gitlab', '.gitlab-ci.yml'],
-      ['circleci', '.circleci/config.yml'],
-      ['azure', '.azure-pipelines/leji.yml'],
-   ] as const) {
-      const dir = await seededCiDir('leji-ci-sym-tmp-');
-      const tmp = path.join(dir, `${targetRel}.leji-tmp`);
-      fs.mkdirSync(path.dirname(tmp), { recursive: true });
-      fs.symlinkSync('/etc/hosts', tmp);
-      const r = await runInProcess(['ci', '--root', dir, '--provider', provider]);
-      assert.equal(r.code, 2, `${provider}: escaping temp symlink refused`);
-      assert.match(r.err, /refusing to write through a symlink that escapes the target/);
-   }
 });
 
 test('ci: a dangling target symlink is refused, never written through', async () => {
@@ -747,6 +831,7 @@ test('start: no manifest exits 1; on a layer (non-TTY) it falls back to the boot
    assert.match(none.out + none.err, /manifest-missing|no leji\.json/);
    // A real core layer, non-TTY: interactive=false → print the boot commands, exit 0.
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-start-'));
+   temps.push(dir);
    await runInProcess(['init', '--dir', dir, '--yes', '--name', 'demo']);
    const ok = await runInProcess(['start', '--root', dir]);
    assert.equal(ok.code, 0, ok.out + ok.err);
@@ -758,6 +843,7 @@ test('agent: writing the default binding prints the selects-vs-loads guidance (h
       'agents.default selects a role profile; it does not load it. If its instructions must apply before every task, fold them into the boot profile; otherwise keep the profile role-scoped and engage it through the relevant protocol.';
    const seed = async (prefix: string): Promise<string> => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+      temps.push(dir);
       await runInProcess(['init', '--dir', dir, '--yes', '--name', 'demo']);
       return dir;
    };
@@ -788,6 +874,7 @@ test('agent: writing the default binding prints the selects-vs-loads guidance (h
 
 test('init interactive forces domain when both domain and system are declined', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-force-'));
+   temps.push(dir);
    // name, description, root, owner name, owner contact, domain n, system n,
    // practice n, governance n, indexed n
    const answers = ['', '', '', 'Jo', '', 'n', 'n', 'n', 'n', 'n'];
@@ -813,6 +900,7 @@ test('init interactive forces domain when both domain and system are declined', 
 
 test('init interactive with a "." context root yields context/ (not ./ reject, not .context/)', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-dotroot-'));
+   temps.push(dir);
    // name, description, root ".", owner name, owner contact, domain y, system y,
    // practice n, governance n, indexed n
    const answers = ['', '', '.', 'Jo', '', '', '', 'n', 'n', 'n'];
@@ -856,6 +944,7 @@ test('init interactive with a "." context root yields context/ (not ./ reject, n
 
 test('init/adopt --mode: invalid and missing values fail with usage exit 2; solo plans the starters', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-mode-'));
+   temps.push(dir);
    const bad = await runInProcess(['init', '--dir', dir, '--yes', '--mode', 'squad']);
    assert.equal(bad.code, 2);
    assert.match(bad.err, /--mode must be solo or team/);
@@ -879,6 +968,7 @@ test('init/adopt --mode: invalid and missing values fail with usage exit 2; solo
 /** A planted dependency root: a manifest and its (empty) lockfiles, nothing else. */
 function plantRoot(files: Record<string, string>): string {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-dep-proc-'));
+   temps.push(dir);
    for (const [rel, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, rel), body);
    return dir;
 }
@@ -980,4 +1070,48 @@ test('adopt --yes prints the block; adopt --json is one document', async () => {
    assert.equal(doc.command, 'adopt');
    assert.equal(doc.ecosystem.selected.manager, 'pnpm');
    assert.doesNotMatch(j.out, /To declare the Leji CLI/);
+});
+
+// The serving line names the viewer's title, a value from leji.json: text output writes
+// its control characters as escapes, on standard output, and on standard error under
+// --json, where standard output is still one JSON document.
+test('the serving line: a viewer title holding control characters prints them as escapes', async () => {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-title-'));
+   temps.push(dir);
+   copyTree(exampleDir, dir);
+   const manifestPath = path.join(dir, 'leji.json');
+   const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+   m.viewer = { ...m.viewer, mermaid: false, title: 'Acme\u001b[2J\u007f\u009b' };
+   fs.writeFileSync(manifestPath, JSON.stringify(m));
+   const { execFile } = await import('node:child_process');
+   const cliPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'cli.js');
+   const serving = /^Acme\\u001b\[2J\\u007f\\u009b viewer → http:\/\/localhost:\d+\/ {3}\(Ctrl\+C to stop\)$/m;
+   for (const json of [false, true]) {
+      const flags = json ? ['--json', '--port', '0'] : ['--port', '0'];
+      const child = execFile('node', [cliPath, 'viewer', 'serve', ...flags, '--root', dir]);
+      let out = '';
+      let err = '';
+      child.stdout!.on('data', (chunk: Buffer) => (out += chunk.toString()));
+      child.stderr!.on('data', (chunk: Buffer) => (err += chunk.toString()));
+      const gone = new Promise<void>((resolve) => {
+         child.once('close', () => resolve());
+         child.once('error', () => resolve());
+      });
+      const running = (): boolean => child.exitCode === null && child.signalCode === null;
+      try {
+         // Generous ceiling, as above: the child cold-starts node under full-suite concurrency.
+         const end = Date.now() + 60000;
+         while (!/viewer → http/.test(json ? err : out) && running() && Date.now() < end) {
+            await new Promise((r) => setTimeout(r, 20));
+         }
+         child.kill('SIGINT');
+         await gone;
+         assert.match(json ? err : out, serving, `--json ${json}\n${out}\n${err}`);
+         assert.doesNotMatch(out + err, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/, `--json ${json}`);
+         if (json) assert.equal(JSON.parse(out).command, 'viewer');
+      } finally {
+         if (running()) child.kill('SIGKILL');
+         await gone;
+      }
+   }
 });

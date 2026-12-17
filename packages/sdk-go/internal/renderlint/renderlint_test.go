@@ -1,6 +1,7 @@
 package renderlint
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -227,6 +228,297 @@ func TestFamilyDeclarationCaseAndTerminators(t *testing.T) {
 	// Four leading spaces are indented code, which opens no block: an unterminated
 	// opener there swallows nothing, and the line after it still reports.
 	eq(t, lines("    <?php", "[^after]"), "2:footnote")
+}
+
+// --- family: what a fence opener's info string holds --------------------------
+
+// Lines are split on LF, so a fence's info string is the rest of its line: a carriage
+// return with more of the line after it, U+2028 and U+2029 are characters of it, and the
+// fence opens. The rows are the reference suite's, in its order, and the Python suite
+// holds them too. Each character is written as an escape, so a row is legible in a diff.
+func TestFamilyAFenceOpensWhateverItsInfoStringHolds(t *testing.T) {
+	// Four lines: the opener, an HTML line, the opener's run alone, then an inline tag.
+	// Where the fence holds lines 1 to 3, the one construct reported is on line 4.
+	fencedHTML := func(opener, closer string) string {
+		return lines(opener, "<div>in</div>", closer, "After <span>x</span>.")
+	}
+	// Four lines: the opener, a link, a closer, a link. Where the fence holds lines 1
+	// to 3, the only prose the link check reads is line 4's.
+	fencedLinks := func(opener string) string { return lines(opener, "[in](in.md)", "```", "[out](out.md)") }
+	// The prose regions as `line:column:text` strings.
+	prose := func(text string) []string {
+		var out []string
+		for _, r := range ProseRegions(text) {
+			out = append(out, strconv.Itoa(r.Line)+":"+strconv.Itoa(r.Column)+":"+r.Text)
+		}
+		return out
+	}
+	for _, row := range []struct {
+		name     string
+		actual   func() []string
+		expected []string
+	}{
+		{"a backtick fence opens with a carriage return in its info string",
+			func() []string { return hits(fencedHTML("```lang\rx", "```")) }, []string{"4:raw-html"}},
+		{"a tilde fence opens with a carriage return in its info string",
+			func() []string { return hits(fencedHTML("~~~lang\rx", "~~~")) }, []string{"4:raw-html"}},
+		{"a backtick fence opens with U+2028 in its info string",
+			func() []string { return hits(fencedHTML("```lang\u2028x", "```")) }, []string{"4:raw-html"}},
+		{"a tilde fence opens with U+2028 in its info string",
+			func() []string { return hits(fencedHTML("~~~lang\u2028x", "~~~")) }, []string{"4:raw-html"}},
+		{"a backtick fence opens with U+2029 in its info string",
+			func() []string { return hits(fencedHTML("```lang\u2029x", "```")) }, []string{"4:raw-html"}},
+		{"a tilde fence opens with U+2029 in its info string",
+			func() []string { return hits(fencedHTML("~~~lang\u2029x", "~~~")) }, []string{"4:raw-html"}},
+		{"a backtick fence opens with U+2028 as its whole info string",
+			func() []string { return hits(fencedHTML("```\u2028", "```")) }, []string{"4:raw-html"}},
+		{"a tilde fence opens with U+2028 as its whole info string",
+			func() []string { return hits(fencedHTML("~~~\u2028", "~~~")) }, []string{"4:raw-html"}},
+		{"a backtick fence opens with U+2029 as its whole info string",
+			func() []string { return hits(fencedHTML("```\u2029", "```")) }, []string{"4:raw-html"}},
+		{"a tilde fence opens with U+2029 as its whole info string",
+			func() []string { return hits(fencedHTML("~~~\u2029", "~~~")) }, []string{"4:raw-html"}},
+		{"a tilde fence opens with U+2028 and then a backtick in its info string",
+			func() []string { return hits(fencedHTML("~~~lang\u2028`x", "~~~")) }, []string{"4:raw-html"}},
+		{"pin: a backtick fence with U+2028 and then a backtick in its info string opens nothing",
+			func() []string { return hits(fencedHTML("```lang\u2028`x", "```")) }, []string{"2:raw-html"}},
+		{"pin: a backtick fence opens with CRLF line endings",
+			func() []string { return hits(strings.ReplaceAll(fencedHTML("```lang", "```"), "\n", "\r\n")) },
+			[]string{"4:raw-html"}},
+		{"pin: a backtick fence opens with an ordinary info string",
+			func() []string { return hits(fencedHTML("```lang x", "```")) }, []string{"4:raw-html"}},
+		{"pin: a tilde fence opens with an ordinary info string",
+			func() []string { return hits(fencedHTML("~~~lang x", "~~~")) }, []string{"4:raw-html"}},
+		{"pin: a closing run followed by U+2028 closes nothing, so the fence runs to the end",
+			func() []string { return hits(fencedHTML("```lang", "```\u2028")) }, nil},
+		{"pin: a closing run followed by U+2029 closes nothing, so the fence runs to the end",
+			func() []string { return hits(fencedHTML("```lang", "```\u2029")) }, nil},
+		{"the prose after a fence with a carriage return in its info string is what follows it",
+			func() []string { return prose(fencedLinks("```lang\rx")) }, []string{"4:0:[out](out.md)"}},
+		{"the prose after a fence with U+2028 in its info string is what follows it",
+			func() []string { return prose(fencedLinks("```lang\u2028x")) }, []string{"4:0:[out](out.md)"}},
+		{"the prose after a fence with U+2029 in its info string is what follows it",
+			func() []string { return prose(fencedLinks("```lang\u2029x")) }, []string{"4:0:[out](out.md)"}},
+		{"pin: the prose after a fence with an ordinary info string is what follows it",
+			func() []string { return prose(fencedLinks("```lang x")) }, []string{"4:0:[out](out.md)"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if got := row.actual(); !slices.Equal(got, row.expected) {
+				t.Fatalf("got %q, want %q", got, row.expected)
+			}
+		})
+	}
+}
+
+// --- family: a carriage return that ends the document -------------------------
+
+func TestFamilyACarriageReturnThatEndsTheDocument(t *testing.T) {
+	// A line's text is taken without one LF and then without one CR, so a document
+	// that ends in a carriage return alone gives its last line the text it would have
+	// with a CRLF ending, an LF, or none. A tag name written last then ends its line,
+	// which is what opens an HTML block.
+	eq(t, "Prose.\n\n<div\r", "3:raw-html")
+	eq(t, "Prose.\n\n</div\r", "3:raw-html")
+	eq(t, "Prose.\n\n<script\r", "3:raw-html")
+	eq(t, "~~~\n<div>\n~~~\r\n\n<div\r", "5:raw-html")
+	// The other endings of the same last line read the same.
+	eq(t, "Prose.\n\n<div\r\n", "3:raw-html")
+	eq(t, "Prose.\n\n<div\n", "3:raw-html")
+	eq(t, "Prose.\n\n<div", "3:raw-html")
+	// One carriage return goes, not every one: a second stays in the line, so the tag
+	// name does not end it.
+	eq(t, "Prose.\n\n<div\r\r")
+	eq(t, "Prose.\n\n<div\r\r\n")
+	// Unchanged around it: a tag name that opens no block is prose, a complete tag
+	// alone on its line is a block, and a last line that is only the carriage return
+	// is the blank line an HTML block runs to.
+	eq(t, "Prose.\n\n<span\r")
+	eq(t, "Prose.\n\n<span>\r", "3:raw-html")
+	eq(t, "<div>\ninner\n\r", "1:raw-html")
+	// A fence on that last line: an opener opens a block that holds the line, and a
+	// closer ends its block where the document ends.
+	eq(t, "Prose.\n\n~~~ <b>x</b>\r")
+	eq(t, "~~~\n<div>\n~~~\r")
+}
+
+// --- family: a blank line -----------------------------------------------------
+
+// The scan asks whether a line is blank in three places: the line before a tag alone on
+// its line, the line that ends an HTML block, and the rest of a line after such a tag. A
+// line is blank when it holds nothing but the characters the reference's `trim` strips,
+// the list below, whatever this runtime's own whitespace set holds. The rows are the
+// reference suite's, in its order, and the Python suite holds them too. Each character
+// is built from its code point, so a row is legible in a diff.
+var blankList = []rune{
+	0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x1680,
+	0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+	0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF,
+}
+
+func codePointName(r rune) string {
+	h := strings.ToUpper(strconv.FormatInt(int64(r), 16))
+	for len(h) < 4 {
+		h = "0" + h
+	}
+	return "U+" + h
+}
+
+func TestFamilyABlankLineIsOneTheReferenceTrimsToNothing(t *testing.T) {
+	type row struct {
+		name  string
+		text  string
+		blank bool
+	}
+	rows := []row{{"the empty line", "", true}}
+	for _, r := range blankList {
+		// A line feed is in the list and never reaches a test, since lines are split on it.
+		if r != 0x0A {
+			rows = append(rows, row{codePointName(r), string(r), true})
+		}
+	}
+	// The rows that are not blank are `x`, the characters a port's own set took as
+	// blank, and two that older Unicode tables called white space.
+	rows = append(rows, row{"x", "x", false})
+	for _, r := range []rune{0x85, 0x1C, 0x1D, 0x1E, 0x1F, 0x180E, 0x200B} {
+		rows = append(rows, row{codePointName(r), string(r), false})
+	}
+	for _, shape := range []struct {
+		name     string
+		doc      func(c string) string
+		blank    []string
+		notBlank []string
+	}{
+		{"the line before a tag alone on its line",
+			func(c string) string { return lines("Prose.", c, "<span>", "after <b>x</b>.") },
+			[]string{"3:raw-html"}, []string{"3:raw-html", "4:raw-html"}},
+		{"the line that ends an HTML block",
+			func(c string) string { return lines("<div>", "inside", c, "after <span>x</span>.") },
+			[]string{"1:raw-html", "4:raw-html"}, []string{"1:raw-html"}},
+		{"the rest of a line after a tag",
+			func(c string) string { return lines("", "<span>"+c, "after <b>x</b>.") },
+			[]string{"2:raw-html"}, []string{"2:raw-html", "3:raw-html"}},
+		// No finding on one answer and one on the other, which is where `--strict` can
+		// move: a blank line lets the tag open a block, which the code span stops at; a
+		// line that is not blank does not, so the code span runs on and holds the tag.
+		{"a tag that a code span hides unless a block opens",
+			func(c string) string { return lines("Text `code", c, "<span>", "tail` end.") },
+			[]string{"3:raw-html"}, nil},
+	} {
+		for _, row := range rows {
+			want, verdict := shape.notBlank, "not blank"
+			if row.blank {
+				want, verdict = shape.blank, "blank"
+			}
+			t.Run(shape.name+": "+row.name+" is "+verdict, func(t *testing.T) {
+				if got := hits(shape.doc(row.text)); !slices.Equal(got, want) {
+					t.Fatalf("got %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// The port's blank test over every scalar value: blank exactly for the list above, so a
+// later edit that puts the runtime's own set back, or mistypes the list, fails with the
+// character named.
+func TestTheBlankSetIsTheFixedList(t *testing.T) {
+	fixed := map[rune]bool{}
+	for _, r := range blankList {
+		fixed[r] = true
+	}
+	var differ []string
+	for r := rune(0); r <= 0x10FFFF; r++ {
+		if r >= 0xD800 && r <= 0xDFFF {
+			continue
+		}
+		if isBlank(string(r)) != fixed[r] {
+			differ = append(differ, codePointName(r))
+		}
+	}
+	if len(differ) != 0 {
+		t.Fatalf("blank against the fixed list differs at %v", differ)
+	}
+	// A byte that is not UTF-8 reads as U+FFFD, which is not blank: the lone bytes 0x85
+	// and 0xA0 are not read as U+0085 and U+00A0.
+	for _, s := range []string{"\x85", "\xa0"} {
+		if isBlank(s) {
+			t.Errorf("isBlank(%q) = true, want false", s)
+		}
+	}
+}
+
+// --- family: raw-text tag names -----------------------------------------------
+
+// A line that opens with `<script`, `<pre`, `<style` or `<textarea` starts a raw-text block
+// (CommonMark HTML block type 1), which runs to the line holding a closing tag of one of the
+// four. A name matches in ASCII letters of either case and in nothing else, as in the
+// reference. Unicode case rules relate U+017F to `s`, and U+0130 and U+0131 to `i`, so the
+// four names spelled with them below are no raw-text tag and their lines are read as text.
+// The rows are the reference suite's, in its order, and the Python suite holds them too.
+// Each letter outside ASCII is written as an escape, so a row is legible in a diff.
+func TestFamilyARawTextTagNameMatchesInASCIILettersOnly(t *testing.T) {
+	notRawText := []struct{ label, name, imitates string }{
+		{"U+017F for the s of script", "\u017fcript", "script"},
+		{"U+017F for the s of style", "\u017ftyle", "style"},
+		{"U+0130 for the i of script", "scr\u0130pt", "script"},
+		{"U+0131 for the i of script", "scr\u0131pt", "script"},
+	}
+	rawText := []string{"script", "pre", "style", "textarea", "SCRIPT", "PRE", "STYLE", "TEXTAREA"}
+	// The open and close shapes have a finding on either answer, so a scan that sees
+	// nothing fails them. The alone shape has one on one answer only, which is where
+	// `--strict` can move. In the close shape a name that is no raw-text tag follows the
+	// opener it imitates.
+	shapes := []struct {
+		name       string
+		doc        func(name, opener string) string
+		raw, other []string
+	}{
+		{"open",
+			func(n, _ string) string { return lines("<"+n+">", "inside [^a]", "", "after [^b]") },
+			[]string{"1:raw-html"}, []string{"2:footnote", "4:footnote"}},
+		{"close",
+			func(n, opener string) string { return lines("<"+opener+">", "inside [^a]", "</"+n+">", "after [^b]") },
+			[]string{"1:raw-html", "4:footnote"}, []string{"1:raw-html"}},
+		{"alone",
+			func(n, _ string) string { return lines("<"+n+">", "inside") },
+			[]string{"1:raw-html"}, nil},
+	}
+	type row struct {
+		name string
+		text string
+		want []string
+	}
+	var rows []row
+	for _, n := range notRawText {
+		for _, s := range shapes {
+			rows = append(rows, row{s.name + ": " + n.label, s.doc(n.name, n.imitates), s.other})
+		}
+	}
+	for _, n := range rawText {
+		for _, s := range shapes {
+			rows = append(rows, row{s.name + ": " + n, s.doc(n, n), s.raw})
+		}
+	}
+	// The rest of the two patterns: what may follow the name, and where the closer is found.
+	withTail := func(first string) string { return lines(first, "inside [^a]", "", "after [^b]") }
+	rows = append(rows,
+		row{"the line ends after the name", withTail("<script"), []string{"1:raw-html"}},
+		row{"a space after the name", withTail(`<script src="a.js">`), []string{"1:raw-html"}},
+		row{"a tab after the name", withTail("<script\tdefer>"), []string{"1:raw-html"}},
+		// A longer name is no raw-text tag, so the block ends at the empty line.
+		row{"a longer name", withTail("<scripts>"), []string{"1:raw-html", "4:footnote"}},
+		// The closer is found anywhere on its line, and the whole line is the block's.
+		row{"a closer inside its line", lines("<script>", "inside [^a]", "x </SCRIPT> [^c]", "after [^b]"),
+			[]string{"1:raw-html", "4:footnote"}},
+	)
+	if len(rows) != 41 {
+		t.Fatalf("rows = %d, want 41", len(rows))
+	}
+	for _, r := range rows {
+		if got := hits(r.text); !slices.Equal(got, r.want) {
+			t.Errorf("%s: got %q, want %q", r.name, got, r.want)
+		}
+	}
 }
 
 // --- the finding shape --------------------------------------------------------

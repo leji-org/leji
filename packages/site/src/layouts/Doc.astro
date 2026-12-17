@@ -7,11 +7,14 @@ import PageHeader from '../components/PageHeader.astro';
 
 // `kind` classifies the page (see PageHeader). `heading` is optional: pages whose
 // markdown already supplies an h1 pass only `kind`, and get the eyebrow above it.
-const { title, description, alternate, kind, heading } = Astro.props;
+// `lang` declares the language the page is written in, so a translated page passes its
+// locale. The page's own URL is enough for the sidebar in every language, since
+// SectionNav reduces it to the English route it highlights.
+const { title, description, alternate, kind, heading, lang = 'en' } = Astro.props;
 const current = Astro.url.pathname;
 ---
 
-<Base title={title} description={description} alternate={alternate}>
+<Base lang={lang} title={title} description={description} alternate={alternate}>
    <SiteHeader />
    <div class="wrap">
       <div class="doc-shell">

@@ -83,9 +83,13 @@ var blockTags = func() map[string]bool {
 
 var (
 	// CommonMark HTML block type 1: these run to a line carrying a closing tag
-	// rather than to a blank line, because their content is raw text.
-	rawTextOpen  = regexp.MustCompile(`(?i)^<(script|pre|style|textarea)([ \t>]|$)`)
-	rawTextClose = regexp.MustCompile(`(?i)</(script|pre|style|textarea)>`)
+	// rather than to a blank line, because their content is raw text. A tag name
+	// matches in ASCII letters of either case and in nothing else, so each letter is
+	// written as a class of its two cases: the `(?i)` flag folds by Unicode rules and
+	// also takes U+017F for `s`, a letter that spells no HTML tag and that the Node
+	// SDK's pattern never takes.
+	rawTextOpen  = regexp.MustCompile(`^<([Ss][Cc][Rr][Ii][Pp][Tt]|[Pp][Rr][Ee]|[Ss][Tt][Yy][Ll][Ee]|[Tt][Ee][Xx][Tt][Aa][Rr][Ee][Aa])([ \t>]|$)`)
+	rawTextClose = regexp.MustCompile(`</([Ss][Cc][Rr][Ii][Pp][Tt]|[Pp][Rr][Ee]|[Ss][Tt][Yy][Ll][Ee]|[Tt][Ee][Xx][Tt][Aa][Rr][Ee][Aa])>`)
 
 	// Inline raw HTML, as CommonMark defines it: an open tag, a closing tag, a
 	// processing instruction, a declaration, or a CDATA section. (A comment is the
@@ -120,6 +124,23 @@ func Escapable(b byte) bool {
 
 func asciiLetter(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// referenceWhitespace reports whether r is a character the reference's
+// String.prototype.trim strips: ECMAScript's WhiteSpace and LineTerminator, written
+// out so a blank line is the same line in the three SDKs whatever Unicode tables a
+// runtime ships. strings.TrimSpace also strips U+0085 and leaves U+FEFF.
+func referenceWhitespace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', ' ', 0x00A0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
+		return true
+	}
+	return r >= 0x2000 && r <= 0x200A
+}
+
+// isBlank reports whether s holds nothing but the reference's whitespace.
+func isBlank(s string) bool {
+	return strings.TrimFunc(s, referenceWhitespace) == ""
 }
 
 // region is a span the scan treats as one unit: an excluded region (empty
@@ -318,11 +339,11 @@ func blockRegions(text string, starts []int) []region {
 		// on a line, which cannot interrupt a paragraph). Both run to the next blank
 		// line, so the tags closing them are block content.
 		tag := lineTag.FindStringSubmatch(rest)
-		previousBlank := li == 0 || strings.TrimSpace(lineTextAt(text, starts, li-1)) == ""
+		previousBlank := li == 0 || isBlank(lineTextAt(text, starts, li-1))
 		isBlock := (tag != nil && blockTags[strings.ToLower(tag[1])]) || (previousBlank && wholeLineIsTag(rest))
 		if isBlock {
 			closeLi := li + 1
-			for closeLi < len(starts) && strings.TrimSpace(lineTextAt(text, starts, closeLi)) != "" {
+			for closeLi < len(starts) && !isBlank(lineTextAt(text, starts, closeLi)) {
 				closeLi++
 			}
 			regions = append(regions, region{start: starts[li], end: lineEndOf(text, starts, closeLi-1), construct: RawHTML})
@@ -338,7 +359,7 @@ func blockRegions(text string, starts []int) []region {
 // nothing else.
 func wholeLineIsTag(rest string) bool {
 	for _, re := range []*regexp.Regexp{openTag, closeTag} {
-		if m := re.FindString(rest); m != "" && strings.TrimSpace(rest[len(m):]) == "" {
+		if m := re.FindString(rest); m != "" && isBlank(rest[len(m):]) {
 			return true
 		}
 	}

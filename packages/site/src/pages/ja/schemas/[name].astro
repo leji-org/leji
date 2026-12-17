@@ -7,15 +7,11 @@
 // every field description, and the prose inside the example beside it) comes from the
 // locale's schema map, which carries one translation per place a string lives.
 import { Code } from 'astro:components';
-import PageHeader from '../../../components/PageHeader.astro';
 import SchemaFields from '../../../components/SchemaFields.astro';
-import SectionNav from '../../../components/SectionNav.astro';
-import SiteFooter from '../../../components/SiteFooter.astro';
-import SiteHeader from '../../../components/SiteHeader.astro';
 import TranslationNote from '../../../components/TranslationNote.astro';
 import { translationStrings } from '../../../data/i18n';
 import type { ExampleNoteKey } from '../../../data/schema-examples';
-import Base from '../../../layouts/Base.astro';
+import Doc from '../../../layouts/Doc.astro';
 import { checkedExample, localizeSchema, readSchemaSources, schemaMap, schemaMapInputs } from '../../../schema-i18n';
 import lejiSyntaxTheme from '../../../styles/shiki-leji.json';
 
@@ -49,58 +45,49 @@ const schema = localizeSchema(entry.schema, translated.strings);
 const exampleText = checkedExample(entry.parsed, translated.example, entry.schema, `ja ${entry.name} example`);
 ---
 
-<Base
+<Doc
    lang="ja"
+   kind="normative"
    title={`${schema.title ?? entry.file} · Leji`}
    description={`${schema.title ?? entry.file}の JSON Schema です。AI ネイティブなチームの共有コンテキストレイヤーを定義する Leji 仕様の一部です。`}
 >
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current={`/schemas/${entry.name}/`} />
-         <main id="content" class="prose">
-            <PageHeader kind="normative" />
-            <h1>{schema.title ?? entry.file}</h1>
-            <TranslationNote strings={strings.note} href={`/schemas/${entry.name}/`} />
-            {schema.description && <p class="sp-lede">{schema.description}</p>}
+   <h1>{schema.title ?? entry.file}</h1>
+   <TranslationNote strings={strings.note} href={`/schemas/${entry.name}/`} />
+   {schema.description && <p class="sp-lede">{schema.description}</p>}
 
-            <p class="schema-meta">
-               <strong>正規の <code>$id</code>：</strong>
-               <code>{schema.$id}</code><br />
-               <strong>生ファイル：</strong>
-               <a href={`/schemas/v1.0/${entry.file}`}><code>{entry.file}</code></a>
-            </p>
+   <p class="schema-meta">
+      <strong>正規の <code>$id</code>：</strong>
+      <code>{schema.$id}</code><br />
+      <strong>生ファイル：</strong>
+      <a href={`/schemas/v1.0/${entry.file}`}><code>{entry.file}</code></a>
+   </p>
 
-            <h2>フィールド</h2>
-            <SchemaFields schema={schema} />
+   <h2>フィールド</h2>
+   <SchemaFields schema={schema} />
 
-            <h2>スキーマと実例</h2>
-            <div class="tabs">
-               <input type="radio" name="schema-tabs" id="tab-schema" checked />
-               <input type="radio" name="schema-tabs" id="tab-example" />
-               <div class="tab-bar">
-                  <label for="tab-schema">スキーマ</label>
-                  <label for="tab-example">
-                     実例 · <code>{entry.example.label}</code>
-                  </label>
-               </div>
-               <div class="tab-panels">
-                  <div class="tab-panel" data-panel="schema">
-                     <Code code={entry.raw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
-                  </div>
-                  <div class="tab-panel" data-panel="example">
-                     <p class="example-note">{EXAMPLE_NOTES[entry.example.noteKey]}</p>
-                     <Code code={exampleText} lang={entry.example.format} theme={lejiSyntaxTheme} wrap />
-                  </div>
-               </div>
-            </div>
-
-            <p class="all-schemas"><a href="/ja/schemas/">← スキーマ一覧</a></p>
-         </main>
+   <h2>スキーマと実例</h2>
+   <div class="tabs">
+      <input type="radio" name="schema-tabs" id="tab-schema" checked />
+      <input type="radio" name="schema-tabs" id="tab-example" />
+      <div class="tab-bar">
+         <label for="tab-schema">スキーマ</label>
+         <label for="tab-example">
+            実例 · <code>{entry.example.label}</code>
+         </label>
+      </div>
+      <div class="tab-panels">
+         <div class="tab-panel" data-panel="schema">
+            <Code code={entry.raw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
+         </div>
+         <div class="tab-panel" data-panel="example">
+            <p class="example-note">{EXAMPLE_NOTES[entry.example.noteKey]}</p>
+            <Code code={exampleText} lang={entry.example.format} theme={lejiSyntaxTheme} wrap />
+         </div>
       </div>
    </div>
-   <SiteFooter />
-</Base>
+
+   <p class="all-schemas"><a href="/ja/schemas/">← スキーマ一覧</a></p>
+</Doc>
 
 <style>
    .schema-meta {

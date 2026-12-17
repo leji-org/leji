@@ -1,0 +1,20 @@
+{
+  "routes": [
+    "_404.md",
+    "_decisions.md",
+    "_manifest.md",
+    "_sidebar.md",
+    "boot-profile.md",
+    "context/decisions.md",
+    "context/domain.md",
+    "decisions/0001-adopt-leji.md",
+    "domain/overview.md",
+    "overview.md",
+    "render/footnotes.md",
+    "render/frontmatter-html.md",
+    "render/math.md",
+    "render/negatives.md",
+    "render/raw-html.md",
+    "render/two-on-one-line.md"
+  ]
+}

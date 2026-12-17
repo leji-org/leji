@@ -59,7 +59,6 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Optional
 
 from .indexfile import scan_fenced_blocks, strip_ascii_pad
 
@@ -109,7 +108,7 @@ class ParsedMountBlocks:
     saw_block: bool = False
 
 
-def value_representation_error(value: str) -> Optional[str]:
+def value_representation_error(value: str) -> str | None:
     """Why a string cannot be carried as a block value, or None when it can.
     Shared with the validator so a manifest identity the block could never express
     (an empty, padded, or multi-line ``owner.name``) is reported against the
@@ -137,7 +136,7 @@ def parse_mount_blocks(text: str) -> ParsedMountBlocks:
     errors: list[MountBlockError] = []
     scan = scan_fenced_blocks(text, "leji-mounts")
 
-    open_record: Optional[_OpenRecord] = None
+    open_record: _OpenRecord | None = None
 
     def close_record() -> None:
         nonlocal open_record

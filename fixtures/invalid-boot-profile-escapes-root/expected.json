@@ -1,0 +1,12 @@
+{
+  "validate": {
+    "exit": 1,
+    "findings": [
+      {
+        "rule": "path-escapes-root",
+        "severity": "error",
+        "path": "docs/boot-profile.md"
+      }
+    ]
+  }
+}

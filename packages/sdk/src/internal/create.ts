@@ -8,11 +8,11 @@
  * cannot disagree about what an existing repository looks like. The rule lives here
  * once, over adopt's own docs-root and vendor-entrypoint data.
  */
-import * as fs from 'node:fs';
+import fs from '../lib/diskfs.js';
 import * as path from 'node:path';
 import { DOCS_CANDIDATES, pickDocsRoot } from '../commands/init.js';
 import { KNOWN_VENDOR_FILES } from '../commands/validate.js';
-import { isDir, isFile, stripSlash } from '../lib/fsx.js';
+import { exists, isDir, isFile, resolvedUnderRoot, stripSlash } from '../lib/fsx.js';
 
 export { DOCS_CANDIDATES } from '../commands/init.js';
 export { KNOWN_VENDOR_FILES } from '../commands/validate.js';
@@ -31,25 +31,24 @@ export type CreateTargetState = 'missing' | 'unreadable' | 'adopted' | 'adopt' |
 
 /**
  * The real path of `rel` under the already-resolved target, or null when it does not
- * resolve to something inside it.
+ * resolve to something standing inside it.
  *
  * Every path this classifier inspects goes through here, because each one is a place a
  * symlink can point somewhere else: a `docs` link, a `leji.json` link, or an escaping
- * `.github` two components up from the entry that was named. `realpathSync` resolves the
- * whole chain, so an intermediate link is caught as surely as a final one, and the answer
- * is checked against the target before anything is read. An entry that escapes, or that
- * dangles, is simply not there as far as routing is concerned: the classifier reports no
- * finding of its own and writes nothing, since its only job is to name the command that
- * runs next, and `init`/`adopt` enforce their own preconditions on the paths they touch.
+ * `.github` two components up from the entry that was named. The containment walk
+ * resolves the whole chain from the target, reading each link's target before it
+ * follows it, so an intermediate link is caught as surely as a final one, nothing
+ * outside the target is followed to answer, and the location it returns is inside by
+ * construction. An entry that escapes, or that dangles, is simply not there as far as
+ * routing is concerned: the classifier reports no finding of its own and writes
+ * nothing, since its only job is to name the command that runs next, and
+ * `init`/`adopt` enforce their own preconditions on the paths they touch.
  */
 function insideTarget(rootReal: string, rel: string): string | null {
-   let real: string;
-   try {
-      real = fs.realpathSync(path.join(rootReal, rel));
-   } catch {
-      return null;
-   }
-   return withinRoot(rootReal, real) ? real : null;
+   const real = resolvedUnderRoot(rootReal, path.join(rootReal, rel));
+   // The walk returns the location a missing path would have: only one where something
+   // stands counts as present.
+   return real !== null && exists(real) ? real : null;
 }
 
 /**

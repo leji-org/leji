@@ -4,15 +4,17 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ensureCiWorkflow, ensureLocalHook } from '../dist/index.js';
+import { LEJI_IGNORE_CONTENT, adoptLayer, ensureCiWorkflow, ensureLocalHook, renderBadge } from '../dist/index.js';
 import { CI_PROVIDERS, HOOK_BODY, HUSKY_BLOCK, KNOWN_GENERATED, ciVariants, shQuote } from '../dist/commands/init.js';
 import { detectEcosystem, managerRunnerArgv, runnerArgv } from '../dist/lib/ecosystem.js';
+import { CONFORMANCE_LEVELS } from '../dist/lib/manifest.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const goldens = path.join(repoRoot, 'fixtures', 'ci-goldens');
 const golden = (name: string) => fs.readFileSync(path.join(goldens, name), 'utf8');
+const CLI = path.join(repoRoot, 'packages', 'sdk', 'dist', 'cli.js');
 
 const REL: Record<string, string> = {
    github: '.github/workflows/leji.yml',
@@ -21,11 +23,18 @@ const REL: Record<string, string> = {
    azure: '.azure-pipelines/leji.yml',
 };
 
+const temps: string[] = [];
+
 function plant(files: Record<string, string>): string {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-ci-gen-'));
+   temps.push(dir);
    for (const [rel, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, rel), body);
    return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** The providers that own a whole file, and the committed bytes of their earlier releases. */
 const WHOLE_FILE = ['github', 'circleci', 'azure'] as const;
@@ -80,6 +89,25 @@ test('ci goldens: the hook bodies match, for every runner', () => {
    }
    assert.equal(HOOK_BODY(['leji']), golden('hook-fallback.sh'));
    assert.equal(HUSKY_BLOCK(['leji']), golden('husky-fallback.sh'));
+});
+
+test('ci goldens: no text leji generates for a comparison holds a carriage return', async () => {
+   // A file is recognized with each CRLF read as LF, which keeps every file recognized
+   // today recognized only while no text it is compared with holds a CR of its own.
+   const texts: [string, string][] = [
+      ...ciVariants().map((v): [string, string] => [`${v.provider}/${v.key}`, v.bytes]),
+      ...fs.readdirSync(goldens).map((name): [string, string] => [name, golden(name)]),
+      ...CONFORMANCE_LEVELS.map((level): [string, string] => [`the ${level} badge`, renderBadge(level)]),
+      ['.leji/.gitignore', LEJI_IGNORE_CONTENT],
+   ];
+   // The archive's own lines, around a vendor file that holds no CR.
+   const dir = plant({ 'CLAUDE.md': 'first rule\nsecond rule\n' });
+   await adoptLayer({ dir, yes: true });
+   texts.push([
+      'the migration doc',
+      fs.readFileSync(path.join(dir, 'docs', 'governance', 'imported-claude.md'), 'utf8'),
+   ]);
+   for (const [what, text] of texts) assert.ok(!text.includes('\r'), `${what} holds a carriage return`);
 });
 
 test('ci: the digests of this release, for the next release to append to KNOWN_GENERATED', () => {
@@ -359,6 +387,167 @@ test('ci ownership: an edited generated file and a foreign file are both left al
    }
 });
 
+test('ci ownership: a manual result names its reason, edited or foreign', () => {
+   const leftAlone = (provider: (typeof WHOLE_FILE)[number], text: string) => {
+      const dir = plant(ROOTS.pnpm);
+      const abs = path.join(dir, REL[provider]);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, text);
+      const r = ensureCiWorkflow(dir, provider);
+      return { r, after: fs.readFileSync(abs, 'utf8') };
+   };
+   for (const provider of WHOLE_FILE) {
+      for (const [text, reason] of [
+         [golden(`${provider}-pnpm-local.yml`) + '      - run: echo mine\n', 'edited'],
+         ['name: someone-elses-pipeline\n', 'foreign'],
+      ]) {
+         const { r, after } = leftAlone(provider, text);
+         assert.equal(r.action, 'manual', `${provider} ${reason}`);
+         assert.equal(r.reason, reason, `${provider} ${reason}`);
+         assert.equal(after, text, `${provider} ${reason}: untouched`);
+      }
+   }
+
+   // The marker line is any line that opens with the prefix, at any version; the
+   // prefix anywhere else on a line, or after leading space, is not one.
+   const current = golden('github-pnpm-local.yml');
+   const [marker] = current.split('\n');
+   const TABLE: [string, string][] = [
+      ['current, one line appended', current + '      - run: echo mine\n'],
+      ['the 1.4.0 file, one line appended', golden('legacy-1.4-github-node-fallback.yml') + '      - run: echo mine\n'],
+      ['a line above the marker', '# my note\n' + current],
+      ['a line above the marker, CRLF', ('# my note\n' + current).replace(/\n/g, '\r\n')],
+      ['another marker version', current.replace(marker, marker.replace(/ v2$/, ' v9'))],
+      ['the bare prefix', current.replace(marker, '# generated by leji ci (managed)')],
+   ];
+   for (const [label, text] of TABLE) {
+      const { r, after } = leftAlone('github', text);
+      assert.equal(r.action, 'manual', label);
+      assert.equal(r.reason, 'edited', label);
+      assert.equal(after, text, `${label}: untouched`);
+   }
+   for (const [label, text] of [
+      ['the prefix mid-line', 'name: x # generated by leji ci (managed) v2\n'],
+      ['an indented marker', '  # generated by leji ci (managed) v2\nname: x\n'],
+      ['no marker', 'name: someone-elses-pipeline\n'],
+      ['the 1.3.x file, one line appended', golden('legacy-1.3-github-local.yml') + '      - run: echo mine\n'],
+   ]) {
+      const { r, after } = leftAlone('github', text);
+      assert.equal(r.action, 'manual', label);
+      assert.equal(r.reason, 'foreign', label);
+      assert.equal(after, text, `${label}: untouched`);
+   }
+
+   // A 1.3.x file carries no marker, and its registered digest still makes it leji's.
+   const { r, after } = leftAlone('github', golden('legacy-1.3-github-local.yml'));
+   assert.equal(r.action, 'updated');
+   assert.equal('reason' in r, false, 'only a manual result carries a reason');
+   assert.equal(after, current);
+});
+
+// The line-ending spellings a file leji wrote can be handed back in. A checkout that
+// converts line endings gives every line CRLF; the others pin what is not a CRLF pair.
+const crlf = (text: string) => text.replace(/\n/g, '\r\n');
+const crlfOnFirstLine = (text: string) => text.replace('\n', '\r\n');
+const crInsideSecondLine = (text: string) => {
+   const at = text.indexOf('\n') + 3;
+   return text.slice(0, at) + '\r' + text.slice(at);
+};
+const crForLastLf = (text: string) => text.slice(0, -1) + '\r';
+const crCrLf = (text: string) => text.replace(/\n/g, '\r\r\n');
+const MINE = '      - run: echo mine\n';
+
+test('ci ownership: a whole file that is generated text but for CRLF line endings is recognized', async (t) => {
+   // Recognition reads each CRLF in the file as LF, and only that: a lone CR, CR CR LF,
+   // an added line or a byte that is not UTF-8 is an edit, and is left alone.
+   for (const [i, provider] of WHOLE_FILE.entries()) {
+      const current = golden(`${provider}-pnpm-local.yml`);
+      const earlier13 = golden(`legacy-1.3-${provider}-local.yml`);
+      const earlier14 = golden(`legacy-1.4-${provider}-node-fallback.yml`);
+      const other = WHOLE_FILE[(i + 1) % WHOLE_FILE.length];
+      const ROWS: [string, string, 'unchanged' | 'updated' | 'manual', 'edited' | 'foreign' | null][] = [
+         ['current, CRLF on every line', crlf(current), 'unchanged', null],
+         ['current, CRLF on the first line only', crlfOnFirstLine(current), 'unchanged', null],
+         ['the 1.3 file, CRLF on every line', crlf(earlier13), 'updated', null],
+         ['the 1.4 file, CRLF on every line', crlf(earlier14), 'updated', null],
+         ['current, a CR inside the second line', crInsideSecondLine(current), 'manual', 'edited'],
+         ['current, a CR in place of the last LF', crForLastLf(current), 'manual', 'edited'],
+         ['current, CR CR LF on every line', crCrLf(current), 'manual', 'edited'],
+         ['current, CRLF on every line, one line added', crlf(current + MINE), 'manual', 'edited'],
+         ['the 1.3 file, CRLF on every line, one line added', crlf(earlier13 + MINE), 'manual', 'foreign'],
+         [
+            `the ${other} 1.3 file, CRLF on every line`,
+            crlf(golden(`legacy-1.3-${other}-local.yml`)),
+            'manual',
+            'foreign',
+         ],
+         [
+            'current, CRLF on every line, then a line that is not UTF-8',
+            crlf(current) + '# \xff\r\n',
+            'manual',
+            'edited',
+         ],
+      ];
+      for (const [label, before, action, reason] of ROWS) {
+         await t.test(`${provider}: ${label}`, () => {
+            const dir = plant(ROOTS.pnpm);
+            const abs = path.join(dir, REL[provider]);
+            fs.mkdirSync(path.dirname(abs), { recursive: true });
+            fs.writeFileSync(abs, Buffer.from(before, 'latin1'));
+            const r = ensureCiWorkflow(dir, provider);
+            assert.equal(r.action, action);
+            assert.equal(r.reason, reason ?? undefined);
+            assert.equal(fs.readFileSync(abs, 'latin1'), action === 'updated' ? current : before);
+         });
+      }
+   }
+});
+
+test('ci: the command prints the sentence for each reason, and --json carries the reason before the snippet', () => {
+   const dir = plant({});
+   execFileSync(process.execPath, [CLI, 'init', '--dir', dir, '--yes', '--name', 'demo'], { stdio: 'ignore' });
+   const abs = path.join(dir, REL.github);
+   fs.mkdirSync(path.dirname(abs), { recursive: true });
+   const ci = (text: string, json: boolean) => {
+      fs.writeFileSync(abs, text);
+      const args = [CLI, 'ci', '--root', dir, '--provider', 'github', ...(json ? ['--json'] : [])];
+      return execFileSync(process.execPath, args, { encoding: 'utf8' });
+   };
+   // A layer with no package manifest takes the job that needs none.
+   const current = golden('github-node-fallback.yml');
+   const LEAD = {
+      edited: `${REL.github} was generated by leji and edited since; not modifying it. Merge this yourself:`,
+      foreign: `${REL.github} already exists and was not generated by leji; not modifying it. Add this yourself:`,
+   };
+   for (const [reason, text] of [
+      ['edited', current + '      - run: echo mine\n'],
+      ['foreign', 'name: someone-elses-pipeline\n'],
+   ] as const) {
+      const out = ci(text, false);
+      assert.ok(out.startsWith(`${LEAD[reason]}\n\n${current}`), `${reason}: the sentence, then the snippet`);
+      assert.equal(fs.readFileSync(abs, 'utf8'), text, `${reason}: untouched`);
+
+      const j = JSON.parse(ci(text, true));
+      assert.deepEqual(
+         Object.keys(j),
+         ['command', 'ok', 'provider', 'workflow', 'action', 'created', 'reason', 'snippet', 'ecosystem'],
+         reason,
+      );
+      assert.equal(j.action, 'manual', reason);
+      assert.equal(j.reason, reason);
+      assert.equal(j.snippet, current, reason);
+      assert.equal(fs.readFileSync(abs, 'utf8'), text, `${reason} --json: untouched`);
+   }
+
+   const legacy = golden('legacy-1.3-github-local.yml');
+   assert.ok(ci(legacy, false).startsWith(`Updated ${REL.github}\n`));
+   assert.equal(fs.readFileSync(abs, 'utf8'), current, 'the 1.3.x file is replaced');
+   const j = JSON.parse(ci(legacy, true));
+   assert.equal(j.action, 'updated');
+   assert.equal('reason' in j, false, 'no reason off the manual action');
+   assert.equal('snippet' in j, false, 'no snippet off the manual action');
+});
+
 test('ci ownership: GitLab still owns only its marked block', () => {
    const dir = plant(ROOTS.pnpm);
    const abs = path.join(dir, REL.gitlab);
@@ -367,6 +556,178 @@ test('ci ownership: GitLab still owns only its marked block', () => {
    const merged = fs.readFileSync(abs, 'utf8');
    assert.ok(merged.startsWith('stages:\n  - test\n'), 'the surrounding config is preserved');
    assert.ok(merged.includes(golden('gitlab-pnpm-local.yml')), 'the managed block is exact');
+});
+
+const GL_START = '# >>> leji ci (managed) >>>\n';
+const GL_END = '# <<< leji ci (managed) <<<\n';
+/** A block an older run left: the markers around a job that is no longer current. */
+const GL_STALE = `${GL_START}leji-validate:\n  image: node:18\n${GL_END}`;
+
+test('ci ownership: GitLab keeps the lines after a start marker that has no end marker', () => {
+   const dir = plant(ROOTS.pnpm);
+   const abs = path.join(dir, REL.gitlab);
+   const team = `stages:\n  - test\n${GL_START}lint:\n  script: make lint\n`;
+   // (a) No block at all: the stray marker and the team's job are kept, and the block is appended.
+   fs.writeFileSync(abs, team);
+   assert.equal(ensureCiWorkflow(dir, 'gitlab').action, 'updated');
+   assert.equal(fs.readFileSync(abs, 'utf8'), `${team}\n${golden('gitlab-pnpm-local.yml')}`);
+   assert.equal(ensureCiWorkflow(dir, 'gitlab').action, 'unchanged');
+   // (b) A stale block after them: the block opens at its own start marker, not the stray one.
+   fs.writeFileSync(abs, `${team}${GL_STALE}`);
+   assert.equal(ensureCiWorkflow(dir, 'gitlab').action, 'updated');
+   assert.equal(fs.readFileSync(abs, 'utf8'), `${team}${golden('gitlab-pnpm-local.yml')}`);
+   assert.equal(ensureCiWorkflow(dir, 'gitlab').action, 'unchanged');
+});
+
+test('ci ownership: GitLab keeps every team line across duplicate blocks', () => {
+   const dir = plant(ROOTS.pnpm);
+   const abs = path.join(dir, REL.gitlab);
+   const block = golden('gitlab-pnpm-local.yml');
+   // The pinned case: a start marker left between two blocks, and a team job after it.
+   fs.writeFileSync(abs, `stages:\n  - test\n${block}${GL_START}${GL_STALE}lint:\n  script: make lint\n${GL_END}`);
+   assert.equal(ensureCiWorkflow(dir, 'gitlab').action, 'updated');
+   assert.equal(fs.readFileSync(abs, 'utf8'), `stages:\n  - test\n${block}lint:\n  script: make lint\n${GL_END}`);
+   assert.equal(ensureCiWorkflow(dir, 'gitlab').action, 'unchanged');
+
+   // Every layout of up to eight start-marker, end-marker and team lines that holds two
+   // or more blocks. The blocks are found here by this test's own reading of the span
+   // rule (the first start marker, the first end marker after it, and back to the last
+   // start marker before that end), so the expected lines never come from the code
+   // under test.
+   const report = detectEcosystem(dir);
+   const blocksOf = (layout: string[]): [number, number][] => {
+      const found: [number, number][] = [];
+      for (let from = 0; ; ) {
+         const s = layout.indexOf('S', from);
+         const e = s === -1 ? -1 : layout.indexOf('E', s);
+         if (e === -1) return found;
+         found.push([layout.lastIndexOf('S', e), e]);
+         from = e + 1;
+      }
+   };
+   let layouts = 0;
+   const visit = (layout: string[]): void => {
+      const blocks = blocksOf(layout);
+      if (blocks.length >= 2) {
+         layouts++;
+         const line = (c: string, i: number) => (c === 'S' ? GL_START : c === 'E' ? GL_END : `team${i}: x\n`);
+         const kept = layout
+            .map((c, i) => [c, i] as const)
+            .filter(([c, i]) => c === 'T' && !blocks.some(([s, e]) => i > s && i < e))
+            .map(([c, i]) => line(c, i));
+         fs.writeFileSync(abs, layout.map(line).join(''));
+         for (const call of [1, 2, 3]) {
+            const r = ensureCiWorkflow(dir, 'gitlab', report);
+            if (call > 1) assert.equal(r.action, 'unchanged', `${layout.join('')}: call ${call}`);
+            const now = fs.readFileSync(abs, 'utf8');
+            let at = 0;
+            for (const t of kept) {
+               const found = now.indexOf(t, at);
+               assert.ok(found !== -1, `${layout.join('')}: ${t.trim()} after call ${call}`);
+               at = found + t.length;
+            }
+         }
+      }
+      if (layout.length < 8) for (const c of ['S', 'E', 'T']) visit([...layout, c]);
+   };
+   visit([]);
+   assert.equal(layouts, 2161);
+});
+
+// The files below are spelled one byte per character (`latin1`), so a byte that is not
+// UTF-8 is written and compared as itself.
+const NOT_UTF8 = '# caf\xe9 \xff\n';
+const asBytes = (text: string) => Buffer.from(text, 'utf8').toString('latin1');
+
+test('ci ownership: GitLab keeps the bytes of a file that is not UTF-8', async (t) => {
+   const dir = plant(ROOTS.pnpm);
+   const abs = path.join(dir, REL.gitlab);
+   const block = asBytes(golden('gitlab-pnpm-local.yml'));
+   const valid = asBytes('stages:\n  - test\n# café ✓\n');
+   const ROWS: [string, string, string][] = [
+      ['no block, a trailing line feed', `stages:\n  - test\n${NOT_UTF8}`, `stages:\n  - test\n${NOT_UTF8}\n${block}`],
+      [
+         'no block, no trailing line feed, last byte 0xe9',
+         'stages:\n  - test\n# caf\xe9',
+         `stages:\n  - test\n# caf\xe9\n\n${block}`,
+      ],
+      [
+         'a stale block between two such lines',
+         `# one \xe9\n${GL_STALE}# two \xff\n`,
+         `# one \xe9\n${block}# two \xff\n`,
+      ],
+      ['a valid UTF-8 team line with non-ASCII characters', valid, `${valid}\n${block}`],
+      // The replaced block takes the file's only such byte with it.
+      [
+         'a stale block holding the only such byte',
+         `before: 1\n${GL_START}leji-validate:\n  image: node:18 # \xe9\n${GL_END}after: 2\n`,
+         `before: 1\n${block}after: 2\n`,
+      ],
+   ];
+   for (const [label, before, after] of ROWS) {
+      await t.test(label, () => {
+         fs.writeFileSync(abs, Buffer.from(before, 'latin1'));
+         assert.equal(ensureCiWorkflow(dir, 'gitlab').action, 'updated');
+         assert.equal(fs.readFileSync(abs, 'latin1'), after);
+         assert.equal(ensureCiWorkflow(dir, 'gitlab').action, 'unchanged', 'a second run');
+         assert.equal(fs.readFileSync(abs, 'latin1'), after, 'a second run');
+      });
+   }
+});
+
+test('ci ownership: GitLab leaves a current block with CRLF line endings as it is', async (t) => {
+   // The merge is judged on the file with each CRLF read as LF; what it writes, when it
+   // writes, is still the merge of the bytes as read.
+   const block = golden('gitlab-pnpm-local.yml');
+   const teamLines = 'stages:\n  - test\n';
+   const team = `${teamLines}\n${block}`;
+   const withLineInBlock = team.replace(GL_START, `${GL_START}  # mine\n`);
+   const ROWS: [string, string, 'unchanged' | 'updated', string | null][] = [
+      ['the block, CRLF on every line', crlf(block), 'unchanged', null],
+      ['the block, CRLF on the first line only', crlfOnFirstLine(block), 'unchanged', null],
+      ['a team file, CRLF on every line', crlf(team), 'unchanged', null],
+      ['the team lines with CRLF, the block with LF', crlf(`${teamLines}\n`) + block, 'unchanged', null],
+      ['the block, a CR inside the second line', crInsideSecondLine(block), 'updated', block],
+      ['the block, a CR in place of the last LF', crForLastLf(block), 'updated', block],
+      ['the block, CR CR LF on every line', crCrLf(block), 'updated', block],
+      [
+         'a team file, CRLF on every line, one line added inside the block',
+         crlf(withLineInBlock),
+         'updated',
+         crlf(`${teamLines}\n`) + block,
+      ],
+      ['the team lines with CRLF and no block', crlf(teamLines), 'updated', `${crlf(teamLines)}\n${block}`],
+   ];
+   for (const [label, before, action, after] of ROWS) {
+      await t.test(label, () => {
+         const dir = plant(ROOTS.pnpm);
+         const abs = path.join(dir, REL.gitlab);
+         fs.writeFileSync(abs, Buffer.from(before, 'latin1'));
+         assert.equal(ensureCiWorkflow(dir, 'gitlab').action, action);
+         assert.equal(fs.readFileSync(abs, 'latin1'), after ?? before);
+      });
+   }
+});
+
+test('ci ownership: a whole file that is not UTF-8 is left alone with its reason', async (t) => {
+   for (const provider of WHOLE_FILE) {
+      for (const [text, reason] of [
+         [`name: someone-elses-pipeline\n${NOT_UTF8}`, 'foreign'],
+         [golden(`${provider}-pnpm-local.yml`) + NOT_UTF8, 'edited'],
+      ]) {
+         await t.test(`${provider}, ${reason}`, () => {
+            const dir = plant(ROOTS.pnpm);
+            const abs = path.join(dir, REL[provider]);
+            fs.mkdirSync(path.dirname(abs), { recursive: true });
+            fs.writeFileSync(abs, Buffer.from(text, 'latin1'));
+            const r = ensureCiWorkflow(dir, provider);
+            assert.equal(r.action, 'manual');
+            assert.equal(r.reason, reason);
+            assert.ok(r.snippet, 'a snippet to merge by hand');
+            assert.equal(fs.readFileSync(abs, 'latin1'), text, 'untouched');
+         });
+      }
+   }
 });
 
 // --- the hook --------------------------------------------------------------
@@ -414,4 +775,35 @@ test('hook: written into a repository, it carries that repository’s runner', (
    const body = fs.readFileSync(path.join(dir, r.path), 'utf8');
    assert.equal(body, golden('hook-pnpm.sh'));
    assert.equal(ensureLocalHook(dir).action, 'unchanged', 'idempotent');
+});
+
+const HK_START = '# >>> leji hooks (managed) >>>\n';
+const HK_END = '# <<< leji hooks (managed) <<<\n';
+
+/** A repository whose committed hooks directory holds a pre-commit with these bytes. */
+function plantHook(body: string): { dir: string; hook: string } {
+   const dir = plant(ROOTS.none);
+   execFileSync('git', ['init', '-q'], { cwd: dir });
+   execFileSync('git', ['config', 'core.hooksPath', 'githooks'], { cwd: dir });
+   const hook = path.join(dir, 'githooks', 'pre-commit');
+   fs.mkdirSync(path.dirname(hook), { recursive: true });
+   fs.writeFileSync(hook, body, { mode: 0o755 });
+   return { dir, hook };
+}
+
+test('hook: a start marker with no end marker keeps the lines after it', () => {
+   const { dir, hook } = plantHook(`#!/bin/sh\n${HK_START}echo mine\n`);
+   const r = ensureLocalHook(dir, ['leji']);
+   assert.equal(r.action, 'updated');
+   assert.equal(r.managed, 'block');
+   assert.equal(fs.readFileSync(hook, 'utf8'), `#!/bin/sh\n${golden('husky-fallback.sh')}\n${HK_START}echo mine\n`);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'unchanged');
+});
+
+test('hook: duplicate blocks around a team line keep it', () => {
+   const block = golden('husky-fallback.sh');
+   const { dir, hook } = plantHook(`#!/bin/sh\n${block}${HK_START}${golden('husky-pnpm.sh')}echo mine\n${HK_END}`);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated');
+   assert.equal(fs.readFileSync(hook, 'utf8'), `#!/bin/sh\n${block}echo mine\n${HK_END}`);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'unchanged');
 });

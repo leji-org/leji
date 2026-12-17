@@ -26,7 +26,7 @@ leji adopt              # map an existing entrypoint into a context layer
 leji ci                 # add a validate workflow (--provider github|gitlab|circleci|azure)
 leji agent --name <n>   # bind an additional named agent into the layer
 leji mounts hydrate     # materialize declared federation mounts into the resolver cache
-leji mounts status      # each mount's availability, integrity, and pin ancestry
+leji mounts status      # each mount's availability and pin ancestry; --check-integrity also verifies integrity
 leji mounts locate      # resolver state for one mount: projection path, pin, verification
 leji mounts update-pin  # move one mount's pin, checked against the local witness (--fetch: the source)
 leji changelog compact  # fold the oldest changelog entries into one compaction entry
@@ -40,14 +40,14 @@ repository (`.venv`, or uv's `UV_PROJECT_ENVIRONMENT`) with a copy meeting the
 layer's minimum, `leji` runs that copy; set `LEJI_NO_LOCAL` to any value to run
 this one.
 
-Behaviorally identical to the `@leji-org/leji` npm package and the Go SDK: same
-commands, same flags, same findings, same exit codes (0 clean, warnings
+Kept at parity with the `@leji-org/leji` npm package and the Go SDK. All three
+implementations are tested against one shared fixture suite, and they agree on
+every case it checks, findings and exit codes included (0 clean, warnings
 included; 1 a check that did not pass, with or without a finding; 2 a usage
-error or an internal failure); the one runtime-specific behavior is the
-hand-off above, which the Node and Python CLIs perform and the Go CLI does not
-(there, run the pinned copy with `go tool leji`). All three implementations are
-tested against one shared fixture suite. Install whichever matches your
-toolchain; agents and CI see the same tool either way.
+error or an internal failure). Behavior the suite does not check can differ.
+One difference is the hand-off above, which the Node and Python CLIs perform
+and the Go CLI does not (there, run the pinned copy with `go tool leji`).
+Install whichever matches your toolchain.
 
 Supports spec line **1.0**. Schemas and templates for that line ship inside
 the package; no network access is needed.

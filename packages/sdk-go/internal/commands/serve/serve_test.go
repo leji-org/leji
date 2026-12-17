@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/leji-org/leji/packages/sdk-go/internal/fsx"
 )
 
 func TestServePathContainment(t *testing.T) {
 	root := t.TempDir()
-	contentAbs := resolveRoot(root)
+	contentAbs := fsx.GuardRoot(root)
 	viewerAbs := filepath.Join(contentAbs, ".leji", "viewer")
 
 	if err := os.MkdirAll(viewerAbs, 0o755); err != nil {
@@ -37,7 +39,7 @@ func TestServePathContainment(t *testing.T) {
 	}
 	linkSupported := os.Symlink(secretPath, filepath.Join(contentAbs, "escape.txt")) == nil
 
-	handler := newHandler(contentAbs, "", contentAbs, viewerAbs, nil, Options{})
+	handler := newHandler(contentAbs, "", contentAbs, contentAbs, viewerAbs, nil, Options{})
 
 	type tc struct {
 		name string

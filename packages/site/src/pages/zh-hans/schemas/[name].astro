@@ -8,15 +8,11 @@
 // every field description, and the prose inside the example beside it) comes from the
 // locale's schema map, which carries one translation per place a string lives.
 import { Code } from 'astro:components';
-import PageHeader from '../../../components/PageHeader.astro';
 import SchemaFields from '../../../components/SchemaFields.astro';
-import SectionNav from '../../../components/SectionNav.astro';
-import SiteFooter from '../../../components/SiteFooter.astro';
-import SiteHeader from '../../../components/SiteHeader.astro';
 import TranslationNote from '../../../components/TranslationNote.astro';
 import { translationStrings } from '../../../data/i18n';
 import type { ExampleNoteKey } from '../../../data/schema-examples';
-import Base from '../../../layouts/Base.astro';
+import Doc from '../../../layouts/Doc.astro';
 import { checkedExample, localizeSchema, readSchemaSources, schemaMap, schemaMapInputs } from '../../../schema-i18n';
 import lejiSyntaxTheme from '../../../styles/shiki-leji.json';
 
@@ -28,8 +24,7 @@ const EXAMPLE_NOTES: Record<ExampleNoteKey, string> = {
    manifest: '位于仓库根目录的一份符合规范的清单。',
    index: '一份生成的上下文索引，CLI 会在有变更时重新生成它。',
    changelog: '一份机器可读的上下文层变更日志。',
-   agentProfile:
-      '一份符合规范的智能体配置。本 schema 校验的是 YAML frontmatter；下方的 markdown 正文是自由形式的散文。',
+   agentProfile: '一份符合规范的智能体配置。本 schema 校验的是 YAML frontmatter；下方的 markdown 正文是自由文本。',
    decisionRecord: '一份符合规范的决策记录。本 schema 校验的是 YAML frontmatter；markdown 正文承载背景、决策和后果。',
 };
 
@@ -49,58 +44,49 @@ const schema = localizeSchema(entry.schema, translated.strings);
 const exampleText = checkedExample(entry.parsed, translated.example, entry.schema, `zh-hans ${entry.name} example`);
 ---
 
-<Base
+<Doc
    lang="zh-hans"
+   kind="normative"
    title={`${schema.title ?? entry.file} · Leji`}
    description={`JSON Schema ${schema.title ?? entry.file}，是 Leji 规范的一部分；Leji 是面向 AI 原生团队共享上下文层的规范。`}
 >
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current={`/schemas/${entry.name}/`} />
-         <main id="content" class="prose">
-            <PageHeader kind="normative" />
-            <h1>{schema.title ?? entry.file}</h1>
-            <TranslationNote strings={strings.note} href={`/schemas/${entry.name}/`} />
-            {schema.description && <p class="sp-lede">{schema.description}</p>}
+   <h1>{schema.title ?? entry.file}</h1>
+   <TranslationNote strings={strings.note} href={`/schemas/${entry.name}/`} />
+   {schema.description && <p class="sp-lede">{schema.description}</p>}
 
-            <p class="schema-meta">
-               <strong>权威 <code>$id</code>：</strong>
-               <code>{schema.$id}</code><br />
-               <strong>原始文件：</strong>
-               <a href={`/schemas/v1.0/${entry.file}`}><code>{entry.file}</code></a>
-            </p>
+   <p class="schema-meta">
+      <strong>权威 <code>$id</code>：</strong>
+      <code>{schema.$id}</code><br />
+      <strong>原始文件：</strong>
+      <a href={`/schemas/v1.0/${entry.file}`}><code>{entry.file}</code></a>
+   </p>
 
-            <h2>字段</h2>
-            <SchemaFields schema={schema} />
+   <h2>字段</h2>
+   <SchemaFields schema={schema} />
 
-            <h2>Schema 与示例</h2>
-            <div class="tabs">
-               <input type="radio" name="schema-tabs" id="tab-schema" checked />
-               <input type="radio" name="schema-tabs" id="tab-example" />
-               <div class="tab-bar">
-                  <label for="tab-schema">Schema</label>
-                  <label for="tab-example">
-                     示例 · <code>{entry.example.label}</code>
-                  </label>
-               </div>
-               <div class="tab-panels">
-                  <div class="tab-panel" data-panel="schema">
-                     <Code code={entry.raw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
-                  </div>
-                  <div class="tab-panel" data-panel="example">
-                     <p class="example-note">{EXAMPLE_NOTES[entry.example.noteKey]}</p>
-                     <Code code={exampleText} lang={entry.example.format} theme={lejiSyntaxTheme} wrap />
-                  </div>
-               </div>
-            </div>
-
-            <p class="all-schemas"><a href="/zh-hans/schemas/">← 全部 Schema</a></p>
-         </main>
+   <h2>Schema 与示例</h2>
+   <div class="tabs">
+      <input type="radio" name="schema-tabs" id="tab-schema" checked />
+      <input type="radio" name="schema-tabs" id="tab-example" />
+      <div class="tab-bar">
+         <label for="tab-schema">Schema</label>
+         <label for="tab-example">
+            示例 · <code>{entry.example.label}</code>
+         </label>
+      </div>
+      <div class="tab-panels">
+         <div class="tab-panel" data-panel="schema">
+            <Code code={entry.raw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
+         </div>
+         <div class="tab-panel" data-panel="example">
+            <p class="example-note">{EXAMPLE_NOTES[entry.example.noteKey]}</p>
+            <Code code={exampleText} lang={entry.example.format} theme={lejiSyntaxTheme} wrap />
+         </div>
       </div>
    </div>
-   <SiteFooter />
-</Base>
+
+   <p class="all-schemas"><a href="/zh-hans/schemas/">← 全部 Schema</a></p>
+</Doc>
 
 <style>
    .schema-meta {

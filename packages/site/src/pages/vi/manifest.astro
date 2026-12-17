@@ -9,11 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Code } from 'astro:components';
-import Base from '../../layouts/Base.astro';
-import SiteHeader from '../../components/SiteHeader.astro';
-import SiteFooter from '../../components/SiteFooter.astro';
-import SectionNav from '../../components/SectionNav.astro';
-import PageHeader from '../../components/PageHeader.astro';
+import Doc from '../../layouts/Doc.astro';
 import TranslationNote from '../../components/TranslationNote.astro';
 import SchemaFields from '../../components/SchemaFields.astro';
 import { translationStrings } from '../../data/i18n';
@@ -21,7 +17,7 @@ import { localizeSchema, readSchemaSources, schemaMap, schemaMapInputs } from '.
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 import { REPO_ROOT, SITE_ROOT } from '../../repo-root';
 
-const source = 'dc0b2b42f02a4c67591d53e8e36818f46b5028a3';
+const source = '5ac934cb64f9cc601f7a79eb781d1d04f0cf1ea0';
 const strings = translationStrings('vi');
 
 // Field rows are generated from the schema, so this page can't drift from it.
@@ -32,68 +28,59 @@ const schema = localizeSchema(JSON.parse(schemaRaw), schemaMapVi['context-manife
 const exampleRaw = fs.readFileSync(path.join(SITE_ROOT, 'src', 'data', 'manifest-complete.json'), 'utf-8');
 ---
 
-<Base
+<Doc
    lang="vi"
+   kind="reference"
    title="Manifest (leji.json) · Leji"
    description="Manifest leji.json: điểm vào cho máy của một lớp ngữ cảnh Leji, khai báo gốc ngữ cảnh, boot profile, các tệp index theo danh mục, và tuyên bố mức tuân thủ của nó."
 >
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current="/manifest/" />
-         <main id="content" class="prose">
-            <PageHeader kind="reference" />
-            <h1>Manifest: <code>leji.json</code></h1>
-            <TranslationNote strings={strings.note} href="/manifest/" />
-            <p class="sp-lede">{schema.description}</p>
+   <h1>Manifest: <code>leji.json</code></h1>
+   <TranslationNote strings={strings.note} href="/manifest/" />
+   <p class="sp-lede">{schema.description}</p>
 
-            <p>
-               Manifest là tên tệp cố định duy nhất của Leji: công cụ luôn có thể tìm đúng tệp này ở gốc kho mã nguồn.
-            </p>
-            <p>
-               Các dòng mô tả trường được sinh ra từ{' '}
-               <a href="/vi/schemas/context-manifest/">schema</a>, nên nội dung ở đây luôn khớp với hợp đồng. Trang này
-               trình bày các trường cấp cao nhất cùng một số trường lồng nhau; với những cấu trúc sâu hơn, chẳng hạn các
-               vai trò và câu lệnh của một actor, hãy đọc thẳng schema. Các trường bắt buộc đều được đánh dấu.
-            </p>
+   <p>Manifest là tên tệp cố định duy nhất của Leji: công cụ luôn có thể tìm đúng tệp này ở gốc kho mã nguồn.</p>
+   <p>
+      Các dòng mô tả trường được sinh ra từ{' '}
+      <a href="/vi/schemas/context-manifest/">schema</a>, nên nội dung ở đây luôn khớp với hợp đồng. Trang này trình bày
+      các trường cấp cao nhất cùng một số trường lồng nhau; với những cấu trúc sâu hơn, chẳng hạn các vai trò và câu
+      lệnh của một actor, hãy đọc thẳng schema. Các trường bắt buộc đều được đánh dấu.
+   </p>
 
-            <h2>Các trường</h2>
-            <SchemaFields schema={schema} />
+   <h2>Các trường</h2>
+   <SchemaFields schema={schema} />
 
-            <h2>Một ví dụ đầy đủ</h2>
-            <p>
-               Ví dụ về một lớp ngữ cảnh federation ở quy mô tổ chức, có mount một lớp ngang hàng, sử dụng nhiều trường
-               hơn hẳn manifest ngoài thực tế. Phần lớn lớp ngữ cảnh chỉ khai báo những trường thực sự dùng: <code
-                  >leji init</code
-               > tạo sẵn một số trường trong đó, còn manifest ở mức <code>core</code> thì ngắn hơn nhiều.
-            </p>
-            <p>
-               Cấu trúc này có hai điểm dễ gây nhầm lẫn: mỗi danh mục trỏ tới các <strong>tệp index</strong> do người viết
-               ra chứ không trỏ tới thư mục nội dung; còn <code>agents</code> gắn định danh vai trò với tài liệu profile.
-               Đây là danh bạ vai trò, không phải thứ tự nạp, vì vậy việc gắn một profile không bao giờ tự động khiến profile
-               đó được đọc.
-            </p>
-            <p>
-               Có hai trường mang tính điều kiện chứ không mang tính khai báo: <code>viewer.theme.primary</code> chỉ được
-               áp dụng khi nó là một màu hex, còn mọi giá trị khác, kể cả chuỗi rỗng, đều được báo là cảnh báo trong khi màu
-               xanh Leji vẫn được giữ nguyên; <code>viewer.theme.link</code> chỉ tô màu cho liên kết trong phần thân và cho
-               mã nội dòng khi nó đạt tỉ lệ tương phản 4,5:1 so với nền mã nội dòng của viewer, còn một giá trị không đạt
-               ngưỡng thì được báo là cảnh báo trong khi tông màu dễ tiếp cận đã cố định vẫn được giữ nguyên.
-            </p>
-            <div class="manifest-example">
-               <Code code={exampleRaw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
-            </div>
-
-            <p>
-               Hãy xem <a href="/vi/spec/machine-readable-surface/">bề mặt máy đọc được</a> để biết manifest liên hệ thế nào
-               với index, changelog và các profile, cùng{' '}
-               <a href="/vi/spec/versioning/">đánh phiên bản</a> cho khoá nhánh đặc tả <code>leji</code>.
-            </p>
-         </main>
-      </div>
+   <h2>Một ví dụ đầy đủ</h2>
+   <p>
+      Ví dụ về một lớp ngữ cảnh federation ở quy mô tổ chức, có mount một lớp ngang hàng, sử dụng nhiều trường hơn hẳn
+      manifest ngoài thực tế. Phần lớn lớp ngữ cảnh chỉ khai báo những trường thực sự dùng: <code>leji init</code> tạo sẵn
+      một số trường trong đó, còn manifest ở mức <code>core</code> thì ngắn hơn nhiều.
+   </p>
+   <p>
+      Cấu trúc này có hai điểm dễ gây nhầm lẫn: mỗi danh mục trỏ tới các <strong>tệp index</strong> do người viết ra chứ không
+      trỏ tới thư mục nội dung; còn <code>agents</code> gắn định danh vai trò với tài liệu profile. Đây là danh bạ vai trò,
+      không phải thứ tự nạp, vì vậy việc gắn một profile không bao giờ tự động khiến profile đó được đọc.
+   </p>
+   <p>
+      Có hai trường chỉ có tác dụng khi thỏa một điều kiện. <code>viewer.theme.primary</code> chỉ được áp dụng khi nó là một
+      màu hex. Mọi giá trị khác, kể cả chuỗi rỗng, đều được báo là cảnh báo, và viewer vẫn giữ màu xanh Leji.{' '}
+      <code>viewer.theme.link</code> chỉ tô màu cho liên kết trong phần thân và cho mã nội dòng ở chế độ sáng. Nó chỉ được
+      áp dụng khi đạt tỉ lệ tương phản ít nhất 4,5:1 trên mọi nền sáng mà chúng xuất hiện: trang, một hàng sọc của bảng và
+      nền của mã nội dòng. Một giá trị dưới tỉ lệ đó được báo là cảnh báo, và viewer vẫn giữ tông màu mà nó suy ra từ{
+         ' '
+      }
+      <code>viewer.theme.primary</code>, hoặc một tông màu dễ tiếp cận cố định khi không đặt primary. Chế độ tối không
+      bao giờ dùng màu liên kết được khai báo.
+   </p>
+   <div class="manifest-example">
+      <Code code={exampleRaw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
    </div>
-   <SiteFooter />
-</Base>
+
+   <p>
+      Hãy xem <a href="/vi/spec/machine-readable-surface/">bề mặt máy đọc được</a> để biết manifest liên hệ thế nào với index,
+      changelog và các profile, cùng{' '}
+      <a href="/vi/spec/versioning/">đánh phiên bản</a> cho khoá nhánh đặc tả <code>leji</code>.
+   </p>
+</Doc>
 
 <style>
    .manifest-example :global(.astro-code) {

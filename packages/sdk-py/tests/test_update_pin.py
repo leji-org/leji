@@ -18,8 +18,8 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from helpers.copytree import copy_tree
+
 from leji.manifest import load_manifest, replace_mount_pin_in_manifest_text
 from leji.mounts import (
     MountDecl,
@@ -255,6 +255,7 @@ def run_cli_proc(args: list[str], env: dict[str, str]) -> tuple[int, str]:
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     return r.returncode, r.stdout
 
@@ -929,3 +930,96 @@ def test_update_pin_help_exits_zero_and_names_no_network_destination(capsys) -> 
     # already documents: the declared source, and nothing addressable by the caller.
     for banned in ("endpoint", "token", "upload", "registry", "api.", "http://", "account"):
         assert banned not in help_text.lower(), f'help must not mention "{banned}"'
+
+
+# --- a mount name holding control characters ----------------------------------
+# Text output writes U+0000 to U+001F, U+007F and U+0080 to U+009F as escapes, in the
+# form `--json` uses; the document itself carries the exact name.
+
+# A mount name holding one control character of each kind text output writes.
+KINDS = "acme\x1b[2J\tname\nline\x7f\x9bcontext"
+KINDS_SHOWN = "acme\\u001b[2J\\tname\\nline\\u007f\\u009bcontext"
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def named_scaffold(directory: Path, name: str, pin: str, edit=lambda text: text) -> Path:
+    """The warn-update-pin scaffold pinned at `pin`, its store's witness at `b`, with its
+    mount renamed to `name` and the manifest's text then given to `edit`."""
+    sibling = directory / "sibling"
+    host = directory / "host"
+    build_acme_sibling(sibling)
+    copy_tree(FIXTURES / "warn-update-pin", host)
+    repin(host, pin, "keep")
+    spec = {"pin": pin, "witnessRef": "refs/heads/main", "witnessOid": OID_B, "depth": None}
+    build_store(host, sibling, spec)
+    mp = host / "leji.json"
+    text = mp.read_text(encoding="utf-8").replace(
+        '"name": "product-context"', f'"name": {json.dumps(name, ensure_ascii=False)}'
+    )
+    mp.write_bytes(edit(text).encode("utf-8"))
+    return host
+
+
+def captured(capsys, argv: list[str]) -> tuple[int, list[str], list[str]]:
+    """The CLI in process, both streams captured as lines."""
+    from leji.cli import main
+
+    code = main(argv)
+    out, err = capsys.readouterr()
+    return code, out.split("\n")[:-1], err.split("\n")[:-1]
+
+
+def test_the_update_pin_lines_a_mount_name_holding_control_characters_prints_them_as_escapes(
+    capsys, tmp_path
+) -> None:
+    host = str(named_scaffold(tmp_path, KINDS, OID_A))
+    report = (
+        f"{KINDS_SHOWN} @ {OID_A[:12]} → {OID_B[:12]} · pin: behind (behind 1, ahead 0) · "
+        "via managed-store (last observed witness; run with --fetch to observe the source)"
+    )
+    dry = captured(capsys, ["mounts", "update-pin", KINDS, "--dry-run", "--root", host])
+    assert dry[1] == [
+        report,
+        f"Would update leji.json: {KINDS_SHOWN} pin {OID_A[:12]} → {OID_B[:12]} (dry run)",
+    ]
+    assert dry[0] == 0
+    moved = captured(capsys, ["mounts", "update-pin", KINDS, "--root", host])
+    assert moved[1][:2] == [
+        report,
+        f"Updated leji.json: {KINDS_SHOWN} pin {OID_A[:12]} → {OID_B[:12]}",
+    ]
+    assert moved[0] == 0
+    for _, out, err in (dry, moved):
+        assert [line for line in [*out, *err] if CONTROL.search(line)] == []
+    # The document carries the name exactly.
+    as_json = captured(capsys, ["mounts", "update-pin", KINDS, "--json", "--root", host])
+    assert json.loads("\n".join(as_json[1]))["mount"]["name"] == KINDS
+    assert as_json[0] == 0
+
+
+def test_the_update_pin_write_error_a_mount_name_holding_control_characters_prints_them_as_escapes(
+    capsys, tmp_path
+) -> None:
+    # A repeated `pin` member on the mount: the manifest parses, and the rewrite refuses
+    # the document, naming the mount.
+    pin = f'"pin": "{OID_A}"'
+    host = named_scaffold(
+        tmp_path, KINDS, OID_A, lambda text: text.replace(pin, f"{pin},\n        {pin}")
+    )
+    code, out, err = captured(capsys, ["mounts", "update-pin", KINDS, "--root", str(host)])
+    assert err == [f'leji: leji.json: duplicate key "pin" in mount "{KINDS_SHOWN}"']
+    assert out == []
+    assert code == 2
+
+
+def test_the_refused_line_reads_the_same_whatever_the_mount_is_named(capsys, tmp_path) -> None:
+    # A refusal's sentence and detail are leji's own words: the line holds no name.
+    lines = []
+    for i, name in enumerate(("product-context", KINDS)):
+        host = named_scaffold(tmp_path / str(i), name, OID_S)
+        code, out, _ = captured(capsys, ["mounts", "update-pin", name, "--root", str(host)])
+        assert code == 1
+        lines.append([line for line in out if line.startswith("Refused: ")])
+    assert len(lines[0]) == 1
+    assert lines[1] == lines[0]
+    assert not CONTROL.search(lines[1][0])

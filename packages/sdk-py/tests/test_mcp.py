@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 from leji.detect import DetectedHost
 from leji.init_cmd import (
-    RunOptions,
     HandoffIO,
     LaunchResult,
     McpOfferOptions,
     McpOfferOutcome,
+    RunOptions,
     handoff_offer,
     offer_mcp_install,
 )
@@ -45,14 +43,14 @@ def absent_then_ok() -> list[LaunchResult]:
     return [LaunchResult(started=True, error="exit 1"), LaunchResult(started=True)]
 
 
-def fake_io(answer: str | list[str], run_results: Optional[list[LaunchResult]] = None):
+def fake_io(answer: str | list[str], run_results: list[LaunchResult] | None = None):
     """A scripted HandoffIO: prompts return `answer` (sequenced when a list, the last
     one repeating) and are recorded; each Run/Launch call is recorded, Run returning
     the scripted results in order (clean exit past the end). `events` records the
     interleaved run/launch order, for asserting "register before launch"."""
     answers = [answer] if isinstance(answer, str) else list(answer)
     questions: list[str] = []
-    runs: list[tuple[str, list[str], Optional[str], bool]] = []
+    runs: list[tuple[str, list[str], str | None, bool]] = []
     events: list[str] = []
     results = run_results or []
 
@@ -63,13 +61,13 @@ def fake_io(answer: str | list[str], run_results: Optional[list[LaunchResult]] =
     def launch(
         bin_name: str,
         _prompt_arg: str,
-        _cwd: Optional[str] = None,
-        _host_args: Optional[list[str]] = None,
+        _cwd: str | None = None,
+        _host_args: list[str] | None = None,
     ) -> LaunchResult:
         events.append(f"launch:{bin_name}")
         return LaunchResult(started=True)
 
-    def run(bin_name: str, args: list[str], cwd: Optional[str], opts: RunOptions) -> LaunchResult:
+    def run(bin_name: str, args: list[str], cwd: str | None, opts: RunOptions) -> LaunchResult:
         runs.append((bin_name, args, cwd, opts.quiet))
         events.append(f"run:{bin_name}")
         idx = len(runs) - 1
@@ -98,7 +96,8 @@ def test_no_offer_without_launchable_host() -> None:
 
 
 def test_registers_on_accept_anchored_at_root() -> None:
-    io, questions, runs, _events = fake_io("", absent_then_ok())  # empty answer = Y default
+    # A typed yes; an empty answer declines.
+    io, questions, runs, _events = fake_io("y", absent_then_ok())
     offer_mcp_install(McpOfferOptions(root="/repo", detected=[CLAUDE], interactive=True, io=io))
     assert len(questions) == 1
     # First run is the quiet presence check; second is the register, both at the root.

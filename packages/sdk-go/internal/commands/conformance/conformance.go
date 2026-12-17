@@ -137,12 +137,18 @@ func Report(root string, federation bool, ignoreContext ...*lejiignore.Context) 
 
 	// Git is a hard core MUST (context-layer.md). Conformance evaluates the directory
 	// it was given, so "not in a repository" is gathered evidence, not missing
-	// evidence: a fail. validate says the same in its git-required finding; the two
-	// no longer contradict each other.
+	// evidence: a fail. Where git gave no answer and the run cannot rule a repository
+	// out (a .git entry stands, an entry on the way up cannot be read, or GIT_DIR,
+	// GIT_WORK_TREE or GIT_COMMON_DIR is inherited), the evidence was unobtainable:
+	// unknown. validate says the same in its git-required finding.
 	gitStatus, gitDetail := Pass, ""
-	if _, inGit := git.Toplevel(root); !inGit {
+	switch git.Answer(root) {
+	case git.NoRepository:
 		gitStatus = Fail
 		gitDetail = "not a git repository here; a degraded copy cannot verify conformance"
+	case git.NoAnswer:
+		gitStatus = Unknown
+		gitDetail = git.NoAnswerText + "; this run could not confirm the repository"
 	}
 	add("git", "core", "the context layer lives in a git repository, versioned with the work it describes",
 		gitStatus, gitDetail)
@@ -178,7 +184,7 @@ func Report(root string, federation bool, ignoreContext ...*lejiignore.Context) 
 	add("owner", "core", "a named primary owner", ownerStatus, "")
 
 	vendorErrors := errorsBy("vendor-adapter-redirect")
-	for _, f := range errorsBy("missing-declared-file") {
+	for _, f := range errorsBy("missing-declared-file", "path-escapes-root") {
 		if slices.Contains(m.VendorAdapters, f.Path) {
 			vendorErrors = append(vendorErrors, f)
 		}
@@ -198,7 +204,12 @@ func Report(root string, federation bool, ignoreContext ...*lejiignore.Context) 
 		indexStatus, firstMsg(indexResult.Findings))
 
 	changelogRel := manifest.EffectiveChangelogPath(m)
-	if fsx.IsFile(filepath.Join(root, changelogRel)) {
+	changelogAbs := filepath.Join(root, changelogRel)
+	// An escaping changelog is read too, so the item fails as the escape rather than
+	// as a changelog that does not exist.
+	changelogEscapes := !fsx.ResolvedWithinRoot(root, changelogAbs)
+	changelogExists := !changelogEscapes && fsx.IsFile(changelogAbs)
+	if changelogExists || changelogEscapes {
 		changelog := validate.CheckChangelogAppendOnly(root, changelogRel, false)
 		var changelogErrors []findings.Finding
 		for _, f := range changelog.Findings {

@@ -192,6 +192,30 @@ func assertGoldenTree(t *testing.T, fixtureRoot, out string, golden goldenTree) 
 			t.Fatalf("exported bytes differ from the golden for content/%s", rel)
 		}
 	}
+	// The route list the boot script reads names exactly the markdown the content
+	// tree carries, so live and exported cannot disagree about what exists.
+	routesRaw, err := os.ReadFile(filepath.Join(contentDir, "_routes.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed struct {
+		Routes []string `json:"routes"`
+	}
+	if err := json.Unmarshal(routesRaw, &listed); err != nil {
+		t.Fatalf("parse content/_routes.json: %v", err)
+	}
+	var markdown []string
+	for _, rel := range goldenFiles {
+		if strings.ToLower(filepath.Ext(rel)) == ".md" {
+			markdown = append(markdown, rel)
+		}
+	}
+	sortedRoutes := append([]string(nil), listed.Routes...)
+	sort.Strings(sortedRoutes)
+	if !equalStrings(sortedRoutes, markdown) {
+		t.Fatalf("content/_routes.json lists exactly the markdown under content/\nextra=%v\nmissing=%v",
+			diffStrings(sortedRoutes, markdown), diffStrings(markdown, sortedRoutes))
+	}
 
 	// Everything else (chrome, vendored assets, fonts) by digest and size.
 	manRaw, err := os.ReadFile(manifestFile)

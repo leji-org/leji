@@ -8,13 +8,16 @@ stdin is not a TTY), so no prompt can fire either."""
 
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
-import pytest
 
+import pytest
 from helpers.copytree import copy_tree
+
 from leji.cli import main
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -68,9 +71,7 @@ def _fixture(
     monkeypatch.setenv("PATH", _stubs(tmp_path, stubs))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir(exist_ok=True)
-    run = lambda *a: subprocess.run(  # noqa: E731
-        ["git", *a], cwd=str(root), check=True, capture_output=True
-    )
+    run = lambda *a: subprocess.run(["git", *a], cwd=str(root), check=True, capture_output=True)
     run("init", "-q")
     run("add", "-A")
     run("-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-qm", "seed")
@@ -166,12 +167,18 @@ def test_start_json_several_hosts_and_no_agent_is_unresolved(
         "node-declared",
         {"leji": VERSION_STUB, "claude": "exit 1", "codex": "exit 1"},
     )
+    # Run from the root itself, as a person in the clone would: the fixes stay bare.
+    monkeypatch.chdir(root)
     code, out, _err = _run(capsys, ["start", "--root", root, "--json"])
     assert code == 0
     doc = _doc(out)
     mcp = next(c for c in doc["checks"] if c["id"] == "mcp")
     assert mcp["status"] == "unresolved"
-    assert mcp["fix"] == ["leji start --agent <name>"]
+    assert mcp["fix"] == [
+        "leji start",
+        "leji doctor --agent claude-code",
+        "leji doctor --agent codex",
+    ]
     assert next(c for c in doc["checks"] if c["id"] == "mcp-shared")["status"] == "n/a"
 
 
@@ -231,3 +238,56 @@ def test_start_no_manifest_is_the_findings_envelope(
     assert doc["command"] == "start"
     assert doc["ok"] is False
     assert isinstance(doc["findings"], list)
+
+
+def _hooks_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hooks_path: str) -> str:
+    """A declared root whose ``core.hooksPath`` is ``hooks_path``, inside the working tree:
+    the hook row's detail names it."""
+    root = _fixture(tmp_path, monkeypatch, "node-declared", {"leji": VERSION_STUB})
+    subprocess.run(
+        ["git", "config", "core.hooksPath", hooks_path], cwd=root, check=True, capture_output=True
+    )
+    return root
+
+
+def _json_bytes(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], encoding: str = "utf-8"
+) -> tuple[int, bytes]:
+    """``main`` over a standard output that is a text stream in ``encoding`` above a byte
+    stream, as a pipe's is: the exit status and the bytes the byte stream received."""
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding)
+    monkeypatch.setattr(sys, "stdout", stream)
+    code = main(argv)
+    stream.flush()
+    return code, raw.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("hooks_path", "written"),
+    [
+        ("gitöhooks", b"git\xc3\xb6hooks"),
+        ("git\x1b[31mhooks\x7f\x9b", b"git\\u001b[31mhooks\x7f\xc2\x9b"),
+    ],
+)
+def test_start_json_writes_each_character_as_the_node_and_go_clis_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hooks_path: str, written: bytes
+) -> None:
+    # ESC stays escaped, as JSON escapes every C0 control; U+007F, and every character
+    # beyond ASCII, U+0080 to U+009F included, is written as itself in UTF-8.
+    root = _hooks_at(tmp_path, monkeypatch, hooks_path)
+    code, out = _json_bytes(monkeypatch, ["start", "--root", root, "--json"])
+    assert code == 0
+    assert b'"detail": "no leji block in ' + written + b'/pre-commit"' in out, out
+    hook = _doc(out.decode("utf-8"))["checks"][3]
+    assert hook["detail"] == f"no leji block in {hooks_path}/pre-commit"
+
+
+def test_start_json_writes_utf8_over_a_standard_output_in_ascii(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _hooks_at(tmp_path, monkeypatch, "gitöhooks")
+    argv = ["start", "--root", root, "--json"]
+    utf8 = _json_bytes(monkeypatch, argv)
+    assert b"git\xc3\xb6hooks" in utf8[1]
+    assert _json_bytes(monkeypatch, argv, "ascii") == utf8, "the same exit status and bytes"

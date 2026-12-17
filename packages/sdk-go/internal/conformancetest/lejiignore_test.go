@@ -314,6 +314,55 @@ func TestLejiIgnoreNoticeIsFrozenAndSaidOncePerContext(t *testing.T) {
 	}
 }
 
+// Mirrors leji-ignore.test.ts "a .leji/.gitignore holding * with CRLF is present, and
+// draws no notice". The file is read with each CRLF as LF, and only that: a lone CR,
+// CR CR LF or any other byte is somebody else's file, and draws the notice. Nothing is
+// rewritten either way.
+func TestLejiIgnoreAFileHoldingStarWithCRLFIsPresentAndDrawsNoNotice(t *testing.T) {
+	for _, row := range []struct {
+		name, before string
+		outcome      lejiignore.Outcome
+	}{
+		{"* then CRLF", "*\r\n", lejiignore.Present},
+		{"* then LF", "*\n", lejiignore.Present},
+		{"* then a lone CR", "*\r", lejiignore.LeftAsIs},
+		{"* then CR CR LF", "*\r\r\n", lejiignore.LeftAsIs},
+		{"* and !keep, CRLF", "*\r\n!keep\r\n", lejiignore.LeftAsIs},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := freshIgnoreCopy(t)
+			if err := os.MkdirAll(layout.Abs(dir, layout.LejiDir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ignoreAbs := layout.Abs(dir, layout.LejiIgnoreRel)
+			if err := os.WriteFile(ignoreAbs, []byte(row.before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var outcome lejiignore.Outcome
+			text := captureStderr(t, func() {
+				var err error
+				outcome, err = lejiignore.EnsureFile(dir, lejiignore.NewContext())
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+			if outcome != row.outcome {
+				t.Fatalf("outcome %q, want %q", outcome, row.outcome)
+			}
+			notice := ""
+			if row.outcome != lejiignore.Present {
+				notice = lejiignore.Notice + "\n"
+			}
+			if text != notice {
+				t.Fatalf("stderr %q, want %q", text, notice)
+			}
+			if body, err := os.ReadFile(ignoreAbs); err != nil || string(body) != row.before {
+				t.Fatalf("bytes untouched: %q", string(body))
+			}
+		})
+	}
+}
+
 func TestLejiIgnoreContextIsPerInvocationNeverPerProcess(t *testing.T) {
 	first, second := freshIgnoreCopy(t), freshIgnoreCopy(t)
 	for _, dir := range []string{first, second} {
@@ -373,8 +422,9 @@ func TestLejiIgnoreNeverWritesThroughAnEntryStandingAtTheTarget(t *testing.T) {
 	}
 
 	// The write side, on the same standing entry: the exclusive create reports it
-	// instead of following it into `decoy.txt`.
-	verdict, werr := fsx.WriteFileGuarded(fsx.GuardRoot(dir), ignoreAbs, "",
+	// instead of following it into `decoy.txt`. The write is handed the resolved root,
+	// so its candidate is spelled under that root, the one spelling the write holds.
+	verdict, werr := fsx.WriteFileGuarded(fsx.GuardRoot(dir), layout.Abs(fsx.GuardRoot(dir), layout.LejiIgnoreRel), "",
 		[]byte(lejiignore.Content), fsx.WriteOptions{Exclusive: true})
 	if werr != nil {
 		t.Fatal(werr)
@@ -496,5 +546,20 @@ func TestLejiIgnoreIsNeverCreatedByAReadOnlyCommand(t *testing.T) {
 	}
 	if _, err := os.Lstat(layout.Abs(dir, layout.LejiDir)); err == nil {
 		t.Fatalf("%s/ must not exist after a read-only command", layout.LejiDir)
+	}
+}
+
+// The leji-ignore suite's copier refuses a seed carrying a link before it copies
+// anything, with the fixture runners' error.
+func TestGitFixtureRefusesASeedCarryingALink(t *testing.T) {
+	seeds := []seed{{From: ".leji-seed", To: ".leji"}}
+	if fixture := os.Getenv(seededRefusalChild); fixture != "" {
+		gitFixture(t, fixtureName(t, fixture), seeds)
+		return
+	}
+	out := refusedInChild(t, "TestGitFixtureRefusesASeedCarryingALink", seedCarryingALink(t))
+	want := "a fixture that declares seeds carries regular files and directories only, and no .git at its root; refused: .leji-seed/link"
+	if !strings.Contains(out, want) {
+		t.Fatalf("the child failed, but not on the refusal %q:\n%s", want, out)
 	}
 }

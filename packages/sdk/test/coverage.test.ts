@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { generateViewer, loadManifest, run, serveViewer, validateManifestObject } from '../dist/index.js';
 import type { Manifest } from '../dist/index.js';
@@ -20,7 +20,15 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const exampleDir = path.join(repoRoot, 'examples', 'monorepo');
 
 // realpath the tmp dir: on macOS /tmp is a symlink, which the git/realpath paths resolve.
-const tmpdir = (prefix: string): string => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+const temps: string[] = [];
+const tmpdir = (prefix: string): string => {
+   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+   temps.push(dir);
+   return dir;
+};
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 const copyExample = (): string => {
    const d = tmpdir('leji-cov-');
    copyTree(exampleDir, d);
@@ -96,7 +104,7 @@ test('git helpers cover committed, untracked, dirty, deleted, and no-git states'
    fs.writeFileSync(file, 'changed');
    assert.equal(gitLastModified(dir, 'a.md'), null); // dirty working tree -> null
    fs.rmSync(file);
-   assert.equal(gitShowHead(dir, 'a.md'), null); // deleted on disk -> realpath throws -> null
+   assert.equal(gitShowHead(dir, 'a.md'), 'hello'); // deleted on disk -> its committed copy
    const nogit = tmpdir('leji-nogit-');
    assert.equal(gitShowHead(nogit, 'a.md'), null); // outside git -> null
    assert.equal(gitToplevel(nogit), null);

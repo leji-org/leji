@@ -20,7 +20,7 @@
       "/properties/freshness/properties/reviewAfter/description": "Fecha ISO 8601 a partir de la cual conviene revisar el perfil por si está desactualizado.",
       "/properties/host/description": "El host de agente que ejecuta este agente, por ejemplo \"claude-code\", \"codex\" o \"cursor\". Omítalo en los perfiles independientes del host.",
       "/properties/invocation/description": "Cómo invocar este agente como una CLI externa. Omítalo cuando se trate del agente residente del propio host.",
-      "/properties/invocation/properties/command/description": "Plantilla de comando para invocar este agente desde un shell. Debe llevar el marcador <prompt> como palabra de shell propia y sin comillas; el pattern solo comprueba que el punto de sustitución existe, y su colocación la fija la especificación.",
+      "/properties/invocation/properties/command/description": "Plantilla de comando para invocar este agente desde un shell. Debe llevar el marcador <prompt> como palabra de shell propia y sin comillas; el pattern solo comprueba que el punto de sustitución existe, y su colocación la establece la especificación.",
       "/properties/invocation/properties/constraints/description": "Restricciones operativas que conviene que una máquina conozca, por ejemplo límites de longitud del prompt o tiempos de espera."
     },
     "example": {
@@ -104,7 +104,7 @@
       "/properties/mounts/items/properties/requiredWhen/description": "Condiciones de tarea en las que un lector debe resolver este montaje o fallar en cerrado."
     },
     "example": {
-      "source": "1fccbf70bba6d629e338183ef7f1ddae193eb5f8",
+      "source": "83a6b6af79705bc23987d8a2b9a1bd3aeba902ce",
       "strings": {
         "/entries/0/title": "Adoptar la capa de contexto Leji",
         "/entries/1/title": "Glosario",
@@ -115,7 +115,7 @@
     }
   },
   "context-manifest": {
-    "source": "dbf1d5fc26c5c68854e503831edc76143697ab43",
+    "source": "099fda48ac13af8ed19bb8f2bb4e78889da8778a",
     "strings": {
       "/title": "Manifiesto del contexto de Leji (leji.json)",
       "/description": "El punto de entrada para máquinas de una capa de contexto Leji. Vive en la raíz del repositorio con el nombre leji.json.",
@@ -124,13 +124,13 @@
       "/properties/description/description": "Resumen en una línea de lo que abarca esta capa de contexto.",
       "/properties/rootPath/description": "La raíz del contexto, como ruta POSIX relativa a la raíz del repositorio. Declara dónde vive la capa de contexto; no recalcula las rutas que gobierna: las entradas del índice, las páginas fijadas, las rutas de los perfiles y toda otra ruta de los artefactos Leji se resuelven desde la raíz del repositorio. El `homepage`, el `logo` y el `favicon` del visor son la excepción: se escriben relativos a la raíz del contexto, y también se acepta una ruta relativa a la raíz del repositorio que quede bajo ella.",
       "/properties/bootProfilePath/description": "Ruta al perfil de arranque, el punto de entrada independiente del agente por el que empiezan todos los hosts y todas las personas.",
-      "/properties/categories/description": "Correspondencia entre categoría lógica y archivo de índice. Las claves son los cinco identificadores de categoría, y cada una apunta a uno o más archivos de índice curados que enumeran el contenido de esa categoría.",
+      "/properties/categories/description": "Correspondencia entre categoría lógica y archivo de índice. Las claves son los cinco identificadores de categoría, y cada una apunta a uno o más archivos de índice mantenidos a mano que enumeran el contenido de esa categoría.",
       "/properties/categories/properties/domain/description": "Dónde vive el contenido de domain: el lenguaje del negocio y la semántica del producto.",
       "/properties/categories/properties/system/description": "Dónde vive el contenido de system: la arquitectura y los invariantes que todo cambio respeta.",
       "/properties/categories/properties/practice/description": "Dónde vive el contenido de practice: las convenciones y los patrones probados.",
       "/properties/categories/properties/governance/description": "Dónde vive el contenido de governance: las salvaguardas de agentes y las reglas operativas.",
       "/properties/categories/properties/decisions/description": "Dónde viven los registros de decisión: registros fechados de por qué las cosas son como son.",
-      "/$defs/categoryMapping/properties/indexes/description": "Uno o más archivos de índice para esta categoría, con rutas relativas a la raíz del repositorio. Cada archivo de índice es markdown curado que lleva un bloque `leji-index` delimitado cuyas líneas `- path: <directorio-o-archivo>` seleccionan el contenido que pertenece a esta categoría. El contenido se queda donde vive; el archivo de índice solo declara su inclusión.",
+      "/$defs/categoryMapping/properties/indexes/description": "Uno o más archivos de índice para esta categoría, con rutas relativas a la raíz del repositorio. Cada archivo de índice es markdown mantenido a mano que lleva un bloque `leji-index` delimitado cuyas líneas `- path: <directorio-o-archivo>` seleccionan el contenido que pertenece a esta categoría. El contenido se queda donde vive; el archivo de índice solo declara su inclusión.",
       "/properties/machine/description": "Ubicación de los artefactos legibles por máquinas: el índice, el registro de cambios, los perfiles y los registros de decisión.",
       "/properties/machine/properties/indexPath/description": "Ruta al índice del contexto generado.",
       "/properties/machine/properties/changelogPath/description": "Ruta al registro de cambios del contexto legible por máquinas.",
@@ -138,7 +138,7 @@
       "/properties/machine/properties/decisionRecordsPath/description": "Directorio que contiene los registros de decisión.",
       "/properties/agents/description": "Vinculación entre rol y perfil de agente. Las claves son identificadores de rol (por ejemplo \"thought-partner\" o \"reviewer\") y los valores son rutas a documentos de perfil de agente. Los protocolos convocan roles; este mapa decide quién los ocupa.",
       "/properties/actors/description": "Registro opcional de los actores que pueden ocupar roles. Las claves son identificadores de actor estables. Cada actor declara los roles para los que es elegible y una plantilla de comando por rol. Úselo cuando un rol tenga más de un actor elegible, o cuando un mismo actor necesite una invocación distinta según el rol que ocupe; cualquiera de las dos razones basta por sí sola. Un rol con un único actor que solo necesita un comando ya queda servido por el host y la invocation del propio perfil de agente.",
-      "/properties/owners/description": "Quién responde por la salud de la capa de contexto. Los responsables responden de que la capa de contexto siga vigente y podada; no la escriben ni la curan en solitario (governance.md).",
+      "/properties/owners/description": "Quién responde por la salud de la capa de contexto. Los responsables responden de que la capa de contexto siga vigente y podada; no la escriben ni la editan en solitario (governance.md).",
       "/properties/owners/properties/primary/description": "La persona que responde de la actualidad de la capa de contexto. Las capas de contexto sin responsable se pudren.",
       "/properties/owners/properties/continuity/description": "Opcional. Otra persona que asume esa misma responsabilidad cuando la principal no está disponible o se aparta; las adopciones asistidas deberían nombrar a alguien antes de que la ayuda externa se retire. Volver a nombrar a la persona principal no aporta continuidad alguna, y un agente no puede ocupar el puesto: los responsables son personas que responden.",
       "/$defs/owner/properties/name/description": "El nombre de la persona.",
@@ -150,7 +150,7 @@
       "/properties/federation/properties/mounts/description": "Cada montaje es una capa de contexto hermana que se lee en una versión fijada a través de una proyección de la capa hidratada por el resolutor, y que conserva su propio repositorio, sus responsables y su proceso de revisión y aprobación. El contenido materializado vive en la caché del resolutor, ignorada por git, y nunca se confirma aquí.",
       "/properties/federation/properties/mounts/items/properties/name/description": "El nombre de la capa hermana; debe coincidir con el `name` de su propio manifiesto.",
       "/properties/federation/properties/mounts/items/properties/source/description": "Localizador de repositorio normalizado de la capa hermana: una URL remota https://, ssh:// o de estilo SCP. Es la raíz de resolución y el espacio de nombres de la fijación. Las rutas del sistema de archivos local solo son válidas en las indicaciones locales de la máquina, nunca aquí.",
-      "/properties/federation/properties/mounts/items/properties/pin/description": "Id de commit completo e inmutable (SHA-1 o SHA-256) de la revisión de la hermana que lee esta anfitriona. Es el estado deseado que guarda el manifiesto: actualizar una fijación es una curación deliberada y revisada.",
+      "/properties/federation/properties/mounts/items/properties/pin/description": "Id de commit completo e inmutable (SHA-1 o SHA-256) de la revisión de la hermana que lee esta anfitriona. Es el estado deseado que guarda el manifiesto: actualizar una fijación es una labor editorial deliberada y revisada.",
       "/properties/federation/properties/mounts/items/properties/trackingRef/description": "Referencia testigo completamente cualificada en el origen (refs/heads/* o refs/tags/*) contra la que se comparan el informe de fijaciones desactualizadas y la alcanzabilidad en la federación; opcional. Si falta, se usa la rama por defecto que anuncia el origen y queda recogida en la salida del comando.",
       "/properties/federation/properties/mounts/items/properties/owner/description": "El responsable de la capa hermana. La responsabilidad se queda en el equipo de la hermana; la anfitriona nunca absorbe su contenido.",
       "/properties/federation/properties/mounts/items/properties/role/description": "Qué lleva esta capa hermana, en prosa, por ejemplo \"contexto del lado del producto\". Es para personas; el enrutamiento usa los campos estructurados de más abajo.",
@@ -166,12 +166,12 @@
       "/properties/viewer/properties/favicon/description": "Favicon para el visor, como una ruta bajo la raíz del contexto (por ejemplo \"assets/icon.svg\"). Por defecto, la marca de Leji.",
       "/properties/viewer/properties/homepage/description": "La página de inicio del visor, como una ruta relativa a la raíz del contexto (por ejemplo \"README.md\"). Por defecto, el overview.md sembrado.",
       "/properties/viewer/properties/pins/description": "Páginas fijadas en lo alto de la barra lateral: rutas markdown relativas a la raíz del repositorio, o {path, label} si quiere una etiqueta propia. Fijar el perfil de arranque sustituye su línea por defecto.",
-      "/properties/viewer/properties/groupOrder/description": "Secuencia curada de los grupos de la barra lateral, por su etiqueta exacta (el H1 del archivo de índice). Los grupos enumerados van primero en este orden; los que no se enumeran siguen en el orden derivado.",
+      "/properties/viewer/properties/groupOrder/description": "Secuencia mantenida a mano de los grupos de la barra lateral, por su etiqueta exacta (el H1 del archivo de índice). Los grupos enumerados van primero en este orden; los que no se enumeran siguen en el orden derivado.",
       "/properties/viewer/properties/theme/description": "Sobrescrituras del tema del visor.",
-      "/properties/viewer/properties/theme/properties/primary/description": "Color principal o de acento, como color CSS hexadecimal (por ejemplo \"#009F71\"). Gobierna el marco del visor, los estados activos y los acentos de los diagramas; los enlaces del cuerpo y el código en línea usan el tono accesible fijo, salvo que viewer.theme.link aporte uno que supere la comprobación de contraste.",
-      "/properties/viewer/properties/theme/properties/link/description": "Color de los enlaces, como color CSS hexadecimal (por ejemplo \"#5A50F9\"). Se aplica a los enlaces del cuerpo y al código en línea solo cuando alcanza un 4,5:1 frente al fondo del código en línea, el más estrecho de los dos fondos sobre los que se apoyan; si no, se mantiene el tono accesible fijo y `leji view` / `leji export` avisan.",
+      "/properties/viewer/properties/theme/properties/primary/description": "Color principal o de acento, como color CSS hexadecimal (por ejemplo \"#009F71\"). Gobierna el marco del visor, los estados activos y los acentos de los diagramas. Cuando se define, colorea además los enlaces del cuerpo, el código en línea y los encabezados con un tono de su propio matiz, que en el esquema claro se oscurece hasta alcanzar un 4,5:1 sobre cada fondo claro en el que se apoya (el código en línea queda sobre un tinte claro del mismo matiz) y en el esquema oscuro se aclara frente a los fondos oscuros. Si no se define, el visor conserva los tonos fijos de Leji.",
+      "/properties/viewer/properties/theme/properties/link/description": "Color de los enlaces, como color CSS hexadecimal (por ejemplo \"#5A50F9\"). Se aplica a los enlaces del cuerpo y al código en línea solo en el esquema claro, y solo cuando alcanza un 4,5:1 sobre cada fondo claro en el que se apoyan; si no, se mantiene el tono derivado de viewer.theme.primary (el tono accesible fijo cuando no se define ningún primary) y `leji view` / `leji export` avisan. El esquema oscuro nunca aplica el color de enlace que se haya configurado.",
       "/properties/viewer/properties/theme/properties/appearance/description": "El esquema de color con el que renderiza el visor: `system` (el valor por defecto) sigue al sistema operativo del lector; `light` y `dark` renderizan ese esquema en todos los sistemas. No hay un conmutador para el lector; la elección es de la capa.",
-      "/properties/viewer/properties/mermaid/description": "Renderiza como diagramas en el visor los bloques de código ```mermaid delimitados. Por defecto, true.",
+      "/properties/viewer/properties/mermaid/description": "Renderiza como diagramas en el visor los bloques de código mermaid delimitados. Por defecto, true.",
       "/properties/viewer/properties/poweredBy/description": "Muestra la pequeña marca \"Powered by Leji\" en una esquina del visor. Por defecto, true; póngalo en false para quitarla.",
       "/properties/viewer/properties/categoryEmojis/description": "Sobrescribe el emoji que aparece por defecto junto a cada categoría en el mapa de la capa generado. (Los grupos de la barra lateral se etiquetan con el H1 de cada archivo de índice.)"
     },

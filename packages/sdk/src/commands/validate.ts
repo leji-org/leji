@@ -6,16 +6,18 @@ import {
    isFile,
    readText,
    readTextWithin,
-   resolvedPath,
+   resolvedUnderRoot,
    resolvedWithinRoot,
    stripSlash,
    underPath,
 } from '../lib/fsx.js';
 import { parseFrontmatter } from '../lib/frontmatter.js';
-import { gitShowHead, gitToplevel } from '../lib/git.js';
+import { GIT_NO_ANSWER, gitAnswer, gitShowHead } from '../lib/git.js';
+import { profileFileMatcher, readReviewAfter } from '../lib/horizon.js';
 import {
    type ScannedProfile,
    duplicateIdFindings,
+   entryStanding,
    findingKey,
    profileInheritanceFindings,
    readJsonArtifact,
@@ -37,9 +39,9 @@ import {
    loadManifest,
 } from '../lib/manifest.js';
 import { parseMountBlocks, valueRepresentationError } from '../lib/mountblock.js';
-import { cacheKeyFor, normalizeSource, validTrackingRef } from '../lib/mounts.js';
+import { cacheKeyFor, normalizeSource, trackedCacheFiles, validTrackingRef } from '../lib/mounts.js';
 import { SUPPORTED_LINES, schemaErrors } from '../lib/schemas.js';
-import { byteCompare } from '../lib/text.js';
+import { byteCompare, isScalarString } from '../lib/text.js';
 import { checkIndex, stableStringify } from './indexgen.js';
 
 /** Vendor entrypoint files checked for the redirect rule even when undeclared. */
@@ -79,8 +81,16 @@ function compareByDateId(a: ChangelogEntry, b: ChangelogEntry): number {
    return ai < bi ? -1 : ai > bi ? 1 : 0;
 }
 
+/** Containment is judged before existence: a declared path whose link leaves the root
+ * is reported as the escape whatever stands at its target, so a dangling link out of
+ * the tree never reads as a file to create. */
 function checkDeclaredFile(root: string, rel: string, what: string, findings: Finding[]): boolean {
-   if (!isFile(path.join(root, rel))) {
+   const abs = path.join(root, rel);
+   if (!resolvedWithinRoot(path.resolve(root), abs)) {
+      findings.push(finding('path-escapes-root', 'error', `${what} resolves outside the layer root`, rel));
+      return false;
+   }
+   if (!isFile(abs)) {
       findings.push(finding('missing-declared-file', 'error', `${what} declared in leji.json does not exist`, rel));
       return false;
    }
@@ -143,7 +153,17 @@ function checkCategories(root: string, manifest: Manifest, findings: Finding[]):
    }
    for (const category of mapped) {
       for (const indexRel of manifest.categories[category]!.indexes) {
-         if (!isFile(path.join(root, indexRel))) {
+         const indexAbs = path.join(root, indexRel);
+         if (!resolvedWithinRoot(path.resolve(root), indexAbs)) {
+            findings.push(
+               finding(
+                  'path-escapes-root',
+                  'error',
+                  `${category} index file resolves outside the layer root`,
+                  indexRel,
+               ),
+            );
+         } else if (!isFile(indexAbs)) {
             findings.push(
                finding('category-index-missing', 'error', `${category} index file does not exist`, indexRel),
             );
@@ -163,6 +183,27 @@ function checkCategories(root: string, manifest: Manifest, findings: Finding[]):
    // category to resolve to at least one governed document (empty isn't populated).
    const scan = scanCategories(root, manifest);
    findings.push(...scan.findings);
+   // A block the reader refused is read as declaring nothing, and the checks below run
+   // on what is left, so the refusal is an error at the document. A file the profile
+   // set or the decision-record scan also reads has it reported under that scan's own
+   // rule. Paths compare folded, because an `agents` entry or an index's file entry may
+   // spell a file another way, and a file is reported once, at the spelling that sorts
+   // first, which is the first the scan's byte order gives. The two scans run again
+   // only once a block has been refused.
+   let reportedElsewhere: Set<string> | undefined;
+   const reported = new Set<string>();
+   for (const doc of scan.docs) {
+      if (doc.frontmatterError === undefined) continue;
+      reportedElsewhere ??= new Set(
+         [...scanProfileSet(root, manifest), ...scanDecisionRecords(root, manifest)].map((p) =>
+            path.posix.normalize(p.relPath),
+         ),
+      );
+      const folded = path.posix.normalize(doc.relPath);
+      if (reportedElsewhere.has(folded) || reported.has(folded)) continue;
+      reported.add(folded);
+      findings.push(finding('document-frontmatter', 'error', doc.frontmatterError, doc.relPath));
+   }
    const populated = new Set(scan.docs.map((d) => d.category));
    for (const category of mapped) {
       if (!populated.has(category)) {
@@ -208,6 +249,26 @@ function checkCategories(root: string, manifest: Manifest, findings: Finding[]):
             ),
          );
       }
+   }
+   // Route, freshness and the index read a value the horizon pattern refuses as no
+   // horizon, so it is reported here, where it was written. A document that is a file
+   // of the profile set, under whatever spelling, is left to the profile schema check,
+   // which checks the same pattern.
+   let isProfileFile: ((relPath: string) => boolean) | undefined;
+   for (const doc of scan.docs) {
+      if (doc.kind !== 'intent') continue;
+      const { declared, horizon } = readReviewAfter(doc.frontmatter);
+      if (!declared || horizon !== null) continue;
+      isProfileFile ??= profileFileMatcher(root, manifest);
+      if (isProfileFile(doc.relPath)) continue;
+      findings.push(
+         finding(
+            'freshness-invalid',
+            'error',
+            'freshness.reviewAfter is not a date written YYYY-MM-DD (month 01-12, day 01-31), so the document has no review horizon; write the date that way or remove freshness.reviewAfter',
+            doc.relPath,
+         ),
+      );
    }
    for (const [key, rel] of Object.entries(manifest.machine ?? {})) {
       if (typeof rel === 'string' && !underPath(rel, manifest.rootPath)) {
@@ -260,10 +321,10 @@ function checkVendorAdapters(root: string, manifest: Manifest, findings: Finding
    const candidates = new Set([...declared, ...KNOWN_VENDOR_FILES]);
    for (const rel of candidates) {
       const abs = path.join(root, rel);
-      if (!isFile(abs)) continue;
       // A vendor entrypoint symlinking outside root is not read (adopt treats such
       // files as absent too).
       if (!resolvedWithinRoot(path.resolve(root), abs)) continue;
+      if (!isFile(abs)) continue;
       if (!readText(abs).includes(manifest.bootProfilePath)) {
          findings.push(
             finding(
@@ -348,7 +409,6 @@ function checkActors(root: string, manifest: Manifest, findings: Finding[]): voi
    for (const [role, rel] of Object.entries(manifest.agents ?? {})) {
       if (!actorBackedRoles.has(role)) continue;
       const abs = path.join(root, rel);
-      if (!isFile(abs)) continue;
       void profilesDir;
       const fm = parseFrontmatter(readTextWithin(path.resolve(root), abs) ?? '');
       const data = fm.data as { invocation?: unknown } | null;
@@ -413,21 +473,15 @@ function checkBootAgentsDefault(root: string, manifest: Manifest, findings: Find
 
 /** Warn on a `.leji/` directory under the context root that is not the repository's own
  * `.leji/`: the tool tree's location before 1.4.0, which nothing current writes. A root
- * context has only the live tree. The real paths are compared so a symlink to the root
- * tree is the live tree; an unresolvable side counts as different, never a failure. */
+ * context has only the live tree. The locations the walk from the root gives are
+ * compared, so a symlink to the root tree is the live tree, and one that leaves the root
+ * names nothing in the repository to remove, so it is not reported. */
 function checkLegacyLejiDir(root: string, manifest: Manifest, findings: Finding[]): void {
    const base = stripSlash(manifest.rootPath);
    if (base === '' || base === '.') return;
-   const candidate = path.join(root, base, '.leji');
-   if (!isDir(candidate)) return;
-   let same = false;
-   try {
-      const real = resolvedPath(candidate);
-      same = real !== null && real === resolvedPath(path.join(root, '.leji'));
-   } catch {
-      // A resolver can still throw (a symlink removed mid-resolution): different.
-   }
-   if (same) return;
+   const real = resolvedUnderRoot(root, path.join(root, base, '.leji'));
+   if (real === null || !isDir(real)) return;
+   if (real === resolvedUnderRoot(root, path.join(root, '.leji'))) return;
    const rel = `${base}/.leji`;
    findings.push(
       finding(
@@ -494,10 +548,12 @@ function checkFederationMounts(root: string, manifest: Manifest, findings: Findi
    // Availability is reported only for cleanly declared mounts (never for a name
    // the manifest lies about), once per name.
    const warned = new Set<string>();
+   let tracked: boolean | undefined;
    for (const mount of mounts) {
       if (badNames.has(mount.name) || warned.has(mount.name)) continue;
       warned.add(mount.name);
-      if (mountProjectionDir(root, mount) === null) {
+      tracked ??= trackedCacheFiles(root).state !== 'none';
+      if (mountProjectionDir(root, mount, tracked) === null) {
          findings.push(
             finding(
                'mount-unavailable',
@@ -686,16 +742,24 @@ export function mountSurfacingFindings(root: string, manifest: Manifest): Findin
  * materialized here. The cache key is derived from the declaration itself, so there
  * is no state file to read and nothing to fall out of step with the manifest; a
  * projection counts only when it carries its completion marker, since a directory
- * without one is an entry that was never published. */
+ * without one is an entry that was never published. A cache the repository tracks, or
+ * whose tracking git cannot list, is not this machine's: `tracked` is that answer when
+ * the caller already has it. */
 export function mountProjectionDir(
    root: string,
    mount: { name: string; source?: string; pin?: string },
+   tracked?: boolean,
 ): string | null {
    if (typeof mount.source !== 'string' || typeof mount.pin !== 'string') return null;
    const identity = normalizeSource(mount.source);
    if (identity === null) return null;
+   if (tracked ?? trackedCacheFiles(root).state !== 'none') return null;
    const projection = path.join(root, '.leji', 'mounts', 'cache', cacheKeyFor(identity, mount.pin), 'projection');
-   return isFile(path.join(projection, 'complete')) ? projection : null;
+   // The marker is tested at the location the walk from the root gives it, so one reached
+   // through a link that leaves the root is not there. The projection is returned as
+   // spelled under the root as given.
+   const marker = resolvedUnderRoot(root, path.join(projection, 'complete'));
+   return marker !== null && isFile(marker) ? projection : null;
 }
 
 function checkProfilesAndDecisions(root: string, manifest: Manifest, findings: Finding[]): void {
@@ -711,7 +775,9 @@ function checkProfilesAndDecisions(root: string, manifest: Manifest, findings: F
    // resolution that cannot complete is an error (the derived file alone is not
    // the profile). Resolved against the whole roster, bound out-of-directory
    // profiles included.
-   findings.push(...profileInheritanceFindings(scanProfileSet(root, manifest)));
+   const profileSet = scanProfileSet(root, manifest);
+   findings.push(...profileInheritanceFindings(profileSet));
+   checkProfileReads(root, profileSet, findings);
 
    const decisions = scanDecisionRecords(root, manifest);
    const decisionIds: { id: unknown; relPath: string }[] = [];
@@ -733,6 +799,39 @@ function checkProfilesAndDecisions(root: string, manifest: Manifest, findings: F
             where,
          ),
       );
+   }
+}
+
+/** A `requiredRead` entry that names nothing in the layer is a warning at the profile
+ * that lists it: a role would start without part of the reading it declares. */
+function checkProfileReads(root: string, profiles: ScannedProfile[], findings: Finding[]): void {
+   for (const profile of profiles) {
+      // A profile the scan refused already carries its error, and its entries are not judged again.
+      if (profile.findings.length > 0) continue;
+      // The scan's frontmatter is the file's own, never the resolved profile, so an
+      // inherited entry is reported once, at the file that holds the line to edit.
+      const entries = profile.frontmatter?.requiredRead;
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+         if (typeof entry !== 'string') continue;
+         // An entry no filesystem call can take is decided on its spelling, before anything
+         // is read: Node refuses a NUL, and writes U+FFFD for an unpaired surrogate, so a
+         // lookup would answer for a name the profile never wrote.
+         const standing = entry.includes('\u0000') || !isScalarString(entry) ? 'missing' : entryStanding(root, entry);
+         let tail: string;
+         if (standing === 'escapes') tail = 'escapes the layer root';
+         else if (standing === 'missing') tail = 'does not exist';
+         else if (standing === 'other') tail = 'is neither a file nor a directory';
+         else if (standing === 'file' && entry.endsWith('/')) tail = 'is not a directory';
+         else continue;
+         // No output can encode an unpaired surrogate, so it is written as `\uXXXX`, the form
+         // a JSON encoder gives it; the schema refuses a backslash in an entry, so the escape
+         // cannot be mistaken for authored text.
+         const shown = entry.replace(/\p{Surrogate}/gu, (s) => '\\u' + s.charCodeAt(0).toString(16).padStart(4, '0'));
+         findings.push(
+            finding('profile-read-missing', 'warning', `requiredRead entry "${shown}" ${tail}`, profile.relPath),
+         );
+      }
    }
 }
 
@@ -915,12 +1014,15 @@ export function checkChangelogAppendOnly(root: string, rel: string, strict = fal
       ).map((f) => ({ ...f, path: rel })),
    );
 
-   if (gitToplevel(root) === null) {
+   const answer = gitAnswer(root);
+   if (answer !== 'repository') {
       findings.push(
          finding(
             'changelog-unverifiable',
             strict ? 'error' : 'warning',
-            'not a git repository; append-only discipline cannot be verified',
+            answer === 'no-answer'
+               ? `${GIT_NO_ANSWER}; append-only discipline cannot be verified`
+               : 'not a git repository; append-only discipline cannot be verified',
             rel,
          ),
       );
@@ -1183,12 +1285,15 @@ export function validateLayer(root: string, opts: { content?: boolean } = {}): V
    // Git is required at core and above (context-layer.md, Requirements): history,
    // currency, and append-only integrity derive from it. A non-git copy is a
    // degraded read, not a canonical layer: warn rather than pass silently.
-   if (gitToplevel(root) === null) {
+   const answer = gitAnswer(root);
+   if (answer !== 'repository') {
       findings.push(
          finding(
             'git-required',
             'warning',
-            'context layer is not in a git repository; core conformance requires git (a degraded, no-git copy cannot claim conformance)',
+            answer === 'no-answer'
+               ? `${GIT_NO_ANSWER}; core conformance requires git, and this run could not confirm the repository`
+               : 'context layer is not in a git repository; core conformance requires git (a degraded, no-git copy cannot claim conformance)',
             'leji.json',
          ),
       );
@@ -1207,10 +1312,16 @@ export function validateLayer(root: string, opts: { content?: boolean } = {}): V
    checkProfilesAndDecisions(root, manifest, findings);
    checkLinks(root, manifest, findings);
 
+   // An index or changelog path that resolves outside the root is read (and reported
+   // as the escape) at every level, whatever stands at its target: below `indexed` a
+   // missing target is otherwise silent, and at it a missing artifact.
+   const rootAbs = path.resolve(root);
    const indexRel = effectiveIndexPath(manifest);
-   const indexExists = isFile(path.join(root, indexRel));
-   if (levelAtLeast(level, 'indexed') || indexExists) {
-      if (!levelAtLeast(level, 'indexed') && indexExists) {
+   const indexAbs = path.join(root, indexRel);
+   const indexEscapes = !resolvedWithinRoot(rootAbs, indexAbs);
+   const indexExists = !indexEscapes && isFile(indexAbs);
+   if (levelAtLeast(level, 'indexed') || indexExists || indexEscapes) {
+      if (!levelAtLeast(level, 'indexed') && (indexExists || indexEscapes)) {
          const stored = readJsonArtifact(root, indexRel);
          if (stored.finding) findings.push(stored.finding);
          else {
@@ -1234,10 +1345,12 @@ export function validateLayer(root: string, opts: { content?: boolean } = {}): V
    }
 
    const changelogRel = effectiveChangelogPath(manifest);
-   const changelogExists = isFile(path.join(root, changelogRel));
-   if (levelAtLeast(level, 'indexed') && !changelogExists) {
+   const changelogAbs = path.join(root, changelogRel);
+   const changelogEscapes = !resolvedWithinRoot(rootAbs, changelogAbs);
+   const changelogExists = !changelogEscapes && isFile(changelogAbs);
+   if (levelAtLeast(level, 'indexed') && !changelogExists && !changelogEscapes) {
       findings.push(finding('changelog-required', 'error', `changelog ${changelogRel} does not exist`, changelogRel));
-   } else if (changelogExists) {
+   } else if (changelogExists || changelogEscapes) {
       findings.push(...checkChangelogAppendOnly(root, changelogRel).findings);
    }
 

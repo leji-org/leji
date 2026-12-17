@@ -10,7 +10,7 @@
 # Bypass for a confirmed false positive (last resort): git commit --no-verify
 
 if ! command -v trufflehog >/dev/null 2>&1; then
-   echo "⚠ trufflehog not installed — skipping local secret scan (CI still scans)."
+   echo "⚠ trufflehog not installed. Skipping local secret scan (CI still scans)."
    echo "  Install: brew install trufflehog  (or https://github.com/trufflesecurity/trufflehog)"
    exit 0
 fi

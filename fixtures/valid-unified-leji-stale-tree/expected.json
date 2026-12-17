@@ -1,7 +1,13 @@
 {
   "validate": {
     "exit": 0,
-    "findings": []
+    "findings": [
+      {
+        "rule": "legacy-leji-dir",
+        "severity": "warning",
+        "path": "docs/.leji"
+      }
+    ]
   },
   "conformance": {
     "exit": 0,

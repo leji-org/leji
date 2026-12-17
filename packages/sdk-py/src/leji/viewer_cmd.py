@@ -15,28 +15,45 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
+import stat
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
-import re
-
+from .diskname import name_key, shown_name
 from .findings import Finding
 from .frontmatter import parse_frontmatter
 from .fsx import (
+    _IO_REPARSE_TAG_MOUNT_POINT,
+    _reserved_before_normalizing,
+    guard_root,
+    guarded_write,
     open_verified_source,
+    placed_under_root,
     read_all,
-    resolved_path,
-    resolved_path_under,
+    resolved_under_root,
     resolved_within_root,
+    rooted,
     strip_slash,
     under_path,
     verified_target_read,
     walk_tree,
     write_file_guarded,
 )
-from .indexgen import generate_index
+from .indexgen import JS_WHITESPACE as _JS_WS
+from .indexgen import first_heading, generate_index
+from .layer import (
+    ScannedProfile,
+    read_governed_text,
+    resolve_agent_profile,
+    resolve_category_assignments,
+    scan_agent_profiles,
+    scan_decision_records,
+    scan_profile_set_with,
+)
 from .layout import (
     LEJI_DIR,
     LEJI_IGNORE_REL,
@@ -46,14 +63,6 @@ from .layout import (
     writable_target,
 )
 from .leji_ignore import LejiIgnoreContext, ensure_leji_ignore_file
-from .layer import (
-    ScannedProfile,
-    resolve_agent_profile,
-    resolve_category_assignments,
-    scan_agent_profiles,
-    scan_decision_records,
-    scan_profile_set_with,
-)
 from .manifest import (
     CATEGORY_IDS,
     Manifest,
@@ -61,7 +70,7 @@ from .manifest import (
     effective_index_path,
     effective_viewer_title,
 )
-from .mounts import mount_status, read_text_within
+from .mounts import mount_status
 from .schemas import templates_dir
 
 CATEGORY_LABELS = {
@@ -152,23 +161,33 @@ def _resolve_theme_color(manifest: Manifest, findings: list[Finding]) -> str:
     return DEFAULT_THEME_COLOR
 
 
-# The ground the link tone is measured against: the inline-code background
-# (`--leji-code-bg` in assets/vue.css). Body links land on white and inline code on
-# this, and this is the narrower of the two: the fixed tone is 5.15:1 on white but
-# 4.56:1 here, so a color clearing AA here clears white too, and one check covers
-# both. Mirrors the Node SDK's LINK_GROUND.
+# The inline-code ground of a context layer that sets no primary (`--leji-code-bg` in
+# assets/vue.css), and with the page and the striped row one of the three light
+# grounds an authored link is measured on. It is the narrowest of them: the fixed
+# tone is 5.15:1 on white but 4.56:1 here. A context layer that sets a primary paints the
+# tint that primary derives instead, and the link is measured on that. Mirrors the
+# Node SDK's LINK_GROUND.
 LINK_GROUND = "#E8F4EE"
+
+# The light grounds a link lands on besides the inline-code ground: the page, and
+# the striped table row (`tr:nth-child(2n)` in assets/vue.css).
+LIGHT_PAGE = "#FFFFFF"
+STRIPED_ROW = "#F8F8F8"
 
 # WCAG AA for normal-size text.
 LINK_CONTRAST_FLOOR = 4.5
 
 
-def _resolve_theme_link(theme: Optional[dict], findings: list[Finding]) -> Optional[str]:
-    """The viewer's body-link tone: viewer.theme.link when it is a hex color that stays
-    readable on the ground above, else None: the stylesheet's fixed accessible tone
-    stands and nothing is emitted, so the layer renders exactly as it did without the
-    field. Either refusal warns, naming the value the author wrote. Mirrors the Node
-    SDK's resolveThemeLink, rule name and messages included.
+def _resolve_theme_link(
+    theme: dict | None, code_ground: str | None, findings: list[Finding]
+) -> str | None:
+    """The viewer's light body-link tone: viewer.theme.link when it is a hex color that
+    stays readable on every light ground it lands on, else None: the tone below it
+    stands (the one the primary derives, or the stylesheet's fixed accessible tone
+    when there is no primary) and no link of the author's is emitted. Either refusal
+    warns, naming the value the author wrote and the tone that stands. `code_ground`
+    is the derived code ground when a primary is set, else None for the fixed one.
+    Mirrors the Node SDK's resolveThemeLink, rule name and messages included.
 
     Only a MISSING key is absent. The schema accepts `link: ""` and `link: "   "` as
     strings, so they are present-but-not-a-color: they take the predicate like any
@@ -176,30 +195,30 @@ def _resolve_theme_link(theme: Optional[dict], findings: list[Finding]) -> Optio
     configured = (theme or {}).get("link")
     if configured is None:
         return None
+    stands = "the fixed accessible tone" if code_ground is None else "the tone the primary derives"
     if not SAFE_CSS_COLOR.fullmatch(configured):
         findings.append(
             Finding(
                 "viewer-theme-link-contrast",
                 "warning",
-                f'viewer.theme.link "{configured}" is not a hex color; '
-                "body links keep the fixed accessible tone",
+                f'viewer.theme.link "{configured}" is not a hex color; body links keep {stands}',
             )
         )
         return None
     # SAFE_CSS_COLOR admits exactly the hex lengths _parse_accent_color resolves, so
-    # neither parse can fail here; the guard is the type's, not a second policy.
+    # the parse cannot fail here; the guard is the type's, not a second policy.
     rgb = _parse_accent_color(configured)
-    ground = _parse_accent_color(LINK_GROUND)
-    if rgb is None or ground is None:
+    if rgb is None:
         return None
-    ratio = _contrast_ratio(_relative_luminance(rgb), _relative_luminance(ground))
+    ratio, index = _narrowest(rgb, [code_ground or LINK_GROUND, LIGHT_PAGE, STRIPED_ROW])
     if ratio < LINK_CONTRAST_FLOOR:
+        ground = ("the inline-code ground", "the page", "the striped table row")[index]
         findings.append(
             Finding(
                 "viewer-theme-link-contrast",
                 "warning",
-                f'viewer.theme.link "{configured}" reaches {ratio:.2f}:1 against the '
-                "inline-code ground; body links keep the fixed accessible tone",
+                f'viewer.theme.link "{configured}" reaches {ratio:.2f}:1 against {ground}; '
+                f"body links keep {stands}",
             )
         )
         return None
@@ -211,7 +230,7 @@ def _resolve_theme_link(theme: Optional[dict], findings: list[Finding]) -> Optio
 HEX_DIGITS = re.compile(r"^[0-9a-f]+$")
 
 
-def _resolve_appearance(theme: Optional[dict]) -> Optional[str]:
+def _resolve_appearance(theme: dict | None) -> str | None:
     """The scheme the layer names, or None for the reader's own. Mirrors the Node
     SDK's resolveAppearance.
 
@@ -224,13 +243,15 @@ def _resolve_appearance(theme: Optional[dict]) -> Optional[str]:
     return configured if configured in ("light", "dark") else None
 
 
-def _parse_accent_color(value: str) -> Optional[tuple[int, int, int]]:
+def _parse_accent_color(value: str) -> tuple[int, int, int] | None:
     """The accent as opaque sRGB channels, or None for a value that names no color
     the generator can resolve: a keyword, `currentColor`, a malformed hex. Accepts
     3/4/6/8 digit hex, the only form the accent can take; an accent carrying alpha is
     composited over white, the viewer's content background, which is the only backdrop
     knowable at generation time (the accent itself keeps its authored alpha everywhere
     it is used: this composite decides text color, nothing that renders)."""
+    # The default strip stays: SAFE_CSS_COLOR admits no whitespace, so no value the
+    # two trims disagree on reaches here.
     raw = value.strip().lower()
     if not raw.startswith("#"):
         return None
@@ -272,6 +293,85 @@ def _contrast_ratio(a: float, b: float) -> float:
     return (max(a, b) + 0.05) / (min(a, b) + 0.05)
 
 
+def _shade(rgb: tuple[int, int, int], n: int) -> tuple[int, int, int]:
+    """The color `n` steps toward black, one step being one percent. Integer
+    arithmetic that rounds half up, so the three SDKs agree on every channel.
+    Mirrors the Node SDK's shade."""
+    r, g, b = ((c * (100 - n) + 50) // 100 for c in rgb)
+    return (r, g, b)
+
+
+def _tint(rgb: tuple[int, int, int], n: int) -> tuple[int, int, int]:
+    """The color `n` steps toward white, in the same integer arithmetic as `_shade`.
+    Mirrors the Node SDK's tint."""
+    r, g, b = (c + ((255 - c) * n + 50) // 100 for c in rgb)
+    return (r, g, b)
+
+
+def _to_hex(rgb: tuple[int, int, int]) -> str:
+    return "#" + "".join(f"{c:02x}" for c in rgb)
+
+
+# The dark grounds `--leji-link` lands on, which the dark scheme keeps fixed: the
+# code ground and the sidebar, where the chrome's hover and active states ride the
+# token (assets/vue-dark.css). The page is darker than both.
+DARK_GROUNDS = ["#161E1D", "#1B2422"]
+
+
+def _narrowest(rgb: tuple[int, int, int], grounds: list[str]) -> tuple[float, int]:
+    """The lowest ratio `rgb` reaches on `grounds`, and the index of the ground it
+    reaches it on (the first, on a tie)."""
+    own = _relative_luminance(rgb)
+    best = (float("inf"), 0)
+    for index, ground in enumerate(grounds):
+        parsed = _parse_accent_color(ground)
+        assert parsed is not None  # every ground is a constant or a derived #rrggbb
+        ratio = _contrast_ratio(own, _relative_luminance(parsed))
+        if ratio < best[0]:
+            best = (ratio, index)
+    return best
+
+
+def _first_clearing(
+    rgb: tuple[int, int, int],
+    step: Callable[[tuple[int, int, int], int], tuple[int, int, int]],
+    grounds: list[str],
+) -> tuple[int, int, int]:
+    """The first of `step(rgb, 0..100)` that reaches the floor on every ground. Step
+    100 is black or white, which clears every ground the viewer paints, so the search
+    always ends inside the range."""
+    for n in range(100):
+        candidate = step(rgb, n)
+        if _narrowest(candidate, grounds)[0] >= LINK_CONTRAST_FLOOR:
+            return candidate
+    return step(rgb, 100)
+
+
+def _derive_tones(primary: str) -> dict[str, dict[str, str]] | None:
+    """The tones a layer's primary derives, as the config block carries them (the
+    light link tone and code ground, and the dark link tone), or None for a value
+    that names no color. The heading tone in each scheme is the link tone.
+
+    The code ground is the primary tinted 90 steps toward white. The light tone is
+    the primary shaded toward black at the smallest step that reaches 4.5:1 on that
+    tint, the page and the striped row; the dark tone is the primary tinted toward
+    white at the smallest step that reaches it on both dark grounds. A primary that
+    already clears is used as it is. Both operations keep the hue, up to per-channel
+    rounding, and the primary is read as `_parse_accent_color` reads it, alpha
+    composited over white. Mirrors the Node SDK's deriveTones, key order included."""
+    rgb = _parse_accent_color(primary)
+    if rgb is None:
+        return None
+    code_bg = _to_hex(_tint(rgb, 90))
+    return {
+        "light": {
+            "link": _to_hex(_first_clearing(rgb, _shade, [code_bg, LIGHT_PAGE, STRIPED_ROW])),
+            "codeBg": code_bg,
+        },
+        "dark": {"link": _to_hex(_first_clearing(rgb, _tint, DARK_GROUNDS))},
+    }
+
+
 def _mermaid_text_color(theme_color: str) -> str:
     """The mermaid node-text color for an accent, computed here rather than in the
     browser: the viewer's boot script sees only what the config block carries, while
@@ -291,19 +391,21 @@ def _mermaid_text_color(theme_color: str) -> str:
     return "#1a1a1a" if on_dark >= on_light else "#ffffff"
 
 
-def _resolve_viewer_rel(root: str, root_path: str, value: str) -> Optional[str]:
+def _resolve_viewer_rel(root: str, root_path: str, value: str) -> str | None:
     """Resolve a viewer-configured file path to a rootPath-relative rel. The
     canonical form is rootPath-relative, but a repository-root-relative path
     under the context root is accepted too (`docs/README.md` for `README.md`):
     the manifest's pins are repo-relative, so authors mix the forms. Returns
-    None when neither form names an existing file."""
+    None when neither form names an existing file inside the root: each is walked from
+    the root before it is tested, so a link that leaves the root names nothing."""
     clean = re.sub(r"^\./", "", strip_slash(value))
     base = strip_slash(root_path)
-    joined = Path(root) / base / clean if base and base != "." else Path(root) / clean
-    if joined.is_file():
+    joined = rooted(root, f"{base}/{clean}") if base and base != "." else rooted(root, clean)
+    if resolved_within_root(root, joined) and joined.is_file():
         return clean
     stripped = _relative_to_root(clean, root_path)
-    if stripped is not None and (Path(root) / clean).is_file():
+    as_repo_rel = rooted(root, clean)
+    if stripped is not None and resolved_within_root(root, as_repo_rel) and as_repo_rel.is_file():
         return stripped
     return None
 
@@ -334,7 +436,7 @@ def _default_logo(base: str) -> str:
     return f"{base}assets/leji-logo.svg"
 
 
-def _resolve_logo(root: str, root_path: str, logo: Optional[str], base: str) -> str:
+def _resolve_logo(root: str, root_path: str, logo: str | None, base: str) -> str:
     """Resolve the viewer logo URL: a configured path is served from the content
     mount (or used as-is when absolute); unset falls back to the vendored mark."""
     if not logo:
@@ -345,7 +447,7 @@ def _resolve_logo(root: str, root_path: str, logo: Optional[str], base: str) -> 
     return f"{base}content/{rel if rel is not None else strip_slash(logo)}"
 
 
-def resolve_viewer_port(manifest: Manifest, flag_port: Optional[int] = None) -> int:
+def resolve_viewer_port(manifest: Manifest, flag_port: int | None = None) -> int:
     """Preview-port precedence: explicit --port, then manifest viewer.port, then 5354 (LEJI on a phone keypad)."""
     if flag_port is not None:
         return flag_port
@@ -365,7 +467,7 @@ class ViewerResult:
     index_entries: list[dict] = field(default_factory=list)
 
 
-def _relative_to_root(rel_path: str, root_path: str) -> Optional[str]:
+def _relative_to_root(rel_path: str, root_path: str) -> str | None:
     base = strip_slash(root_path)
     if base in ("", "."):
         return rel_path
@@ -453,7 +555,7 @@ def _prettify_dir_name(name: str) -> str:
     title-cased so derived labels read like curated ones. Mirrors Node's
     `\\b\\p{Ll}` upper-casing: the boundary uses JS word chars ([A-Za-z0-9_])
     while the cased char is any Unicode lowercase letter."""
-    s = re.sub(r"[-_]+", " ", name).strip()
+    s = re.sub(r"[-_]+", " ", shown_name(name)).strip(_JS_WS)
     out: list[str] = []
     for i, ch in enumerate(s):
         cur_word = _is_js_word_char(ch)
@@ -472,7 +574,7 @@ def _build_tree_section(nodes: list[TreeNode]) -> list[str]:
     Ticket"), so a lone reference file never sits under a stack of single-child
     bold labels."""
     root: dict = {"dirs": {}, "files": []}
-    for node in sorted(nodes, key=lambda n: n.rel):
+    for node in sorted(nodes, key=lambda n: name_key(n.rel)):
         parts = node.rel.split("/")
         cur = root
         for seg in parts[:-1]:
@@ -490,7 +592,7 @@ def _build_tree_section(nodes: list[TreeNode]) -> list[str]:
         merged = [{"name": name, "dir": d} for name, d in node["dirs"].items()] + [
             {"name": f.rel.split("/")[-1], "file": f} for f in node["files"]
         ]
-        merged.sort(key=lambda e: e["name"])
+        merged.sort(key=lambda e: name_key(e["name"]))
         for e in merged:
             if "dir" in e:
                 # Path-compress single-child chains: a folder holding nothing but
@@ -542,8 +644,8 @@ def _entry_line(indent: str, e: SidebarEntry) -> str:
 def build_sidebar(
     manifest: Manifest,
     groups: list[SidebarGroup],
-    tree: Optional[list[TreeNode]] = None,
-    pins: Optional[list[SidebarEntry]] = None,
+    tree: list[TreeNode] | None = None,
+    pins: list[SidebarEntry] | None = None,
     boot_pinned: bool = False,
 ) -> str:
     """Project a deterministic Docsify sidebar, two zones: the governed spine on
@@ -629,7 +731,7 @@ def _build_group_tree(entries: list[SidebarEntry], label: str = "") -> list[str]
     # /[^\p{L}\p{N} ]/gu strip via unicodedata categories.
     label_key = (
         "".join(ch for ch in label if unicodedata.category(ch)[0] in ("L", "N") or ch == " ")
-        .strip()
+        .strip(_JS_WS)
         .lower()
     )
 
@@ -672,9 +774,11 @@ def build_sidebar_groups(root: str, manifest: Manifest, entries: list[dict]) -> 
     Index files that share the same H1 label MERGE into one group: a topical
     group (a product area, a program) spans categories by splitting into
     per-category index files under one shared label. Documents outside rootPath
-    are not servable and are skipped."""
+    are not servable and are skipped. An agent profile is labeled by its
+    frontmatter `name` in whichever group lists it."""
     assignments, _findings, _shadowed = resolve_category_assignments(root, manifest)
     by_path = {e["path"]: e for e in entries}
+    profiles = {p.rel_path: p.frontmatter for p in _servable_profile_set(root, manifest)}
     groups: list[SidebarGroup] = []
     seen: set[str] = set()
     for category in CATEGORY_IDS:
@@ -688,7 +792,7 @@ def build_sidebar_groups(root: str, manifest: Manifest, entries: list[dict]) -> 
             # share its single position). The position is spent here; what carries
             # onward is the member sequence itself.
             claimed: list[tuple[int, bytes, SidebarEntry]] = []
-            for rel_path in sorted(assignments):
+            for rel_path in sorted(assignments, key=name_key):
                 a = assignments[rel_path]
                 if a.index_rel != index_rel:
                     continue
@@ -698,13 +802,22 @@ def build_sidebar_groups(root: str, manifest: Manifest, entries: list[dict]) -> 
                 rel = _relative_to_root(rel_path, manifest["rootPath"])
                 if rel is None:
                     continue
+                # A profile the `agents` map binds from outside the profiles directory
+                # is category content, governed through an index; it takes its `name`
+                # here as the Agents group's members do.
                 claimed.append(
                     (
                         a.order,
-                        rel.encode("utf-8"),
+                        name_key(rel, strict=True),
                         SidebarEntry(
                             rel=rel,
-                            title=_sidebar_label(root, rel_path, rel, category == "decisions"),
+                            title=_profile_label(
+                                profiles.get(rel_path),
+                                root,
+                                rel_path,
+                                rel,
+                                category == "decisions",
+                            ),
                         ),
                     )
                 )
@@ -732,13 +845,9 @@ def build_sidebar_groups(root: str, manifest: Manifest, entries: list[dict]) -> 
         # anyway. This keeps the bytes out of the sidebar that links it.
         if not _servable_source(root, p.rel_path):
             continue
-        name = (p.frontmatter or {}).get("name")
-        title = (
-            name.strip()
-            if isinstance(name, str) and name.strip() != ""
-            else _sidebar_label(root, p.rel_path, rel)
+        agent_members.append(
+            SidebarEntry(rel=rel, title=_profile_label(p.frontmatter, root, p.rel_path, rel))
         )
-        agent_members.append(SidebarEntry(rel=rel, title=title))
     if agent_members:
         label = (manifest.get("viewer") or {}).get("agentsLabel")
         groups.insert(
@@ -778,19 +887,19 @@ def build_sidebar_groups(root: str, manifest: Manifest, entries: list[dict]) -> 
 
 
 def _doc_title(root: str, rel_path: str) -> str:
-    """Display title for a reference doc: frontmatter title, else first body
-    heading, else a prettified filename."""
-    text = (Path(root) / rel_path).read_text(encoding="utf-8")
+    """Display title for a reference doc: frontmatter title, else first body heading,
+    else a prettified filename, or the filename itself where prettifying leaves nothing."""
+    text = read_governed_text(rooted(root, rel_path))
     fm = parse_frontmatter(text)
     title = (fm.data or {}).get("title")
-    if isinstance(title, str) and title.strip() != "":
-        return title.strip()
-    m = re.search(r"^#\s+(.+)$", fm.body, re.MULTILINE)
-    if m:
-        return m.group(1).strip()
+    if isinstance(title, str) and title.strip(_JS_WS) != "":
+        return title.strip(_JS_WS)
+    heading = first_heading(fm.body)
+    if heading is not None:
+        return heading
     base = posixpath.basename(rel_path)
-    base = base[:-3] if base.endswith(".md") else base
-    return re.sub(r"[-_]+", " ", base).strip()
+    stem = base.removesuffix(".md") or base
+    return re.sub(r"[-_]+", " ", stem).strip(_JS_WS) or stem
 
 
 def _filename_label(root_rel: str) -> str:
@@ -815,13 +924,32 @@ def _sidebar_label(root: str, rel_path: str, root_rel: str, decision: bool = Fal
     A decision record's title is prefixed with its number (`0001. Title`), so a
     reader holding the number finds the record in the sidebar. The filename label
     already carries the number, so it takes no prefix."""
-    text = (Path(root) / rel_path).read_text(encoding="utf-8")
+    text = read_governed_text(rooted(root, rel_path))
     fm = parse_frontmatter(text)
     title = (fm.data or {}).get("title")
-    if isinstance(title, str) and title.strip() != "":
+    if isinstance(title, str) and title.strip(_JS_WS) != "":
         number = _decision_number(rel_path) if decision else ""
-        return title.strip() if number == "" else f"{number}. {title.strip()}"
+        return title.strip(_JS_WS) if number == "" else f"{number}. {title.strip(_JS_WS)}"
     return _filename_label(root_rel)
+
+
+def _profile_label(
+    frontmatter: dict | None,
+    root: str,
+    rel_path: str,
+    root_rel: str,
+    decision: bool = False,
+) -> str:
+    """Sidebar label for a document that may be an agent profile: one function labels
+    a profile wherever the sidebar lists it. A profile's frontmatter `name`, when it
+    is a non-blank string, wins (the profile schema has no `title` to curate);
+    anything else, a non-profile included (no frontmatter given), takes
+    :func:`_sidebar_label`. The trim is strip(_JS_WS), not the default strip(): the
+    reference trims with JS `.trim()`, whose whitespace set differs (it strips U+FEFF)."""
+    name = (frontmatter or {}).get("name")
+    if isinstance(name, str) and name.strip(_JS_WS) != "":
+        return name.strip(_JS_WS)
+    return _sidebar_label(root, rel_path, root_rel, decision)
 
 
 # The overview homepage, named relative to the context root: the one content path the
@@ -833,6 +961,23 @@ OVERVIEW_REL = "overview.md"
 #: reserved-underscore convention: written into the viewer dir, served under the
 #: content root, copied into an export.
 DECISIONS_REL = "_decisions.md"
+
+#: The generated route list, under the same reserved-underscore convention: every
+#: markdown path the content root serves, which the boot script reads before each
+#: document fetch. Written into the viewer dir, served under the content root from the
+#: sidebar's live generation, copied into an export.
+ROUTES_REL = "_routes.json"
+
+#: The generated not-found page, beside the route list: what the viewer renders for a
+#: route the list does not name. Served and exported like `_manifest.md`.
+NOT_FOUND_REL = "_404.md"
+
+#: The not-found page's bytes, fixed and identical in every SDK.
+NOT_FOUND_PAGE = (
+    "# Not found\n\nThis context layer has no page at this address. The sidebar lists the"
+    " pages this context layer has, and the search box finds one by its text.\n\n"
+    "[Back to the start page](/)\n"
+)
 
 
 def has_decisions_page(manifest: Manifest) -> bool:
@@ -965,14 +1110,6 @@ def _build_overview_seed(manifest: Manifest) -> str:
     )
 
 
-# The characters JS String.prototype.trim strips (WhiteSpace + LineTerminator),
-# matched exactly so the manifest page's trimming stays byte-identical with Node.
-_JS_WS = (
-    "\t\n\x0b\x0c\r \xa0"
-    + "\u1680"
-    + "".join(chr(c) for c in range(0x2000, 0x200B))
-    + "\u2028\u2029\u202f\u205f\u3000\ufeff"
-)
 _MANIFEST_CTRL_RE = re.compile("[\u0000-\u001f\u007f-\u009f]+")
 _MANIFEST_WS_RE = re.compile("[ \t\n\r\f\x0b]+")
 _MERMAID_STRUCT_RE = re.compile(r"[\[\]{}()<>|`]")
@@ -1065,8 +1202,8 @@ def build_manifest_page(manifest: Manifest, statuses: list[dict]) -> str:
         "A human-readable view of this layer's `leji.json`.",
         "",
         "> **Declared** values come straight from the manifest. **Observed** values "
-        "(mount availability and drift) are read from local projections and Git objects"
-        "; no network fetch is performed.",
+        + "(mount availability and drift) are read from local projections and Git objects"
+        + "; no network fetch is performed.",
         "",
         "## Identity",
         "",
@@ -1120,7 +1257,7 @@ def build_manifest_page(manifest: Manifest, statuses: list[dict]) -> str:
                 "## Categories",
                 "",
                 f"**Declared index files:** {summary}. The documents themselves are in "
-                "the sidebar, grouped by category.",
+                + "the sidebar, grouped by category.",
             ]
         )
 
@@ -1257,14 +1394,14 @@ def _decision_cell(value: object) -> str:
     return _inert_text(value) if isinstance(value, str) else ""
 
 
-def _supersession_cell(value: object, route_by_id: dict[str, Optional[str]]) -> str:
+def _supersession_cell(value: object, route_by_id: dict[str, str | None]) -> str:
     """A supersession pointer: a link when the id names a record this page lists AND
     that record is servable; inert text otherwise (a pointer at no record, or at one
     the viewer cannot route to, is shown rather than linked to a 404). A reserved id
     with no route is the second case, not the first."""
     # strip(_JS_WS), not the default strip(): the reference blank-checks with JS
-    # `.trim()`, whose whitespace set includes U+FEFF and the U+2000 block that
-    # Python's default strip leaves alone. A BOM-only pointer is blank there.
+    # `.trim()`, whose whitespace set includes U+FEFF, which Python's default strip
+    # leaves alone. A BOM-only pointer is blank there.
     if not isinstance(value, str) or value.strip(_JS_WS) == "":
         return ""
     rel = route_by_id.get(value)
@@ -1297,13 +1434,13 @@ def build_decisions_page(manifest: Manifest, records: list[ScannedProfile]) -> s
     # Byte order by file name, which is the numbering series a reader expects. The
     # encode() key is the SDK's standing idiom for it; the TS reference reaches the
     # same order through an explicit byte compare because JS compares UTF-16 units.
-    ordered = sorted(records, key=lambda r: r.rel_path.encode("utf-8"))
+    ordered = sorted(records, key=lambda r: name_key(r.rel_path, strict=True))
     # Route by declared id, for the supersession columns. The FIRST listed record
     # carrying an id reserves it, whether or not it is servable: a duplicate id is a
     # validation error this page does not adjudicate, and skipping an unservable
     # first record would silently hand the link to whichever later duplicate happens
     # to be routable. A reservation with no route (None) renders as plain text.
-    route_by_id: dict[str, Optional[str]] = {}
+    route_by_id: dict[str, str | None] = {}
     for record in ordered:
         rec_id = (record.frontmatter or {}).get("id")
         if not isinstance(rec_id, str) or rec_id == "" or rec_id in route_by_id:
@@ -1367,10 +1504,10 @@ def _unresolved_profile_page(rel_path: str, findings: list[Finding]) -> str:
         f"# {_esc(rel_path)}: unresolved profile",
         "",
         f"> **This profile does not resolve.** {_code_span(rel_path)} declares "
-        "`inherits`, and the inheritance cannot be resolved, so the layer has no "
-        "effective profile for this role. The file on disk is only its own half and "
-        "is not shown here: a consumer that cannot resolve an inherited profile must "
-        "not apply the derived file alone.",
+        + "`inherits`, and the inheritance cannot be resolved, so the layer has no "
+        + "effective profile for this role. The file on disk is only its own half and "
+        + "is not shown here: a consumer that cannot resolve an inherited profile must "
+        + "not apply the derived file alone.",
         "",
         "| Rule | Where | Problem |",
         "| --- | --- | --- |",
@@ -1407,13 +1544,13 @@ def _render_resolved_profile(profiles: list[ScannedProfile], derived: ScannedPro
         f"# {_esc(title)}: resolved profile",
         "",
         f"> **Resolved profile.** {_code_span(derived.rel_path)} declares "
-        f"`inherits: {_esc(base_id)}`, so this page is the effective profile: posture "
-        f"from {_code_span(base_rel)} first, then this profile's own, with exact "
-        "duplicates dropped. Every other field is this profile's own; both bodies are "
-        "operative, base first. The file on disk carries only its own half.",
+        + f"`inherits: {_esc(base_id)}`, so this page is the effective profile: posture "
+        + f"from {_code_span(base_rel)} first, then this profile's own, with exact "
+        + "duplicates dropped. Every other field is this profile's own; both bodies are "
+        + "operative, base first. The file on disk carries only its own half.",
         "",
         f"**Sources**, base first: {_code_span(base_rel)} (`{_esc(base_id)}`), then "
-        f"{_code_span(derived.rel_path)} (`{_esc(derived_id)}`).",
+        + f"{_code_span(derived.rel_path)} (`{_esc(derived_id)}`).",
         "",
         "## Effective frontmatter",
         "",
@@ -1447,16 +1584,66 @@ def _render_resolved_profile(profiles: list[ScannedProfile], derived: ScannedPro
     return "\n".join(lines)
 
 
+#: The closing fence of a frontmatter block, as the frontmatter reader looks for it, in
+#: bytes: the fence is ASCII, and in strict UTF-8 no other byte decodes to an ASCII
+#: character, so the fence found in the bytes is the one the reader finds in the text.
+_BLOCK_CLOSE = re.compile(rb"\r?\n---[ \t]*\r?\n")
+
+#: How many bytes the UTF-8 check decodes at a time.
+_UTF8_PIECE = 1 << 16
+
+
+def _strict_utf8(body: bytes) -> bool:
+    """True when ``body`` decodes as strict UTF-8. Decoded a piece at a time, each piece
+    ending before a byte that begins a character, so no decoded copy of the whole is
+    held and every piece decodes as it does inside the whole."""
+    view = memoryview(body)
+    at = 0
+    while at < len(view):
+        cut = min(at + _UTF8_PIECE, len(view))
+        # A continuation byte never begins a character; at most three follow a lead byte.
+        for _ in range(3):
+            if cut < len(view) and 0x80 <= view[cut] <= 0xBF:
+                cut -= 1
+        try:
+            str(view[at:cut], "utf-8")
+        except UnicodeDecodeError:
+            return False
+        at = cut
+    return True
+
+
+def _declares_inherits_bytes(body: bytes) -> bool:
+    """True when ``body`` declares ``inherits``: decoded as this SDK reads a file's text
+    (strict UTF-8), it opens a frontmatter block whose ``inherits`` is a string. The one
+    classifier behind ``_declares_inherits`` and the serve path, so the two cannot
+    disagree. Bytes that do not begin with ``---`` open no frontmatter block, so they are
+    answered without decoding. Only the block, the bytes through its closing fence, is
+    decoded; the rest of the file is only checked to be UTF-8. Total, and silent."""
+    if not body.startswith(b"---"):
+        return False
+    try:
+        close = _BLOCK_CLOSE.search(body, 3)
+        if close is None or not _strict_utf8(body):
+            return False
+        data = parse_frontmatter(str(memoryview(body)[: close.end()], "utf-8")).data
+        return isinstance((data or {}).get("inherits"), str)
+    except Exception:  # noqa: BLE001 - a total classifier: unreadable is "not one"
+        return False
+
+
 def _declares_inherits(root: str, repo_rel: str) -> bool:
     """True when the file at ``repo_rel`` declares ``inherits``, so it is one half of
     a profile and must never reach a reader as the effective one. Manifest-free and
-    total, so the serve path can still classify when nothing else is readable."""
+    total. Nothing the servable-roots whitelist refuses is read: a path that resolves
+    into a private ``.leji/`` role is False, however it is spelled."""
     try:
-        text = read_text_within(root, Path(root) / repo_rel)
-        if text is None:
+        if not _servable_source(root, repo_rel):
             return False
-        data = parse_frontmatter(text).data
-        return isinstance((data or {}).get("inherits"), str)
+        candidate = rooted(root, repo_rel)
+        if not resolved_within_root(root, candidate) or not candidate.is_file():
+            return False
+        return _declares_inherits_bytes(candidate.read_bytes())
     except Exception:  # noqa: BLE001 - a total classifier: unreadable is "not one"
         return False
 
@@ -1465,18 +1652,17 @@ def _servable_source(root: str, repo_rel: str) -> bool:
     """True when the layer file at ``repo_rel`` may be read into something served or
     exported: judged by the servable-roots whitelist as requested AND after symlink
     resolution, the same pair of checks ``_serve_from`` makes on a response. A path
-    that resolves into a private ``.leji/`` role fails, however it was spelled."""
-    root_abs = resolved_path(str(Path(root).resolve()))
-    if root_abs is None:
-        return False
+    that resolves into a private ``.leji/`` role fails, however it was spelled, and so
+    does one whose walk from the root leaves it."""
+    root_abs = guard_root(root)
     abs_path = role_abs(root_abs, repo_rel)
     if not servable_path(root_abs, abs_path):
         return False
-    real = resolved_path_under(root_abs, abs_path)
+    real = resolved_under_root(root_abs, abs_path)
     return real is not None and servable_path(root_abs, real)
 
 
-def _servable_profile_text(root_abs: str, repo_rel: str) -> Optional[str]:
+def _servable_profile_text(root_abs: str, repo_rel: str) -> str | None:
     """A profile source read the way check-before-act requires: the requested path is judged, its
     RESOLVED path is judged, and the bytes come from the descriptor opened on that
     resolved path and proved a regular file, so nothing swapped between the check and
@@ -1491,7 +1677,7 @@ def _servable_profile_text(root_abs: str, repo_rel: str) -> Optional[str]:
             servable_path(root_abs, real)
             and (real == root_abs or real.startswith(root_abs + os.sep))
         ),
-        root_abs,
+        resolve=lambda p: resolved_under_root(root_abs, p),
     )
     if src.fd is None:
         return None
@@ -1510,17 +1696,19 @@ def _servable_profile_set(root: str, manifest: Manifest) -> list[ScannedProfile]
     bytes composed are the bytes that passed the check. Dropped silently, exactly as
     the content walk drops unservable content; the scan itself stays total, so
     validation still reports on those files."""
-    root_abs = resolved_path(str(Path(root).resolve()))
-    if root_abs is None:
-        return []
+    root_abs = guard_root(root)
     return scan_profile_set_with(
         root, manifest, lambda rel_path: _servable_profile_text(root_abs, rel_path)
     )
 
 
-def resolved_profile_page(root: str, manifest: Manifest, repo_rel: str) -> Optional[str]:
+def resolved_profile_page(root: str, manifest: Manifest, repo_rel: str) -> str | None:
     """The page for ``repo_rel`` when it is an agent profile that declares
-    ``inherits``, else None (every other document is served from disk as authored).
+    ``inherits``, else None (every other document is served from disk as authored). A
+    spelling is judged only when the manifest claims it: an ``agents`` value, or a path
+    under the profiles directory. Its page is the page of the member of the profile set
+    whose path it is, or else of the first member whose file stands where its file
+    stands.
 
     Fails closed. Once the file is known to be an inheriting profile, this function
     owns the response: any failure below that point returns a findings page, never
@@ -1529,66 +1717,466 @@ def resolved_profile_page(root: str, manifest: Manifest, repo_rel: str) -> Optio
     forbids."""
     committed = False
     try:
-        # Cheap rejects before the profile scan: the viewer calls this per markdown
-        # fetch. Path first (an ordinary document is never a profile), then the
-        # file's own frontmatter (a profile that inherits nothing is served as-is).
-        bound = repo_rel in ((manifest.get("agents") or {}).values())
-        if not bound and not under_path(repo_rel, effective_agent_profiles_path(manifest)):
-            return None
-        # The whitelist, judged before this file is read into a page: a profile that
-        # resolves into a private `.leji/` role is not the viewer's to render. None
-        # hands the request back to the content walk, which refuses it the same way
-        # it refuses any unservable file. This branch never becomes the way in.
-        if not _servable_source(root, repo_rel):
+        # Cheap rejects before the profile scan. Path first (an ordinary document is
+        # never a profile), then the file's own frontmatter (a profile that inherits
+        # nothing is served as-is), read only where the servable-roots whitelist allows.
+        if not _claimed_profile(manifest, repo_rel):
             return None
         if not _declares_inherits(root, repo_rel):
             return None
         committed = True
-        profiles = _servable_profile_set(root, manifest)
-        derived = next((p for p in profiles if p.rel_path == repo_rel), None)
-        if derived is None:
-            return _unresolved_profile_page(
-                repo_rel,
-                [
-                    Finding(
-                        "artifact-parse",
-                        "error",
-                        "the profile scan did not reach this file",
-                        repo_rel,
-                    )
-                ],
-            )
-        return _render_resolved_profile(profiles, derived)
-    except Exception as e:  # noqa: BLE001 - fail closed, never back to the raw file
+        root_abs = guard_root(root)
+        location = resolved_under_root(root_abs, str(rooted(root_abs, repo_rel)))
+        return _profile_page_at(root, manifest, location, repo_rel, True)
+    except Exception:  # noqa: BLE001 - fail closed, never back to the raw file
         if not committed:
             return None  # not established as a profile: not this page's file
-        return _unresolved_profile_page(
-            repo_rel,
-            [Finding("artifact-parse", "error", f"resolving this profile failed: {e}", repo_rel)],
-        )
+        return _failed_profile_page(repo_rel)
 
 
-def _resolved_profile_pages(root: str, manifest: Manifest) -> list[tuple[str, str]]:
-    """Every inheriting profile as its rootPath-relative viewer path and resolved
-    page, so a static export carries what the local server renders."""
+def _claimed_profile(manifest: Manifest, repo_rel: str) -> bool:
+    """True when the manifest claims ``repo_rel`` as an agent profile: an ``agents``
+    value, or a path under the effective profiles directory."""
+    return repo_rel in (manifest.get("agents") or {}).values() or under_path(
+        repo_rel, effective_agent_profiles_path(manifest)
+    )
+
+
+def _failed_profile_page(repo_rel: str) -> str:
+    """The findings page for a profile whose resolution raised. Its words are fixed: it
+    names the request's spelling and no location."""
+    return _unresolved_profile_page(
+        repo_rel,
+        [Finding("artifact-parse", "error", "resolving this profile failed", repo_rel)],
+    )
+
+
+def _profile_page_at(
+    root: str, manifest: Manifest, location: str | None, repo_rel: str, claimed: bool
+) -> str | None:
+    """The page for a file known to declare ``inherits``, served as ``repo_rel`` from
+    ``location``: the page of the member of the profile set whose path is ``repo_rel``,
+    or else of the first member, in the set's order, whose path the walk from the root
+    places at ``location``. Byte for byte the page that member's own path resolves to.
+    With no member there, a findings page when ``claimed``, or when a document of the
+    profile set stands at ``location``; otherwise None, since the file is no profile of
+    the layer and is served as authored."""
+    root_abs = guard_root(root)
     profiles = _servable_profile_set(root, manifest)
-    out: list[tuple[str, str]] = []
+    member = next((p for p in profiles if p.rel_path == repo_rel), None)
+    if member is None and location is not None:
+        member = next(
+            (
+                p
+                for p in profiles
+                if resolved_under_root(root_abs, str(rooted(root_abs, p.rel_path))) == location
+            ),
+            None,
+        )
+    if member is not None:
+        return _render_resolved_profile(profiles, member)
+    if (
+        not claimed
+        and location is not None
+        and not _stands_in_profile_set(root_abs, manifest, location)
+    ):
+        return None
+    return _unresolved_profile_page(
+        repo_rel,
+        [Finding("artifact-parse", "error", "the profile scan did not reach this file", repo_rel)],
+    )
+
+
+def _inheriting_profiles(
+    profiles: list[ScannedProfile], manifest: Manifest
+) -> list[tuple[str, ScannedProfile]]:
+    """The inheriting profiles of a servable profile set, each with its
+    rootPath-relative viewer path: the one selection behind both the resolved pages an
+    export writes and the route list, so the two cannot disagree."""
+    out: list[tuple[str, ScannedProfile]] = []
     for p in profiles:
         if not isinstance((p.frontmatter or {}).get("inherits"), str):
             continue
         rel = _relative_to_root(p.rel_path, manifest["rootPath"])
         if rel is None:
             continue  # outside the context root: not servable
-        out.append((rel, _render_resolved_profile(profiles, p)))
+        out.append((rel, p))
     return out
 
 
+def resolved_profile_rels(root: str, manifest: Manifest) -> list[str]:
+    """The rootPath-relative viewer path of every page `_resolved_profile_pages` writes."""
+    return [rel for rel, _ in _inheriting_profiles(_servable_profile_set(root, manifest), manifest)]
+
+
+def _resolved_profile_pages(root: str, manifest: Manifest) -> list[tuple[str, str]]:
+    """Every inheriting profile as its rootPath-relative viewer path and resolved
+    page, so a static export carries what the local server renders."""
+    profiles = _servable_profile_set(root, manifest)
+    return [
+        (rel, _render_resolved_profile(profiles, p))
+        for rel, p in _inheriting_profiles(profiles, manifest)
+    ]
+
+
+#: Whether a directory listing carries each entry's file attributes, read from the
+#: listing with no call of its own: on Windows. Elsewhere ``DirEntry.stat`` would stat
+#: the entry, and no attribute there marks a reparse point.
+_LISTING_CARRIES_ATTRIBUTES = os.name == "nt"
+
+
+def served_location(root_abs: str, mount: str | None, candidate: str) -> str | int:
+    """Where the local server serves ``candidate`` from under a mount whose own
+    location is ``mount``, or the status that refuses it: 403 when the containment walk
+    cannot place it inside the root or its location is neither the mount nor under it,
+    then 404 when that location is not servable. The server's content mount and the
+    live route walk both judge a name by this one function, so the list and the server
+    cannot disagree about a link."""
+    loc = resolved_under_root(root_abs, candidate)
+    if loc is None or mount is None or (loc != mount and not loc.startswith(mount + os.sep)):
+        return 403
+    return loc if servable_path(root_abs, loc) else 404
+
+
+def _served_profile_page(
+    root: str,
+    load: Callable[[], Manifest | None],
+    location: str,
+    body: bytes,
+    repo_rel: str,
+) -> str | None:
+    """The page the local server sends in place of a file's bytes, or None to send the
+    bytes as authored: the last step before a file's bytes are written, on every route
+    that sends one. ``location`` is where ``body`` was read, and ``repo_rel`` is the
+    request's repository spelling. A file that declares ``inherits`` is never sent as
+    authored unless it is no profile of the layer. In order:
+
+    1. Bytes that do not declare ``inherits`` are sent as authored, and nothing is
+       loaded.
+    2. From here on the answer is a page, unless step 5 shows the file is no profile.
+    3. A manifest that cannot be read gives a findings page.
+    4. A member of the profile set at ``repo_rel`` or at ``location`` gives its own page.
+    5. Otherwise a findings page when the manifest claims ``repo_rel`` or a document of
+       the profile set stands at ``location``, and None when neither holds.
+    6. Anything that fails after step 1 gives a findings page."""
+    if not _declares_inherits_bytes(body):
+        return None
+    try:
+        manifest = load()
+        if manifest is None:
+            return _unresolved_profile_page(
+                repo_rel,
+                [
+                    Finding(
+                        "artifact-parse",
+                        "error",
+                        "the layer manifest could not be read",
+                        "leji.json",
+                    )
+                ],
+            )
+        claimed = _claimed_profile(manifest, repo_rel)
+        return _profile_page_at(root, manifest, location, repo_rel, claimed)
+    except Exception:  # noqa: BLE001 - fail closed, never back to the raw file
+        return _failed_profile_page(repo_rel)
+
+
+#: How many entries the profile set's membership walk examines in all before it stops
+#: and counts the location as standing in the set. The same in the three SDKs.
+PROFILE_MEMBERSHIP_BUDGET = 1000
+
+
+def _stands_in_profile_set(root_abs: str, manifest: Manifest, location: str) -> bool:
+    """True when a document of the profile set stands at ``location``, checked in this
+    order: the location an ``agents`` value walks to, whatever its name; a location
+    under the profiles directory; one a link under that directory reaches, itself or
+    under a directory it names. The walk lists each directory once, by location, from
+    the profiles directory down through real subdirectories and links to directories,
+    and examines every entry whatever its name; a link or a junction that leaves the
+    root, that loops or runs past the hop budget, or at whose location nothing stands, is
+    skipped. A directory is read one entry at a time, and the walk stops reading at the
+    budget: once ``PROFILE_MEMBERSHIP_BUDGET`` entries are examined it reads no further.
+    A bound path that leaves the root, loops or runs past the hop budget matches nothing;
+    a profiles directory that is absent, is not a directory, leaves the root, loops or
+    runs past the hop budget holds nothing. At the budget, or when a bound path, the
+    profiles directory or a link under it meets a step or a listing that fails, or a
+    directory that stands cannot be listed, membership cannot be established and the
+    answer is True. Reads names and link targets only; opens no file. Total."""
+    try:
+        for bound in (manifest.get("agents") or {}).values():
+            placed = placed_under_root(root_abs, str(rooted(root_abs, bound)))
+            if placed.outcome == "unsettled" or placed.location == location:
+                return True
+        profiles_rel = strip_slash(effective_agent_profiles_path(manifest))
+        placed = placed_under_root(root_abs, str(rooted(root_abs, profiles_rel)))
+        if placed.outcome == "unsettled":
+            return True
+        if placed.location is None:
+            return False
+        profiles_dir = placed.location
+        try:
+            if not stat.S_ISDIR(os.lstat(profiles_dir).st_mode):
+                return False
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        if location.startswith(profiles_dir + os.sep):
+            return True
+        listed: set[str] = set()
+        pending = [profiles_dir]
+        examined = 0
+        while pending:
+            directory = pending.pop(0)
+            if directory in listed:
+                continue
+            listed.add(directory)
+            with os.scandir(directory) as entries:
+                while True:
+                    if examined == PROFILE_MEMBERSHIP_BUDGET:
+                        return True
+                    entry = next(entries, None)
+                    if entry is None:
+                        break
+                    examined += 1
+                    child = os.path.join(directory, entry.name)
+                    # A junction is a link, by the reparse tag its listing carries, as the
+                    # containment walk reads one.
+                    junction = _LISTING_CARRIES_ATTRIBUTES and (
+                        getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0)
+                        == _IO_REPARSE_TAG_MOUNT_POINT
+                    )
+                    if not entry.is_symlink() and not junction:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(child)
+                        continue
+                    reached = placed_under_root(root_abs, child)
+                    if reached.outcome == "unsettled":
+                        return True
+                    loc = reached.location
+                    if loc is None:
+                        continue
+                    try:
+                        mode = os.lstat(loc).st_mode
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    if loc == location:
+                        return True
+                    if not stat.S_ISDIR(mode):
+                        continue
+                    if location.startswith(loc + os.sep):
+                        return True
+                    pending.append(loc)
+        return False
+    except Exception:  # noqa: BLE001 - membership not established counts as standing
+        return True
+
+
+#: How many entries the live route walk examines under links to directories, in all,
+#: before it stops and reports itself capped. The same in the three SDKs.
+LIVE_ROUTE_ALIAS_CAP = 1000
+
+
+class RouteEntry(NamedTuple):
+    """One name the route walk lists: its rootPath-relative POSIX spelling, the
+    location it is served from, and, for a name that is itself a link, the link's own
+    location."""
+
+    rel: str
+    loc: str
+    link: str | None
+
+
+def _route_walk(root: str, manifest: Manifest, scope: str) -> tuple[list[RouteEntry], bool]:
+    """Every markdown file the content root serves, rootPath-relative POSIX, sorted.
+    Dot entries are skipped; ``node_modules`` and any letter case of the ``.md``
+    extension are kept, as the export keeps them. The content root is the location the
+    containment walk gives it from the root, and a content root whose walk leaves the
+    root lists nothing. Each directory is listed at its location, and a directory child
+    is walked before it is listed, since entering it follows it: one the walk refuses,
+    or that resolves outside the content root or into a private ``.leji/`` role,
+    contributes nothing. A file child is its directory's location plus its listed name,
+    kept by the listing's type with no call, since nothing is followed to reach it,
+    unless the walk still has something to answer for it: an entry the listing marks as
+    a reparse point, or a name Win32 reads as a device, is walked too, and left out when
+    the walk refuses it. What is left is a regular markdown file, kept, or a directory,
+    walked in turn.
+
+    The two scopes differ at a link entry. The export scope (``"export"``) skips it and
+    never follows it, as the export walk skips it. The live scope (``"live"``) places it
+    with ``served_location``, as the local server does, and reads what stands there
+    without following anything: a regular file under a markdown name is listed under
+    its own spelling, and a directory is walked under it unless its location is already
+    one of the directories from the content root down, which ends every cycle. A link
+    that cannot be placed or read is left out on its own. Under a directory reached
+    through a link, every name the walk lists or enters is placed by its whole spelling
+    from the content root, as the server places a request for it, so each refusal the
+    server makes on that spelling (the link budget among them) is made here too. The
+    live scope also lists the content root's ``overview.md`` only when the homepage route
+    serves it. Every entry examined inside a directory reached through a link counts
+    against ``LIVE_ROUTE_ALIAS_CAP``; an entry past the cap is not examined, and from
+    then on the walk enters no further link to a directory, lists nothing further under
+    one, still places and lists a link to a file, so it stays in the server's cache key,
+    finishes the rest, and reports itself capped. So the walk is capped exactly when
+    more entries than the cap stand under link descents, whatever order the directories
+    list in. Names and metadata only; no file is opened."""
+    root_real = guard_root(root)
+    root_dir = strip_slash(manifest["rootPath"]) or "."
+    content_real = resolved_under_root(
+        root_real, root_real if root_dir == "." else str(rooted(root_real, root_dir))
+    )
+    if content_real is None:
+        return [], False
+    out: list[RouteEntry] = []
+    examined = 0
+    capped = False
+
+    def is_markdown(name: str) -> bool:
+        return os.path.splitext(name)[1].lower() == ".md"
+
+    def served(rel: str, loc: str) -> bool:
+        return scope == "export" or rel != OVERVIEW_REL or writable_target(root_real, loc, None).ok
+
+    def placed(rel: str) -> str | int:
+        """Where the server would serve the spelling ``rel`` from, judged as it judges a
+        request."""
+        return served_location(root_real, content_real, str(rooted(content_real, rel)))
+
+    # `aliased` marks a directory reached through a link, and `ancestors` holds the
+    # location of each directory from the content root down to the one above `directory`.
+    def walk(rel: str, directory: str, aliased: bool, ancestors: list[str]) -> None:
+        nonlocal examined, capped
+        try:
+            with os.scandir(directory) as it:
+                entries = list(it)
+        except OSError:
+            return  # a directory that cannot be listed contributes no names
+        descent = [*ancestors, directory]
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            if aliased:
+                if examined == LIVE_ROUTE_ALIAS_CAP:
+                    capped = True
+                    return
+                examined += 1
+            child_rel = entry.name if rel == "" else f"{rel}/{entry.name}"
+            child_abs = os.path.join(directory, entry.name)
+            if entry.is_symlink():
+                if scope == "export":
+                    continue
+                target: str | None = None
+                try:
+                    loc = placed(child_rel)
+                    if not isinstance(loc, str):
+                        continue
+                    mode = os.lstat(loc).st_mode
+                    if stat.S_ISREG(mode):
+                        if is_markdown(entry.name) and served(child_rel, loc):
+                            out.append(RouteEntry(child_rel, loc, child_abs))
+                    elif stat.S_ISDIR(mode) and not capped and loc not in descent:
+                        target = loc
+                except Exception:  # noqa: BLE001, S112 - a link that cannot be placed or read
+                    continue
+                if target is not None:
+                    walk(child_rel, target, True, descent)
+            elif aliased:
+                # Under a link descent, a plain entry is placed by its whole spelling too.
+                is_dir = entry.is_dir(follow_symlinks=False)
+                if not is_dir and not (
+                    entry.is_file(follow_symlinks=False) and is_markdown(entry.name)
+                ):
+                    continue
+                loc = placed(child_rel)
+                if not isinstance(loc, str):
+                    continue
+                if is_dir:
+                    walk(child_rel, loc, True, descent)
+                else:
+                    out.append(RouteEntry(child_rel, loc, None))
+            elif entry.is_dir(follow_symlinks=False):
+                loc = resolved_under_root(root_real, child_abs)
+                if (
+                    loc is None
+                    or not loc.startswith(content_real + os.sep)
+                    or not servable_path(root_real, loc)
+                ):
+                    continue
+                walk(child_rel, loc, False, descent)
+            elif entry.is_file(follow_symlinks=False) and is_markdown(entry.name):
+                # The containment walk's own rules decide the two entries a plain listing
+                # type cannot: a name-surrogate reparse point other than a link (the
+                # listing reads it as a plain file), and a name Win32 reads as a device,
+                # tested on the name alone, since every directory above it is a location.
+                marked = _LISTING_CARRIES_ATTRIBUTES and bool(
+                    getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+                    & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                )
+                device = _reserved_before_normalizing(
+                    root_real, os.path.join(root_real, entry.name)
+                )
+                if (marked or device) and resolved_under_root(root_real, child_abs) is None:
+                    continue
+                if servable_path(root_real, child_abs) and served(child_rel, child_abs):
+                    out.append(RouteEntry(child_rel, child_abs, None))
+
+    walk("", content_real, False, [])
+    return sorted(out, key=lambda e: name_key(e.rel)), capped
+
+
+def walk_route_files(root: str, manifest: Manifest) -> list[str]:
+    """The export's file set: the route walk with every link skipped, as the export
+    walk skips it. The file set of the generated route list."""
+    return [e.rel for e in _route_walk(root, manifest, "export")[0]]
+
+
+def walk_live_routes(root: str, manifest: Manifest) -> tuple[list[RouteEntry], bool]:
+    """The local server's file set: the route walk with each link judged as the server
+    judges it, and whether the walk reached ``LIVE_ROUTE_ALIAS_CAP``. The file set of
+    the live route list and of the server's cache key."""
+    return _route_walk(root, manifest, "live")
+
+
+def _with_profiles_and_chrome(root: str, manifest: Manifest, walked: list[str]) -> list[str]:
+    """A walked file set with the resolved profile pages the export writes after its
+    walk (a bound profile reached through a symlink that leaves the content root is one)
+    and the generated chrome pages served under the content root. Deduplicated and in
+    code-point order, which is UTF-8 byte order, so the three SDKs write the same list
+    for the same tree."""
+    chrome = ["_sidebar.md", "_manifest.md", NOT_FOUND_REL]
+    if has_decisions_page(manifest):
+        chrome.append(DECISIONS_REL)
+    return sorted({*walked, *resolved_profile_rels(root, manifest), *chrome}, key=name_key)
+
+
+def enumerate_routes(root: str, manifest: Manifest) -> list[str]:
+    """The route list an export carries and generation writes."""
+    return _with_profiles_and_chrome(root, manifest, walk_route_files(root, manifest))
+
+
+def enumerate_live_routes(root: str, manifest: Manifest) -> list[str] | None:
+    """The route list the local server answers, or None when the live walk reached
+    ``LIVE_ROUTE_ALIAS_CAP``: a list cut short would refuse pages the server serves."""
+    entries, capped = walk_live_routes(root, manifest)
+    if capped:
+        return None
+    return _with_profiles_and_chrome(root, manifest, [e.rel for e in entries])
+
+
+def build_routes_json(routes: list[str]) -> str:
+    """The route list's bytes: ``{"routes": [...]}``, two-space indent, trailing newline."""
+    return shown_name(json.dumps({"routes": routes}, indent=2, ensure_ascii=False)) + "\n"
+
+
 def _docsify_config(
-    root: str, manifest: Manifest, name_html: str, base: str, findings: list[Finding]
+    root: str,
+    manifest: Manifest,
+    name_html: str,
+    base: str,
+    findings: list[Finding],
+    tones: dict[str, dict[str, str]] | None,
 ) -> str:
     """The Docsify config blob in the Node SDK's exact key order, script-escaped.
     Appends the homepage viewer-path-missing warning when the configured homepage
-    does not resolve."""
+    does not resolve. ``tones`` are the ones the context layer's primary derives, or None."""
     viewer_cfg = manifest.get("viewer") or {}
     agents_label = viewer_cfg.get("agentsLabel")
     category_emojis = viewer_cfg.get("categoryEmojis") or {}
@@ -1631,6 +2219,10 @@ def _docsify_config(
             # hex-only fallback covers viewer trees generated before this field.
             # Leji's own key, not one Docsify reads, hence the prefix.
             "lejiMermaidTextColor": _mermaid_text_color(theme_color),
+            # The derived tones the boot script's mermaid palette reads, present only
+            # when a primary is set; the heading tone reaches the page through its CSS
+            # declaration alone.
+            **({} if tones is None else {"lejiTones": tones}),
             # Read by the boot script's powered-by plugin; false removes the mark.
             "lejiPoweredBy": viewer_cfg.get("poweredBy") is not False,
         }
@@ -1659,14 +2251,18 @@ def _assemble_sidebar(
         pin_label = None if isinstance(pin, str) else pin.get("label")
         # Pins are repo-relative canonically; a rootPath-relative pin under the
         # context root is accepted too (same tolerance as homepage/logo/favicon).
-        # repo_rel tracks where the file actually lives for reads and comparisons.
+        # repo_rel tracks where the file actually lives for reads and comparisons. Each
+        # form is walked from the root before it is tested, so a pin linked out of the
+        # root names no file.
         rel = _relative_to_root(pin_path, manifest["rootPath"])
         repo_rel = pin_path
-        if rel is None or not (Path(root) / pin_path).is_file():
+        pin_abs = rooted(root, pin_path)
+        if rel is None or not (resolved_within_root(root, pin_abs) and pin_abs.is_file()):
             base = strip_slash(manifest["rootPath"])
             alt = re.sub(r"^\./", "", strip_slash(pin_path))
             alt_repo = f"{base}/{alt}" if base and base != "." else alt
-            if (Path(root) / alt_repo).is_file():
+            alt_abs = rooted(root, alt_repo)
+            if resolved_within_root(root, alt_abs) and alt_abs.is_file():
                 rel = alt
                 repo_rel = alt_repo
             else:
@@ -1765,19 +2361,56 @@ def _build_index_html(root: str, manifest: Manifest, base: str, findings: list[F
         )
     else:
         favicon_url = _html_escape(_default_logo(base))
-    config = _docsify_config(root, manifest, name_html, base, findings)
-    # The body-link override, or nothing at all: a layer without viewer.theme.link,
-    # and one whose value the guard refuses, both substitute the empty string, so
-    # their page declares no link tone of its own. The declaration lands inside the
-    # page's own <style>, which loads after assets/vue.css and therefore wins the
-    # cascade against the fixed tone declared there. The guard runs whatever scheme
-    # the page carries, so its finding is raised even where the value it judges is
-    # then emitted nowhere. Resolved after the config so the homepage, accent, and
-    # link warnings keep their shared order.
-    theme_link = _resolve_theme_link(viewer_cfg.get("theme"), findings)
+    # The tones a valid primary derives, or None. The test is the accent resolver's
+    # own (the Node SDK derives exactly when the resolved accent is the configured
+    # value), so a primary it refuses derives nothing and the context layer keeps the
+    # stylesheets' fixed tones. Computed here, ahead of the config that carries them,
+    # because it raises no finding: the warnings below keep their shared order.
+    primary = (viewer_cfg.get("theme") or {}).get("primary")
+    tones = (
+        _derive_tones(primary)
+        if primary is not None and SAFE_CSS_COLOR.fullmatch(primary)
+        else None
+    )
+    config = _docsify_config(root, manifest, name_html, base, findings, tones)
+    # The authored link, measured on the light grounds this page paints, or None. The
+    # guard runs whatever scheme the page carries, so its finding is raised even where
+    # the value it judges is then emitted nowhere. Resolved after the config so the
+    # homepage, accent, and link warnings keep their shared order.
+    theme_link = _resolve_theme_link(
+        viewer_cfg.get("theme"), None if tones is None else tones["light"]["codeBg"], findings
+    )
     # The scheme the layer names, which decides three of the substitutions below and
-    # the shape of the link declaration.
+    # the shape of the tone declarations.
     appearance = _resolve_appearance(viewer_cfg.get("theme"))
+
+    # Each scheme's declarations in one fixed order, single-spaced: the light link is
+    # the authored one where it passed, else the derived one; the heading tone and the
+    # code ground follow the primary either way. The authored link never reaches dark.
+    # A context layer with no primary and no passing link declares nothing.
+    def declarations(entries: list[tuple[str, str | None]]) -> str:
+        return " ".join(f"{name}: {value};" for name, value in entries if value is not None)
+
+    light = {} if tones is None else tones["light"]
+    dark = {} if tones is None else tones["dark"]
+    light_tones = declarations(
+        [
+            ("--leji-link", theme_link if theme_link is not None else light.get("link")),
+            ("--leji-heading", light.get("link")),
+            ("--leji-code-bg", light.get("codeBg")),
+        ]
+    )
+    dark_tones = declarations(
+        [("--leji-link", dark.get("link")), ("--leji-heading", dark.get("link"))]
+    )
+
+    def tone_block(scheme: str | None, body: str) -> str:
+        if body == "":
+            return ""
+        if scheme is None:
+            return f":root {{ {body} }}"
+        return f"@media (prefers-color-scheme: {scheme}) {{ :root {{ {body} }} }}"
+
     # Mermaid is on unless explicitly disabled. When off, the two mermaid scripts
     # are omitted from the page and their assets are not copied (a leaner viewer).
     mermaid_scripts = (
@@ -1812,17 +2445,16 @@ def _build_index_html(root: str, manifest: Manifest, base: str, findings: list[F
             + ("all" if appearance == "dark" else "(prefers-color-scheme: dark)")
             + '" />'
         ),
-        # Scoped to the light scheme on a page that follows the system, because the
-        # dark scheme's link tone is fixed and the guard measures the authored color
-        # against the light grounds only. A page stamped light needs no scope, having
-        # no other scheme to leak into; a page stamped dark declares nothing, the
-        # tone there never being the layer's to move.
+        # One block per scheme the page carries: both, each behind its media query, on
+        # a page that follows the system; the one it names, unscoped, on a page
+        # stamped light or dark. The page's own <style> loads after both stylesheets,
+        # so these declarations win the cascade against the tokens declared there.
         "LEJI_LINK_STYLE": (
-            ""
-            if theme_link is None or appearance == "dark"
-            else f":root {{ --leji-link: {theme_link}; }}"
-            if appearance == "light"
-            else f"@media (prefers-color-scheme: light) {{ :root {{ --leji-link: {theme_link}; }} }}"
+            " ".join(
+                b for b in (tone_block("light", light_tones), tone_block("dark", dark_tones)) if b
+            )
+            if appearance is None
+            else tone_block(None, light_tones if appearance == "light" else dark_tones)
         ),
         "DOCSIFY_CONFIG": config,
         "MERMAID_SCRIPTS": mermaid_scripts,
@@ -1834,7 +2466,7 @@ def _build_index_html(root: str, manifest: Manifest, base: str, findings: list[F
 
 
 def generate_viewer(
-    root: str, manifest: Manifest, ignore_context: Optional[LejiIgnoreContext] = None
+    root: str, manifest: Manifest, ignore_context: LejiIgnoreContext | None = None
 ) -> ViewerResult:
     """Write the Docsify index.html (frontmatter-stripping hook included) and the
     projected _sidebar.md into the root `.leji/viewer/` role.
@@ -1857,7 +2489,7 @@ def generate_viewer(
     sidebar = _assemble_sidebar(root, manifest, entries, findings_early)
 
     root_dir = strip_slash(manifest["rootPath"]) or "."
-    root_abs = str(Path(root).resolve())
+    root_abs = str(Path(guard_root(root)))
     findings: list[Finding] = [*result.findings, *findings_early]
     written: list[str] = []
 
@@ -1867,22 +2499,28 @@ def generate_viewer(
     # future role), or out of the repository altogether, is refused here, so a
     # symlinked viewer can never be written through into the trust domain or out of the
     # tree; only its own directory passes. Unresolvable (permission/I/O error, not mere
-    # absence) fails the check rather than being rebuilt lexically.
-    resolved_root = resolved_path(root_abs) or root_abs
-    viewer_target = resolved_path_under(resolved_root, role_abs(resolved_root, VIEWER_REL))
+    # absence) fails the check rather than being rebuilt lexically. The target is walked
+    # from the resolved root; a walk that leaves the root or cannot settle has no
+    # location, and the guarded write, handed the same root and the same path, says which
+    # of the two it was, its operation never running.
+    resolved_root = guard_root(root_abs)
+    viewer_candidate = role_abs(resolved_root, VIEWER_REL)
+    viewer_target = resolved_under_root(resolved_root, viewer_candidate)
     verdict = (
-        None if viewer_target is None else writable_target(resolved_root, viewer_target, VIEWER_REL)
+        guarded_write(resolved_root, viewer_candidate, VIEWER_REL, lambda _p: None)
+        if viewer_target is None
+        else writable_target(resolved_root, viewer_target, VIEWER_REL)
     )
-    if viewer_target is None or verdict is None or not verdict.ok:
-        if verdict is None:
-            message = (
-                f"refusing to generate the viewer: {VIEWER_REL}/ cannot be resolved "
-                "(permission or I/O error); remove the symlink"
-            )
-        elif verdict.outside_root:
+    if viewer_target is None or not verdict.ok:
+        if verdict.outside_root:
             message = (
                 f"refusing to generate the viewer: {VIEWER_REL}/ resolves outside the "
                 "repository; remove the symlink"
+            )
+        elif viewer_target is None or verdict.ok:
+            message = (
+                f"refusing to generate the viewer: {VIEWER_REL}/ cannot be resolved "
+                "(permission or I/O error); remove the symlink"
             )
         else:
             message = (
@@ -1897,7 +2535,9 @@ def generate_viewer(
     # written and lands there: the role was validated as a whole above, and this keeps
     # a symlink planted inside the tree from redirecting a single file elsewhere.
     def write_viewer_file(rel: str, content: bytes | str) -> None:
-        if not write_file_guarded(resolved_root, str(Path(root) / rel), VIEWER_REL, content).ok:
+        if not write_file_guarded(
+            resolved_root, str(Path(resolved_root) / rel), VIEWER_REL, content
+        ).ok:
             findings.append(
                 Finding(
                     "artifact-parse",
@@ -1957,11 +2597,11 @@ def generate_viewer(
     # `.leji/mounts/` is refused before the seed writes through it or the page is read,
     # and the seed itself then lands via the guarded-write chokepoint on that path.
     overview_rel = OVERVIEW_REL if root_dir == "." else f"{root_dir}/{OVERVIEW_REL}"
-    overview_abs = Path(root) / overview_rel
-    overview_resolved = resolved_path_under(resolved_root, str(overview_abs))
+    overview_abs = rooted(resolved_root, overview_rel)
+    overview_resolved = resolved_under_root(resolved_root, str(overview_abs))
     overview_verdict = (
         writable_target(resolved_root, overview_resolved, None)
-        if overview_resolved is not None and resolved_within_root(root, overview_abs)
+        if overview_resolved is not None
         else None
     )
     overview_read = verified_target_read(resolved_root, str(overview_abs), None)
@@ -2038,6 +2678,13 @@ def generate_viewer(
             f"{viewer_dir}/{DECISIONS_REL}",
             build_decisions_page(manifest, scan_decision_records(root, manifest)),
         )
+
+    # The route list and the not-found page: the same generated chrome, written last so
+    # the walk sees the overview this run may have just seeded.
+    write_viewer_file(
+        f"{viewer_dir}/{ROUTES_REL}", build_routes_json(enumerate_routes(root, manifest))
+    )
+    write_viewer_file(f"{viewer_dir}/{NOT_FOUND_REL}", NOT_FOUND_PAGE)
 
     return ViewerResult(
         written=written, findings=findings, entries=len(entries), index_entries=entries

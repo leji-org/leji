@@ -1,0 +1,7 @@
+{
+   "name": "spec-i18n-mismatch-fixture",
+   "version": "0.0.0",
+   "private": true,
+   "description": "Build fixture whose one translated document is a heading short of its English source. Not published, not deployed.",
+   "type": "module"
+}

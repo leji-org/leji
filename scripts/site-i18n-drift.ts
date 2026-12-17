@@ -57,7 +57,7 @@ export interface ProseSource {
 export const PROSE_SOURCES: Record<string, ProseSource> = {
    [`${PAGES_DIR}/adoption.astro`]: {
       file: 'adoption/README.md',
-      source: 'f9ef2d6f6931a54898dd71f8bbb867b0a11db33b',
+      source: 'aafb01e0a22acd44af004fdcaea1a249a5597999',
    },
    [`${PAGES_DIR}/rationale.astro`]: {
       file: 'rationale/README.md',

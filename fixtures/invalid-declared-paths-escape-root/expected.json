@@ -1,0 +1,36 @@
+{
+  "validate": {
+    "exit": 1,
+    "findings": [
+      {
+        "rule": "path-escapes-root",
+        "severity": "error",
+        "path": "CLAUDE.md"
+      },
+      {
+        "rule": "artifact-parse",
+        "severity": "error",
+        "path": "docs/context-changelog.json"
+      },
+      {
+        "rule": "artifact-parse",
+        "severity": "error",
+        "path": "docs/context-index.json"
+      },
+      {
+        "rule": "path-escapes-root",
+        "severity": "error",
+        "path": "docs/external-agent.md"
+      }
+    ]
+  },
+  "conformance": {
+    "exit": 1,
+    "claimedLevel": "indexed",
+    "verifiedLevel": "none"
+  },
+  "indexCheck": {
+    "exit": 1,
+    "stale": true
+  }
+}

@@ -312,11 +312,11 @@
           "properties": {
             "primary": {
               "type": "string",
-              "description": "Primary/accent color as a hex CSS color (e.g. \"#009F71\"). Drives the viewer chrome, active states, and diagram accents; body links and inline code use the fixed accessible tone unless viewer.theme.link supplies one that clears the contrast guard."
+              "description": "Primary/accent color as a hex CSS color (e.g. \"#009F71\"). Drives the viewer chrome, active states, and diagram accents. When set, it also colors body links, inline code and headings with a shade of its own hue: darkened in the light scheme until it reads at 4.5:1 on every light ground it lands on (inline code sits on a light tint of the same hue), and lightened in the dark scheme against the dark grounds. Unset, the viewer keeps the fixed Leji tones."
             },
             "link": {
               "type": "string",
-              "description": "Link color as a hex CSS color (e.g. \"#5A50F9\"). Applied to body links and inline code only when it reaches 4.5:1 against the inline-code ground, the narrower of the two backgrounds they land on; otherwise the fixed accessible tone stays and `leji view` / `leji export` warn."
+              "description": "Link color as a hex CSS color (e.g. \"#5A50F9\"). Applied to body links and inline code in the light scheme only, when it reads at 4.5:1 on every light ground they land on; otherwise the tone derived from viewer.theme.primary stays (the fixed accessible tone when no primary is set) and `leji view` / `leji export` warn. The dark scheme never takes an authored link."
             },
             "appearance": {
               "type": "string",
@@ -331,7 +331,7 @@
         },
         "mermaid": {
           "type": "boolean",
-          "description": "Render fenced ```mermaid code blocks as diagrams in the viewer. Defaults to true."
+          "description": "Render fenced mermaid code blocks as diagrams in the viewer. Defaults to true."
         },
         "poweredBy": {
           "type": "boolean",

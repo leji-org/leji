@@ -30,9 +30,9 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NoReturn, Optional
+from typing import NoReturn
 
-from .cli import effective_root
+from .cli import _escape_controls, _write_lines, effective_root
 from .ecosystem import (
     ENTRY_ABSENT,
     ENTRY_ELIGIBLE,
@@ -49,7 +49,7 @@ from .fsx import (
     guard_root,
     open_verified_source,
     read_all,
-    resolved_path,
+    resolved_under_root,
     resolved_within_root,
     to_posix,
 )
@@ -100,8 +100,8 @@ def resolve_local_cli(
     argv: list[str],
     env: Mapping[str, str],
     platform: str,
-    self_entry_realpath: Optional[str],
-) -> Optional[LocalCliHandoff]:
+    self_entry_realpath: str | None,
+) -> LocalCliHandoff | None:
     """Decide whether this invocation belongs to a repository's own pinned CLI, or
     None when the global one continues.
 
@@ -144,7 +144,7 @@ def resolve_local_cli(
     """
     try:
         return _resolve(argv, env, platform, self_entry_realpath)
-    except Exception:
+    except Exception:  # noqa: BLE001 - total by contract: no hand-off, never a traceback
         return None
 
 
@@ -152,8 +152,8 @@ def _resolve(
     argv: list[str],
     env: Mapping[str, str],
     platform: str,
-    self_entry_realpath: Optional[str],
-) -> Optional[LocalCliHandoff]:
+    self_entry_realpath: str | None,
+) -> LocalCliHandoff | None:
     if OPT_OUT in env:
         return None
     if self_entry_realpath is None:
@@ -168,7 +168,7 @@ def _resolve(
     if manager is None:
         return None
 
-    spec_line = _read_spec_line(root_real, os.path.join(root_abs, MANIFEST_FILENAME))
+    spec_line = _read_spec_line(root_abs, root_real, os.path.join(root_abs, MANIFEST_FILENAME))
     if spec_line is None:
         return None
     minimum = MIN_SDK_FOR_SPEC_LINE.get(spec_line)
@@ -178,7 +178,9 @@ def _resolve(
     env_dir = _project_environment(root_abs, manager, env)
     if env_dir is None:
         return None
-    version = _installed_version(root_real, _site_packages_dirs(env_dir, platform))
+    version = _installed_version(
+        root_abs, root_real, _site_packages_dirs(root_abs, env_dir, platform)
+    )
     if version is None:
         return None
     parsed = VERSION_RE.match(version)
@@ -188,7 +190,7 @@ def _resolve(
     target = _installed_console_script(root_abs, env_dir, platform)
     if target is None:
         return None
-    if resolved_path(target) == self_entry_realpath:
+    if resolved_under_root(root_abs, target) == self_entry_realpath:
         return None
     return LocalCliHandoff(
         bin=target,
@@ -197,7 +199,7 @@ def _resolve(
     )
 
 
-def _declared_manager(root_abs: str, root_real: str) -> Optional[str]:
+def _declared_manager(root_abs: str, root_real: str) -> str | None:
     """The manager this root's committed evidence names, or None when this root does
     not ask for a hand-off at all.
 
@@ -235,12 +237,12 @@ def _declared_manager(root_abs: str, root_real: str) -> Optional[str]:
     if kinds[PYPROJECT] == ENTRY_ABSENT and kinds[PIPFILE] == ENTRY_ABSENT and not requirements:
         return None
 
-    manifests: dict[str, Optional[str]] = {}
+    manifests: dict[str, str | None] = {}
     for name in (PYPROJECT, PIPFILE):
         if kinds[name] != ENTRY_ELIGIBLE:
             manifests[name] = None
             continue
-        text = _verified_text(root_real, os.path.join(root_abs, name))
+        text = _verified_text(root_abs, root_real, os.path.join(root_abs, name))
         if text is None:
             return None  # standing but unreadable: the report's unreadable-manifest
         manifests[name] = text
@@ -249,7 +251,7 @@ def _declared_manager(root_abs: str, root_real: str) -> Optional[str]:
         manifests[PYPROJECT],
         manifests[PIPFILE],
         (
-            _verified_text(root_real, os.path.join(root_abs, name))
+            _verified_text(root_abs, root_real, os.path.join(root_abs, name))
             for name in requirements
             if kinds[name] == ENTRY_ELIGIBLE
         ),
@@ -260,15 +262,16 @@ def _declared_manager(root_abs: str, root_real: str) -> Optional[str]:
     lock_evidence = [
         name
         for name, _, _ in PY_LOCKS
-        if name in present and _verified_present(root_real, os.path.join(root_abs, name))
+        if name in present and _verified_present(root_abs, root_real, os.path.join(root_abs, name))
     ]
     choice = python_manager_choice(lock_evidence, manifests[PYPROJECT])
     return choice.manager
 
 
-def _verified_present(root_real: str, abs_path: str) -> bool:
+def _verified_present(root_abs: str, root_real: str, abs_path: str) -> bool:
     """Whether a regular file provably stands at ``abs_path``, inside the real
-    repository root, at the moment the decision is made.
+    repository root, at the moment the decision is made. The path is resolved by the
+    walk from ``root_abs``, the root it is spelled under.
 
     A lockfile's whole evidence is its NAME, so nothing of it is read; what has to be
     proved is that the thing bearing that name is a real file of this repository, and
@@ -302,7 +305,11 @@ def _verified_present(root_real: str, abs_path: str) -> bool:
         entry = os.lstat(abs_path)
         if not stat.S_ISREG(entry.st_mode):
             return False
-        source = open_verified_source(abs_path, lambda real: _within(root_real, real))
+        source = open_verified_source(
+            abs_path,
+            lambda real: _within(root_real, real),
+            resolve=lambda p: resolved_under_root(root_abs, p),
+        )
         if source.fd is None:
             return False
         try:
@@ -312,14 +319,10 @@ def _verified_present(root_real: str, abs_path: str) -> bool:
             os.close(source.fd)
     except OSError:
         return False
-    if (opened.st_dev, opened.st_ino) != (standing.st_dev, standing.st_ino):
-        return False
-    return True
+    return (opened.st_dev, opened.st_ino) == (standing.st_dev, standing.st_ino)
 
 
-def _project_environment(
-    root_abs: str, manager: Optional[str], env: Mapping[str, str]
-) -> Optional[str]:
+def _project_environment(root_abs: str, manager: str | None, env: Mapping[str, str]) -> str | None:
     """The environment the repository's MANAGER owns, computed first and alone.
 
     uv reads ``UV_PROJECT_ENVIRONMENT`` (a relative value resolved against the root),
@@ -341,14 +344,18 @@ def _project_environment(
     return candidate if os.path.isdir(candidate) else None
 
 
-def _site_packages_dirs(env_dir: str, platform: str) -> Optional[list[str]]:
+def _site_packages_dirs(root_abs: str, env_dir: str, platform: str) -> list[str] | None:
     """Where an environment keeps installed distributions: one fixed directory on
     Windows, and the interpreter directories under ``lib/`` on POSIX, sorted so the
     search order is the same everywhere. More than the bound is not an environment
-    this wrapper searches."""
+    this wrapper searches. ``lib/`` is walked from ``root_abs`` before it is listed, so
+    one that leads out of the repository contributes nothing, as one that cannot be
+    listed does."""
     if platform == "win32":
         return [os.path.join(env_dir, "Lib", "site-packages")]
     lib = os.path.join(env_dir, "lib")
+    if not resolved_within_root(root_abs, Path(lib)):
+        return []
     try:
         names = sorted(n for n in os.listdir(lib) if n.startswith(_PY_LIB_PREFIX))
     except OSError:
@@ -371,16 +378,19 @@ def _names_this_distribution(entry: str) -> bool:
     return _normalized(stem.rsplit("-", 1)[0]) == _DIST_NAME
 
 
-def _installed_version(root_real: str, site_dirs: Optional[list[str]]) -> Optional[str]:
+def _installed_version(root_abs: str, root_real: str, site_dirs: list[str] | None) -> str | None:
     """The installed Leji distribution's version, or None. Identity is the distribution
     NAME as PEP 503 normalizes it, never the spelling of a ``.dist-info`` directory, and
     EXACTLY ONE match must exist: zero says nothing is installed here, and more than one
     says this environment cannot answer which copy would run. Every bound refuses rather
-    than searching further."""
+    than searching further. Each ``site-packages`` is walked from ``root_abs`` before it
+    is listed, so one that leads out of the repository contributes no candidate."""
     if site_dirs is None:
         return None
     candidates: list[str] = []
     for site in site_dirs:
+        if not resolved_within_root(root_abs, Path(site)):
+            continue
         try:
             entries = sorted(os.listdir(site))
         except OSError:
@@ -396,7 +406,7 @@ def _installed_version(root_real: str, site_dirs: Optional[list[str]]) -> Option
         return None
     found: list[str] = []
     for candidate in candidates:
-        metadata = _read_metadata(root_real, os.path.join(candidate, "METADATA"))
+        metadata = _read_metadata(root_abs, root_real, os.path.join(candidate, "METADATA"))
         if metadata is None:
             continue
         name, version = metadata
@@ -410,18 +420,23 @@ def _normalized(name: str) -> str:
     return _NAME_SEPARATORS.sub("-", name).lower()
 
 
-def _verified_text(root_real: str, abs_path: str) -> Optional[str]:
+def _verified_text(root_abs: str, root_real: str, abs_path: str) -> str | None:
     """One file's text, read the way every byte that decides an execution has to be:
-    the path is resolved, the resolved path is required to stay inside the real
-    repository root, and the bytes come from the descriptor ``fstat`` proved a regular
-    file, so what decides is what the containment check judged. Bounded and total: a
-    size past the cap, undecodable bytes, or any I/O failure is None, which every
-    caller turns into no hand-off.
+    the path is resolved by the walk from ``root_abs``, the root it is spelled under, the
+    resolved path is required to stay inside the real repository root ``root_real``, and
+    the bytes come from the descriptor ``fstat`` proved a regular file, so what decides is
+    what the containment check judged. Bounded and total: a size past the cap,
+    undecodable bytes, or any I/O failure is None, which every caller turns into no
+    hand-off.
 
     One reader for all four of them (the declaring manifests, the layer's spec line,
     and the installed distribution's metadata), so no decision on this path can reach
     a file by any other route."""
-    source = open_verified_source(abs_path, lambda real: _within(root_real, real))
+    source = open_verified_source(
+        abs_path,
+        lambda real: _within(root_real, real),
+        resolve=lambda p: resolved_under_root(root_abs, p),
+    )
     if source.fd is None:
         return None
     try:
@@ -435,9 +450,9 @@ def _verified_text(root_real: str, abs_path: str) -> Optional[str]:
         os.close(source.fd)
 
 
-def _read_metadata(root_real: str, abs_path: str) -> Optional[tuple[str, str]]:
+def _read_metadata(root_abs: str, root_real: str, abs_path: str) -> tuple[str, str] | None:
     """One distribution's ``Name`` and ``Version``, or None."""
-    text = _verified_text(root_real, abs_path)
+    text = _verified_text(root_abs, root_real, abs_path)
     if text is None:
         return None
     name = ""
@@ -453,13 +468,13 @@ def _read_metadata(root_real: str, abs_path: str) -> Optional[tuple[str, str]]:
     return None if name == "" else (name, version)
 
 
-def _read_spec_line(root_real: str, abs_path: str) -> Optional[str]:
+def _read_spec_line(root_abs: str, root_real: str, abs_path: str) -> str | None:
     """The layer's declared spec line, read the way the bytes that decide an execution
     have to be: through the verified helper, inside the real root, bounded, and total.
     Only this one field is the wrapper's business. Whether the rest of the manifest is
     a valid layer is ``main()``'s question, asked after the hand-off decision and by
     whichever CLI ends up answering it."""
-    text = _verified_text(root_real, abs_path)
+    text = _verified_text(root_abs, root_real, abs_path)
     if text is None:
         return None
     try:
@@ -472,7 +487,7 @@ def _read_spec_line(root_real: str, abs_path: str) -> Optional[str]:
     return line if isinstance(line, str) else None
 
 
-def _installed_console_script(root_abs: str, env_dir: str, platform: str) -> Optional[str]:
+def _installed_console_script(root_abs: str, env_dir: str, platform: str) -> str | None:
     """The environment's own ``leji`` console script, or None. Every condition is
     checked before the path is ever executed: a regular file after symlinks are
     followed, resolving inside the real repository root, and executable where the
@@ -517,7 +532,7 @@ def _exec_replace(bin_path: str, args: list[str]) -> None:
 
 
 def _run_child(bin_path: str, args: list[str]) -> int:
-    return subprocess.run([bin_path, *args]).returncode
+    return subprocess.run([bin_path, *args], check=False).returncode
 
 
 def _default_launch_io() -> LaunchIo:
@@ -528,12 +543,12 @@ def _default_launch_io() -> LaunchIo:
         platform=sys.platform,
         exec_replace=_exec_replace,
         run_child=_run_child,
-        stderr=lambda line: print(line, file=sys.stderr),
+        stderr=lambda line: _write_lines([line], sys.stderr),
         exit=_exit,
     )
 
 
-def launch_local_cli(handoff: LocalCliHandoff, io: Optional[LaunchIo] = None) -> NoReturn:
+def launch_local_cli(handoff: LocalCliHandoff, io: LaunchIo | None = None) -> NoReturn:
     """Run the repository's CLI and become its result. Never returns.
 
     ==================================  ======================================================
@@ -572,7 +587,12 @@ def launch_local_cli(handoff: LocalCliHandoff, io: Optional[LaunchIo] = None) ->
 
 
 def _failed(io: LaunchIo, handoff: LocalCliHandoff, code: str) -> NoReturn:
-    io.stderr(f"leji: cannot run the repository's Leji CLI at {handoff.display}: {code}")
+    # The target is the selected environment's console script, named by its path under
+    # the repository root, and that environment can be named by UV_PROJECT_ENVIRONMENT,
+    # so the line is written with its control characters as escapes.
+    io.stderr(
+        _escape_controls(f"leji: cannot run the repository's Leji CLI at {handoff.display}: {code}")
+    )
     io.exit(2)
 
 

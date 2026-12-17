@@ -1,17 +1,22 @@
 package initcmd
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/leji-org/leji/packages/sdk-go/internal/commands/indexgen"
 	"github.com/leji-org/leji/packages/sdk-go/internal/findings"
+	"github.com/leji-org/leji/packages/sdk-go/internal/frontmatter"
 	"github.com/leji-org/leji/packages/sdk-go/internal/manifest"
 	"github.com/leji-org/leji/packages/sdk-go/internal/writeplan"
 )
@@ -270,7 +275,7 @@ func TestInitWritesPortableAgentsPointer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(body) != "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository.\n" {
+	if string(body) != "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\n" {
 		t.Fatalf("AGENTS.md content = %q", body)
 	}
 	// The pointer is the well-known portable adapter; no manifest declaration needed.
@@ -443,7 +448,7 @@ func TestAgentWiresNamedReviewer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(pointer) != "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository.\n" {
+	if string(pointer) != "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\n" {
 		t.Fatalf("AGENTS.md should be init's portable pointer, got %q", pointer)
 	}
 	body, err := os.ReadFile(filepath.Join(dir, "docs", "agents", "reviewer.md"))
@@ -596,6 +601,47 @@ func TestAgentRejectsUnknownHostAndBadName(t *testing.T) {
 	}
 }
 
+// Mirrors onboarding.test.ts "leji agent: a name or a role YAML resolves is written
+// double-quoted, and the layer validates".
+func TestAgentANameOrARoleYAMLResolvesIsDoubleQuotedAndTheLayerValidates(t *testing.T) {
+	// Written plain, `id: 123` is a number and `role: true` a boolean, where the schema
+	// wants strings.
+	layer, fresh := t.TempDir(), t.TempDir()
+	for _, dir := range []string{layer, fresh} {
+		gitInit(t, dir)
+		if _, err := InitLayer(Options{Dir: dir, Yes: true}); err != nil {
+			t.Fatalf("init: %v", err)
+		}
+	}
+	for _, c := range []struct{ dir, name, role, head string }{
+		{layer, "123", "", "id: \"123\"\nname: \"123\"\nrole: reviewer\n"},
+		{layer, "null", "", "id: \"null\"\nname: \"null\"\nrole: reviewer\n"},
+		{layer, "porter", "true", "id: porter\nname: porter\nrole: \"true\"\n"},
+		{fresh, "123", "true", "id: \"123\"\nname: \"123\"\nrole: \"true\"\n"},
+	} {
+		if _, err := AddAgent(c.dir, manifest.LoadManifest(c.dir).Manifest, AgentOptions{Name: c.name, Role: c.role}); err != nil {
+			t.Fatalf("AddAgent %s: %v", c.name, err)
+		}
+		profile := readText(t, filepath.Join(c.dir, "docs", "agents", c.name+".md"))
+		if !strings.HasPrefix(profile, "---\n"+c.head+"inherits: core\n") {
+			t.Fatalf("the profile for %q opens:\n%s", c.name, profile)
+		}
+		if !strings.Contains(profile, "\n# "+c.name+"\n") {
+			t.Fatalf("the profile for %q has no heading # %s:\n%s", c.name, c.name, profile)
+		}
+		if got := manifest.LoadManifest(c.dir).Manifest.Agents[c.name]; got != "docs/agents/"+c.name+".md" {
+			t.Fatalf("agents[%q] = %q", c.name, got)
+		}
+	}
+	for _, dir := range []string{layer, fresh} {
+		for _, f := range validateLayer(t, dir, false).Findings {
+			if f.Severity == findings.Error {
+				t.Fatalf("validate error: %+v", f)
+			}
+		}
+	}
+}
+
 const manifestNoAgents = `{
   "leji": "1.0",
   "categories": {},
@@ -646,6 +692,195 @@ func TestBindAgentPrependsAndIdempotent(t *testing.T) {
 	}
 	if again != two {
 		t.Fatal("idempotent bind altered text")
+	}
+}
+
+// boundPorter is the `agents.porter` value of a manifest text, failing when it does not parse.
+func boundPorter(t *testing.T, text string) string {
+	t.Helper()
+	var m struct {
+		Agents map[string]string `json:"agents"`
+	}
+	if err := json.Unmarshal([]byte(text), &m); err != nil {
+		t.Fatalf("the manifest does not parse: %v\n%s", err, text)
+	}
+	return m.Agents["porter"]
+}
+
+// Mirrors units.test.ts "bindAgentInManifestText writes the name and the path as JSON
+// strings".
+func TestBindAgentWritesTheNameAndThePathAsJSONStrings(t *testing.T) {
+	// A path holding `"` is written as a JSON string, so it cannot end the spliced string
+	// early and leave a manifest that does not parse. Both branches: the map created, and
+	// an entry prepended.
+	quoted := `docs/my "roles"/porter.md`
+	one, _, _ := manifest.BindAgentInManifestText(manifestNoAgents, "reviewer", "docs/agents/reviewer.md")
+	for _, c := range []struct{ text, line string }{
+		{manifestNoAgents, `    "porter": "docs/my \"roles\"/porter.md"`},
+		{one, `    "porter": "docs/my \"roles\"/porter.md",`},
+	} {
+		out, _, err := manifest.BindAgentInManifestText(c.text, "porter", quoted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := boundPorter(t, out); got != quoted {
+			t.Fatalf("agents.porter = %q, want %q", got, quoted)
+		}
+		if !slices.Contains(strings.Split(out, "\n"), c.line) {
+			t.Fatalf("no line %q in:\n%s", c.line, out)
+		}
+	}
+	// A tab takes JSON's short escape; a line separator and a letter beyond ASCII are
+	// written as themselves, as the JSON encoder writes them.
+	unusual := "docs/a\tb\u2028c\u00e9/porter.md"
+	out, _, err := manifest.BindAgentInManifestText(manifestNoAgents, "porter", unusual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := boundPorter(t, out); got != unusual {
+		t.Fatalf("agents.porter = %q, want %q", got, unusual)
+	}
+	if line := `    "porter": "docs/a\tb` + "\u2028c\u00e9" + `/porter.md"`; !slices.Contains(strings.Split(out, "\n"), line) {
+		t.Fatalf("no line %q in:\n%s", line, out)
+	}
+}
+
+// --- a scaffolded path as one YAML scalar (the Node and Python suites hold the same rows) ---
+
+// yamlScalarCases is each string, and the scalar a profile's `requiredRead` entry writes
+// it as.
+func yamlScalarCases() [][2]string {
+	var rows [][2]string
+	asGiven := func(ss ...string) {
+		for _, s := range ss {
+			rows = append(rows, [2]string{s, s})
+		}
+	}
+	quoted := func(ss ...string) {
+		for _, s := range ss {
+			rows = append(rows, [2]string{s, `"` + s + `"`})
+		}
+	}
+	asGiven("docs/boot-profile.md", "boot-profile.md", "my docs/governance/", "it's ctx/boot-profile.md")
+	asGiven("c#/x.md", "a:b/x.md", `a "b" c/x.md`, "a&b/[c]/{d}/x.md", `a\b/x.md`)
+	asGiven("-docs/x.md", "~/x.md", "123/", "true/x.md", "2001-01-01/")
+	asGiven("\u6587\u6863/x.md", "a\u00a0#b/x.md", "a\ufeffb/x.md")
+	asGiven("core", "README", "yes", "on", "2001-01-01", "nan", "0X1F", "1:60", "-x", "---")
+	quoted("ctx #1/boot-profile.md", "ctx: 1/governance/")
+	for _, c := range []string{",", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", "%", "@", "`"} {
+		quoted(c + "ctx/x.md")
+	}
+	rows = append(rows, [2]string{`"ctx"/x.md`, `"\"ctx\"/x.md"`})
+	quoted(" ctx/x.md", "ctx/x.md ", "ctx/x:")
+	quoted("- ctx/x.md", "? ctx/x.md", ": ctx/x.md", "-", "?", ":")
+	rows = append(rows,
+		[2]string{` a\b/x.md`, `" a\\b/x.md"`},
+		[2]string{"a\tb/x.md", `"a\u0009b/x.md"`},
+		[2]string{"a\nb/x.md", `"a\u000ab/x.md"`},
+		[2]string{"a\u0085b/x.md", `"a\u0085b/x.md"`},
+		[2]string{"a\u007fb/x.md", `"a\u007fb/x.md"`},
+		[2]string{"a\u2028b/x.md", `"a\u2028b/x.md"`},
+		[2]string{"a\rb", `"a\u000db"`},
+		[2]string{"a\u2029b", `"a\u2029b"`},
+	)
+	quoted("true", "False", "null", "NULL", "~", "")
+	quoted("123", "-1", "08", "0o17", "0x1F", "-0x1F", "0b101", "1_000")
+	quoted("1.5", ".5", "1e3", "1.0e+3", ".inf", "-.inf", ".NaN", "1:30", "190:20:30.15")
+	quoted("<<", "=")
+	return rows
+}
+
+// Mirrors units.test.ts "a scaffolded path is written plain when it reads back plain, and
+// double-quoted when it does not".
+func TestAScaffoldedPathIsWrittenPlainWhenItReadsBackPlainAndDoubleQuotedWhenItDoesNot(t *testing.T) {
+	rows := yamlScalarCases()
+	if len(rows) != 87 {
+		t.Fatalf("the table holds %d rows, want 87", len(rows))
+	}
+	for _, row := range rows {
+		s, scalar := row[0], row[1]
+		if got := yamlScalar(s); got != scalar {
+			t.Errorf("yamlScalar(%q) = %q, want %q", s, got, scalar)
+		}
+		fm := frontmatter.Parse("---\nrequiredRead:\n  - " + scalar + "\n---\n")
+		if fm.Error != "" {
+			t.Errorf("%q: %s", s, fm.Error)
+			continue
+		}
+		entries, _ := fm.Data["requiredRead"].([]any)
+		if len(fm.Data) != 1 || len(entries) != 1 || entries[0] != s {
+			t.Errorf("%q read back as %#v", s, fm.Data)
+		}
+	}
+}
+
+// --- a scaffolded name as one YAML scalar (the Node and Python suites hold the same rows) ---
+
+// yamlNameCases is each string, and the scalar a decision record's decider or a
+// profile's `name` writes it as.
+func yamlNameCases() [][2]string {
+	var rows [][2]string
+	asGiven := func(ss ...string) {
+		for _, s := range ss {
+			rows = append(rows, [2]string{s, s})
+		}
+	}
+	quoted := func(ss ...string) {
+		for _, s := range ss {
+			rows = append(rows, [2]string{s, `"` + s + `"`})
+		}
+	}
+	asGiven("Jane Doe", "jane", "O'Brien", "Jane Doe, PhD", "J. Doe", `Jane "JD" Doe`, "Jane & John",
+		"Jane <jane@example.invalid>", "<named owner>")
+	asGiven("x:y", "x#y", "-Jane", "?Jane", ":Jane", "---", "~Jane", "A$$AP", `a\b`, "\u6587\u6863", "Jane\u00a0Doe")
+	asGiven("porter", "thought-partner", "core", "README", "1-2", "v1", "2nd", "3M", "123 Main", "2001-01-01", "12-30")
+	asGiven("yes", "Yes", "no", "on", "off", "y", "n", "nil", "None", "NaN", "inf", "nULL", "tRUE", "~~")
+	asGiven("1.5.2", "1e", "0x", "0xg", "0o8", "0b12", "-0o17", "0X1F", "1:60", "0:30", "01:30", ".", "...", "+",
+		"-.nan", ".iNf", "<", "<<<", "==")
+	quoted("@jane", "#1 Dev", "Jane Doe #1", "Dr. Jane: PhD", "Jane:")
+	quoted("- Jane", "? Jane", ": Jane", "-", "?", ":")
+	for _, c := range []string{",", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", "%", "@", "`"} {
+		quoted(c + "Jane")
+	}
+	rows = append(rows, [2]string{`"Jane"`, `"\"Jane\""`})
+	quoted(" Jane", "Jane ")
+	rows = append(rows,
+		[2]string{"Ja\tne", `"Ja\u0009ne"`},
+		[2]string{"Ja\u0085ne", `"Ja\u0085ne"`},
+		[2]string{"Ja\u2028ne", `"Ja\u2028ne"`},
+	)
+	quoted("~", "null", "Null", "NULL", "true", "True", "TRUE", "false", "False", "FALSE")
+	quoted("0", "123", "-1", "+1", "007", "08", "99999999999999999999", "0o17", "0x1f", "0x1F")
+	quoted("1.5", "1.", ".5", "-.5", "1e3", "1E3", "1e-3", "1.5e3", "1e999", ".inf", "-.inf", "+.INF", ".nan", ".NaN")
+	quoted("0b11", "-0b11", "017", "1_000", "0_", "-0x1f", "0x1_f", "1:30", "12:30:45", "-1:30", "1_0.5", "1._",
+		".5_", "1:30.5", "0:30.", "0b_", "0x_")
+	quoted("<<", "=")
+	quoted("")
+	return rows
+}
+
+// Mirrors units.test.ts "a scaffolded name is written plain when it reads back plain, and
+// double-quoted when it does not".
+func TestAScaffoldedNameIsWrittenPlainWhenItReadsBackPlainAndDoubleQuotedWhenItDoesNot(t *testing.T) {
+	rows := yamlNameCases()
+	if len(rows) != 150 {
+		t.Fatalf("the table holds %d rows, want 150", len(rows))
+	}
+	for _, row := range rows {
+		s, scalar := row[0], row[1]
+		if got := yamlScalar(s); got != scalar {
+			t.Errorf("yamlScalar(%q) = %q, want %q", s, got, scalar)
+		}
+		// As a decision record's decider, and as a profile's `name`.
+		fm := frontmatter.Parse("---\ndeciders:\n  - " + scalar + "\nname: " + scalar + "\n---\n")
+		if fm.Error != "" {
+			t.Errorf("%q: %s", s, fm.Error)
+			continue
+		}
+		deciders, _ := fm.Data["deciders"].([]any)
+		if len(fm.Data) != 2 || len(deciders) != 1 || deciders[0] != s || fm.Data["name"] != s {
+			t.Errorf("%q read back as %#v", s, fm.Data)
+		}
 	}
 }
 
@@ -1118,5 +1353,456 @@ func TestAdoptRefusesOnDirtyTree(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "uncommitted changes") {
 		t.Fatalf("expected 'uncommitted changes', got: %v", err)
+	}
+}
+
+// --- scaffolded files name the paths the layer declares -----------------------
+
+var requiredReadBlockRe = regexp.MustCompile(`(?m)^requiredRead:\n((?: {2}- .*\n)*)`)
+
+// requiredReadOf is the entries of a profile's `requiredRead` block, in order, each
+// written as the builders write it (two spaces, a hyphen, the path).
+func requiredReadOf(t *testing.T, file string) []string {
+	t.Helper()
+	block := requiredReadBlockRe.FindStringSubmatch(readText(t, file))
+	if block == nil {
+		t.Fatalf("%s has no requiredRead block", file)
+	}
+	var entries []string
+	for _, line := range strings.Split(block[1], "\n") {
+		if line != "" {
+			entries = append(entries, line[4:])
+		}
+	}
+	return entries
+}
+
+func wantEntries(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("requiredRead = %q, want %q", got, want)
+	}
+}
+
+func readText(t *testing.T, abs string) string {
+	t.Helper()
+	body, err := os.ReadFile(abs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func sha256Of(t *testing.T, abs string) string {
+	t.Helper()
+	sum := sha256.Sum256([]byte(readText(t, abs)))
+	return hex.EncodeToString(sum[:])
+}
+
+// committedTree is a git repository holding files, committed, so adopt finds a clean tree.
+func committedTree(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	gitInit(t, dir)
+	for rel, body := range files {
+		mustWrite(t, filepath.Join(dir, filepath.FromSlash(rel)), body)
+	}
+	gitCommitAll(t, dir)
+	return dir
+}
+
+const olderBoot = "# An older boot document\n"
+
+// takenNames is a team's own boot document and agents directory, standing at the
+// default names.
+func takenNames() map[string]string {
+	return map[string]string{"docs/boot-profile.md": olderBoot, "docs/agents/notes.md": "# Notes\n"}
+}
+
+// machineOf is the manifest's declared machine block, empty when it declares none.
+func machineOf(m *manifest.Manifest) manifest.Machine {
+	if m.Machine == nil {
+		return manifest.Machine{}
+	}
+	return *m.Machine
+}
+
+func initDemo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if _, err := InitLayer(Options{Dir: dir, Yes: true, Name: "demo-context"}); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	return dir
+}
+
+func editManifest(t *testing.T, dir string, edit func(m map[string]any)) {
+	t.Helper()
+	file := filepath.Join(dir, "leji.json")
+	var m map[string]any
+	if err := json.Unmarshal([]byte(readText(t, file)), &m); err != nil {
+		t.Fatal(err)
+	}
+	edit(m)
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(m); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, file, out.String())
+}
+
+// porterEntries runs `leji agent --name porter` and returns the new profile's `requiredRead`.
+func porterEntries(t *testing.T, dir string) []string {
+	t.Helper()
+	load := manifest.LoadManifest(dir)
+	if load.Manifest == nil {
+		t.Fatalf("load manifest: %+v", load)
+	}
+	res, err := AddAgent(dir, load.Manifest, AgentOptions{Name: "porter"})
+	if err != nil {
+		t.Fatalf("AddAgent: %v", err)
+	}
+	if !res.ProfileCreated {
+		t.Fatalf("expected the profile to be created, got %+v", res)
+	}
+	return requiredReadOf(t, filepath.Join(dir, filepath.FromSlash(res.ProfilePath)))
+}
+
+func agentsFile(dir, name string) string {
+	return filepath.Join(dir, "docs", "agents", name)
+}
+
+func mustRename(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Mirrors onboarding.test.ts "leji agent: after an adopt over taken names, the profile
+// lists the manifest's boot profile and the core profile where it sits".
+func TestAgentAfterAdoptOverTakenNamesListsTheDeclaredBootAndCoreProfiles(t *testing.T) {
+	dir := committedTree(t, takenNames())
+	if _, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true}); err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+
+	wantEntries(t, porterEntries(t, dir), "docs/leji-boot-profile.md", "docs/agent-profiles/core.md")
+	// Every entry names a file that is there, so the layer leji just wrote draws no finding.
+	if v := validateLayer(t, dir, false); len(v.Findings) != 0 {
+		t.Fatalf("expected no finding, got %+v", v.Findings)
+	}
+}
+
+// Mirrors onboarding.test.ts "leji agent: a boot profile moved by hand and a core
+// profile under another file name are listed where they are".
+func TestAgentListsAMovedBootProfileAndARenamedCoreProfileWhereTheyAre(t *testing.T) {
+	dir := initDemo(t)
+	mustRename(t, filepath.Join(dir, "docs", "boot-profile.md"), filepath.Join(dir, "docs", "boot.md"))
+	editManifest(t, dir, func(m map[string]any) { m["bootProfilePath"] = "docs/boot.md" })
+	mustRename(t, agentsFile(dir, "core.md"), agentsFile(dir, "base.md"))
+
+	wantEntries(t, porterEntries(t, dir), "docs/boot.md", "docs/agents/base.md")
+}
+
+// Mirrors onboarding.test.ts "leji agent: a core profile bound only through agents is
+// listed at its bound path".
+func TestAgentListsACoreProfileBoundOnlyThroughAgentsAtItsBoundPath(t *testing.T) {
+	dir := initDemo(t)
+	if err := os.MkdirAll(filepath.Join(dir, "docs", "roles"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustRename(t, agentsFile(dir, "core.md"), filepath.Join(dir, "docs", "roles", "base.md"))
+	editManifest(t, dir, func(m map[string]any) {
+		agents, _ := m["agents"].(map[string]any)
+		if agents == nil {
+			agents = map[string]any{}
+		}
+		agents["base"] = "docs/roles/base.md"
+		m["agents"] = agents
+	})
+
+	wantEntries(t, porterEntries(t, dir), "docs/boot-profile.md", "docs/roles/base.md")
+}
+
+// Mirrors onboarding.test.ts "leji agent: a profile the process may not read does not
+// fail the command". A profile the command cannot read is passed over, and the command
+// succeeds. Where the platform does not enforce the mode, the file reads as a profile
+// that is not the core one, and the entry is the same.
+func TestAgentAProfileTheProcessMayNotReadDoesNotFailTheCommand(t *testing.T) {
+	dir := initDemo(t)
+	mustRename(t, agentsFile(dir, "core.md"), agentsFile(dir, "base.md"))
+	mustWrite(t, agentsFile(dir, "locked.md"), "---\nid: locked\n---\n")
+	if err := os.Chmod(agentsFile(dir, "locked.md"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	// Restored so the temp tree can be removed.
+	t.Cleanup(func() { _ = os.Chmod(agentsFile(dir, "locked.md"), 0o644) })
+
+	wantEntries(t, porterEntries(t, dir), "docs/boot-profile.md", "docs/agents/base.md")
+}
+
+// Mirrors onboarding.test.ts "leji agent: a profile that is not valid UTF-8 is passed
+// over, the core profile included".
+func TestAgentPassesOverAProfileThatIsNotValidUTF8TheCoreProfileIncluded(t *testing.T) {
+	notUtf8 := "\xff\xfe\n"
+
+	beside := initDemo(t)
+	mustRename(t, agentsFile(beside, "core.md"), agentsFile(beside, "base.md"))
+	mustWrite(t, agentsFile(beside, "stray.md"), "---\nid: stray\n---\n"+notUtf8)
+	wantEntries(t, porterEntries(t, beside), "docs/boot-profile.md", "docs/agents/base.md")
+
+	// Decoded with replacement characters, this file would still declare `id: core`; read
+	// strictly it is no text, so the layer has no core profile and the entry stays the default.
+	itself := initDemo(t)
+	mustRename(t, agentsFile(itself, "core.md"), agentsFile(itself, "base.md"))
+	mustWrite(t, agentsFile(itself, "base.md"), readText(t, agentsFile(itself, "base.md"))+notUtf8)
+	wantEntries(t, porterEntries(t, itself), "docs/boot-profile.md", "docs/agents/core.md")
+}
+
+// Mirrors onboarding.test.ts "leji agent: the default layout writes the pinned bytes".
+func TestAgentDefaultLayoutWritesThePinnedBytes(t *testing.T) {
+	dir := initDemo(t)
+	if _, err := AddAgent(dir, manifest.LoadManifest(dir).Manifest, AgentOptions{Name: "reviewer"}); err != nil {
+		t.Fatalf("AddAgent reviewer: %v", err)
+	}
+	if _, err := AddAgent(dir, manifest.LoadManifest(dir).Manifest, AgentOptions{Name: "porter", Role: "advisor", Host: "codex"}); err != nil {
+		t.Fatalf("AddAgent porter: %v", err)
+	}
+
+	for _, pin := range []struct{ abs, sha string }{
+		{agentsFile(dir, "reviewer.md"), "b834da32340af975390c36fcb1ff3619278f673989b7b4d65f8057b10526309b"},
+		{agentsFile(dir, "porter.md"), "74f41bf2180a0bcf3ad638b0528d5ebc2d0c0571453551c78441dcdf58c0650d"},
+		{filepath.Join(dir, "docs", "boot-profile.md"), "ef962f80748dd48728860000d28fdd4200dacbe41667152ac717ef5df7160d65"},
+	} {
+		if got := sha256Of(t, pin.abs); got != pin.sha {
+			t.Fatalf("sha256 of %s = %s, want %s", pin.abs, got, pin.sha)
+		}
+	}
+	// The core profile's whole file carries the owner's name from git, so only its block is pinned.
+	wantEntries(t, requiredReadOf(t, agentsFile(dir, "core.md")), "docs/boot-profile.md", "docs/decisions/")
+}
+
+// Mirrors onboarding.test.ts "leji agent: with no core profile, or two, the second entry
+// stays <root>agents/core.md".
+func TestAgentWithNoCoreProfileOrTwoTheSecondEntryStaysTheDefault(t *testing.T) {
+	none := initDemo(t)
+	if err := os.Remove(agentsFile(none, "core.md")); err != nil {
+		t.Fatal(err)
+	}
+	wantEntries(t, porterEntries(t, none), "docs/boot-profile.md", "docs/agents/core.md")
+
+	// `inherits: core` resolves to neither of two, so neither is the one to list.
+	two := initDemo(t)
+	mustWrite(t, agentsFile(two, "twin.md"), readText(t, agentsFile(two, "core.md")))
+	wantEntries(t, porterEntries(t, two), "docs/boot-profile.md", "docs/agents/core.md")
+}
+
+// Mirrors onboarding.test.ts "leji agent: a boot profile and a profiles directory whose
+// paths need quoting are listed double-quoted, and a core profile bound at a plain word is
+// listed plain".
+func TestAgentPathsThatNeedQuotingAreDoubleQuotedAndAPlainBoundWordIsPlain(t *testing.T) {
+	// Written plain, a space before `#` opens a comment, so the two entries would read
+	// back as `docs/boot` and `docs/roles`.
+	dir := initDemo(t)
+	mustRename(t, filepath.Join(dir, "docs", "boot-profile.md"), filepath.Join(dir, "docs", "boot #1.md"))
+	mustRename(t, filepath.Join(dir, "docs", "agents"), filepath.Join(dir, "docs", "roles #2"))
+	editManifest(t, dir, func(m map[string]any) {
+		m["bootProfilePath"] = "docs/boot #1.md"
+		machine, _ := m["machine"].(map[string]any)
+		if machine == nil {
+			machine = map[string]any{}
+		}
+		machine["agentProfilesPath"] = "docs/roles #2/"
+		m["machine"] = machine
+	})
+
+	res, err := AddAgent(dir, manifest.LoadManifest(dir).Manifest, AgentOptions{Name: "porter"})
+	if err != nil {
+		t.Fatalf("AddAgent: %v", err)
+	}
+
+	if res.ProfilePath != "docs/roles #2/porter.md" {
+		t.Fatalf("profile path = %q", res.ProfilePath)
+	}
+	wantEntries(t, requiredReadOf(t, filepath.Join(dir, filepath.FromSlash(res.ProfilePath))),
+		`"docs/boot #1.md"`, `"docs/roles #2/core.md"`)
+	if got := manifest.LoadManifest(dir).Manifest.Agents["porter"]; got != "docs/roles #2/porter.md" {
+		t.Fatalf("agents.porter = %q", got)
+	}
+	for _, f := range validateLayer(t, dir, false).Findings {
+		if f.Path == res.ProfilePath && (f.Rule == "profile-frontmatter" || f.Rule == "profile-read-missing") {
+			t.Fatalf("finding at the new profile: %+v", f)
+		}
+	}
+
+	// A whole word that no reader types is written plain.
+	bound := initDemo(t)
+	mustRename(t, agentsFile(bound, "core.md"), filepath.Join(bound, "core"))
+	editManifest(t, bound, func(m map[string]any) {
+		agents, _ := m["agents"].(map[string]any)
+		if agents == nil {
+			agents = map[string]any{}
+		}
+		agents["base"] = "core"
+		m["agents"] = agents
+	})
+	wantEntries(t, porterEntries(t, bound), "docs/boot-profile.md", "core")
+}
+
+// --- The redirect names the resuming section wherever its boot profile carries it ---
+// The init and adopt cases of the block in packages/sdk/test/onboarding.test.ts; the
+// wiring cases and the shared fixtures are in wire_layer_test.go.
+
+func TestTheRedirectIsOneLineNamingTheResumingSectionByteForByteFromInitAdoptAndAdoptWireAdapters(t *testing.T) {
+	if strings.Index(rsFullPointer, "\n") != len(rsFullPointer)-1 {
+		t.Fatal("one line, ending in one LF")
+	}
+	initDir := t.TempDir()
+	if _, err := InitLayer(Options{Dir: initDir, Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	wlEqual(t, wlRead(t, initDir, "AGENTS.md"), rsFullPointer, "init's AGENTS.md")
+
+	adopted := committedTree(t, map[string]string{"docs/README.md": "# Docs\n"})
+	wlAdopt(t, AdoptOptions{Dir: adopted, Yes: true})
+	wlEqual(t, wlRead(t, adopted, "AGENTS.md"), rsFullPointer, "adopt's AGENTS.md")
+
+	wired := committedTree(t, map[string]string{"CLAUDE.md": "Team rules.\n"})
+	wlAdopt(t, AdoptOptions{Dir: wired, Yes: true, WireAdapters: true})
+	wlEqual(t, wlRead(t, wired, "CLAUDE.md"), rsFullPointer, "the wired CLAUDE.md")
+	wlEqual(t, wlRead(t, wired, "AGENTS.md"), rsFullPointer, "the wired run's AGENTS.md")
+}
+
+func TestTheScaffoldedBootProfileCarriesTheResumingSectionDirectlyAfterLoadingAndTheSectionAddsNoValidateFinding(t *testing.T) {
+	initDir := t.TempDir()
+	if _, err := InitLayer(Options{Dir: initDir, Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	adopted := committedTree(t, map[string]string{"docs/README.md": "# Docs\n"})
+	wlAdopt(t, AdoptOptions{Dir: adopted, Yes: true})
+	placeholder := regexp.MustCompile(`<[A-Za-z]`)
+	for _, row := range []struct{ shape, dir string }{{"init", initDir}, {"adopt", adopted}} {
+		boot := wlRead(t, row.dir, "docs/boot-profile.md")
+		var headings []string
+		for _, line := range strings.Split(boot, "\n") {
+			if strings.HasPrefix(line, "## ") {
+				headings = append(headings, line)
+			}
+		}
+		at := slices.Index(headings, rsHeading)
+		if at <= 0 || at+2 > len(headings) {
+			t.Fatalf("%s: the section is there:\n%s", row.shape, boot)
+		}
+		wlEqual(t, headings[at-1:at+2], []string{"## Loading", rsHeading, "## Posture"}, row.shape)
+		section := boot[strings.Index(boot, rsHeading):strings.Index(boot, "\n## Posture")]
+		for _, want := range []string{"narrower than a first start", "Posture section", "under Loading"} {
+			if !strings.Contains(section, want) {
+				t.Fatalf("%s: the section lacks %q:\n%s", row.shape, want, section)
+			}
+		}
+		if placeholder.MatchString(section) {
+			t.Fatalf("%s: an angle-bracket placeholder in the section", row.shape)
+		}
+		if strings.Contains(section, "docs/") {
+			t.Fatalf("%s: a path in the section", row.shape)
+		}
+
+		withSection := rsFindingKeys(t, row.dir)
+		wlPut(t, row.dir, "docs/boot-profile.md", strings.Replace(boot, section, "", 1))
+		wlEqual(t, rsFindingKeys(t, row.dir), withSection, row.shape+": the section adds no finding")
+	}
+}
+
+func TestAdoptAClaudeMdThatIsThePointerToTheChosenBootProfileIsLeftAloneWithNoArchiveAndNoDraft(t *testing.T) {
+	for _, form := range []struct{ label, pointer string }{
+		{"one-sentence pointer", rsShortPointer},
+		{"full pointer", rsFullPointer},
+	} {
+		t.Run(form.label, func(t *testing.T) {
+			for _, claude := range []string{form.pointer, strings.Replace(form.pointer, "\n", "\r\n", 1)} {
+				dir := committedTree(t, map[string]string{"CLAUDE.md": claude})
+				res := wlAdopt(t, AdoptOptions{Dir: dir, Yes: true})
+				wlEqual(t, res.Manifest.BootProfilePath, "docs/boot-profile.md", "the boot profile")
+				rsNone(t, res.Migrated, "migrated")
+				if res.Draft {
+					t.Fatal("an adoption draft")
+				}
+				rsNone(t, rsImported(t, dir), "archives")
+				wlEqual(t, wlRead(t, dir, "CLAUDE.md"), claude, "CLAUDE.md")
+			}
+		})
+	}
+}
+
+func TestAdoptWireAdaptersOverTheOneSentencePointerToTheChosenBootProfileRewritesItToTheFullOneWithNoArchive(t *testing.T) {
+	dir := committedTree(t, map[string]string{"CLAUDE.md": rsShortPointer})
+	res := wlAdopt(t, AdoptOptions{Dir: dir, Yes: true, WireAdapters: true})
+	wlEqual(t, res.Wired, []string{"CLAUDE.md"}, "wired")
+	rsNone(t, res.Migrated, "migrated")
+	if res.Draft {
+		t.Fatal("an adoption draft")
+	}
+	rsNone(t, rsImported(t, dir), "archives")
+	wlEqual(t, wlRead(t, dir, "CLAUDE.md"), rsFullPointer, "CLAUDE.md")
+	want := writeplan.PlanEntry{Rel: "CLAUDE.md", Status: writeplan.Overwrite, Note: rsRewriteNote}
+	wlEqual(t, rsPlanEntry(res.Plan, "CLAUDE.md"), want, "the plan entry")
+}
+
+func TestInitKeepingAnExistingBootProfileWritesThePointerThatBootProfileCallsFor(t *testing.T) {
+	for _, row := range []struct{ boot, want string }{
+		{rsBootWithSection, rsFullPointer},
+		{rsBootWithoutSection, rsShortPointer},
+	} {
+		dir := t.TempDir()
+		wlPut(t, dir, "docs/boot-profile.md", row.boot)
+		res, err := InitLayer(Options{Dir: dir, Yes: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wlEqual(t, rsPlanEntry(res.Plan, "docs/boot-profile.md").Status, writeplan.SkipExists, "the boot profile's plan entry")
+		wlEqual(t, wlRead(t, dir, "docs/boot-profile.md"), row.boot, "the boot profile")
+		wlEqual(t, wlRead(t, dir, "AGENTS.md"), row.want, "AGENTS.md")
+	}
+}
+
+func TestAdoptWireAdaptersARedirectToAnotherBootFileInEitherFormAndATeamsOwnFileAreArchivedAndConvertedWithTheConversionNote(t *testing.T) {
+	for _, claude := range []string{rsShortPointer, rsFullPointer, "Team rules.\n"} {
+		dir := committedTree(t, map[string]string{"docs/boot-profile.md": olderBoot, "CLAUDE.md": claude})
+		res := wlAdopt(t, AdoptOptions{Dir: dir, Yes: true, WireAdapters: true})
+		wlEqual(t, res.Manifest.BootProfilePath, "docs/leji-boot-profile.md", claude)
+		wlEqual(t, res.Migrated, []string{"CLAUDE.md"}, claude)
+		wlEqual(t, rsImported(t, dir), []string{"imported-claude.md"}, claude)
+		if !strings.Contains(wlRead(t, dir, "docs/governance/imported-claude.md"), strings.TrimSpace(claude)) {
+			t.Fatalf("%q: the archive lacks the content", claude)
+		}
+		want := writeplan.PlanEntry{Rel: "CLAUDE.md", Status: writeplan.Overwrite, Note: rsConvertNote}
+		wlEqual(t, rsPlanEntry(res.Plan, "CLAUDE.md"), want, claude)
+		if !strings.HasPrefix(wlRead(t, dir, "CLAUDE.md"), "Read ./docs/leji-boot-profile.md first. ") {
+			t.Fatalf("%q: CLAUDE.md = %q", claude, wlRead(t, dir, "CLAUDE.md"))
+		}
+		wlEqual(t, wlRead(t, dir, "CLAUDE.md"), wlRead(t, dir, "AGENTS.md"), claude+": the run's own redirect")
+	}
+}
+
+func TestALayerWhoseEntrypointsHoldTheOneSentencePointerValidatesWithTheFindingsTheFullOneGives(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := InitLayer(Options{Dir: dir, Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	gitInit(t, dir)
+	seen := func(pointer string) [][]findings.Finding {
+		for _, rel := range []string{"AGENTS.md", "CLAUDE.md"} {
+			wlPut(t, dir, rel, pointer)
+		}
+		return [][]findings.Finding{validateLayer(t, dir, false).Findings, validateLayer(t, dir, true).Findings}
+	}
+	full := seen(rsFullPointer)
+	wlEqual(t, seen(rsShortPointer), full, "the findings")
+	if errs := wlErrors(full[0]); len(errs) != 0 {
+		t.Fatalf("validate errors: %v", errs)
 	}
 }

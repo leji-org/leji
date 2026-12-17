@@ -2,16 +2,18 @@ import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { generateViewer, loadManifest } from '../dist/index.js';
+import { deriveTones, shade, tint } from '../dist/commands/viewer.js';
 import { lightTokens, sheetTokens } from './css-tokens.ts';
 import { copyTree } from './helpers/copytree.ts';
 
 // The viewer's text tones, judged by the contrast formula rather than by eye.
 //
-// `--leji-link` is fixed at #007D59 precisely so that a layer's own accent
-// (`viewer.theme.primary`) can be anything and body links still meet AA. That
+// `--leji-link` is fixed at #007D59 for a context layer that sets no `viewer.theme.primary`,
+// and derived from the primary for one that does, so that body links meet AA
+// whatever the accent is (the derivation's cases are in viewer-tones.test.ts). That
 // guarantee is arithmetic, so it is asserted as arithmetic: the moment either the
 // token or a ground moves, this file says so, instead of a reviewer noticing a
 // slightly paler green two releases later.
@@ -91,10 +93,11 @@ test('the typography tones carry their sizes on the content ground', () => {
 
 // --- viewer.theme.link, the one tone a layer may move ---------------------------
 //
-// The guard measures against the code ground only, because that ground is the
-// narrower one: the assertions below are the two halves of that claim: a color
-// the single check refuses that a white-only check would have admitted, and the
-// color the fixture ships, which clears both.
+// The guard measures against every light ground the link lands on: the inline-code
+// ground, the page and the striped table row. Without a primary the code ground is
+// the narrowest of the three: the assertions below are the two halves of that
+// claim: a color a white-only check would have admitted that the code ground
+// refuses, and the color the fixture ships, which clears both.
 
 test('the link guard measures the narrower ground, so a white-only check is not enough', () => {
    // #767676 is the counterexample: AA on white, below AA on inline code. A guard
@@ -119,14 +122,33 @@ test('the link guard measures the narrower ground, so a white-only check is not 
    assert.ok(contrast(BRAND_LINK, WHITE) >= 4.5, 'and clears the content ground too');
 });
 
+test('one step of the derivation rounds half up, in integers', () => {
+   // 150 shaded one step is 148.5. Truncating it gives 148 and rounding it gives 149;
+   // the three SDKs have to agree, so the step is integer arithmetic that rounds half
+   // up, and this is the case that tells the two readings apart.
+   const grey = { r: 150, g: 150, b: 150 };
+   assert.deepEqual(shade(grey, 1), { r: 149, g: 149, b: 149 }, 'the shade rounds 148.5 up to 149, never 148');
+   assert.deepEqual(tint(grey, 1), { r: 151, g: 151, b: 151 }, 'the tint of 150 by one step is 151.05, so 151');
+   assert.deepEqual(shade(grey, 0), grey, 'step 0 is the color itself');
+   assert.deepEqual(shade(grey, 100), { r: 0, g: 0, b: 0 }, 'step 100 is black');
+   assert.deepEqual(tint(grey, 100), { r: 255, g: 255, b: 255 }, 'and white');
+});
+
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+
+const temps: string[] = [];
 
 /** A throwaway copy of a fixture layer, so generateViewer writes somewhere disposable. */
 function copyFixture(name: string): string {
    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'leji-link-')));
+   temps.push(dir);
    copyTree(path.join(repoRoot, 'fixtures', name), dir);
    return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 test('a viewer.theme.link that names no color is refused by name, not by ratio', () => {
    // A malformed value has no measurable ratio, so the guard's other message says
@@ -144,7 +166,6 @@ test('a viewer.theme.link that names no color is refused by name, not by ratio',
    );
    const html = fs.readFileSync(path.join(dir, '.leji', 'viewer', 'index.html'), 'utf8');
    assert.ok(!html.includes('--leji-link:'), 'a refused value declares nothing at all');
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('an empty or blank viewer.theme.link is a bad value, not an absent one', () => {
@@ -165,7 +186,6 @@ test('an empty or blank viewer.theme.link is a bad value, not an absent one', ()
       );
       const html = fs.readFileSync(path.join(dir, '.leji', 'viewer', 'index.html'), 'utf8');
       assert.ok(!html.includes('--leji-link:'), `${JSON.stringify(blank)} declares nothing`);
-      fs.rmSync(dir, { recursive: true, force: true });
    }
 
    // The absent case is the only silent one: no key, no finding, no declaration.
@@ -180,7 +200,6 @@ test('an empty or blank viewer.theme.link is a bad value, not an absent one', ()
    );
    const html = fs.readFileSync(path.join(dir, '.leji', 'viewer', 'index.html'), 'utf8');
    assert.ok(!html.includes('--leji-link:'), 'an absent key declares nothing');
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('a viewer.theme.link that clears the floor reaches the page', () => {
@@ -195,11 +214,44 @@ test('a viewer.theme.link that clears the floor reaches the page', () => {
    const html = fs.readFileSync(path.join(dir, '.leji', 'viewer', 'index.html'), 'utf8');
    // Scoped to the light scheme, and asserted whole: the wrapper is the contract,
    // because the guard measures the authored color against the light grounds only.
+   // The fixture sets a primary too, so the heading tone and the code ground beside
+   // the link are the ones that primary derives.
+   const tones = deriveTones(BRAND_LINK)!;
    assert.ok(
-      html.includes(`@media (prefers-color-scheme: light) { :root { --leji-link: ${BRAND_LINK}; } }`),
+      html.includes(
+         `@media (prefers-color-scheme: light) { :root { --leji-link: ${BRAND_LINK}; --leji-heading: ${tones.light.link}; --leji-code-bg: ${tones.light.codeBg}; } }`,
+      ),
       'the declaration carries the authored hex, scoped to the light scheme',
    );
-   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('the link guard measures on the ground that renders: the tint a primary derives', () => {
+   // #6E6E6E reaches 4.52:1 on the fixed mint ground, which a context layer without a primary
+   // paints, and 4.32:1 on the tint #2244AA derives, which this context layer paints. A guard
+   // that kept measuring on the mint would admit a link its own inline code cannot
+   // carry; this one refuses it, and the derived tone stands.
+   const primary = '#2244AA';
+   const gray = '#6E6E6E';
+   const tones = deriveTones(primary)!;
+   assert.ok(
+      Math.abs(contrast(gray, CODE_BG) - 4.52) < TOLERANCE,
+      `${gray} on ${CODE_BG} is ${contrast(gray, CODE_BG).toFixed(2)}:1, expected 4.52:1`,
+   );
+   assert.ok(
+      Math.abs(contrast(gray, tones.light.codeBg) - 4.32) < TOLERANCE,
+      `${gray} on ${tones.light.codeBg} is ${contrast(gray, tones.light.codeBg).toFixed(2)}:1, expected 4.32:1`,
+   );
+
+   const dir = copyFixture('valid-viewer-link-pass');
+   const { manifest } = loadManifest(dir);
+   manifest!.viewer = { theme: { primary, link: gray } };
+   const result = generateViewer(dir, manifest!);
+   const warnings = result.findings.filter((f) => f.rule === 'viewer-theme-link-contrast');
+   assert.equal(warnings.length, 1, 'the refusal is surfaced exactly once');
+   assert.equal(warnings[0].severity, 'warning');
+   const html = fs.readFileSync(path.join(dir, '.leji', 'viewer', 'index.html'), 'utf8');
+   assert.ok(html.includes(`--leji-link: ${tones.light.link};`), 'the derived tone stands');
+   assert.ok(!html.includes(gray), 'the refused link is emitted nowhere');
 });
 
 test('the link declaration takes the shape the page it lands on can carry', () => {
@@ -247,7 +299,6 @@ test('the link declaration takes the shape the page it lands on can carry', () =
       const html = fs.readFileSync(path.join(dir, '.leji', 'viewer', 'index.html'), 'utf8');
       assert.ok(!html.includes('--leji-link:'), `${label}: a refused value declares nothing at all`);
    }
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 // --- the dark scheme, judged against the stylesheet it ships ---------------------

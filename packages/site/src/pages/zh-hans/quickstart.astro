@@ -17,7 +17,7 @@ import TranslationNote from '../../components/TranslationNote.astro';
 import { translationStrings } from '../../data/i18n';
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 
-const source = 'b0b0cac2e8a7af68d6ece52a9b80e8a7c07b2702';
+const source = 'd1bc691c891a44628c0c6b97202c6dbd08cb719a';
 const strings = translationStrings('zh-hans');
 
 // Commands, flags, paths, and code stay unchanged; authored sample comments translate.
@@ -93,17 +93,17 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                   <div class="step-text">
                      <h2><span class="step-num">01</span>安装工具</h2>
                      <p>
-                        三个版本都通过同一套 fixture 套件测试，因此无论 CI 安装哪一个，标志、JSON
-                        输出和退出码都完全相同。
+                        三个版本都用同一套共享的 fixture 套件测试。无论 CI
+                        安装哪一个，在该套件检查的每个用例上，结果都相同。
                      </p>
                      <p>
                         把它声明为 dev dependency，才能让 CI、pre-commit
                         钩子和每位贡献者都使用同一个固定版本。你无需自行研究安装命令：
-                        <code>leji init</code> 与 <code>leji adopt</code>
+                        <code>leji init</code> 与 <code>leji adopt</code>{' '}
                         会识别本仓库实际使用的包管理器，并且只在你明确同意时，替你运行它自己的添加命令：
                         <code>npm</code>、<code>pnpm</code>、<code>yarn</code> 与 <code>bun</code>；
-                        <code>uv</code>、<code>poetry</code>、<code>pdm</code> 与 <code>pipenv</code>；以及
-                        <code>go get -tool</code>，它需要 Go 1.24 或更新版本，而自行构建 Go 版 CLI 则需要 Go 1.26.6
+                        <code>uv</code>、<code>poetry</code>、<code>pdm</code> 与 <code>pipenv</code>；以及{' '}
+                        <code>go get -tool</code>，它需要 Go 1.24 或更新版本，而自行构建 Go 版 CLI 则需要 Go 1.26.12
                         或更新版本。用 pip 时，leji
                         只打印需要添加的那一行，不会运行任何东西。全局安装不会碍事：在一个固定了自有副本的仓库内部，Node
                         与 Python 版 CLI 每次调用都运行那个副本（<a href="/zh-hans/cli/#pinned-cli"
@@ -118,20 +118,27 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                   <div class="step-text">
                      <h2><span class="step-num">02</span>创建一个新的上下文层，或接入既有仓库</h2>
                      <p>
-                        仓库根目录中会生成一份 <code>leji.json</code> 清单、一份引导配置、若干类别的起始文档、第一份决策记录和一份入门简报。此外，上下文根目录之外还会多出两个文件：在仓库中没有
-                        <code>AGENTS.md</code>
+                        仓库根目录中会生成一份 <code>leji.json</code> 清单、一份引导配置、若干类别的起始文档、第一份决策记录和一份入门简报。此外，上下文根目录之外还会多出两个文件：在仓库中没有{
+                           ' '
+                        }
+                        <code>AGENTS.md</code>{' '}
                         时，会生成一份只含指针的 <code>AGENTS.md</code>（<code>--no-agents</code> 会跳过它）；根目录的 <code
                            >.gitignore</code
                         > 也会加入一行 <code>.leji/</code>，忽略这份简报所在的工作区。这些都不要求你有智能体。
                      </p>
                      <p>
-                        脚手架最初生成的只是占位内容。接受提议后，智能体会读取仓库、提出映射方案供你批准，然后删除这份简报。若拒绝提议，你会得到一条可稍后运行的命令；加上
+                        脚手架最初生成的只是占位内容。接受提议后，智能体会读取仓库、提出映射方案供你批准，然后删除这份简报。若拒绝提议，你会得到一条可稍后运行的命令；加上{
+                           ' '
+                        }
                         <code>--yes</code> 会跳过这一步，因此 CI 无需有人值守。
                      </p>
                      <p>
-                        独自工作？<code>--mode solo</code> 会生成 identity 和 writing-style 的起始内容，并让这份简报引导一次负责人访谈；你可以直接输入答案、提供附件，或把材料放进一个目录。只有经过你批准的汇总结果才会成为上下文，原始材料则留在仓库根目录
+                        独自工作？<code>--mode solo</code> 会生成 identity 和 writing-style 的起始内容，并让这份简报引导一次负责人访谈；你可以直接输入答案、提供附件，或把材料放进一个目录。只有经过你批准的汇总结果才会成为上下文，原始材料则留在仓库根目录{
+                           ' '
+                        }
                         <code>.leji/</code> 这个被 git 忽略的工作区里：<code>init</code> 与{' '}
-                        <code>adopt</code> 会写入那条忽略规则，而只要它下面还有任何东西被 git 跟踪，两者就完全拒绝运行。一旦上下文层有了内容，智能体就会删掉那些产物。
+                        <code>adopt</code> 会写入那条忽略规则，而在为上下文层生成脚手架的运行中，只要 <code>.leji/</code
+                        > 下面还有任何东西被 git 跟踪，两者都会拒绝继续。一旦上下文层有了内容，智能体就会删掉那些产物。
                      </p>
                      <aside class="map-note">
                         <strong>已经有一棵 <code>docs/</code> 树了？</strong>
@@ -157,8 +164,10 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                         </li>
                      </ul>
                      <p class="fine">
-                        在既有的 <code>CLAUDE.md</code> 或 <code>AGENTS.md</code> 之上做过一次普通的 <code>adopt</code> 之后，预期会看到
-                        <code>vendor-adapter-redirect</code>
+                        在既有的 <code>CLAUDE.md</code> 或 <code>AGENTS.md</code> 之上做过一次普通的 <code>adopt</code> 之后，预期会看到{
+                           ' '
+                        }
+                        <code>vendor-adapter-redirect</code>{' '}
                         失败项：每一个尚未指向引导配置的入口文件各一条，直到 <code>--wire-adapters</code> 运行为止。
                      </p>
                   </div>
@@ -201,7 +210,7 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                   <p class="fine">
                      退出码贴合 CI：<code>0</code> 干净，允许有警告；<code>1</code> 有检查未通过，无论它是否报出发现项；<code
                         >2</code
-                     >
+                     >{' '}
                      用法错误，或内部失败，例如拒绝覆盖已有文件。
                   </p>
                </div>
@@ -226,7 +235,9 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                </p>
                <Code code={mcpCode} lang="bash" theme={lejiSyntaxTheme} wrap />
                <p class="fine">
-                  <code>init</code> 与 <code>adopt</code> 会主动提议替你注册它：对 Claude Code 用项目作用域，对 Codex 用用户级。上面这些命令是给跳过了那个提示的人准备的；把
+                  <code>init</code> 与 <code>adopt</code> 会主动提议替你注册它：对 Claude Code 用项目作用域，对 Codex 用用户级。上面这些命令是给跳过了那个提示的人准备的；把{
+                     ' '
+                  }
                   <code>--scope project</code> 换成 <code>--scope user</code
                   >，就是只为你个人注册一次，而不是为这个仓库注册。任何 MCP 客户端都能用；<a href="/zh-hans/mcp/"
                      >MCP 服务器</a

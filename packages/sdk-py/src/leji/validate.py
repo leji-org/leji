@@ -6,28 +6,42 @@ import json
 import os
 import posixpath
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Optional, cast
+from typing import cast
 
+from .diskname import name_key
 from .findings import Finding, sort_findings
 from .frontmatter import parse_frontmatter
-from .fsx import resolved_path, resolved_within_root, strip_slash, under_path
-from .gitutil import git_show_head, git_toplevel
+from .fsx import (
+    guard_root,
+    is_contained,
+    resolved_under_root,
+    resolved_within_root,
+    rooted,
+    strip_slash,
+    under_path,
+)
+from .gitutil import GIT_NO_ANSWER, git_answer, git_show_head
+from .horizon import profile_file_matcher, read_review_after
 from .indexgen import check_index
-from .links import link_findings
-from .mounts import read_text_within
 from .layer import (
+    GOVERNED_TEXT_ERRORS,
     ScannedProfile,
     duplicate_id_findings,
+    entry_standing,
     finding_key,
+    governed_newlines,
     profile_inheritance_findings,
+    read_governed_text,
     read_json_artifact,
     scan_agent_profiles,
     scan_categories,
     scan_decision_records,
     scan_profile_set,
 )
+from .links import link_findings
 from .manifest import (
     CATEGORY_IDS,
     Manifest,
@@ -36,11 +50,18 @@ from .manifest import (
     effective_changelog_path,
     effective_decision_records_path,
     effective_index_path,
+    is_scalar_string,
     level_at_least,
     load_manifest,
 )
 from .mountblock import parse_mount_blocks, value_representation_error
-from .mounts import cache_key_for, normalize_source, valid_tracking_ref
+from .mounts import (
+    cache_key_for,
+    normalize_source,
+    read_text_within,
+    tracked_cache_files,
+    valid_tracking_ref,
+)
 from .schemas import SUPPORTED_LINES, schema_errors
 
 KNOWN_VENDOR_FILES = [
@@ -57,7 +78,7 @@ KNOWN_VENDOR_FILES = [
 @dataclass
 class ValidateResult:
     findings: list[Finding]
-    manifest: Optional[Manifest]
+    manifest: Manifest | None
 
 
 @dataclass
@@ -67,7 +88,16 @@ class ChangelogCheckResult:
 
 
 def _check_declared_file(root: str, rel: str, what: str, findings: list[Finding]) -> bool:
-    if not (Path(root) / rel).is_file():
+    """Containment is judged before existence: a declared path whose link leaves the
+    root is reported as the escape whatever stands at its target, so a dangling link
+    out of the tree never reads as a file to create."""
+    abs_path = rooted(root, rel)
+    if not resolved_within_root(root, abs_path):
+        findings.append(
+            Finding("path-escapes-root", "error", f"{what} resolves outside the layer root", rel)
+        )
+        return False
+    if not abs_path.is_file():
         findings.append(
             Finding(
                 "missing-declared-file",
@@ -84,7 +114,7 @@ def _check_boot_profile(root: str, manifest: Manifest, findings: list[Finding]) 
     rel = manifest["bootProfilePath"]
     if not _check_declared_file(root, rel, "boot profile", findings):
         return
-    boot_abs = Path(root) / rel
+    boot_abs = rooted(root, rel)
     if not resolved_within_root(root, boot_abs):
         findings.append(
             Finding(
@@ -109,10 +139,10 @@ def _check_boot_profile(root: str, manifest: Manifest, findings: list[Finding]) 
     changelog_path = (manifest.get("machine") or {}).get("changelogPath")
     decisions_path = effective_decision_records_path(manifest)
 
-    def mentions(p: Optional[str]) -> bool:
+    def mentions(p: str | None) -> bool:
         if not p:
             return False
-        base = p[:-1] if p.endswith("/") else p
+        base = p.removesuffix("/")
         return base in text
 
     if not mentions(changelog_path) and not mentions(decisions_path):
@@ -140,7 +170,18 @@ def _check_categories(root: str, manifest: Manifest, findings: list[Finding]) ->
         )
     for category in mapped:
         for index_rel in manifest["categories"][category]["indexes"]:
-            if not (Path(root) / index_rel).is_file():
+            index_abs = rooted(root, index_rel)
+            # Read-side, so the lenient form: _read_text_within judges this same path next; see is_contained's docstring.
+            if not is_contained(root, index_abs):
+                findings.append(
+                    Finding(
+                        "path-escapes-root",
+                        "error",
+                        f"{category} index file resolves outside the layer root",
+                        index_rel,
+                    )
+                )
+            elif not index_abs.is_file():
                 findings.append(
                     Finding(
                         "category-index-missing",
@@ -163,6 +204,28 @@ def _check_categories(root: str, manifest: Manifest, findings: list[Finding]) ->
     # block is not a populated category).
     scan = scan_categories(root, manifest)
     findings.extend(scan.findings)
+    # A block the reader refused is read as declaring nothing, and the checks below run
+    # on what is left, so the refusal is an error at the document. A file the profile
+    # set or the decision-record scan also reads has it reported under that scan's own
+    # rule. Paths compare folded, because an `agents` entry or an index's file entry may
+    # spell a file another way, and a file is reported once, at the spelling that sorts
+    # first, which is the first the scan's byte order gives. The two scans run again
+    # only once a block has been refused.
+    reported_elsewhere: set[str] | None = None
+    reported: set[str] = set()
+    for doc in scan.docs:
+        if doc.frontmatter_error is None:
+            continue
+        if reported_elsewhere is None:
+            scanned = [*scan_profile_set(root, manifest), *scan_decision_records(root, manifest)]
+            reported_elsewhere = {posixpath.normpath(p.rel_path) for p in scanned}
+        folded = posixpath.normpath(doc.rel_path)
+        if folded in reported_elsewhere or folded in reported:
+            continue
+        reported.add(folded)
+        findings.append(
+            Finding("document-frontmatter", "error", doc.frontmatter_error, doc.rel_path)
+        )
     populated = {d.category for d in scan.docs}
     for category in mapped:
         if category not in populated:
@@ -207,6 +270,31 @@ def _check_categories(root: str, manifest: Manifest, findings: list[Finding]) ->
                     doc.rel_path,
                 )
             )
+    # Route, freshness and the index read a value the horizon pattern refuses as no
+    # horizon, so it is reported here, where it was written. A document that is a file
+    # of the profile set, under whatever spelling, is left to the profile schema check,
+    # which checks the same pattern.
+    is_profile_file: Callable[[str], bool] | None = None
+    for doc in scan.docs:
+        if doc.kind != "intent":
+            continue
+        declared, horizon = read_review_after(doc.frontmatter)
+        if not declared or horizon is not None:
+            continue
+        if is_profile_file is None:
+            is_profile_file = profile_file_matcher(root, manifest)
+        if is_profile_file(doc.rel_path):
+            continue
+        findings.append(
+            Finding(
+                "freshness-invalid",
+                "error",
+                "freshness.reviewAfter is not a date written YYYY-MM-DD (month 01-12, day 01-31), "
+                "so the document has no review horizon; write the date that way or remove "
+                "freshness.reviewAfter",
+                doc.rel_path,
+            )
+        )
     for key, rel in (manifest.get("machine") or {}).items():
         if isinstance(rel, str) and not under_path(rel, manifest["rootPath"]):
             findings.append(
@@ -237,7 +325,7 @@ def _governed_documents(root: str, manifest: Manifest) -> list[str]:
         rel_paths.add(record.rel_path)
     # Encoding to UTF-8 makes the sort key the one byte order every ordered canonical
     # surface uses across the three SDKs.
-    return sorted(rel_paths, key=lambda rel: rel.encode("utf-8"))
+    return sorted(rel_paths, key=lambda rel: name_key(rel, strict=True))
 
 
 def _check_links(root: str, manifest: Manifest, findings: list[Finding]) -> None:
@@ -246,13 +334,18 @@ def _check_links(root: str, manifest: Manifest, findings: list[Finding]) -> None
     reference to context that is not there, which the ``--content`` lint's advisory
     signals never are. A document that cannot be read here is one the structural pass
     already reports as missing or escaping, so it contributes nothing twice."""
-    root_abs = str(Path(root).resolve())
-    layer_root_abs = os.path.abspath(os.path.join(root_abs, manifest["rootPath"]))
+    root_abs = str(Path(guard_root(root)))
+    layer_root_abs = os.path.abspath(rooted(root_abs, manifest["rootPath"]))
     for rel_path in _governed_documents(root, manifest):
-        text = read_text_within(root_abs, Path(root) / rel_path)
+        text = read_text_within(
+            root_abs,
+            rooted(root_abs, rel_path),
+            keep_line_endings=True,
+            errors=GOVERNED_TEXT_ERRORS,
+        )
         if text is None:
             continue
-        findings.extend(link_findings(root_abs, layer_root_abs, rel_path, text))
+        findings.extend(link_findings(root_abs, layer_root_abs, rel_path, governed_newlines(text)))
 
 
 def _check_vendor_adapters(root: str, manifest: Manifest, findings: list[Finding]) -> None:
@@ -260,12 +353,12 @@ def _check_vendor_adapters(root: str, manifest: Manifest, findings: list[Finding
     for rel in declared:
         _check_declared_file(root, rel, "vendor adapter", findings)
     for rel in sorted(set(declared) | set(KNOWN_VENDOR_FILES)):
-        abs_path = Path(root) / rel
-        if not abs_path.is_file():
-            continue
+        abs_path = rooted(root, rel)
         # A vendor entrypoint that is a symlink resolving outside the layer root is
         # not read (matches adopt, which treats such files as absent).
         if not resolved_within_root(root, abs_path):
+            continue
+        if not abs_path.is_file():
             continue
         if manifest["bootProfilePath"] not in abs_path.read_text(encoding="utf-8"):
             findings.append(
@@ -336,13 +429,16 @@ def _check_actors(root: str, manifest: Manifest, findings: list[Finding]) -> Non
     for role, rel in (manifest.get("agents") or {}).items():
         if role not in actor_backed:
             continue
-        abs_path = Path(root) / rel
-        if not abs_path.is_file():
-            continue
-        text = read_text_within(str(Path(root).resolve()), abs_path)
+        abs_path = rooted(str(Path(guard_root(root))), rel)
+        text = read_text_within(
+            str(Path(guard_root(root))),
+            abs_path,
+            keep_line_endings=True,
+            errors=GOVERNED_TEXT_ERRORS,
+        )
         if text is None:
             continue
-        fm = parse_frontmatter(text)
+        fm = parse_frontmatter(governed_newlines(text))
         data = fm.data
         if isinstance(data, dict) and "invocation" in data:
             findings.append(
@@ -365,7 +461,7 @@ def _check_agents_map(root: str, manifest: Manifest, findings: list[Finding]) ->
         # targets outside it still owe a valid agent-profile frontmatter.
         if under_path(rel, profiles_dir):
             continue
-        agent_abs = Path(root) / rel
+        agent_abs = rooted(root, rel)
         if not resolved_within_root(root, agent_abs):
             findings.append(
                 Finding(
@@ -376,7 +472,7 @@ def _check_agents_map(root: str, manifest: Manifest, findings: list[Finding]) ->
                 )
             )
             continue
-        fm = parse_frontmatter(agent_abs.read_text(encoding="utf-8"))
+        fm = parse_frontmatter(read_governed_text(agent_abs))
         if fm.error:
             findings.append(Finding("profile-frontmatter", "error", fm.error, rel))
         elif fm.data is None:
@@ -396,8 +492,8 @@ def _check_boot_agents_default(root: str, manifest: Manifest, findings: list[Fin
     default_rel = (manifest.get("agents") or {}).get("default")
     if not default_rel:
         return
-    boot_abs = Path(root) / manifest["bootProfilePath"]
-    if not boot_abs.is_file() or not resolved_within_root(root, boot_abs):
+    boot_abs = rooted(root, manifest["bootProfilePath"])
+    if not resolved_within_root(root, boot_abs) or not boot_abs.is_file():
         return
     if default_rel not in boot_abs.read_text(encoding="utf-8"):
         return
@@ -416,25 +512,22 @@ def _check_boot_agents_default(root: str, manifest: Manifest, findings: list[Fin
 def _check_legacy_leji_dir(root: str, manifest: Manifest, findings: list[Finding]) -> None:
     """Warn on a ``.leji/`` directory under the context root that is not the repository's
     own ``.leji/``: the tool tree's location before 1.4.0, which nothing current writes. A
-    root context has only the live tree. The real paths are compared so a symlink to the
-    root tree is the live tree; an unresolvable side counts as different, never a failure."""
+    root context has only the live tree. The locations the walk from the root gives are
+    compared, so a symlink to the root tree is the live tree, and one that leaves the root
+    names nothing in the repository to remove, so it is not reported."""
     base = strip_slash(manifest["rootPath"])
     if base in ("", "."):
         return
-    candidate = Path(root, base, ".leji")
+    real = resolved_under_root(root, str(rooted(root, base) / ".leji"))
+    if real is None:
+        return
     try:
-        is_dir = candidate.is_dir()
+        is_dir = Path(real).is_dir()
     except OSError:
         return  # A stat failure is no directory, as the other SDKs' predicates answer.
     if not is_dir:
         return
-    same = False
-    try:
-        real = resolved_path(str(candidate))
-        same = real is not None and real == resolved_path(str(Path(root, ".leji")))
-    except Exception:
-        pass  # A resolver can still throw (a symlink removed mid-resolution): different.
-    if same:
+    if real == resolved_under_root(root, str(Path(root, ".leji"))):
         return
     rel = f"{base}/.leji"
     findings.append(
@@ -514,11 +607,14 @@ def _check_federation_mounts(root: str, manifest: Manifest, findings: list[Findi
     # Availability is reported only for cleanly declared mounts (never for a name
     # the manifest lies about), once per name.
     warned: set[str] = set()
+    tracked: bool | None = None
     for mount in mounts:
         if mount["name"] in bad_names or mount["name"] in warned:
             continue
         warned.add(mount["name"])
-        if mount_projection_dir(root, mount) is None:
+        if tracked is None:
+            tracked = tracked_cache_files(root).state != "none"
+        if mount_projection_dir(root, mount, tracked) is None:
             findings.append(
                 Finding(
                     "mount-unavailable",
@@ -568,7 +664,7 @@ def mount_surfacing_findings(root: str, manifest: Manifest) -> list[Finding]:
     mounts = (manifest.get("federation") or {}).get("mounts") or []
     rel = manifest["bootProfilePath"]
     findings: list[Finding] = []
-    text = read_text_within(root, Path(root) / rel)
+    text = read_text_within(root, rooted(root, rel), keep_line_endings=True)
     if text is None:
         # The structural pass already reports the missing or escaping boot profile;
         # with mounts declared it is also a surfacing failure, which conformance reads.
@@ -706,21 +802,30 @@ def mount_surfacing_findings(root: str, manifest: Manifest) -> list[Finding]:
     return findings
 
 
-def mount_projection_dir(root: str, mount: Mapping[str, object]) -> str | None:
+def mount_projection_dir(
+    root: str, mount: Mapping[str, object], tracked: bool | None = None
+) -> str | None:
     """Resolve a mount's hydrated projection directory, or None when it is not
     materialized here. The cache key is derived from the declaration itself, so
     there is no state file to read and nothing to fall out of step with the
     manifest; a projection counts only when it carries its completion marker, since
-    a directory without one is an entry that was never published."""
+    a directory without one is an entry that was never published. A cache the
+    repository tracks, or whose tracking git cannot list, is not this machine's:
+    ``tracked`` is that answer when the caller already has it."""
     source, pin = mount.get("source"), mount.get("pin")
     if not isinstance(source, str) or not isinstance(pin, str):
         return None
     identity = normalize_source(source)
     if identity is None:
         return None
+    if tracked if tracked is not None else tracked_cache_files(root).state != "none":
+        return None
     key = cache_key_for(identity, pin)
-    projection = Path(root) / ".leji" / "mounts" / "cache" / key / "projection"
-    return str(projection) if (projection / "complete").is_file() else None
+    projection = Path(guard_root(root)) / ".leji" / "mounts" / "cache" / key / "projection"
+    # The marker is tested at the location the walk from the root gives it, so one reached
+    # through a link that leaves the root is not there.
+    marker = resolved_under_root(guard_root(root), str(projection / "complete"))
+    return str(projection) if marker is not None and Path(marker).is_file() else None
 
 
 def _check_profiles_and_decisions(root: str, manifest: Manifest, findings: list[Finding]) -> None:
@@ -735,7 +840,9 @@ def _check_profiles_and_decisions(root: str, manifest: Manifest, findings: list[
     # resolution that cannot complete is an error (the derived file alone is not
     # the profile). Resolved against the whole roster, bound out-of-directory
     # profiles included.
-    findings.extend(profile_inheritance_findings(scan_profile_set(root, manifest)))
+    profile_set = scan_profile_set(root, manifest)
+    findings.extend(profile_inheritance_findings(profile_set))
+    _check_profile_reads(root, profile_set, findings)
 
     decisions = scan_decision_records(root, manifest)
     decision_ids: list[tuple[object, str]] = []
@@ -758,6 +865,59 @@ def _check_profiles_and_decisions(root: str, manifest: Manifest, findings: list[
         )
 
 
+# Each code point in U+D800 to U+DFFF: a lone surrogate, which no output can encode.
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def _check_profile_reads(
+    root: str, profiles: list[ScannedProfile], findings: list[Finding]
+) -> None:
+    """A ``requiredRead`` entry that names nothing in the layer is a warning at the
+    profile that lists it: a role would start without part of the reading it declares."""
+    for profile in profiles:
+        # A profile the scan refused already carries its error, and its entries are not
+        # judged again.
+        if profile.findings:
+            continue
+        # The scan's frontmatter is the file's own, never the resolved profile, so an
+        # inherited entry is reported once, at the file that holds the line to edit.
+        entries = (profile.frontmatter or {}).get("requiredRead")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, str):
+                continue
+            # An entry no filesystem call can take is decided on its spelling, before
+            # anything is read: Python refuses both a NUL and an unpaired surrogate in a
+            # path, and the reference's runtime would look up another name for the second.
+            if "\x00" in entry or not is_scalar_string(entry):
+                standing = "missing"
+            else:
+                standing = entry_standing(root, entry)
+            if standing == "escapes":
+                tail = "escapes the layer root"
+            elif standing == "missing":
+                tail = "does not exist"
+            elif standing == "other":
+                tail = "is neither a file nor a directory"
+            elif standing == "file" and entry.endswith("/"):
+                tail = "is not a directory"
+            else:
+                continue
+            # Written as `\uXXXX`, the form a JSON encoder gives it, so every output can
+            # encode the message; the schema refuses a backslash in an entry, so the
+            # escape cannot be mistaken for authored text.
+            shown = _SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", entry)
+            findings.append(
+                Finding(
+                    "profile-read-missing",
+                    "warning",
+                    f'requiredRead entry "{shown}" {tail}',
+                    profile.rel_path,
+                )
+            )
+
+
 # Two spellings keep this identical to the Node and Go patterns. `[^\n]` rather than
 # `.`, because ECMAScript's dot also rejects CR and U+2028/U+2029 while Python's and
 # Go's reject only LF, and a file name may legally carry any of them. And fullmatch
@@ -766,7 +926,7 @@ def _check_profiles_and_decisions(root: str, manifest: Manifest, findings: list[
 _DECISION_NUMBER_RE = re.compile(r"([0-9]+)-[^\n]+\.md")
 
 
-def _decision_number_key(rel_path: str) -> Optional[str]:
+def _decision_number_key(rel_path: str) -> str | None:
     """The leading number of a decision-record file name, canonicalized: the digit
     run before the first hyphen of `NNNN-slug.md`, without its leading zeros, so that
     `0017-a.md` and `17-b.md` are the same decision number. Compared as a string, not
@@ -815,8 +975,8 @@ def _check_supersession(decisions: list[ScannedProfile], findings: list[Finding]
     class _Rec:
         id: str
         status: str
-        supersedes: Optional[str]
-        superseded_by: Optional[str]
+        supersedes: str | None
+        superseded_by: str | None
         rel_path: str
 
     recs: list[_Rec] = []
@@ -972,17 +1132,20 @@ def check_changelog_append_only(root: str, rel: str, strict: bool = False) -> Ch
     )
     findings.extend(Finding(f.rule, f.severity, f.message, rel) for f in dup)
 
-    if git_toplevel(root) is None:
+    answer = git_answer(guard_root(root))
+    if answer != "repository":
         findings.append(
             Finding(
                 "changelog-unverifiable",
                 "error" if strict else "warning",
-                "not a git repository; append-only discipline cannot be verified",
+                f"{GIT_NO_ANSWER}; append-only discipline cannot be verified"
+                if answer == "no-answer"
+                else "not a git repository; append-only discipline cannot be verified",
                 rel,
             )
         )
         return ChangelogCheckResult(findings=findings, verified=False)
-    head_text = git_show_head(root, rel)
+    head_text = git_show_head(guard_root(root), rel)
     if head_text is None:
         # No committed state to compare against: an unborn repository, or a changelog
         # not yet in HEAD. Append-only discipline is unverifiable here, not satisfied.
@@ -1132,10 +1295,10 @@ def content_findings(root: str, manifest: Manifest) -> list[Finding]:
     level; guidance toward a layer worth reading."""
     out: list[Finding] = []
     boot_rel = manifest["bootProfilePath"]
-    boot_abs = Path(root) / boot_rel
+    boot_abs = rooted(root, boot_rel)
     # Confine the read: a symlinked boot profile escaping root is skipped (the
     # structural pass already flags it). Content lint is advisory.
-    if boot_abs.is_file() and resolved_within_root(root, boot_abs):
+    if resolved_within_root(root, boot_abs) and boot_abs.is_file():
         boot = boot_abs.read_text(encoding="utf-8")
         if _PLACEHOLDER_RE.search(boot):
             out.append(
@@ -1169,7 +1332,10 @@ def content_findings(root: str, manifest: Manifest) -> list[Finding]:
     docs_by_cat: dict[str, list[tuple[str, str]]] = {}
     for doc in scan_categories(root, manifest).docs:
         docs_by_cat.setdefault(doc.category, []).append(
-            (doc.rel_path, (Path(root) / doc.rel_path).read_text(encoding="utf-8"))
+            (
+                doc.rel_path,
+                rooted(root, doc.rel_path).read_text(encoding="utf-8", errors=GOVERNED_TEXT_ERRORS),
+            )
         )
     for cat in ("domain", "system", "practice", "governance"):
         mapping = manifest["categories"].get(cat)
@@ -1242,12 +1408,16 @@ def validate_layer(root: str, content: bool = False) -> ValidateResult:
     # history, checkout currency, and append-only integrity all derive from it. A
     # non-git working copy is a degraded read, not a canonical layer; warn rather
     # than pass it silently.
-    if git_toplevel(root) is None:
+    answer = git_answer(guard_root(root))
+    if answer != "repository":
         findings.append(
             Finding(
                 "git-required",
                 "warning",
-                "context layer is not in a git repository; core conformance requires git "
+                f"{GIT_NO_ANSWER}; core conformance requires git, "
+                "and this run could not confirm the repository"
+                if answer == "no-answer"
+                else "context layer is not in a git repository; core conformance requires git "
                 "(a degraded, no-git copy cannot claim conformance)",
                 "leji.json",
             )
@@ -1266,10 +1436,15 @@ def validate_layer(root: str, content: bool = False) -> ValidateResult:
     _check_profiles_and_decisions(root, manifest, findings)
     _check_links(root, manifest, findings)
 
+    # An index or changelog path that resolves outside the root is read (and reported
+    # as the escape) at every level, whatever stands at its target: below `indexed` a
+    # missing target is otherwise silent, and at it a missing artifact.
     index_rel = effective_index_path(manifest)
-    index_exists = (Path(root) / index_rel).is_file()
-    if level_at_least(level, "indexed") or index_exists:
-        if not level_at_least(level, "indexed") and index_exists:
+    index_abs = rooted(root, index_rel)
+    index_escapes = not resolved_within_root(root, index_abs)
+    index_exists = not index_escapes and index_abs.is_file()
+    if level_at_least(level, "indexed") or index_exists or index_escapes:
+        if not level_at_least(level, "indexed") and (index_exists or index_escapes):
             data, parse_finding = read_json_artifact(root, index_rel)
             if parse_finding:
                 findings.append(parse_finding)
@@ -1291,8 +1466,10 @@ def validate_layer(root: str, content: bool = False) -> ValidateResult:
                     findings.append(f)
 
     changelog_rel = effective_changelog_path(manifest)
-    changelog_exists = (Path(root) / changelog_rel).is_file()
-    if level_at_least(level, "indexed") and not changelog_exists:
+    changelog_abs = rooted(root, changelog_rel)
+    changelog_escapes = not resolved_within_root(root, changelog_abs)
+    changelog_exists = not changelog_escapes and changelog_abs.is_file()
+    if level_at_least(level, "indexed") and not changelog_exists and not changelog_escapes:
         findings.append(
             Finding(
                 "changelog-required",
@@ -1301,7 +1478,7 @@ def validate_layer(root: str, content: bool = False) -> ValidateResult:
                 changelog_rel,
             )
         )
-    elif changelog_exists:
+    elif changelog_exists or changelog_escapes:
         findings.extend(check_changelog_append_only(root, changelog_rel).findings)
 
     if level_at_least(level, "governed"):

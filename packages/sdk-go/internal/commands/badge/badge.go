@@ -106,8 +106,8 @@ func Markdown(level, out string) string {
 }
 
 // canonicalBadges is every canonical badge of this contract, which is exactly what
-// an existing file is recognized against: its own bytes, and no marker, sidecar, or
-// state.
+// an existing file is recognized against: its own bytes with CRLF read as LF, and no
+// marker, sidecar, or state.
 var canonicalBadges = func() []string {
 	out := make([]string, 0, len(manifest.ConformanceLevels))
 	for _, level := range manifest.ConformanceLevels {
@@ -126,8 +126,8 @@ func isCanonicalBadge(bytes string) bool {
 }
 
 // The actions a run can report: what it did to the target file: wrote it (absent),
-// left it unchanged (it already held these exact bytes), or overwrote another
-// canonical badge of this contract, which is how a level change regenerates.
+// left it unchanged (it already held these bytes, with CRLF read as LF), or overwrote
+// another canonical badge of this contract, which is how a level change regenerates.
 const (
 	Wrote     = "wrote"
 	Unchanged = "unchanged"
@@ -191,10 +191,13 @@ func canonicalOut(out string) string {
 }
 
 // checkOut is the `--out` check, run at argument parsing and BEFORE conformance:
-// the syntax rule above, then containment of the RESOLVED path: inside the
-// repository, never under `.leji/` at any depth (that tree is the tool's own domain
-// and the badge is user content), and not a directory. Returns the usage-error text
-// on a rejection, else the canonical relative path and the resolved absolute one.
+// the syntax rule above, then containment of the RESOLVED path, walked from the root:
+// inside the repository, never under `.leji/` at any depth (that tree is the tool's
+// own domain and the badge is user content), and not a directory. A walk that leaves
+// the root or cannot settle has no location; the guarded write, handed the same root
+// and path, says which of the two it was, its operation never running. Returns the
+// usage-error text on a rejection, else the canonical relative path and the resolved
+// absolute one.
 func checkOut(rootAbs, out string) (rel, abs, usageError string) {
 	// The path is quoted by concatenation, never by %q: the reference interpolates
 	// the spelling as given, and a Go-escaped backslash would diverge on exactly the
@@ -204,12 +207,12 @@ func checkOut(rootAbs, out string) (rel, abs, usageError string) {
 	}
 	rel = canonicalOut(out)
 	abs = filepath.Join(rootAbs, filepath.FromSlash(rel))
-	resolved, ok := fsx.ResolvedPath(abs)
+	resolved, ok := fsx.ResolvedUnderRoot(rootAbs, abs)
 	if !ok {
+		if verdict, _ := fsx.GuardedWrite(rootAbs, abs, "", func(string) error { return nil }); verdict.OutsideRoot {
+			return "", "", `--out "` + rel + `" must resolve inside the repository`
+		}
 		return "", "", `--out "` + rel + `" cannot be resolved (permission or I/O error)`
-	}
-	if !fsx.ResolvedWithinRoot(rootAbs, abs) {
-		return "", "", `--out "` + rel + `" must resolve inside the repository`
 	}
 	// No own role: the badge has no legitimate `.leji/` landing at any depth.
 	if verdict := layout.WritableTarget(rootAbs, resolved, ""); !verdict.OK {
@@ -287,7 +290,9 @@ func Run(root, out string) (Result, error) {
 	present := read.Status == fsx.ReadRegular
 	existing := ""
 	if present {
-		existing = string(read.Bytes)
+		// Read with each CRLF as LF: a checkout that converts line endings hands the
+		// badge back with CRLF, and it is still that badge. A CR with no LF after it stays.
+		existing = strings.ReplaceAll(string(read.Bytes), "\r\n", "\n")
 	}
 	if present && !isCanonicalBadge(existing) {
 		r := withFinding(findings.New("badge-target-foreign", findings.Error, rel+" is not a leji badge", rel))

@@ -249,6 +249,56 @@ func TestBadgeTargetFileDecidesTheActionByItsBytesAndNothingElse(t *testing.T) {
 	}
 }
 
+// Mirrors badge.test.ts "a canonical badge with CRLF line endings is recognized, and
+// any other byte is still refused". A checkout that converts line endings hands the
+// badge back with CRLF, and it is still that badge: each CRLF is read as LF, and
+// nothing else is.
+func TestBadgeACanonicalBadgeWithCRLFLineEndingsIsRecognizedAndAnyOtherByteIsRefused(t *testing.T) {
+	dir := committedFixture(t, "valid-badge-governed")
+	target := filepath.Join(dir, badge.DefaultOut)
+	own := badge.Render("governed")
+	crlf := func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
+	at := strings.Index(own, "\n") + 3
+	for _, row := range []struct{ name, before, outcome string }{
+		{"this level, CRLF on every line", crlf(own), badge.Unchanged},
+		{"this level, CRLF on the first line only", strings.Replace(own, "\n", "\r\n", 1), badge.Unchanged},
+		{"another level, CRLF on every line", crlf(badge.Render("indexed")), badge.Overwrote},
+		{"this level, a CR inside the second line", own[:at] + "\r" + own[at:], "refused"},
+		{"this level, a CR in place of the last LF", own[:len(own)-1] + "\r", "refused"},
+		{"this level, CR CR LF on every line", strings.ReplaceAll(own, "\n", "\r\r\n"), "refused"},
+		{"this level, CRLF on every line, one line added", crlf(own + "<!-- mine -->\n"), "refused"},
+		{"not a badge, CRLF", "not a badge\r\n", "refused"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if err := os.WriteFile(target, []byte(row.before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			r := mustRun(t, dir, badge.DefaultOut)
+			if row.outcome == "refused" {
+				if r.Refusal != "leji-badge.svg exists and is not a leji badge; remove or rename it" {
+					t.Fatalf("refusal %q", r.Refusal)
+				}
+				foreign := false
+				for _, f := range r.Findings {
+					foreign = foreign || (f.Rule == "badge-target-foreign" && f.Severity == "error")
+				}
+				if !foreign || r.Action != "" {
+					t.Fatalf("want the foreign refusal and no action: %+v", r)
+				}
+			} else if r.Refusal != "" || r.Action != row.outcome {
+				t.Fatalf("refusal %q action %q, want action %q", r.Refusal, r.Action, row.outcome)
+			}
+			want := row.before
+			if row.outcome == badge.Overwrote {
+				want = own
+			}
+			if body, err := os.ReadFile(target); err != nil || string(body) != want {
+				t.Fatalf("bytes %q (%v), want %q", body, err, want)
+			}
+		})
+	}
+}
+
 func TestBadgeNestedOutCreatesParentsOnlyWhenTheWriteHappens(t *testing.T) {
 	dir := committedFixture(t, "valid-records") // claims core, verifies core
 	if err := os.WriteFile(filepath.Join(dir, badge.DefaultOut), []byte("not a badge\n"), 0o644); err != nil {

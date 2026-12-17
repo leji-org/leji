@@ -77,7 +77,7 @@ Los esquemas JSON de [`../schemas/`](../schemas/) son normativos para los artefa
 
 ## Alcance de la 1.0
 
-**Dentro del alcance:** aportar contexto, fijar restricciones, registrar decisiones, revisar cambios y capturar patrones reutilizables; la conexión agnóstica respecto al agente y los adaptadores de proveedor (someramente); la semántica de responsabilidad y continuidad (someramente).
+**Dentro del alcance:** aportar contexto, establecer restricciones, registrar decisiones, revisar cambios y capturar patrones reutilizables; la conexión agnóstica respecto al agente y los adaptadores de proveedor (someramente); la semántica de responsabilidad y continuidad (someramente).
 
 **Límite de extensión.** Leji 1.0 especifica la capa de contexto compartida canónica: cómo se escribe, se posee, se versiona, se propone, se aprueba, se indexa y se lee el contexto de un equipo. Deliberadamente **no** especifica los protocolos de ejecución que operan *alrededor* de esa capa de contexto: sobres de tarea, un protocolo de evidencia generalizado, el traspaso entre agentes, los protocolos de permisos de herramientas y la orquestación. Son **protocolos de extensión, no requisitos previos**: una capa de contexto conforme con 1.0 **MUST** seguir siendo útil sin ellos, y una implementación **MUST NOT** exigirlos para leer, proponer, revisar, aprobar o validar la capa de contexto. Completan el lenguaje a medida que la práctica real los demuestra; no se inventan en abstracto.
 

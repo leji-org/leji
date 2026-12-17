@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -84,7 +85,9 @@ func startFixture(t *testing.T, name string, stubs map[string]string) string {
 	}
 	git("init", "-q")
 	git("add", "-A")
-	git("-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-qm", "seed")
+	// Git's automatic maintenance runs detached after a commit, writing under .git while
+	// a test snapshots the tree, so a fixture that is snapshotted turns it off.
+	git("-c", "user.email=t@e.com", "-c", "user.name=T", "-c", "maintenance.auto=false", "commit", "-qm", "seed")
 	return dir
 }
 
@@ -248,13 +251,16 @@ func TestStartJSONSeveralHostsAndNoAgentIsUnresolved(t *testing.T) {
 	dir := startFixture(t, "node-declared", map[string]string{
 		"leji": versionStub, "claude": "exit 1", "codex": "exit 1",
 	})
+	// Run from the root itself, as a person in the clone would: the fixes stay bare.
+	chdirTo(t, dir)
 	code, out, _ := captureRun(t, []string{"start", "--root", dir, "--json"})
 	if code != 0 {
 		t.Fatalf("exit %d", code)
 	}
 	doc := decodeStart(t, out)
-	if doc.Checks[1].Status != "unresolved" || len(doc.Checks[1].Fix) != 1 ||
-		doc.Checks[1].Fix[0] != "leji start --agent <name>" || doc.Checks[2].Status != "n/a" {
+	if doc.Checks[1].Status != "unresolved" ||
+		!slices.Equal(doc.Checks[1].Fix, []string{"leji start", "leji doctor --agent claude-code", "leji doctor --agent codex"}) ||
+		doc.Checks[2].Status != "n/a" {
 		t.Fatalf("checks = %+v", doc.Checks)
 	}
 }

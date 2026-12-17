@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Optional
 
 #: The unified tree at the repository root.
 LEJI_DIR = ".leji"
@@ -41,10 +40,25 @@ MOUNTS_REL = f"{LEJI_DIR}/mounts"
 LEJI_IGNORE_REL = f"{LEJI_DIR}/.gitignore"
 
 
+def rooted_text(root: str, rel: str, sep: str) -> str:
+    """``rel`` appended under ``root`` as text, by text alone: its names, split at
+    ``/`` (and at ``\\`` where ``sep`` is the Windows separator), empty names dropped,
+    each added with one ``sep``. A join would let the authored part's own anchor, a
+    drive or a leading separator, replace the root; appended, every name stays under
+    it. For a path without an anchor this is the spelling
+    ``os.path.join(root, *rel.split("/"))`` gives."""
+    names = [n for n in (rel.replace("\\", "/") if sep == "\\" else rel).split("/") if n]
+    if not names:
+        return root
+    if root == "":
+        return sep.join(names)
+    return (root if root.endswith(sep) else root + sep) + sep.join(names)
+
+
 def role_abs(root_abs: str, rel: str) -> str:
     """Join a repository-root-relative role path (POSIX, as the constants above
     spell it) onto an absolute root, in the host's own separator."""
-    return os.path.join(root_abs, *rel.split("/"))
+    return rooted_text(root_abs, rel, os.sep)
 
 
 def _under(directory: str, abs_path: str) -> bool:
@@ -110,7 +124,7 @@ class TargetVerdict:
     metadata_file: bool = False
 
 
-def writable_target(root_abs: str, resolved_abs: str, own_role_rel: Optional[str]) -> TargetVerdict:
+def writable_target(root_abs: str, resolved_abs: str, own_role_rel: str | None) -> TargetVerdict:
     """The check-before-act rule for a WRITE or CLEAR target, judged on the
     RESOLVED path immediately before the act, in this order:
 

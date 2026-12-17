@@ -563,6 +563,17 @@ const languageLabel = readingNow ? nav.language.replace('{language}', readingNow
       window.addEventListener('scroll', sync, { passive: true });
    }
 
+   // A language switch keeps the reader's place: a translated specification page
+   // carries its English page's heading ids, so the fragment names the same section in
+   // the other language. The links themselves carry it, so a copied link, a middle-click
+   // and the keyboard keep it too.
+   const languageLinks = document.querySelectorAll<HTMLAnchorElement>('.locale-menu a');
+   const carryFragment = () => {
+      for (const link of languageLinks) link.hash = location.hash;
+   };
+   carryFragment();
+   window.addEventListener('hashchange', carryFragment);
+
    const toggle = document.querySelector<HTMLButtonElement>('.nav-toggle');
    const nav = document.getElementById('site-nav');
 

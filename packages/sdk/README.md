@@ -26,7 +26,7 @@ leji adopt              # map an existing entrypoint into a context layer
 leji ci                 # add a validate workflow (--provider github|gitlab|circleci|azure)
 leji agent --name <n>   # bind an additional named agent into the layer
 leji mounts hydrate     # materialize declared federation mounts into the resolver cache
-leji mounts status      # each mount's availability, integrity, and pin ancestry
+leji mounts status      # each mount's availability and pin ancestry; --check-integrity also verifies integrity
 leji mounts locate      # resolver state for one mount: projection path, pin, verification
 leji mounts update-pin  # move one mount's pin, checked against the local witness (--fetch: the source)
 leji changelog compact  # fold the oldest changelog entries into one compaction entry
@@ -40,14 +40,14 @@ Inside a repository that declares `@leji-org/leji`, has it installed under
 set `LEJI_NO_LOCAL` to any value to run this one. Yarn Plug'n'Play installs no
 `node_modules`, so there is no installed copy to run and this one answers.
 
-Behaviorally identical to the `leji` package on PyPI and the Go SDK: same
-commands, same flags, same findings, same exit codes (0 clean, warnings
+Kept at parity with the `leji` package on PyPI and the Go SDK. All three
+implementations are tested against one shared fixture suite, and they agree on
+every case it checks, findings and exit codes included (0 clean, warnings
 included; 1 a check that did not pass, with or without a finding; 2 a usage
-error or an internal failure); the one runtime-specific behavior is the
-hand-off above, which the Node and Python CLIs perform and the Go CLI does not
-(there, run the pinned copy with `go tool leji`). All three implementations are
-tested against one shared fixture suite. Install whichever matches your
-toolchain; agents and CI see the same tool either way.
+error or an internal failure). Behavior the suite does not check can differ.
+One difference is the hand-off above, which the Node and Python CLIs perform
+and the Go CLI does not (there, run the pinned copy with `go tool leji`).
+Install whichever matches your toolchain.
 
 Supports spec line **1.0**. Schemas and templates for that line ship inside
 the package; no network access is needed.
@@ -69,10 +69,12 @@ the repository root, in four roles: `mounts/` (materialized federation mounts),
 none of it is committed. What the CLI generates for you to keep is not in
 there: the context index, the changelog, the badge, and the CI workflow land in
 the tree and are committed like everything else. The first time a command
-creates one of those roles, the CLI writes `.leji/.gitignore` containing `*`,
-so the directory ignores itself; an existing `.leji/.gitignore` is left as it
-is, with a notice on stderr. `leji init` and `leji adopt` also add a bare
-`.leji/` line to the repository's root `.gitignore`.
+creates one of those roles, the CLI writes `.leji/.gitignore` holding `*` and
+a line feed, so the directory ignores itself. An existing `.leji/.gitignore` is
+left as it is. The CLI prints a notice on stderr only when that file's content,
+with each CRLF read as LF, is not exactly `*` and a line feed. `leji init` and
+`leji adopt` also add a bare `.leji/` line to the repository's root
+`.gitignore`.
 
 A layer that declares a decisions category also gets a generated Decisions index
 page, built from the decision records' own frontmatter (number, title, status,
@@ -91,8 +93,8 @@ Migrating from an earlier version:
 
 - If `.leji/mounts.local.json` was committed, untrack it with
   `git rm --cached .leji/mounts.local.json`, and keep the bare `.leji/` line in
-  the root `.gitignore`. Onboarding refuses to run while anything under
-  `.leji/` is tracked, and the nested `.leji/.gitignore` takes precedence over
+  the root `.gitignore`. A run of `init` or `adopt` that scaffolds the layer
+  refuses while anything under `.leji/` is tracked, and the nested `.leji/.gitignore` takes precedence over
   any negation written at the root.
 - A `docs/.leji/` tree left by 1.3.x is unused since 1.4 and can be deleted;
   `leji validate` reports it as `legacy-leji-dir`.

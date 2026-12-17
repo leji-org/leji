@@ -23,6 +23,14 @@ import {
 // Imported rather than reimplemented: a second copy of the parse would agree with
 // itself while the page showed something else.
 import { parseSidebar } from '../../site/src/lib/hero-glimpse.js';
+// The classes the site build's own inline-code check exempts as placed by layout.
+// Imported so the build and this run judge a page by one list.
+import { LAYOUT_CLASSES } from '../../site/src/inline-gap.js';
+// The site build's own reading of which elements carry those classes.
+import { withoutClasses } from '../../site/src/class-exclusion.js';
+// The rows the adopters page renders in every language. Imported so the list is judged
+// against the module it is built from, row for row, rather than against its first row.
+import { adopters } from '../../site/src/data/adopters.js';
 
 const specDir = path.dirname(fileURLToPath(import.meta.url));
 const pinnedSidebar = path.resolve(specDir, '..', '..', 'site', 'src', 'data', 'hero-glimpse', '_sidebar.md');
@@ -167,10 +175,13 @@ test.describe('site', () => {
       // The field reference is generated from `schemas/context-manifest.schema.json`
       // at build, so this reads the published contract rather than a copy of it: the
       // sentence is the one adopters are given about `viewer.theme.primary`, and it
-      // has to keep agreeing with what the viewer actually does with the accent.
+      // has to keep agreeing with what the viewer actually does with the accent: the
+      // hue the links, inline code and headings take from it.
       const viewerField = page.locator('dt#viewer + dd');
       await expect(viewerField).toBeVisible();
-      await expect(viewerField).toContainText('body links and inline code use the fixed accessible tone');
+      await expect(viewerField).toContainText(
+         'colors body links, inline code and headings with a shade of its own hue',
+      );
       expectNoConsoleErrors(errors, SITE_CONSOLE_ALLOWANCES);
    });
 
@@ -212,6 +223,23 @@ test.describe('site', () => {
       await selector.getByRole('link', { name: 'English' }).click();
       await expect(page).toHaveURL(`${SITE_URL}/quickstart/`);
       await expect(page.getByRole('heading', { level: 1 })).toHaveText('Build a context layer, check it conforms.');
+      expectNoConsoleErrors(errors, SITE_CONSOLE_ALLOWANCES);
+   });
+
+   test('a language switch keeps the section being read', async ({ page }) => {
+      const errors = collectConsoleErrors(page);
+      const response = await page.goto(`${SITE_URL}/spec/context-layer/#requirements`);
+      expect(response?.status()).toBe(200);
+      // A translated specification page carries its English page's heading ids, and
+      // the selector's links carry the fragment, so the switch lands on the same
+      // section in the other language rather than at the top of the page.
+      const selector = page.getByRole('banner').getByRole('group');
+      await selector.locator('summary').click();
+      await selector.getByRole('link', { name: 'Tiếng Việt' }).click();
+      await expect(page).toHaveURL(`${SITE_URL}/vi/spec/context-layer/#requirements`);
+      const section = page.locator('#requirements');
+      await expect(section).toContainText('Yêu cầu');
+      await expect(section).toBeInViewport();
       expectNoConsoleErrors(errors, SITE_CONSOLE_ALLOWANCES);
    });
 
@@ -309,6 +337,149 @@ test.describe('site', () => {
       ]);
    });
 
+   // The adopters page is a reader-facing list in six languages and an entry in the
+   // shared sidebar, so each copy is read the way assistive technology reads it: its
+   // landmarks and headings, the list as a list with one item per row of the module, every
+   // link named by its visible text, and the sidebar entry current on its own page only.
+   test('the adopters page lists every adopter in every language, says how to be added, and reads correctly in the accessible tree', async ({
+      page,
+   }) => {
+      const errors = collectConsoleErrors(page);
+      const EDIT_URL = 'https://github.com/leji-org/leji/edit/main/packages/site/src/data/adopters.ts';
+      /** A locale's chrome, as its own strings file words it, so a relabelled entry is
+       *  judged by its new name rather than by a copy of the old one kept here. */
+      const strings = (locale: string) =>
+         JSON.parse(
+            fs.readFileSync(path.resolve(specDir, '..', '..', 'site', 'src', 'data', 'i18n', `${locale}.json`), 'utf8'),
+         ) as { nav: Record<string, string>; note: Record<string, string> };
+      const translated = (locale: string, title: string, howTo: string, edit: string) => {
+         const { nav, note } = strings(locale);
+         return {
+            lang: locale,
+            route: `/${locale}/adopters/`,
+            adoption: `/${locale}/adoption/`,
+            primary: nav.primary,
+            documentation: nav.documentation,
+            sidebar: nav.adopters,
+            adoptionGuide: nav.adoptionGuide,
+            title,
+            howTo,
+            edit,
+            noteLink: note.linkText as string | undefined,
+         };
+      };
+      const entries = [
+         // English is the page of record: these are the labels `nav-labels.ts` declares.
+         {
+            lang: 'en',
+            route: '/adopters/',
+            adoption: '/adoption/',
+            primary: 'Primary',
+            documentation: 'Documentation',
+            sidebar: 'Adopters',
+            adoptionGuide: 'Adoption guide',
+            title: 'Adopters',
+            howTo: 'How to be added',
+            edit: 'edit the file on GitHub',
+            noteLink: undefined as string | undefined,
+         },
+         translated('es', 'Adoptantes', 'Cómo figurar en la lista', 'edite el archivo en GitHub'),
+         translated('ja', '導入者', '一覧への追加方法', 'GitHub でファイルを編集'),
+         translated('pt-br', 'Adotantes', 'Como entrar na lista', 'edite o arquivo no GitHub'),
+         translated('vi', 'Người áp dụng', 'Cách được thêm vào danh sách', 'sửa tệp trên GitHub'),
+         translated('zh-hans', '接入方', '如何加入列表', '在 GitHub 上编辑该文件'),
+      ];
+
+      for (const entry of entries) {
+         const response = await page.goto(`${SITE_URL}${entry.route}`);
+         expect(response?.status(), entry.route).toBe(200);
+         await expect(page.locator('html')).toHaveAttribute('lang', entry.lang);
+         const main = page.getByRole('main');
+         const sidebar = page.getByRole('navigation', { name: entry.documentation, exact: true });
+
+         // 1. The five landmarks: a guide page carries no contents navigation.
+         await expect(page.getByRole('banner'), entry.route).toHaveCount(1);
+         await expect(main, entry.route).toHaveCount(1);
+         await expect(page.getByRole('contentinfo'), entry.route).toHaveCount(1);
+         await expect(page.getByRole('navigation'), entry.route).toHaveCount(2);
+         await expect(page.getByRole('navigation', { name: entry.primary, exact: true }), entry.route).toHaveCount(1);
+         await expect(sidebar, entry.route).toHaveCount(1);
+
+         // 2. The headings: the page's title, and the one section that says how to be added.
+         for (const [level, text] of [
+            [1, entry.title],
+            [2, entry.howTo],
+         ] as const) {
+            const heading = main.getByRole('heading', { level });
+            await expect(heading, entry.route).toHaveCount(1);
+            await expect(heading, entry.route).toHaveText(text);
+         }
+
+         // 3. The list: one item per row of the module, each the row's name linking its repository.
+         const list = main.getByRole('list');
+         await expect(list, entry.route).toHaveCount(1);
+         const items = list.getByRole('listitem');
+         await expect(items, entry.route).toHaveCount(adopters.length);
+         const first = items.first().getByRole('link');
+         await expect(first, entry.route).toHaveAccessibleName('leji-org/leji');
+         await expect(first, entry.route).toHaveAttribute('href', 'https://github.com/leji-org/leji');
+         for (const [index, row] of adopters.entries()) {
+            const links = items.nth(index).getByRole('link');
+            await expect(links, `${entry.route} row ${index}`).toHaveCount(1);
+            await expect(links, `${entry.route} row ${index}`).toHaveAccessibleName(row.name);
+            await expect(links, `${entry.route} row ${index}`).toHaveAttribute('href', row.repository);
+         }
+
+         // 4. Every link in the page is named by the text a reader sees.
+         const links = main.getByRole('link');
+         const count = await links.count();
+         expect(count, entry.route).toBeGreaterThan(0);
+         for (let index = 0; index < count; index += 1) {
+            const link = links.nth(index);
+            const visible = ((await link.textContent()) ?? '').replace(/\s+/g, ' ').trim();
+            await expect(link, `${entry.route} link ${index}`).toHaveAccessibleName(visible);
+         }
+
+         // 5. The edit link says where it goes, in the page's own language.
+         await expect(main.getByRole('link', { name: entry.edit, exact: true }), entry.route).toHaveAttribute(
+            'href',
+            EDIT_URL,
+         );
+
+         // 6. A translation leads back to its English page.
+         if (entry.noteLink) {
+            await expect(main.getByRole('link', { name: entry.noteLink, exact: true }), entry.route).toHaveAttribute(
+               'href',
+               '/adopters/',
+            );
+         }
+
+         // 7. The sidebar entry is current here. Matched by name, not exactly: the sidebar's
+         // stylesheet prefixes each Resources link with a bullet glyph that joins its name.
+         const here = sidebar.getByRole('link', { name: entry.sidebar });
+         await expect(here, entry.route).toHaveAttribute('href', entry.route);
+         await expect(here, entry.route).toHaveAttribute('aria-current', 'page');
+
+         // 8. The language selector offers the page in all six languages.
+         const selector = page.getByRole('banner').getByRole('group');
+         await selector.locator('summary').click();
+         await expect(selector.getByRole('link'), entry.route).toHaveCount(6);
+
+         // 9. On the adoption guide the entry is present, and the guide is the current one.
+         const elsewhere = await page.goto(`${SITE_URL}${entry.adoption}`);
+         expect(elsewhere?.status(), entry.adoption).toBe(200);
+         const there = sidebar.getByRole('link', { name: entry.sidebar });
+         await expect(there, entry.adoption).toHaveCount(1);
+         await expect(there, entry.adoption).toHaveAttribute('href', entry.route);
+         await expect(there, entry.adoption).not.toHaveAttribute('aria-current');
+         await expect(sidebar.getByRole('link', { name: entry.adoptionGuide }), entry.adoption).toHaveAttribute(
+            'aria-current',
+            'page',
+         );
+      }
+      expectNoConsoleErrors(errors, SITE_CONSOLE_ALLOWANCES);
+   });
+
    // Prose must not run into an inline element. In the built markup a line break
    // between text and a following `<a>`, `<code>`, `<strong>` or `<em>` is dropped,
    // so a template that leans on it renders "reporting.How federation works." or
@@ -316,15 +487,6 @@ test.describe('site', () => {
    // built HTML of the space-delimited languages to hold them there. Chinese and
    // Japanese are out: they set no space between words.
    test('prose never runs into an inline element on the space-delimited pages', async ({ request }) => {
-      /** Classes whose neighbour is placed by layout, so no space belongs in the text. */
-      const LAYOUT_CLASSES = [
-         'step-num', // the quickstart step number, set beside its step heading
-         'doc-seq', // the previous/next bar under a specification page
-         'heading-anchor', // the permalink glyph that trails a heading's own text
-         'flows', // the rationale figure's line of collaboration modes
-         'cta', // the hero's button row, held apart by the flex gap between the buttons
-         'sec-edit', // the correction link, whose ::before supplies the separator before it
-      ];
       const INLINE = 'a|code|strong|em';
       const CHECKS: { what: string; find: RegExp; mainOnly?: boolean }[] = [
          // A sentence ending, then the element: "reporting.How federation works."
@@ -347,10 +509,15 @@ test.describe('site', () => {
             mainOnly: true,
          },
       ];
-      const routes = ['/', '/quickstart/', '/federation/', '/trademark/', '/rationale/'].flatMap((route) => [
-         route,
-         ...['es', 'pt-br', 'vi'].map((locale) => `/${locale}${route}`),
-      ]);
+      const routes = [
+         '/',
+         '/quickstart/',
+         '/federation/',
+         '/trademark/',
+         '/rationale/',
+         '/manifest/',
+         '/schemas/context-manifest/',
+      ].flatMap((route) => [route, ...['es', 'pt-br', 'vi'].map((locale) => `/${locale}${route}`)]);
 
       const found: string[] = [];
       for (const route of routes) {
@@ -361,12 +528,7 @@ test.describe('site', () => {
             .replace(/<script\b[\s\S]*?<\/script\b[^>]*>/gi, ' ')
             .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
             .replace(/<pre\b[\s\S]*?<\/pre>/gi, ' ');
-         for (const cls of LAYOUT_CLASSES) {
-            markup = markup.replace(
-               new RegExp(`<(\\w+)[^>]*class="[^"]*${cls}[^"]*"[^>]*>[\\s\\S]*?</\\1>`, 'gi'),
-               ' ',
-            );
-         }
+         markup = withoutClasses(markup, LAYOUT_CLASSES, ' ');
          const main = /<main\b[^>]*>([\s\S]*)<\/main>/i.exec(markup)?.[1];
          expect(main, `${route} renders no <main>`).toBeDefined();
          for (const { what, find, mainOnly } of CHECKS) {
@@ -838,7 +1000,7 @@ test.describe('site (a browser whose storage refuses)', () => {
 
 /** The built page inventory. Stated rather than taken from the walk, so a route that
  *  stopped being emitted fails here instead of quietly shrinking the sweep. */
-const BUILT_PAGES = 186;
+const BUILT_PAGES = 192;
 
 const siteDist = path.resolve(specDir, '..', '..', 'site', 'dist');
 

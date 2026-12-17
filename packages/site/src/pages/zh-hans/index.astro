@@ -17,7 +17,7 @@ import { translationStrings } from '../../data/i18n';
 import githubIcon from '../../assets/github.svg?raw';
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 
-const source = '2eed9882fa772b20bb25669b164ba230b71d341a';
+const source = '2c7f586e9ddae632af8b87cb3a241ff065408e4c';
 const strings = translationStrings('zh-hans');
 
 // Captured verbatim from a real run, so the transcript stays exactly as captured:
@@ -130,8 +130,10 @@ const peekJson = `{
                      <span class="step-when">首先</span>
                      <h3>在现有代码树上生成脚手架</h3>
                      <p>
-                        <code>adopt</code>
-                        会复用现有文档根目录、创建各类别索引文件，并将智能体入口文件中的现有内容复制到上下文层。已有文件一律不会移动，而且在你用
+                        <code>adopt</code>{' '}
+                        会复用现有文档根目录、创建各类别索引文件，并将智能体入口文件中的现有内容复制到上下文层。已有文件一律不会移动，而且在你用{
+                           ' '
+                        }
                         <code>--wire-adapters</code> 提出要求之前，没有任何入口文件会被改写。
                      </p>
                   </li>
@@ -244,10 +246,10 @@ const peekJson = `{
                   <div class="thesis-body">
                      <h3>意图重于指令</h3>
                      <p>
-                        持久的意图属于一个经过评审的上下文层，人和智能体都从中推导行动。厂商入口文件重定向到那里，因此一个<a
-                           href="/zh-hans/ai-native/">AI 原生团队</a
-                        >的上下文不会因工具更迭而失效。<a href="/zh-hans/rationale/#intent-over-instructions"
-                           >意图为什么更持久。</a
+                        持久的意图属于一个经过评审的上下文层，人和智能体都从中推导行动。厂商入口文件重定向到那里，因此一个{
+                           ' '
+                        }<a href="/zh-hans/ai-native/">AI 原生团队</a>的上下文不会因工具更迭而失效。<a
+                           href="/zh-hans/rationale/#intent-over-instructions">意图为什么更持久。</a
                         >
                      </p>
                   </div>
@@ -457,7 +459,8 @@ const peekJson = `{
       max-width: 50ch;
       margin: 1.7rem 0 2.1rem;
    }
-   .lede code {
+   .lede code,
+   .why-band code {
       font-size: 0.84em;
       color: var(--white-strong);
       background: rgba(255, 255, 255, 0.09);

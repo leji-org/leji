@@ -15,8 +15,8 @@ import posixpath
 from pathlib import Path
 
 import pytest
-
 from helpers.copytree import copy_tree
+
 from leji.cli import main
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -193,6 +193,12 @@ def test_render_fixture_export_block(name: str, tmp_path: Path, capsys) -> None:
             assert (out / "content").joinpath(*rel.split("/")).read_bytes() == content_dir.joinpath(
                 *rel.split("/")
             ).read_bytes(), f"{name}: exported bytes differ from the golden for content/{rel}"
+        # The route list the boot script reads names exactly the markdown the content
+        # tree carries, so live and exported cannot disagree about what exists.
+        listed = json.loads((content_dir / "_routes.json").read_text(encoding="utf-8"))["routes"]
+        assert sorted(listed) == [
+            rel for rel in _files_under(content_dir) if posixpath.splitext(rel)[1].lower() == ".md"
+        ], f"{name}: content/_routes.json lists exactly the markdown under content/"
 
         # Everything else (chrome, vendored assets, fonts) by digest and size. The two
         # sets are disjoint by construction and exhaustive by this comparison.

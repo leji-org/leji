@@ -19,8 +19,8 @@ Read before any task (keep this set small; it is paid on every task):
 
 Load by task type (only the slice the task needs):
 
-- <task type> → <paths or category>
-- <task type> → <paths or category>
+- \<task type> → \<paths or category>
+- \<task type> → \<paths or category>
 
 The generated map at `docs/context-index.json` routes you to the right slice. Decision records declare the paths and categories they govern; load the decisions that touch your task, not the whole `docs/decisions/` directory.
 
@@ -36,15 +36,28 @@ If a task fits none of these types, locate its slice through `docs/context-index
        read-when: the tasks that require it
 
      Fields are indented exactly two spaces and each appears once. Locate a hydrated
-     sibling with `leji mounts locate <name>`; never infer a mount path. The fence is
+     sibling with `leji mounts locate NAME`; never infer a mount path. The fence is
      spelled out rather than shown, because a layer with no mounts that carried an
      empty leji-mounts block would fail validation. -->
 
+## Resuming from a summary
+
+When an agent host shortens a long conversation into a summary and the session carries on, what was read at the start is no longer in view. Before the next step, read again:
+
+- this file's Posture section;
+- the read-before-any-task set under Loading;
+- any file the summary names as governing the work in progress.
+
+This is narrower than a first start: skip Setup and Viewing, and load task context again only as the work in progress needs it.
+
+<!-- Narrow or extend this list for this layer: name what a session that carries on
+     must not lose, and keep it smaller than a first start. -->
+
 ## Posture
 
-- Proceed without asking when: <defaults>
-- Stop and ask when: <escalation triggers>
-- Never: <hard lines>
+- Proceed without asking when: \<defaults>
+- Stop and ask when: \<escalation triggers>
+- Never: \<hard lines>
 
 Role-specific posture lives in `docs/agents/` (start with `core.md`).
 

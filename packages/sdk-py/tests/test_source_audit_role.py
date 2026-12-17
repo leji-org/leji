@@ -203,9 +203,12 @@ class _RoleAnalyzer(ast.NodeVisitor):
         # the fields are set by ORDER and one of those positions is the exception.
         if member == ROLE_VERDICT_TYPE and node.args:
             self._record(node, "positional construction")
-        if member in REFLECTIVE_SETTERS and len(node.args) >= 2:
-            if _constant_string(node.args[1]) == ROLE_EXCEPTION_ATTRIBUTE:
-                self._record(node, f"{member}()")
+        if (
+            member in REFLECTIVE_SETTERS
+            and len(node.args) >= 2
+            and _constant_string(node.args[1]) == ROLE_EXCEPTION_ATTRIBUTE
+        ):
+            self._record(node, f"{member}()")
         self.generic_visit(node)
 
     def visit_Constant(self, node: ast.Constant) -> None:
@@ -278,7 +281,7 @@ ROLE_PROBES: list[tuple[str, str, bool]] = [
     (
         "positional construction through a qualified name",
         "from leji import layout\ndef launder():\n"
-        "    return layout.TargetVerdict(True, '', False, False, False, True)\n",
+        + "    return layout.TargetVerdict(True, '', False, False, False, True)\n",
         True,
     ),
     (
@@ -289,7 +292,7 @@ ROLE_PROBES: list[tuple[str, str, bool]] = [
     (
         "keyword argument through dataclasses.replace",
         "import dataclasses\ndef launder(v):\n"
-        "    return dataclasses.replace(v, metadata_file=True)\n",
+        + "    return dataclasses.replace(v, metadata_file=True)\n",
         True,
     ),
     (
@@ -300,7 +303,7 @@ ROLE_PROBES: list[tuple[str, str, bool]] = [
     (
         "attribute assignment inside a lambda's owner",
         "def launder(v):\n    apply = lambda: setattr(v, 'metadata_file', True)\n"
-        "    apply()\n    return v\n",
+        + "    apply()\n    return v\n",
         True,
     ),
     (
@@ -326,7 +329,7 @@ ROLE_PROBES: list[tuple[str, str, bool]] = [
     (
         "dict literal a constructor is splatted from",
         "def launder():\n    fields = {'ok': True, 'metadata_file': True}\n"
-        "    return TargetVerdict(**fields)\n",
+        + "    return TargetVerdict(**fields)\n",
         True,
     ),
     (
@@ -337,7 +340,7 @@ ROLE_PROBES: list[tuple[str, str, bool]] = [
     (
         "negative: a longer, unrelated attribute",
         "def other(v):\n    v.metadata_file_name = 'x'\n"
-        "    setattr(v, 'metadata_file_name', 'y')\n    return v\n",
+        + "    setattr(v, 'metadata_file_name', 'y')\n    return v\n",
         False,
     ),
     (
@@ -353,7 +356,7 @@ ROLE_PROBES: list[tuple[str, str, bool]] = [
     (
         "negative: the dataclass field declaration itself",
         "from dataclasses import dataclass\n@dataclass\nclass Verdict:\n"
-        "    ok: bool = False\n    metadata_file: bool = False\n",
+        + "    ok: bool = False\n    metadata_file: bool = False\n",
         False,
     ),
     (

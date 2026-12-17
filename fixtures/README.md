@@ -2,14 +2,20 @@
 
 Shared test fixtures consumed by all three SDK test suites (`packages/sdk` via
 `node --test`, `packages/sdk-py` via pytest, `packages/sdk-go` via `go test`).
-They are the contract that keeps the three implementations behaviorally
-identical: every fixture is a miniature
+They are the contract that holds the three implementations to the same results
+on every case they cover: every fixture is a miniature
 repository plus an `expected.json` stating what `leji validate` must report.
+
+The tracked layers are test inputs, so never run `leji viewer`, `leji view` or
+`leji export` over `examples/` or `fixtures/` in place: the viewer seeds
+`overview.md` and writes `.leji/` into any layer it is pointed at, and the test
+suites copy those trees.
 
 ## Matching rules
 
 - Findings match on the triple **(rule, severity, path)**, sorted by
-  (path, rule). Message text is implementation-specific and never compared.
+  (path, rule). Message text is compared only where an expected finding pins a
+  `message`, and then exactly.
   This rule governs `validate` findings; the `export` block's findings carry
   their own matching and ordering contract, stated in its section below.
 - Paths are POSIX, repository-root-relative, exactly as the CLI reports them.
@@ -19,6 +25,42 @@ repository plus an `expected.json` stating what `leji validate` must report.
 - Git-dependent rules (`changelog-append-only`, `changelog-unverifiable`) are
   exercised in unit tests with injected baselines, not in fixtures: fixture
   behavior would depend on the host repository's git state.
+- A `validate` fixture may commit a symlink, in five forms: a link to an
+  existing file outside the fixture root and inside the repository
+  (`invalid-link-escapes-root/docs/domain/outside-link.md`,
+  `invalid-link-readme-escapes-root/docs/domain/section/README.md`); a
+  dangling link to a name under `fixtures/outside/`, a directory that never
+  exists and a name no fixture may take, so the link dangles outside the fixture
+  root and inside the repository (`invalid-boot-profile-escapes-root`,
+  `invalid-declared-paths-escape-root`); and a self-referential dangling link,
+  a relative target that cleans back to the link itself through a component
+  that does not exist
+  (`invalid-link-self-dangling-entry/docs/domain/a.md -> missing/../a.md`,
+  `invalid-link-self-dangling-parent/docs/section -> missing/../section`),
+  which every resolver must refuse rather than follow. The fourth form is a
+  link to an existing directory outside the fixture root and inside
+  `fixtures/`, under which a committed dangling link names a target under
+  `fixtures/outside/`, so an entry reached through the link is judged where the
+  operating system reads the dangling target
+  (`invalid-link-alias-dangling-outside/docs/domain/alias -> ../../../link-targets/d`,
+  `link-targets/d/end -> ../../outside/absent.md`). The fifth form is a link
+  whose target leaves the fixture root through `fixtures/link-targets/` and
+  names the fixture's own tree again, so it leads back inside only by passing
+  outside, and every resolver must report the escape whatever stands there
+  (`invalid-link-outside-and-back/docs/domain/back.md ->
+  ../../../link-targets/../invalid-link-outside-and-back/docs/domain/overview.md`).
+  `fixtures/link-targets/` is not a fixture (it has no `expected.json`) and
+  exists only as the target of such links. A fixture that declares seeds
+  carries no symlink anywhere (below). The harnesses read committed links in
+  place or copy them as links, never follow them out of the tree. On a checkout
+  without symlink support (`core.symlinks=false`, or Windows without the
+  privilege) git writes a committed link as a regular file holding its target
+  text, and the fixtures that commit links then pass or fail without exercising
+  a link (`invalid-link-self-dangling-parent` still reports its expected finding,
+  since `docs/section/a.md` names nothing under a regular file, while
+  `invalid-link-self-dangling-entry` reports none); the fixture suites run on
+  Linux in CI, so a contributor on such a checkout reads a divergence on those
+  fixtures as that.
 - Beyond `validate`, a fixture may pin other commands with optional blocks:
   `"conformance": {exit, claimedLevel, verifiedLevel}`, `"indexCheck": {exit,
   stale}`, `"export"`, `"trustCanary"`, `"lejiIgnore"`, `"badge"` and `"updatePin"`
@@ -43,39 +85,53 @@ sibling `.leji-seed/` directory and declares the materialization:
   fixture may declare more than one (`.leji-seed` and `docs/.leji-seed`).
 - The harness materializes each seed in its own working copy before running any
   command: the **contents** of `from` become the contents of `to`, and the
-  harness creates `to`. A pre-existing `to` is a harness error — fixtures are
+  harness creates `to`. A pre-existing `to` is a harness error: fixtures are
   pristine by construction, so an occupied target means the working copy is not
   what the harness thinks it is.
 - The per-SDK fixture runners (`fixtures.test.ts`, `test_fixtures.py`,
-  `fixtures_test.go`) match the `validate` block against the fixture's source
-  tree without applying its seeds, so their green result is the unseeded outcome.
-  A seeded `validate` outcome is exercised by the process-parity harness, which
-  copies the fixture and applies its seeds. Two fixtures differ by state:
-  `valid-leji-ignore-legacy` and `valid-unified-leji-stale-tree` expect no
-  findings unseeded, and seeded (`docs/.leji-seed` becomes `docs/.leji`) they
-  report one `legacy-leji-dir` warning at `docs/.leji` and exit 0, as the parity
-  scenario `validate --json (legacy docs/.leji)` shows for the first.
+  `fixtures_test.go`) match the `validate`, `conformance` and `indexCheck`
+  blocks of a fixture that declares `seeds` against a working copy with every
+  seed applied, so those blocks state the seeded outcome. Before any block runs,
+  the copy is made a git repository of its own with `git init`, and nothing in
+  it is committed: `validate` and `conformance` both ask whether the layer is in
+  a repository, and a copy under the temp directory is in none. A seeded outcome
+  therefore never rests on a commit: a changelog in a seeded copy has no
+  committed baseline, so its append-only discipline reads as unverified. A
+  fixture with no seeds is matched in place. Two fixtures seed a legacy tree
+  (`docs/.leji-seed` becomes `docs/.leji`): `valid-leji-ignore-legacy` and
+  `valid-unified-leji-stale-tree` each expect one `legacy-leji-dir` warning at
+  `docs/.leji` and exit 0. The process-parity scenario
+  `validate --json (legacy docs/.leji)` compares the first of them, seeded,
+  across the three SDKs.
 - Seeds apply in array order and must not overlap targets: no `to` may equal
   another seed's `to` or sit inside it. Overlap is a fixture-authoring error a
   harness rejects rather than resolves.
-- A seed carries regular files and directories only. A symlink anywhere inside
-  one is a harness error.
+- A seed carries regular files and directories only, and so does the rest of a
+  fixture that declares seeds: its author commits no symlink anywhere in it, and
+  the per-SDK fixture runners and the canary and leji-ignore suites refuse one as
+  a harness error before they copy the fixture. No copy in a temp directory
+  reads every link as the fixture in place does: a link kept as written resolves
+  a relative target that leaves the fixture against the temp directory, a link
+  rewritten to an absolute target reads the unseeded source, and a link followed
+  is no longer a link. The same harnesses refuse any `.git` entry at the root of
+  such a fixture, where a working copy's own repository goes; git never tracks
+  one, so only a local leftover can put it there.
 - File permissions are outside the contract: a harness copies seed content with
   its platform's default modes. Nothing asserts or depends on a mode, and no
   seed file is ever executed.
-- `from` stays in place — it is committed data, and the copy happens inside the
+- `from` stays in place: it is committed data, and the copy happens inside the
   harness's temp working copy. It is also dot-prefixed, so every content walk and
   every served route skips it. Cleanup is the standing convention: the whole
   working copy is disposed, nothing selective.
-- No path component inside a seed may be named `.leji` or `dist` — both are
+- No path component inside a seed may be named `.leji` or `dist`: both are
   gitignored at any depth. Spell those components under their seed name instead.
 
 ## Dot-prefixed goldens: `.expected-export/`
 
 A `rootPath: "."` fixture exports its own root, so a plainly named golden would
 be walked into the next bake of itself. Such a fixture commits its golden
-dot-prefixed instead — `.expected-export/` and `.expected-export.manifest.json`
-— which the content walk skips, exactly as it skips `.leji-seed/`. The
+dot-prefixed instead, `.expected-export/` and `.expected-export.manifest.json`,
+which the content walk skips, exactly as it skips `.leji-seed/`. The
 `goldenTree` fields below always name the plain form: a harness reads the
 dot-prefixed artifact beside it wherever the plain name is absent, so the
 declaration stays the same for every fixture.
@@ -83,27 +139,56 @@ declaration stays the same for every fixture.
 ## The `export` block
 
 `"export"` pins one `leji export` run over the fixture layer. Asserted only when
-present. In every path list in this block — `layout.roles`, `layout.present`,
-`layout.absent`, `layout.preserved` — paths are repository-root-relative POSIX
+present. In every path list in this block (`layout.roles`, `layout.present`,
+`layout.absent`, `layout.preserved`), paths are repository-root-relative POSIX
 and a trailing `/` means a directory.
 
 | Field | Meaning |
 | --- | --- |
 | `args` | argv after `leji`, default `["export"]`. A variant run (`--strict`, or the co-equal `viewer build` name) states it. |
 | `exit` | expected process exit code: `0` written, `1` error findings or any finding under `--strict`, `2` usage error or refusal. |
-| `findings` | expected findings, matched on **(rule, severity, path, line, construct)**, ordered by (path, line, rule, construct). Message text is never compared. A finding that carries no path, line, or construct — a manifest-level one — omits those keys rather than spelling an absent value. |
+| `findings` | expected findings, matched on **(rule, severity, path, line, construct)**, ordered by (path, line, rule, construct). Message text is never compared. A finding that carries no path, line, or construct (a manifest-level one) omits those keys rather than spelling an absent value. |
 | `out` | expected output directory, repository-root-relative POSIX, matching the `out` field of `--json`. |
 | `layout.roles` | role name → directory the run establishes. |
-| `layout.present` | paths that must exist after the run. A **spot-check of role placement**, never an exhaustive listing — the golden tree is the exhaustive artifact. |
+| `layout.present` | paths that must exist after the run. A **spot-check of role placement**, never an exhaustive listing; the golden tree is the exhaustive artifact. |
 | `layout.absent` | paths that must not exist after the run (pre-1.4 locations a run must never create). |
 | `layout.preserved` | paths present before the run that must still be present and byte-identical after it. Implies `present`. |
-| `indexHtml` | `{contains, absent}`: substrings that must, and must not, appear in the export's own `index.html` (`<out>/index.html`). For a manifest value the chrome page carries conditionally — a theme override the generator emits only when it passes a guard — so the assertion names the decision it pins. Never a substitute for `goldenTree`, which stays the exhaustive byte contract. |
-| `rerun` | `{byteIdentical}`. `byteIdentical: true`: after a second run over the same layer, **the complete fixture working tree** is byte-identical to the tree after the first run — the design's byte-level no-op, which subsumes every per-path question. |
+| `indexHtml` | `{contains, absent}`: substrings that must, and must not, appear in the export's own `index.html` (`<out>/index.html`). For a manifest value the chrome page carries conditionally (a theme override the generator emits only when it passes a guard), so the assertion names the decision it pins. Never a substitute for `goldenTree`, which stays the exhaustive byte contract. |
+| `rerun` | `{byteIdentical}`. `byteIdentical: true`: after a second run over the same layer, **the complete fixture working tree** is byte-identical to the tree after the first run: the design's byte-level no-op, which subsumes every per-path question. |
 | `goldenTree` | the byte contract for the written tree, below. |
 
-`preserved` pins one half of a planted stale tree's contract — that its bytes stay
-untouched — and a `trustCanary` block on the same fixture pins the other half, that
+`preserved` pins one half of a planted stale tree's contract, that its bytes stay
+untouched, and a `trustCanary` block on the same fixture pins the other half, that
 those bytes are never consumed into served or exported output.
+
+### The viewer theme fixtures
+
+Four fixtures pin what `viewer.theme` writes into the export's `index.html`, through
+`indexHtml`:
+
+- `valid-viewer-link-pass`: a primary and an authored `link` (both `#5A50F9`) that
+  clears 4.5:1 on the code ground the primary derives, the page and the striped
+  table row. The light block carries the authored link beside the heading tone and
+  the code ground the primary derives.
+- `warn-viewer-link-contrast`: no primary, and a `link` below the floor. The
+  warning, and no declaration at all.
+- `valid-viewer-primary-derived`: an orange primary (`#F97316`) and no `link`. The
+  derived light and dark blocks, each behind its scheme's media query, and the
+  `lejiTones` config key the boot script's mermaid palette reads.
+- `valid-viewer-primary-dark-scheme`: the same primary with `appearance: dark`. The
+  dark block alone, unscoped, and no light declaration.
+
+### The sidebar fixtures
+
+Two fixtures pin what the curated index files make of the sidebar, through
+`goldenTree`:
+
+- `valid-sidebar-order`: index files that declare a deliberately non-alphabetical
+  order. The golden pins that a group's members follow the index file.
+- `valid-sidebar-profile-label`: a bound agent profile outside the profiles
+  directory, governed through an index beside a plain document, and a profile
+  inside the directory. The golden pins both profile labels from `name` and the
+  plain document's label from its filename.
 
 ### The pending-golden convention
 
@@ -114,7 +199,7 @@ lands before its goldens exist:
 "goldenTree": { "status": "pending" }
 ```
 
-`"status": "pending"` means **no assertion about tree bytes** — every other field
+`"status": "pending"` means **no assertion about tree bytes**; every other field
 in the block still asserts. Baking flips it to:
 
 ```json
@@ -127,8 +212,11 @@ in the block still asserts. Baking flips it to:
 
 `contentDir` holds the exported `content/` as real committed bytes (small,
 human-reviewable, what an independent renderer reads); `manifest` pins every
-remaining path (chrome, vendored assets, fonts) by digest and size. Its exact
-form:
+remaining path (chrome, vendored assets, fonts) by digest and size. Beside the
+layer's own markdown, the content tree carries the generated chrome the viewer
+reads under the content root: `_sidebar.md`, `_manifest.md`, `_decisions.md` where
+the layer declares a decisions category, `_routes.json` and `_404.md`. The
+manifest's exact form:
 
 ```json
 {
@@ -139,8 +227,8 @@ form:
 }
 ```
 
-- Keys are **export-root-relative POSIX paths** (forward slashes), files only —
-  no directory entries — sorted lexicographically by key in byte order.
+- Keys are **export-root-relative POSIX paths** (forward slashes), files only
+  (no directory entries), sorted lexicographically by key in byte order.
 - The manifest covers every exported file **outside** the subtree `contentDir`
   mirrors (the export's `content/`); files inside it compare as committed bytes.
 - The two sets are disjoint and together exhaustive: every file the export writes
@@ -153,7 +241,7 @@ A run that deliberately writes no export tree has nothing to bake, now or ever:
 ```
 
 `"status": "none"` means **the run writes no export tree; no byte contract exists
-or is owed** — the form for a `--strict` fixture whose findings fail the run. Every
+or is owed**: the form for a `--strict` fixture whose findings fail the run. Every
 other field in the block still asserts, `rerun.byteIdentical` included: a run that
 writes no tree must still leave the fixture working tree stable.
 
@@ -198,7 +286,7 @@ the fixture working copy.
 | `id` | the scenario letter, unique within the block |
 | `note` | what this scenario exists to catch |
 | `args` | argv after `leji`. The harness appends `--root <copy>` |
-| `plant` | optional: one symlink the harness plants **before** the run (below). A fixture cannot commit a symlink, and two of the scenarios are about one |
+| `plant` | optional: one symlink the harness plants **before** the run (below). The lejiIgnore scenarios plant their link at run time rather than committing one (committed links are the `validate` fixtures' form, Matching rules above), and two of the scenarios are about one |
 | `exit` | expected process exit code: `0` the run succeeded, `1` an error finding refused it |
 | `ignoreFile` | what stands at `.leji/.gitignore` after the run, judged on the ORIGINAL entry: `regular`, `symlink` (the planted link, never followed), or `absent` |
 | `bytes` | the exact content the file must hold when `ignoreFile` is `regular`; `null` otherwise. The created form is always `*` plus one newline |
@@ -243,7 +331,7 @@ preparing a state.
 
 `"badge"` pins one `leji badge` run over the fixture layer. Asserted only when
 present. The command writes one SVG and prints the markdown that embeds it; the
-badge states the level `leji conformance` verified in that offline run — never
+badge states the level `leji conformance` verified in that offline run, never
 more than the claim, possibly less. Paths in this block are POSIX, and each field
 below says what they are relative to.
 
@@ -252,12 +340,12 @@ below says what they are relative to.
 | `args` | argv after `leji`, default `["badge"]`. A variant run (`--out <path>`, `--json`) states it. |
 | `exit` | expected process exit code: `0` the badge is written or already current, `1` a conformance error finding or `badge-unverified` (nothing was machine-verified in this run), `2` usage error or refusal. |
 | `out` | the written path, matching the `out` field of `--json`; `null` when nothing is written. |
-| `level` | the level the badge states — the verified level, never the claim. `null` when nothing is written. |
+| `level` | the level the badge states: the verified level, never the claim. `null` when nothing is written. |
 | `claimedLevel` | the level `leji.json` claims. Always reported, success and failure alike. |
 | `verifiedLevel` | the level this offline run verified, or `null` when it verified none. Always reported. |
 | `golden` | the canonical badge the written file must byte-equal, as a path relative to `fixtures/` (`badge/governed.svg`). `null` when nothing is written. |
 | `action` | `wrote` (the target was absent), `unchanged` (it already held these exact bytes; nothing written), `overwrote` (it held another canonical badge of this contract), or `null` when nothing is written. |
-| `written` | whether the run wrote the target at all. Stated on the exit-1 and exit-2 cases: `false` means the target does not exist after the run — and, when `preseed` planted it, that its planted bytes are still there byte for byte. A refusal never edits and never truncates. |
+| `written` | whether the run wrote the target at all. Stated on the exit-1 and exit-2 cases: `false` means the target does not exist after the run and, when `preseed` planted it, that its planted bytes are still there byte for byte. A refusal never edits and never truncates. |
 | `preseed` | optional: one file the harness writes into the working copy **before** the run, either `{ "path": "leji-badge.svg", "from": "badge/indexed.svg" }` (a copy of that canonical badge) or `{ "path": "leji-badge.svg", "bytes": "not a badge\n" }` (the literal bytes). `path` is repository-root-relative POSIX inside the fixture; `from` resolves relative to `fixtures/`. |
 | `rerun` | `{action, byteIdentical}`. `byteIdentical: true`: after a second run over the same tree, **the complete fixture working tree** is byte-identical to the tree after the first run, and the second run reports `action`. The steady state is always `{"action": "unchanged", "byteIdentical": true}`. |
 
@@ -268,7 +356,7 @@ the canonical ones under `fixtures/badge/`.
 A `badge` block is asserted over a **committed** git working copy of the fixture:
 copy the fixture out, `git init`, `git add -A`, commit, then run. The level a badge
 states is the level this run verified, and the `indexed` changelog item is `unknown`
-— never `pass` — until the changelog is present in `HEAD`; `unknown` awards no level.
+(never `pass`) until the changelog is present in `HEAD`; `unknown` awards no level.
 So a fixture run from an uncommitted copy verifies `core` whatever it claims, and
 every block above `core` would fail against a plain temp directory. `gitFixture()` in
 `scripts/parity-test.ts` already does this, and every SDK's badge-block runner must.
@@ -281,15 +369,15 @@ the usage-error form, with no level reported at all.
 `--out` takes a repository-relative POSIX path over `[A-Za-z0-9._/-]`, with no
 leading `/`, no backslash, no `..` segment, no empty segment, and ending `.svg`;
 anything else is exit 2 with the rule quoted. The resolved path must lie inside
-the repository and never under `.leji/` at any depth — `.leji/` is tool domain,
-and the badge is user content — and must not be a directory. The canonical POSIX
+the repository and never under `.leji/` at any depth (`.leji/` is tool domain,
+and the badge is user content) and must not be a directory. The canonical POSIX
 form is what stdout, `--json`, and the emitted markdown carry.
 
 ### The existing-file rule
 
 Applied after conformance has succeeded, so a refusal here still reports
-`claimedLevel` and `verifiedLevel` — as the foreign-file block on `valid-records`
-pins. The target file decides the action, by its bytes and nothing else — no marker,
+`claimedLevel` and `verifiedLevel`, as the foreign-file block on `valid-records`
+pins. The target file decides the action, by its bytes and nothing else: no marker,
 no sidecar, no state:
 
 - absent ⇒ write it (`wrote`);
@@ -316,7 +404,7 @@ anything:
   wordmark `Leji 1.0`; the status segment is `#009F71` and carries `<level>` alone.
   Both `<text>` elements are white,
   `font-family="Verdana,Geneva,DejaVu Sans,sans-serif"`, `font-size="11"`,
-  baseline `y="14"`, and carry `textLength` plus `lengthAdjust="spacing"` — layout
+  baseline `y="14"`, and carry `textLength` plus `lengthAdjust="spacing"`: layout
   stabilization, which pins the advance width; glyph rendering stays the
   renderer's. The self-attestation claim is structural rather than visible:
   the SVG carries `role="img"`, and its two name-bearing fields, `<title>` and
@@ -338,7 +426,7 @@ anything:
 
   | Text | `textLength` | Status segment | Badge width |
   | --- | --- | --- | --- |
-  | `Leji 1.0` (wordmark) | 41 | — | — |
+  | `Leji 1.0` (wordmark) | 41 | none | none |
   | `core` | 24 | 34 | 102 |
   | `indexed` | 43 | 53 | 121 |
   | `governed` | 52 | 62 | 130 |
@@ -346,7 +434,7 @@ anything:
 
   Non-normative, recorded so nobody measures twice: those five numbers are the
   sum of the glyph advance widths in `Verdana.ttf` (`hmtx`, 2048 units/em) at
-  11px, rounded to the nearest integer — kerning ignored, which `textLength`
+  11px, rounded to the nearest integer, kerning ignored, which `textLength`
   makes moot. The table is the contract; the font is only how it was arrived at.
 
 ## The manifest pin-span fixtures
@@ -359,7 +447,7 @@ case:
 | File | Meaning |
 | --- | --- |
 | `input.json` | the manifest text the edit is applied to, byte for byte |
-| `case.json` | `{note, mount, from, to, outcome, error?}` — which mount is addressed, the pin the span must currently hold, the pin to write, and what must happen |
+| `case.json` | `{note, mount, from, to, outcome, error?}`: which mount is addressed, the pin the span must currently hold, the pin to write, and what must happen |
 | `expected.json` | the byte-exact result. Present only when `outcome` is `replaced` |
 
 `outcome` is `replaced` (the span moved) or `error`. An `error` case names which
@@ -372,7 +460,7 @@ reaching one exits 2.
 member, and the two readers of this document disagree about which one wins: a
 lexical scan reaches the FIRST, `JSON.parse` keeps the LAST. A mount carrying two
 `pin` members would therefore have its first span rewritten while every parser of
-the result still read the second — a reported change that changed nothing. So every
+the result still read the second: a reported change that changed nothing. So every
 key on the path to the pin must appear exactly once, and a repeat is the
 `duplicate-key` error: `federation` at the root (`error-duplicate-federation`),
 `mounts` inside it (`error-duplicate-mounts`), and `name` or `pin` on a mount
@@ -381,7 +469,7 @@ not the scanner's business and are never inspected.
 
 The contract these fixtures pin, and the reason a line-anchored splice will not do:
 **the manifest's layout is input, never a contract.** The schema fixes no key order
-and no whitespace, so an implementation locates the span by scanning JSON tokens —
+and no whitespace, so an implementation locates the span by scanning JSON tokens:
 walking to `federation.mounts`, selecting the array element whose `name` DECODES to
 the addressed name, and taking the byte span of that element's own `pin` string
 value. It decodes escapes only to compare a key or a name, skips nested objects and
@@ -397,12 +485,25 @@ key above the array and inside the mount's own `owner`), `non-canonical-spacing`
 Every `replaced` case is also a claim about confinement: the output differs from the
 input in exactly `to.length - from.length` characters, and it still parses.
 
+## The projection-link cases: `fixtures/projection-links/`
+
+`projection-links/cases.json` is not a layer and carries no `expected.json`. It is the
+shared table for how a federation mount's projection judges the links it carries. Each
+case gives the selected directories (`.` is the whole tree), the projected regular files
+and the projected links (`path`, `target`), both in the order `git ls-tree -r` lists
+them, and `refusal`: `null` when the projection is accepted, else the exact message.
+Each SDK's suite runs every case through its projected-link check, which reads no git
+and no disk, so the three answer the same on every case.
+`projection-links/resolver-file-names.json` is a second table, for an entry at one of the
+cache entry's own file names: each case gives the entry's `mode` and `path` as listed,
+and `refusal`, which each SDK's suite checks against its own answer.
+
 ## The `updatePin` block
 
 `"updatePin"` pins `leji mounts update-pin` over the fixture layer. Asserted only
 when present. Unlike the blocks above it carries an ARRAY of cases, because the
 command's behavior turns on the pin the manifest starts from and on what a local
-object store holds — both of which a harness prepares, so one layer serves every
+object store holds, both of which a harness prepares, so one layer serves every
 case and no near-identical fixture layers are committed to vary a single field.
 
 | Field | Meaning |
@@ -443,12 +544,12 @@ stdout at all: a usage error reports no outcome.
 `store` builds the managed store exactly as a successful `--fetch` leaves it, under
 `.leji/mounts/store/<sha256(source identity)>`:
 
-- `pin` — retained under `refs/leji-pin/v1/<sha256(identity)>/<oid>`, or `null` for a
+- `pin`: retained under `refs/leji-pin/v1/<sha256(identity)>/<oid>`, or `null` for a
   store that holds no pin;
-- `witnessRef` + `witnessOid` — published under
+- `witnessRef` + `witnessOid`: published under
   `refs/leji-witness/v1/<sha256(identity)>/<sha256(witnessRef)>`, or `null` for a
   store with no witness at all;
-- `depth` — when set, both fetches are `--depth <n>`, which is how a store that holds
+- `depth`: when set, both fetches are `--depth <n>`, which is how a store that holds
   both commits and still cannot answer their ancestry is built.
 
 `FETCH_HEAD` is removed afterwards: it records a per-harness path and is not part of
@@ -484,10 +585,10 @@ commit with anything.
 Two refusals are unit-level in each SDK, and deliberately not here, because
 constructing them means injecting a fault rather than preparing a state:
 
-- **`mount-declaration-changed`** — `leji.json` is edited between the comparison and
+- **`mount-declaration-changed`**: `leji.json` is edited between the comparison and
   the verified read the rewrite makes. A harness can only produce it by driving the
   library directly.
-- **A target-retention failure under `--fetch`** — by the time the target is
+- **A target-retention failure under `--fetch`**: by the time the target is
   retained, the comparison repository is the managed store and already holds that
   commit, so only a forced `update-ref` failure reaches the branch.
 
@@ -511,7 +612,7 @@ each SDK's unit suite; nothing else in this repository holds generated CI bytes.
 | `<provider>-<manager>-local.yml` | the job for a repository that DECLARES the Leji CLI and carries that manager's lock evidence: its own locked install, then the local runner |
 | `<provider>-<node\|python\|go>-fallback.yml` | the job every other state takes, per ecosystem: `npx @leji-org/leji@1`, `pip install 'leji>=1,<2'`, or `go install .../cmd/leji@latest` |
 | `hook-<manager>.sh` / `hook-fallback.sh` | the standalone managed pre-commit hook for that runner |
-| `husky-<manager>.sh` / `husky-fallback.sh` | the same two gates as a marker-delimited husky block |
+| `husky-<manager>.sh` / `husky-fallback.sh` | the same two gates as the marker-delimited block `leji ci --hooks` inserts into any shell pre-commit that already exists, or appends to under husky |
 | `legacy-1.3-<provider>-<local\|fallback>.yml` | what the 1.3.x generator wrote, kept so the ownership rules can be tested against real bytes rather than a reconstruction |
 | `legacy-1.4-<provider>-node-fallback.yml` | the same for the 1.4.0 generator: its Node fallback job, byte for byte as that release committed it |
 | `action-pins.json` | the tag the GitHub template pins for each action it uses, and the day the list was last refreshed |
@@ -651,7 +752,7 @@ nested `.git` stays content.
 
 `fixtures/ecosystem/` is not a layer family (111 cases: the detection decision
 table, plus the 69-case `scan-*` matrix below): each subdirectory is a miniature
-repository ROOT — a manifest, its lockfiles, and nothing else — and its
+repository ROOT (a manifest, its lockfiles, and nothing else) and its
 `expected.json` carries one block:
 
 ```json
@@ -681,9 +782,9 @@ ORDER, which a deep-equal comparison cannot see and which the `--json` surface o
   (`requirements-Test.txt`, `requirements-dev.txt`, `requirements.txt`) is neither
   its creation order nor what a locale collation produces.
 - **Refusal cases carry committed symlinks.** `node-refused-evidence` links
-  `package.json` to `../../README.md` — outside the fixture root, inside the
-  repository, so a checkout of this repository is complete and nothing escapes it
-  — and `node-refused-dangling` links it to a name that does not exist. A gated
+  `package.json` to `../../README.md` (outside the fixture root, inside the
+  repository, so a checkout of this repository is complete and nothing escapes it)
+  and `node-refused-dangling` links it to a name that does not exist. A gated
   file counts only when `lstat` says regular file and its real path stays inside
   the root, so both are `refused-evidence` and neither is ever opened.
 - **One decision per case.** A case exists to pin exactly one row of the decision
@@ -714,8 +815,8 @@ inline in a test instead of as a fixture is refused outright.
 | Pipfile `dev-packages` | `scan-pipfile-dev-packages`, `scan-pipfile-dev-packages-bare-key` | `scan-pipfile-dev-packages-{absent,comment}` |
 | `requirements*.txt` | `scan-requirements-{declared,bare,extras}` | `scan-requirements-{indented,comment,prefix-only,include-line}` |
 | quoted vs triple-quoted elements | `scan-plain-quoted-element` | `scan-triple-quoted-element`, `scan-triple-quoted-element-literal` |
-| multi-line strings (never declare) | — | `scan-multiline-{basic-string,literal-string,string-hides-table}` |
-| uninspected fields and tables | — | `scan-project-{description,keywords,classifiers,nested-array}`, `scan-unrelated-table-key`, `scan-poetry-scripts-key`, `scan-pipfile-scripts` |
+| multi-line strings (never declare) | none | `scan-multiline-{basic-string,literal-string,string-hides-table}` |
+| uninspected fields and tables | none | `scan-project-{description,keywords,classifiers,nested-array}`, `scan-unrelated-table-key`, `scan-poetry-scripts-key`, `scan-pipfile-scripts` |
 | `go.mod` tool directive | `scan-go-2.0` | `scan-go-{closed-block,comment,1.9,1.25}` |
 
 Four rules these cases exist to hold, because each is easy to get subtly wrong in
@@ -741,8 +842,8 @@ a port:
 ## Start preflight: `fixtures/start-preflight/`
 
 Seeded joiner states for `leji start`'s Setup block. Each subdirectory is a
-miniature ADOPTED repository — a `leji.json`, a boot profile, one category
-document, and the ecosystem files that decide the report — not a layer family, so
+miniature ADOPTED repository (a `leji.json`, a boot profile, one category
+document, and the ecosystem files that decide the report), not a layer family, so
 none carries an `expected.json`. `scripts/parity-test.ts` copies one in, commits
 it, and runs a single argv over it; the three CLIs must print the same bytes.
 
@@ -755,17 +856,26 @@ it, and runs a single argv over it; the three CLIs must print the same bytes.
   real `git`), so detection and the version probe answer to the case, never to the
   machine running the suite. `node-declared` therefore serves the not-installed,
   unresolvable, resolvable and below-minimum cases from one tree, varying only the
-  shim and the stubs.
+  shim and the stubs, and the two-host cases the same way: both host stubs on
+  `PATH`, with neither, one, or both reporting the server registered.
 - **The `cli` probe never runs a package manager.** For a Node repository it
   executes the installed shim directly, so a case that expects a version installs
   one and a case that expects `missing` does not; there is no `npx` or `pnpm exec`
   stub, because nothing would ever call one. Python and Go cases stub the manager
   binary itself (`uv`, `go`), which is what those probes do run.
 - **The states.** `node-declared` (npm, CLI declared), `node-undeclared` (the
-  shared declaration gap), `node-mcp-json` (a committed `.mcp.json`, also the
+  shared declaration gap), `node-mcp-json` (a committed `.mcp.json` naming the
+  `leji` server, which registers Claude Code whatever its query answers; also the
   after-the-fixes state once the hook is installed), `husky` and `githooks` (a
   hooks path inside the working tree, so a shared gap), `python-uv` and `go-tool`
-  (the same rows keyed to `uv run leji` and `go tool leji`).
+  (the same rows keyed to `uv run leji` and `go tool leji`). Four more states
+  write their hook bytes in the scenario, after the commit: `githooks` with the
+  block from `ci-goldens/husky-npm.sh` inserted after its `#!` line (the row
+  reads `ok`); `githooks` running the two gates with no block (still the shared
+  gap, fixed by `leji ci --hooks`); `githooks` holding a Python hook that carries
+  the block (a shared gap whose fix is the block to paste, since `leji ci
+  --hooks` will not write it); and `node-declared` with a clone hook of its own
+  (fixed by `leji ci --hooks`).
 - **Nothing is produced by one CLI for the others.** The after-the-fixes state is
   seeded like every other one: the installed hook's bytes are a plain copy of the
   committed golden `ci-goldens/hook-npm.sh` (the same bytes `leji ci --hooks`

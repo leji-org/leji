@@ -33,7 +33,6 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Optional
 
 # A document's kind: maintained present truth ("intent"), or dated
 # evidence ("record").
@@ -88,7 +87,7 @@ class FencedBlock:
     # anything. A fence opens on the tag alone and whatever follows it is handed to
     # the grammar to accept or reject, so a fence carrying junk is a reportable
     # block rather than a silently ignored one.
-    token: Optional[str] = None
+    token: str | None = None
 
 
 @dataclass
@@ -125,8 +124,8 @@ def scan_fenced_blocks(text: str, tag: str) -> FenceScan:
     fence is the same portability hazard one character further left."""
     open_re = re.compile(rf"^[ \t]*`{{3,}}[ \t]*{tag}([ \t].*)?\Z", re.DOTALL)
     blocks: list[FencedBlock] = []
-    lines = re.split(r"\r?\n", text[len(_BOM) :] if text.startswith(_BOM) else text)
-    current: Optional[FencedBlock] = None
+    lines = re.split(r"\r?\n", text.removeprefix(_BOM))
+    current: FencedBlock | None = None
     for i, raw in enumerate(lines):
         if current is None:
             m = open_re.match(raw)

@@ -4,6 +4,8 @@ injected fake, which records instead of running."""
 
 from __future__ import annotations
 
+import io
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,7 @@ from leji.dependency import (
     DependencyOffer,
     dependency_add_failed,
     offer_dependency,
+    read_answer,
 )
 from leji.ecosystem import (
     consent_disclosure,
@@ -381,7 +384,7 @@ def test_signal_name_is_canonical_across_runtimes() -> None:
     io = default_dependency_io()
     result = io.run("sh", ["-c", "kill -TERM $$"], ".")
     assert result.started and result.signal == "SIGTERM" and result.exit_code == -1
-    assert subprocess.run(["sh", "-c", "kill -TERM $$"]).returncode == -15
+    assert subprocess.run(["sh", "-c", "kill -TERM $$"], check=False).returncode == -15
     clean = io.run("sh", ["-c", "exit 7"], ".")
     assert clean.started and clean.exit_code == 7 and clean.signal == ""
     missing = io.run("leji-no-such-binary-xyz", [], ".")
@@ -439,3 +442,22 @@ def test_resolve_ci_job_is_local_only_when_declared_and_locked(tmp_path: Path) -
     assert build_ci_file("github", resolve_ci_job(unlocked, "github")) == golden(
         "github-node-fallback.yml"
     )
+
+
+def test_a_question_is_written_to_standard_output_and_input_is_given_an_empty_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The question is shown on standard output, where the Node and Go CLIs show it, and
+    input is given an empty prompt, so it writes nothing of its own to either stream."""
+    out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    prompts: list[str] = []
+
+    def answer(prompt: str) -> str:
+        prompts.append(prompt)
+        return "ok"
+
+    monkeypatch.setattr("builtins.input", answer)
+    assert read_answer("Layer name (demo): ") == "ok"
+    assert (out.getvalue(), err.getvalue(), prompts) == ("Layer name (demo): ", "", [""])

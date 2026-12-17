@@ -70,11 +70,35 @@ def test_valid_links_every_spelling_its_resolved_path_and_its_line() -> None:
     ]
 
 
+# The CRLF document's links: the inline link, then one reference definition per form,
+# each read without the carriage return that ends its line.
+CRLF_TRIPLES = [
+    ("overview.md", "docs/domain/overview.md", 6),
+    ("overview.md", "docs/domain/overview.md", 16),
+    ("dir/with space.md", "docs/domain/dir/with space.md", 17),
+    ("../boot-profile.md", "docs/boot-profile.md", 18),
+    ("dir/README.md", "docs/domain/dir/README.md", 19),
+    ("/decisions/0001-adopt-leji.md", "docs/decisions/0001-adopt-leji.md", 20),
+    ("diagram.svg", "docs/domain/diagram.svg", 21),
+]
+
+
 def test_valid_links_a_code_span_and_a_fenced_block_are_code_crlf_included() -> None:
     root = FIXTURES / "valid-links"
     crlf = _read(root / "docs/domain/crlf.md")
     assert "\r\n" in crlf, "the fixture is stored with CRLF line endings"
-    assert _triples(root, "docs/domain/crlf.md") == [("overview.md", "docs/domain/overview.md", 6)]
+    assert _triples(root, "docs/domain/crlf.md") == CRLF_TRIPLES
+
+
+def test_valid_links_the_crlf_document_with_lf_line_endings_reads_the_same_links() -> None:
+    crlf = _read(FIXTURES / "valid-links/docs/domain/crlf.md")
+    assert [(link.target, link.line) for link in scan_links(crlf.replace("\r\n", "\n"))] == [
+        (target, line) for target, _, line in CRLF_TRIPLES
+    ]
+
+
+def test_a_carriage_return_ending_the_text_stays_in_the_destination() -> None:
+    assert [(link.target, link.line) for link in scan_links("[x]: a.md\r")] == [("a.md\r", 1)]
 
 
 def test_invalid_link_split_line_a_split_bracket_paren_is_not_a_link() -> None:

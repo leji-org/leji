@@ -7,11 +7,7 @@
 // that document, so it is authored here and rendered through the same markdown
 // pipeline, which is what keeps the two pages structurally identical.
 import { createSatteriMarkdownProcessor } from '@astrojs/markdown-satteri';
-import Base from '../../layouts/Base.astro';
-import SiteHeader from '../../components/SiteHeader.astro';
-import SiteFooter from '../../components/SiteFooter.astro';
-import SectionNav from '../../components/SectionNav.astro';
-import PageHeader from '../../components/PageHeader.astro';
+import Doc from '../../layouts/Doc.astro';
 import TranslationNote from '../../components/TranslationNote.astro';
 import { translationStrings } from '../../data/i18n';
 import { markdownRenderOptions } from '../../markdown-options';
@@ -57,7 +53,7 @@ leji adopt --wire-adapters # ベンダーのエントリポイント（CLAUDE.md
 
 次に、発見される経路をつなぎます。既存の \`CLAUDE.md\`、\`GEMINI.md\`、\`.cursor/rules\`、\`AGENTS.md\` の上に導入した場合、それらのファイルは設計上そのまま残されます。つまり導入はまだ下書きの状態です。古いエントリポイントはまだブートプロファイルへ誘導せず、\`leji validate\` は \`vendor-adapter-redirect\` を報告し、\`leji conformance\` は宣言した \`core\` に対して \`none\` と判定します。
 
-\`leji adopt --wire-adapters\` はその内容をコンテキストレイヤーへ移し、エントリポイントを次の一行に置き換えます。\`Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository.\` これで検証は \`core\` を通過できます。
+\`leji adopt --wire-adapters\` はその内容をコンテキストレイヤーへ移し、エントリポイントを次の一行に置き換えます。\`Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\` これで検証は \`core\` を通過できます。
 
 \`AGENTS.md\` は移植性のあるアダプタで、多くのホストがそのまま読みます。\`init\` と \`adopt\` は、それがない場合にポインタだけのファイルを作ります。\`--no-agents\` を付けると省略されます。単一ベンダー向けのエントリポイントが作られることはありません。
 
@@ -79,9 +75,9 @@ leji start --agent claude-code -- --chrome  # そのホストへフラグを渡�
 
 <span id="keep-it-honest"></span>
 
-## <span class="step-num">04</span>正直な状態を保つ
+## <span class="step-num">04</span>実態に合わせて保つ
 
-正直なコンテキストレイヤーは、リポジトリの現状を表します。ここでのチェックは、参照切れや、出典と一致しなくなったインデックスがあると失敗します。インデックス未登録の markdown や残存するプレースホルダーは、エラーとして却下されるのではなく、指摘として報告されます。エージェントが古い指示に従う前に、ずれを目で確認できるようにするためです。
+実態に合ったコンテキストレイヤーは、リポジトリの現状を表します。ここでのチェックは、参照切れや、出典と一致しなくなったインデックスがあると失敗します。インデックス未登録の markdown や残存するプレースホルダーは、エラーとして却下されるのではなく、指摘として報告されます。エージェントが古い指示に従う前に、ずれを目で確認できるようにするためです。
 
 \`leji validate --content\` はプレースホルダーと内容の薄いドキュメントを見つけます。\`leji status\` はインデックス未登録、参照切れ、古くなった資料を見つけます。\`leji conformance\` は進み具合を報告します。
 
@@ -106,7 +102,7 @@ leji badge --out docs/badge.svg   # 別の場所へ書き出す。スニペッ�
 [![Leji 1.0 · governed · self-attested](leji-badge.svg)](https://leji.org/agent-ready/)
 \`\`\`
 
-このバッジは自己申告であり、この実行の結果について正直です。表示されるのは \`leji conformance\` が検証したレベルです。\`leji.json\` の宣言レベルを上回ることはなく、下回る場合はあります。オフライン実行で確認できなかった宣言はバッジに反映されず、標準出力に具体的に表示されます。
+このバッジは自己申告であり、この実行の結果を偽りなく示します。表示されるのは \`leji conformance\` が検証したレベルです。\`leji.json\` の宣言レベルを上回ることはなく、下回る場合はあります。オフライン実行で確認できなかった宣言はバッジに反映されず、標準出力に具体的に表示されます。
 
 コミット済みのツリーで実行してください。コミット済みの基準がない変更履歴は、追記のみという規律を検証できません。そのため \`leji.json\` が何を宣言していても、実行は \`core\` で止まります。コミット済みの変更履歴に積み上げた追記は \`HEAD\` と比較され、それ自体をコミットしなくても検証を通ります。どのレベルも検証できなかった実行は、バッジをまったく書き出しません。
 
@@ -188,21 +184,13 @@ const processor = await createSatteriMarkdownProcessor(markdownRenderOptions);
 const html = (await processor.render(body)).code;
 ---
 
-<Base
+<Doc
    lang="ja"
+   kind="guide"
+   heading="導入ガイド"
    title="導入ガイド · Leji"
    description="モノレポでも、複数リポジトリの組織でも、既存のコンテキストリポジトリと併用する形でも、いま持っているドキュメントを動かさずに Leji を導入する方法。"
 >
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current="/adoption/" />
-         <main id="content" class="prose">
-            <PageHeader kind="guide" title="導入ガイド" />
-            <TranslationNote strings={strings.note} href="/adoption/" />
-            <Fragment set:html={html} />
-         </main>
-      </div>
-   </div>
-   <SiteFooter />
-</Base>
+   <TranslationNote strings={strings.note} href="/adoption/" />
+   <Fragment set:html={html} />
+</Doc>

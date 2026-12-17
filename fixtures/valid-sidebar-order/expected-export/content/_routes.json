@@ -1,0 +1,28 @@
+{
+  "routes": [
+    "_404.md",
+    "_decisions.md",
+    "_manifest.md",
+    "_sidebar.md",
+    "boot-profile.md",
+    "business/accounts.md",
+    "business/pricing.md",
+    "context/decisions.md",
+    "context/domain.md",
+    "context/governance.md",
+    "context/practice.md",
+    "context/system.md",
+    "decisions/0001-adopt-leji.md",
+    "domain/apple.md",
+    "domain/nested/alpha.md",
+    "domain/nested/beta.md",
+    "domain/zebra.md",
+    "middle.md",
+    "notes.md",
+    "overview.md",
+    "shared/approvals.md",
+    "shared/limits.md",
+    "shared/naming.md",
+    "shared/rules.md"
+  ]
+}

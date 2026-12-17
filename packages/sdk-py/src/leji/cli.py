@@ -1,5 +1,5 @@
-"""The leji CLI, held to identical behavior with the Node SDK's by the shared
-``fixtures/`` suite and the byte-level parity harness.
+"""The leji CLI. It gives the same results as the Node and Go CLIs on every case the
+shared ``fixtures/`` suite and the byte-level parity harness check.
 
 Exit codes: 0 clean (or warnings only), 1 findings, 2 usage/internal error.
 """
@@ -8,27 +8,21 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import errno
 import json
 import os
 import re
+import stat
 import sys
-from dataclasses import dataclass
-from typing import cast
+from dataclasses import dataclass, replace
+from typing import TextIO, cast
 
 from .badge import DEFAULT_BADGE_OUT, BadgeResult, badge_label, badge_run
 from .changelog import compact_changelog, seed_changelog_if_missing
 from .conformance import conformance_report, render_explain
-from .detect import DetectedHost, detect_hosts, detect_layer, render_detect
-from .export_cmd import PROTECT_WARNING, BuildResult, build_viewer
-from .serve_cmd import open_browser, serve_viewer
-from .viewer_cmd import generate_viewer, resolve_viewer_port
-from .findings import Finding, has_errors, sort_findings, summarize
-from .freshness import freshness_report
-from .indexgen import check_index, write_index
-from .layout import DIST_REL, VIEWER_REL
-from .leji_ignore import LejiIgnoreContext, new_leji_ignore_context
-from .gitutil import git_origin_url
 from .dependency import dependency_add_failed, offer_dependency
+from .detect import DetectedHost, detect_hosts, detect_layer, render_detect
+from .diskname import shown_name
 from .ecosystem import (
     EcosystemReport,
     detect_ecosystem,
@@ -36,13 +30,22 @@ from .ecosystem import (
     render_ecosystem_line,
     runner_argv,
 )
+from .export_cmd import PROTECT_WARNING, BuildResult, build_viewer
+from .findings import Finding, has_errors, sort_findings, summarize
+from .freshness import freshness_report
+from .gitutil import git_origin_url
+from .indexgen import check_index, write_index
 from .init_cmd import (
+    AdoptResult,
+    GuardOfferOptions,
     HandoffIO,
+    McpOfferOptions,
     StartHost,
     StartOptions,
     _default_handoff_io,
     add_agent,
     adopt_layer,
+    boot_profile_ready,
     ci_provider_from_remote,
     ensure_ci_workflow,
     ensure_local_hook,
@@ -52,21 +55,12 @@ from .init_cmd import (
     entering_via_boot,
     handoff_offer,
     init_layer,
-    GuardOfferOptions,
-    McpOfferOptions,
     offer_approval_guard,
     offer_mcp_install,
-    boot_profile_ready,
     resolve_start_host,
 )
-from .preflight import (
-    PreflightResult,
-    check_document,
-    color_decision,
-    offer_preflight_fixes,
-    render_preflight,
-    run_preflight,
-)
+from .layout import DIST_REL, VIEWER_REL
+from .leji_ignore import LejiIgnoreContext, new_leji_ignore_context
 from .manifest import (
     CATEGORY_IDS,
     Manifest,
@@ -81,10 +75,21 @@ from .mounts import (
     hydrate_mounts,
     locate_mount,
     mount_status,
+    tracked_mounts_refusal,
+)
+from .preflight import (
+    Check,
+    PreflightResult,
+    check_document,
+    color_decision,
+    offer_preflight_fixes,
+    render_preflight,
+    run_preflight,
 )
 from .route import RouteInput, route
-from .status import status_report, unindexed_paths
 from .schemas import SDK_VERSION, SUPPORTED_LINES, display_version, load_cli_spec
+from .serve_cmd import open_browser, serve_viewer
+from .status import status_report, unindexed_paths
 from .update_pin import (
     MOUNT_UPDATE_PIN_REASONS,
     UpdatePinResult,
@@ -92,8 +97,8 @@ from .update_pin import (
     update_pin_run,
 )
 from .validate import check_changelog_append_only, validate_layer
+from .viewer_cmd import generate_viewer, resolve_viewer_port
 from .writeplan import render_write_plan
-
 
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
@@ -103,8 +108,16 @@ def _json_quote(s: str) -> str:
     surrogate escapes as ``\\udXXX`` (well-formed JSON.stringify), which is also
     what keeps the message encodable as UTF-8 on the way to stderr."""
     return _SURROGATE_RE.sub(
-        lambda m: "\\u%04x" % ord(m.group(0)), json.dumps(s, ensure_ascii=False)
+        lambda m: f"\\u{ord(m.group(0)):04x}", json.dumps(s, ensure_ascii=False)
     )
+
+
+def _json_document_lines(document: dict[str, object]) -> list[str]:
+    """A --json document's lines as JSON.stringify writes it with an indent of two, each
+    string as :func:`_json_quote` writes it once a name read from disk is shown as
+    :func:`shown_name` shows it, for :func:`_write_lines` to print."""
+    text = shown_name(json.dumps(document, indent=2, ensure_ascii=False))
+    return _SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", text).split("\n")
 
 
 def _projection_json(proj: SelfProjection) -> dict[str, object]:
@@ -310,13 +323,14 @@ def _emit_scaffold(
     command: str,
     findings: list[Finding],
     written: list[str],
-    ecosystem: "EcosystemReport",
+    ecosystem: EcosystemReport,
     dry_run: bool,
 ) -> int:
     """The one ``--json`` document ``init`` and ``adopt`` emit: a single object, like
     every other command's, carrying what the run wrote and the repository's dependency
-    ecosystem. ``--json`` is non-interactive by construction, so nothing here can have
-    prompted or run a package manager; the report is what a consumer acts on."""
+    ecosystem. The run returns here before any offer, so no package manager has run, and
+    ``init`` without ``--yes`` has already asked its questions on standard output; the
+    report is what a consumer acts on."""
     ordered = sort_findings(findings)
     summary = summarize(ordered)
     ok = summary["errors"] == 0
@@ -330,7 +344,7 @@ def _emit_scaffold(
         document["dryRun"] = True
     document["written"] = written
     document["ecosystem"] = ecosystem.to_json()
-    print(json.dumps(document, indent=2, ensure_ascii=False))
+    _write_lines(_json_document_lines(document))
     return 0 if ok else 1
 
 
@@ -341,7 +355,7 @@ def _report_scaffold_index(findings: list[Finding]) -> int:
     that ``leji ci`` generates and reporting success would hide that until then."""
     if not has_errors(findings):
         return 0
-    print("")
+    print()
     _print_findings(findings)
     print(
         "leji: the context index could not be generated, so it was not written.\n"
@@ -351,14 +365,176 @@ def _report_scaffold_index(findings: list[Finding]) -> int:
     return 1
 
 
+# The control characters: U+0000 to U+001F, U+007F, and U+0080 to U+009F.
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_SHORT_ESCAPE = {"\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+# Every lone surrogate, U+D800 to U+DFFF. The pattern is an escape `re` reads, so this
+# file holds no lone surrogate itself.
+_LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _escape_controls(line: str) -> str:
+    r"""A finding line with every control character written as an escape.
+
+    A finding's path, message and detail can hold text taken from a file or a file name,
+    and a terminal obeys a control character it is sent, so one printed as it is could
+    hide or rewrite the lines around it. Each is written as JSON.stringify writes it: the
+    five short forms, and \u00xx for every other, U+007F and U+0080 to U+009F included,
+    which JSON leaves as they are. A lone surrogate is first written as U+FFFD, as the
+    other two CLIs write a byte that is not UTF-8, for two reasons. One from U+DC80 to
+    U+DCFF is how a file name's byte that is not UTF-8 arrives, and a standard output
+    that takes it back to that byte would send 0x80 to 0x9F, terminal controls. And the
+    printer encodes the line as strict UTF-8, which fails on any lone surrogate, whatever
+    its range or wherever it came from, a JSON artifact among them. Nothing else changes: a
+    backslash already in the text stays one backslash, so the line is for a person to
+    read, and the --json document carries the exact string. It runs on the whole
+    composed line, so a field added to the line later is escaped too.
+    """
+    line = _LONE_SURROGATE.sub("\ufffd", line)
+    return _CONTROL_CHARACTER.sub(
+        lambda m: _SHORT_ESCAPE.get(m.group(), f"\\u{ord(m.group()):04x}"), line
+    )
+
+
+def _error_line(message: str) -> None:
+    """One "leji: <message>" line on standard error. The message can hold text taken from a
+    file, a file name or leji.json, so the whole line is written with its control characters
+    as escapes. It is written as UTF-8 whatever the encoding of standard error, as the other
+    lines of text output are."""
+    _write_lines([_escape_controls(f"leji: {message}")], sys.stderr)
+
+
+def _adopted_for_display(result: AdoptResult) -> AdoptResult:
+    """The adoption result as text output shows it: each path and each manifest value with
+    its control characters written as escapes. The --json document is built from the result
+    as it is."""
+    return replace(
+        result,
+        manifest={
+            **result.manifest,
+            "bootProfilePath": _escape_controls(result.manifest["bootProfilePath"]),
+            "rootPath": _escape_controls(result.manifest["rootPath"]),
+        },
+        plan=[replace(e, rel=_escape_controls(e.rel)) for e in result.plan],
+        wired=[_escape_controls(p) for p in result.wired],
+        recorded=[_escape_controls(p) for p in result.recorded],
+        migrated=[_escape_controls(p) for p in result.migrated],
+        governance_index=(
+            None if result.governance_index is None else _escape_controls(result.governance_index)
+        ),
+        archives_outside_layer=[_escape_controls(p) for p in result.archives_outside_layer],
+    )
+
+
 def _print_findings(findings: list[Finding]) -> None:
+    lines = []
     for f in sort_findings(findings):
         # A rule that locates a line says so, so a reader can go to it.
         where = f" {f.path}{'' if f.line is None else f':{f.line}'}" if f.path else ""
         label = "error  " if f.severity == "error" else "warning"
         # A rule that names the act it failed at says which one, on the same line.
         detail = "" if f.detail is None else f" (detail: {f.detail})"
-        print(f"{label} {f.rule}{where}: {f.message}{detail}")
+        lines.append(_escape_controls(f"{label} {f.rule}{where}: {f.message}{detail}"))
+    _write_lines(lines)
+
+
+def _write_lines(lines: list[str], stream: TextIO | None = None) -> None:
+    """Lines already escaped, written as the findings printer writes its own, so every
+    escaped line of text output takes the one rule below, whichever command composed it.
+    Standard output unless the caller names another stream; standard error takes the
+    same rule."""
+    if not lines:
+        return
+    stream = sys.stdout if stream is None else stream
+    # A standard output with no binary stream under it (a library caller's io.StringIO)
+    # takes the lines as text, but it can still encode them (a codec writer over a pipe),
+    # so the missing stream says nothing of the bytes it writes. Each character beyond
+    # ASCII goes to it as JSON writes it when it keeps to ASCII, \u and four hexadecimal
+    # digits, one beyond U+FFFF as its two surrogates. The line is then printable ASCII,
+    # which every encoding that writes ASCII as itself writes as the same bytes, so none
+    # of them turns it into a control byte.
+    out = getattr(stream, "buffer", None)
+    if out is None:
+        for line in lines:
+            print(re.sub(r"[^\x00-\x7f]", lambda m: json.dumps(m.group())[1:-1], line), file=stream)
+        return
+    # Otherwise each line's text is written as UTF-8, as the Node and Go CLIs write it,
+    # whatever the encoding of standard output: in another one (a Windows pipe in the ANSI
+    # code page) a printable character can encode to a byte from 0x80 to 0x9F, a terminal
+    # control. The line feed goes through the text stream only for an encoding in the set
+    # below, by its codec's canonical name, which every alias of it looks up to: UTF-8,
+    # ASCII, and the ISO 8859, Windows and DOS code pages listed, one byte per character. Each
+    # writes a line feed as the one byte 0x0A and holds nothing back between writes, so
+    # the stream writes nothing of its own beside the line and ends it as it ends every
+    # printed line around it (CRLF on a Windows standard output). The set is fixed because
+    # what a fresh encoder makes of a line feed does not show what the stream's own
+    # encoder writes next. Any other encoding, or an unknown one, can write a line feed as
+    # other bytes (UTF-16 puts a NUL beside it), hold it back, or write its own shift or
+    # reset bytes beside it, so there the ending goes out as UTF-8 too, os.linesep, as a
+    # printed line ends on this platform. The text stream is flushed before each line's
+    # bytes, so what it has already encoded goes out before them; an encoder outside the
+    # set can still hold back text written earlier, which a flush does not write.
+    import codecs
+
+    encoding = getattr(stream, "encoding", None)
+    try:
+        text_ending = encoding is not None and codecs.lookup(encoding).name in {
+            "utf-8",
+            "ascii",
+            "iso8859-1",
+            "iso8859-2",
+            "iso8859-3",
+            "iso8859-4",
+            "iso8859-5",
+            "iso8859-6",
+            "iso8859-7",
+            "iso8859-8",
+            "iso8859-9",
+            "iso8859-10",
+            "iso8859-11",
+            "iso8859-13",
+            "iso8859-14",
+            "iso8859-15",
+            "iso8859-16",
+            "cp1250",
+            "cp1251",
+            "cp1252",
+            "cp1253",
+            "cp1254",
+            "cp1255",
+            "cp1256",
+            "cp1257",
+            "cp1258",
+            "cp437",
+            "cp720",
+            "cp737",
+            "cp775",
+            "cp850",
+            "cp852",
+            "cp855",
+            "cp856",
+            "cp857",
+            "cp858",
+            "cp860",
+            "cp861",
+            "cp862",
+            "cp863",
+            "cp865",
+            "cp866",
+            "cp869",
+            "cp874",
+            "cp1125",
+        }
+    except (LookupError, TypeError, ValueError):
+        text_ending = False
+    for line in lines:
+        stream.flush()
+        if text_ending:
+            out.write(line.encode("utf-8"))
+            stream.write("\n")
+        else:
+            out.write((line + os.linesep).encode("utf-8"))
+    stream.flush()
 
 
 def _mount_findings(
@@ -468,7 +644,12 @@ def _run_export(args: argparse.Namespace, ignore_context: LejiIgnoreContext) -> 
     return _report_export(
         args,
         build_viewer(
-            args.root, load.manifest, out, strict=args.strict, ignore_context=ignore_context
+            args.root,
+            load.manifest,
+            out,
+            strict=args.strict,
+            ignore_context=ignore_context,
+            print_line=lambda line: _write_lines([_escape_controls(line)], sys.stderr),
         ),
     )
 
@@ -478,17 +659,15 @@ def _report_export(args: argparse.Namespace, r: BuildResult) -> int:
     ordered = sort_findings(r.findings)
     if args.json:
         # The canonical JSON document for this command, under either name.
-        print(
-            json.dumps(
+        _write_lines(
+            _json_document_lines(
                 {
                     "command": "export",
                     "ok": r.wrote,
                     "out": r.out,
                     "findings": [f.to_dict() for f in ordered],
                     "warning": PROTECT_WARNING,
-                },
-                indent=2,
-                ensure_ascii=False,
+                }
             )
         )
         return 0 if r.wrote else 1
@@ -497,7 +676,7 @@ def _report_export(args: argparse.Namespace, r: BuildResult) -> int:
         _print_findings(ordered)
         plural_e = "" if summary["errors"] == 1 else "s"
         plural_w = "" if summary["warnings"] == 1 else "s"
-        strict_note = "; strict, nothing written" if args.strict else ""
+        strict_note = "; strict, the export is not written" if args.strict else ""
         print(
             f"failed ({summary['errors']} error{plural_e}, "
             f"{summary['warnings']} warning{plural_w}{strict_note})"
@@ -505,7 +684,7 @@ def _report_export(args: argparse.Namespace, r: BuildResult) -> int:
         return 1
     # Human mode says where the export went and repeats the protect-your-context
     # warning, which is the part a person must act on before hosting it.
-    print(f"Exported the static viewer to {r.out}/")
+    _write_lines([_escape_controls(f"Exported the static viewer to {r.out}/")])
     print(f"\n{PROTECT_WARNING}")
     return 0
 
@@ -517,7 +696,7 @@ def _report_update_pin(args: argparse.Namespace, r: UpdatePinResult) -> int:
     # An internal refusal after validation carries no document at all: there is no
     # outcome to report, only the act this run would not perform.
     if r.write_error is not None:
-        print(f"leji: {r.write_error}", file=sys.stderr)
+        _error_line(r.write_error)
         return 2
     findings = sort_findings(r.findings)
     summary = summarize(findings)
@@ -535,7 +714,7 @@ def _report_update_pin(args: argparse.Namespace, r: UpdatePinResult) -> int:
         }
         if r.reason is not None:
             payload["reason"] = r.reason
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        _write_lines(_json_document_lines(payload))
         return 0 if ok else 1
     rep = r.pin_report
     to_oid = r.mount["to"]
@@ -551,25 +730,29 @@ def _report_update_pin(args: argparse.Namespace, r: UpdatePinResult) -> int:
         observed = (
             "" if args.fetch else " (last observed witness; run with --fetch to observe the source)"
         )
-        print(
+        line = (
             f"{r.mount['name']} @ {short_oid(cast('str', from_oid))} → "
             f"{short_oid(cast('str', to_oid))} · pin: {rep['state']} "
             f"(behind {rep['behind']}, ahead {rep['ahead']}) · "
             f"via {rep['comparisonRepository']}{observed}"
         )
+        _write_lines([_escape_controls(line)])
     overridden = " (non-fast-forward, overridden)" if r.override else ""
     from12 = "" if from_oid is None else short_oid(cast("str", from_oid))
     to12 = "" if to_oid is None else short_oid(cast("str", to_oid))
     if r.action == "updated":
-        print(f"Updated leji.json: {r.mount['name']} pin {from12} → {to12}{overridden}")
+        line = f"Updated leji.json: {r.mount['name']} pin {from12} → {to12}{overridden}"
+        _write_lines([_escape_controls(line)])
         # Moving the pin is one act; materializing the new projection is another.
         print(f"Run leji mounts hydrate{'' if args.fetch else ' --fetch'} to hydrate the new pin.")
     elif r.action == "unchanged":
-        print(f"Unchanged: {r.mount['name']} pin {from12} is already the target")
+        line = f"Unchanged: {r.mount['name']} pin {from12} is already the target"
+        _write_lines([_escape_controls(line)])
     elif r.action == "dry-run":
-        print(
+        line = (
             f"Would update leji.json: {r.mount['name']} pin {from12} → {to12} (dry run){overridden}"
         )
+        _write_lines([_escape_controls(line)])
     elif r.action == "refused":
         # The refusal's own finding is what the document carries, so the human line
         # is read off it rather than looked up a second time: one sentence, and the
@@ -580,7 +763,7 @@ def _report_update_pin(args: argparse.Namespace, r: UpdatePinResult) -> int:
             MOUNT_UPDATE_PIN_REASONS.get(reason, reason) if refusal is None else refusal.message
         )
         detail = "" if refusal is None or refusal.detail is None else f" (detail: {refusal.detail})"
-        print(f"Refused: {message}{detail}")
+        _write_lines([_escape_controls(f"Refused: {message}{detail}")])
     return 0 if ok else 1
 
 
@@ -599,8 +782,8 @@ def _report_badge(args: argparse.Namespace, r: BadgeResult) -> int:
     ok = summary["errors"] == 0
     code = 2 if r.refusal is not None else 0 if ok else 1
     if args.json:
-        print(
-            json.dumps(
+        _write_lines(
+            _json_document_lines(
                 {
                     "command": "badge",
                     "ok": ok,
@@ -612,16 +795,14 @@ def _report_badge(args: argparse.Namespace, r: BadgeResult) -> int:
                     "verifiedLevel": r.verified_level,
                     "markdown": r.markdown,
                     "action": r.action,
-                },
-                indent=2,
-                ensure_ascii=False,
+                }
             )
         )
         if r.refusal is not None:
-            print(f"leji: {r.refusal}", file=sys.stderr)
+            _error_line(r.refusal)
         return code
     if r.refusal is not None:
-        print(f"leji: {r.refusal}", file=sys.stderr)
+        _error_line(r.refusal)
         return 2
     if not ok:
         _print_findings(findings)
@@ -656,7 +837,7 @@ def _emit(command: str, findings: list[Finding], as_json: bool, **extra: object)
             "summary": summary,
             **extra,
         }
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        _write_lines(_json_document_lines(payload))
     else:
         _print_findings(ordered)
         extras = ", ".join(
@@ -667,8 +848,12 @@ def _emit(command: str, findings: list[Finding], as_json: bool, **extra: object)
         plural_e = "" if summary["errors"] == 1 else "s"
         plural_w = "" if summary["warnings"] == 1 else "s"
         tail = f"; {extras}" if extras else ""
-        print(
-            f"{'ok' if ok else 'failed'} ({summary['errors']} error{plural_e}, {summary['warnings']} warning{plural_w}{tail})"
+        _write_lines(
+            [
+                _escape_controls(
+                    f"{'ok' if ok else 'failed'} ({summary['errors']} error{plural_e}, {summary['warnings']} warning{plural_w}{tail})"
+                )
+            ]
         )
     return 0 if ok else 1
 
@@ -1139,7 +1324,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="fetch the pin from the declared source into the resolver-managed store",
     )
     mounts_status = mounts_sub.add_parser(
-        "status", help="report each mount's availability, integrity, and pin ancestry"
+        "status",
+        help="report each mount's availability and pin ancestry; --check-integrity also verifies integrity",
     )
     common(mounts_status)
     mounts_status.add_argument(
@@ -1407,8 +1593,8 @@ def _setup_report(command: str, args: argparse.Namespace, interactive: bool) -> 
     # layer whose entrypoint is missing has nothing to enter.
     if not boot_profile_ready(args.root, load.manifest):
         if args.json:
-            print(
-                json.dumps(
+            _write_lines(
+                _json_document_lines(
                     {
                         "command": command,
                         "ok": False,
@@ -1416,24 +1602,39 @@ def _setup_report(command: str, args: argparse.Namespace, interactive: bool) -> 
                         "error": "boot-missing",
                         "checks": [],
                         "ecosystem": eco.to_json(),
-                    },
-                    indent=2,
+                    }
                 )
             )
         else:
-            print(
+            line = (
                 f"leji: boot profile {load.manifest['bootProfilePath']} "
-                "is missing or invalid; run leji validate",
-                file=sys.stderr,
+                "is missing or invalid; run leji validate"
             )
+            _write_lines([_escape_controls(line)], sys.stderr)
         return 1
     io = _default_handoff_io()
+    io.print_line = lambda line: _write_lines([_escape_controls(line)])
     # The host is resolved BEFORE the report, so the MCP rows answer for the
     # host this run actually targets. An --agent naming no launchable host
     # raises here, exactly as it did inside enter_layer: a usage error.
     host = resolve_start_host(detected, args.agent, interactive, io)
     preflight = run_preflight(args.root, load.manifest, host, detected, eco, io)
     return _SetupReport(load.manifest, detected, eco, io, host, preflight)
+
+
+def _print_setup(checks: list[Check], color: bool, launch: bool) -> None:
+    """The Setup block as a terminal shows it: each detail and each fix line with its
+    control characters written as escapes. The --json document is built from the checks
+    as they are."""
+    shown = [
+        replace(
+            c,
+            detail=_escape_controls(c.detail),
+            fix=None if c.fix is None else [_escape_controls(f) for f in c.fix],
+        )
+        for c in checks
+    ]
+    _write_lines(("\n" + render_preflight(shown, color, launch=launch)).split("\n"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1707,8 +1908,14 @@ def main(argv: list[str] | None = None) -> int:
                 return _emit("freshness", load.findings, args.json)
             report = freshness_report(args.root, load.manifest, args.strict)
             if not args.json:
-                for item in report.upcoming:
-                    print(f"upcoming {item['path']}: review after {item['reviewAfter']}")
+                _write_lines(
+                    [
+                        _escape_controls(
+                            f"upcoming {item['path']}: review after {item['reviewAfter']}"
+                        )
+                        for item in report.upcoming
+                    ]
+                )
             return _emit(
                 "freshness",
                 [*load.findings, *report.findings],
@@ -1731,8 +1938,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             exit_code = 1 if args.strict and flagged > 0 else 0
             if args.json:
-                print(
-                    json.dumps(
+                _write_lines(
+                    _json_document_lines(
                         {
                             "command": "status",
                             "ok": exit_code == 0,
@@ -1753,47 +1960,51 @@ def main(argv: list[str] | None = None) -> int:
                                 for s in status_rep.skipped_readmes
                             ],
                             "projection": _projection_json(status_rep.projection),
-                        },
-                        indent=2,
-                        ensure_ascii=False,
+                        }
                     )
                 )
                 return exit_code
             print(
                 f"Unindexed (present, in no category index; reference): {len(status_rep.unindexed)}"
             )
-            for p in status_rep.unindexed:
-                print(f"  {p}")
+            # A file's path under the root path, from the disk.
+            _write_lines([_escape_controls(f"  {p}") for p in status_rep.unindexed])
             print(f"Dangling index entries (listed but unresolved): {len(status_rep.dangling)}")
-            for d in status_rep.dangling:
-                print(f"  {d.index_file}: {d.detail}")
+            # The index file's path, from leji.json, and a finding's message quoting the entry.
+            _write_lines(
+                [_escape_controls(f"  {d.index_file}: {d.detail}") for d in status_rep.dangling]
+            )
             print(
                 "Stale index entries (in stored index, no longer resolved): "
                 f"{len(status_rep.stale)}"
             )
-            for p in status_rep.stale:
-                print(f"  {p}")
+            _write_lines([_escape_controls(f"  {p}") for p in status_rep.stale])
             print(
                 "Pending index entries (governed, not yet in the stored index; "
                 f"run `leji index`): {len(status_rep.pending)}"
             )
-            for p in status_rep.pending:
-                print(f"  {p}")
+            # A governed file's path, from the disk.
+            _write_lines([_escape_controls(f"  {p}") for p in status_rep.pending])
             # Informational only: shadowed selectors never count toward strict.
             print(
                 "Shadowed selectors (fully displaced by more-specific ones): "
                 f"{len(status_rep.shadowed)}"
             )
-            for s in status_rep.shadowed:
-                print(f"  {s.index_file}: {s.path}")
+            _write_lines(
+                [_escape_controls(f"  {s.index_file}: {s.path}") for s in status_rep.shadowed]
+            )
             # Informational only: directory expansion skips READMEs by rule; this
             # surfaces each skip so governing one is a decision, not an accident.
             print(
                 "READMEs skipped by directory expansion (govern with an explicit "
                 f"entry, or leave as reference): {len(status_rep.skipped_readmes)}"
             )
-            for s in status_rep.skipped_readmes:
-                print(f"  {s.index_file}: {s.path}")
+            _write_lines(
+                [
+                    _escape_controls(f"  {s.index_file}: {s.path}")
+                    for s in status_rep.skipped_readmes
+                ]
+            )
             # Report-only: judged against HEAD's object store, so it sees what a
             # host's hydrate would see, including untracked-but-bound files.
             proj = status_rep.projection
@@ -1806,10 +2017,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"enumerates completely ({proj.files} file{files_plural})"
                 )
             else:
-                print(
+                proj_line = (
                     f"Projection (as a mounted sibling, at {proj.commit[:12]}): "
                     f"FAILS: {proj.detail}"
                 )
+                _write_lines([_escape_controls(proj_line)])
             plural = "" if flagged == 1 else "s"
             strict_tail = ", strict" if args.strict else ""
             print(f"{'ok' if exit_code == 0 else 'flagged'} ({flagged} item{plural}{strict_tail})")
@@ -1877,8 +2089,8 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             )
             if args.json:
-                print(
-                    json.dumps(
+                _write_lines(
+                    _json_document_lines(
                         {
                             "command": "route",
                             "ok": True,
@@ -1916,9 +2128,7 @@ def main(argv: list[str] | None = None) -> int:
                                 for dec in result.decisions
                             ],
                             "mounts": [{"name": m.name, "pin": m.pin} for m in result.mounts],
-                        },
-                        indent=2,
-                        ensure_ascii=False,
+                        }
                     )
                 )
                 return 0
@@ -1930,18 +2140,23 @@ def main(argv: list[str] | None = None) -> int:
                 if doc.review_after:
                     exp = ", EXPIRED" if doc.expired else ""
                     fr = f" (review after {doc.review_after}{exp})"
-                print(f"   {doc.path} [{doc.category}]{fr}")
+                _write_lines([_escape_controls(f"   {doc.path} [{doc.category}]{fr}")])
             print(f"Records ({len(result.records)}; dated candidates, never current intent):")
             for rec in result.records:
                 dated = f"dated {rec.date}" if rec.date else "undated"
                 required = ", required by task path" if rec.required else ""
-                print(f"   {rec.path} [{rec.category}] ({dated}{required})")
+                _write_lines(
+                    [_escape_controls(f"   {rec.path} [{rec.category}] ({dated}{required})")]
+                )
             print(f"Decisions ({len(result.decisions)}):")
-            for dec in result.decisions:
-                print(f"   {dec.id} [{dec.status}] ({dec.matched_by})")
+            _write_lines(
+                [
+                    _escape_controls(f"   {dec.id} [{dec.status}] ({dec.matched_by})")
+                    for dec in result.decisions
+                ]
+            )
             print(f"Mounts ({len(result.mounts)}):")
-            for m in result.mounts:
-                print(f"   {m.name} @ {m.pin}")
+            _write_lines([_escape_controls(f"   {m.name} @ {m.pin}") for m in result.mounts])
             if not result.path_scoped:
                 print("Note: no task paths given; path-scoped routing was not evaluated.")
             return 0
@@ -1965,10 +2180,20 @@ def main(argv: list[str] | None = None) -> int:
                         "not-applicable": "n/a    ",
                     }.get(check_item.status, "manual ")
                     detail = f": {check_item.detail}" if check_item.detail else ""
-                    print(f"{mark} [{check_item.level}] {check_item.description}{detail}")
+                    # An item's detail: a finding's message, or a name or path from leji.json.
+                    line = f"{mark} [{check_item.level}] {check_item.description}{detail}"
+                    _write_lines([_escape_controls(line)])
                 print()
                 if args.explain:
-                    print(render_explain(conformance) + "\n")
+                    # Item details are escaped first: the built text's own line feeds are leji's.
+                    shown = replace(
+                        conformance,
+                        items=[
+                            replace(i, detail=_escape_controls(i.detail)) if i.detail else i
+                            for i in conformance.items
+                        ],
+                    )
+                    _write_lines((render_explain(shown) + "\n").split("\n"))
             extra: dict[str, object] = {
                 "claimedLevel": conformance.claimed_level or "none",
                 "verifiedLevel": conformance.verified_level or "none",
@@ -2013,7 +2238,18 @@ def main(argv: list[str] | None = None) -> int:
             load = load_manifest(args.root)
             if load.manifest is None:
                 return _emit(f"mounts {subcommand}", load.findings, args.json)
+
+            # A store or cache the repository tracks, or whose tracking git cannot list,
+            # is refused as `hydrate` refuses it, before any of these reads it.
+            def refused() -> bool:
+                refusal = tracked_mounts_refusal(args.root)
+                if refusal is not None:
+                    _error_line(refusal)
+                return refusal is not None
+
             if subcommand == "update-pin":
+                if refused():
+                    return 1
                 return _report_update_pin(
                     args,
                     update_pin_run(
@@ -2032,27 +2268,26 @@ def main(argv: list[str] | None = None) -> int:
                     args.root, load.manifest, fetch=args.fetch, ignore_context=ignore_context
                 )
                 if hydrate.fatal is not None:
-                    print(f"leji: {hydrate.fatal}", file=sys.stderr)
+                    _error_line(hydrate.fatal)
                     return 1
                 issues = _mount_findings(hydrate.outcomes, hydrate.reasons)
                 had_error = any(o["status"] == "error" for o in hydrate.outcomes)
                 if args.json:
-                    print(
-                        json.dumps(
+                    _write_lines(
+                        _json_document_lines(
                             {
                                 "command": "mounts hydrate",
                                 "ok": not had_error,
                                 "outcomes": hydrate.outcomes,
                                 "findings": [f.to_dict() for f in issues],
-                            },
-                            indent=2,
-                            ensure_ascii=False,
+                            }
                         )
                     )
                 else:
                     for o in hydrate.outcomes:
                         detail = f": {o['detail']}" if o.get("detail") else ""
-                        print(f"{str(o['status']).ljust(11)} {o['name']}{detail}")
+                        row = f"{str(o['status']).ljust(11)} {o['name']}{detail}"
+                        _write_lines([_escape_controls(row)])
                     _print_findings(issues)
                     n = sum(1 for o in hydrate.outcomes if o["status"] in ("hydrated", "cached"))
                     total = len(hydrate.outcomes)
@@ -2069,25 +2304,31 @@ def main(argv: list[str] | None = None) -> int:
                 if not getattr(args, "name", None):
                     print("leji: usage: leji mounts locate <name>\n", file=sys.stderr)
                     return 2
+                if refused():
+                    return 1
                 loc = locate_mount(args.root, load.manifest, args.name)
                 if args.json:
-                    print(
-                        json.dumps(
-                            {"command": "mounts locate", **loc}, indent=2, ensure_ascii=False
-                        )
-                    )
+                    _write_lines(_json_document_lines({"command": "mounts locate", **loc}))
                 else:
                     jbool = {True: "true", False: "false"}
-                    print(f"name: {loc['name']}")
-                    print(f"pin: {loc['pin'] if loc['pin'] is not None else '(undeclared)'}")
+                    loc_pin = loc["pin"] if loc["pin"] is not None else "(undeclared)"
+                    _write_lines(
+                        [
+                            _escape_controls(f"name: {loc['name']}"),
+                            _escape_controls(f"pin: {loc_pin}"),
+                        ]
+                    )
                     print(
                         f"present: {jbool[bool(loc['present'])]} · "
                         f"verified: {jbool[bool(loc['verified'])]}"
                     )
-                    print(f"path: {loc['path'] if loc['path'] is not None else '(not hydrated)'}")
+                    loc_path = loc["path"] if loc["path"] is not None else "(not hydrated)"
+                    _write_lines([_escape_controls(f"path: {loc_path}")])
                     if loc.get("detail"):
-                        print(f"note: {loc['detail']}")
+                        _write_lines([_escape_controls(f"note: {loc['detail']}")])
                 return 0 if loc["present"] else 1
+            if refused():
+                return 1
             status_rows = mount_status(
                 args.root, load.manifest, check_integrity=args.check_integrity
             )
@@ -2095,15 +2336,13 @@ def main(argv: list[str] | None = None) -> int:
             # its own to report.
             issues = _mount_findings([])
             if args.json:
-                print(
-                    json.dumps(
+                _write_lines(
+                    _json_document_lines(
                         {
                             "command": "mounts status",
                             "mounts": status_rows,
                             "findings": [f.to_dict() for f in issues],
-                        },
-                        indent=2,
-                        ensure_ascii=False,
+                        }
                     )
                 )
             else:
@@ -2125,10 +2364,12 @@ def main(argv: list[str] | None = None) -> int:
                         else f" · verified: {'true' if row['verified'] else 'false'}"
                     )
                     present = "true" if row["present"] else "false"
-                    print(
-                        f"{row['name']} @ {str(row['pin'])[:12]} · present: {present}{ver}"
-                        f" · pin: {pin_line}"
+                    # A mount's name, from leji.json, and in three states the compared ref.
+                    row_line = (
+                        f"{row['name']} @ {str(row['pin'])[:12]} \u00b7 present: {present}{ver}"
+                        f" \u00b7 pin: {pin_line}"
                     )
+                    _write_lines([_escape_controls(row_line)])
                     if rep.get("reason"):
                         reason = cast("str", rep["reason"])
                         print(f"   {_MOUNT_REASONS.get(reason, reason)}")
@@ -2174,6 +2415,9 @@ def main(argv: list[str] | None = None) -> int:
                         "   serve: leji view"
                     )
                 return code
+            # A serving run returns only when the server stops, so what it has written to
+            # standard output is flushed here, for a reader of a pipe to have while it runs.
+            sys.stdout.flush()
             server = serve_viewer(
                 args.root,
                 resolve_viewer_port(load.manifest, args.port),
@@ -2188,7 +2432,12 @@ def main(argv: list[str] | None = None) -> int:
             # to 127.0.0.1. Viewer is served at web root, so the URL is just `/`.
             url = f"http://localhost:{port}/"
             title = effective_viewer_title(load.manifest)
-            print(f"{title} viewer → {url}   (Ctrl+C to stop)", flush=True)
+            # Under --json this run's standard output is its document alone, so the serving
+            # line, the one report of a port picked by --port 0, goes to standard error.
+            serving_to = sys.stderr if args.json else sys.stdout
+            _write_lines(
+                [_escape_controls(f"{title} viewer → {url}   (Ctrl+C to stop)")], serving_to
+            )
             if want_open:
                 open_browser(url)
             try:
@@ -2200,16 +2449,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "detect":
             detect_result = detect_layer(args.root)
             if args.json:
-                print(
-                    json.dumps(
+                _write_lines(
+                    _json_document_lines(
                         {
                             "command": "detect",
                             "ok": True,
                             "hosts": [h.to_dict() for h in detect_result.hosts],
                             "ecosystem": detect_result.ecosystem.to_json(),
-                        },
-                        indent=2,
-                        ensure_ascii=False,
+                        }
                     )
                 )
             else:
@@ -2231,6 +2478,7 @@ def main(argv: list[str] | None = None) -> int:
             # The repository's own dependency ecosystem, read once and reported by
             # every output mode: the human block, the JSON document, and the offer.
             adopt_eco = detect_ecosystem(adopt_result.root)
+            adopt_shown = _adopted_for_display(adopt_result)
             if adopt_result.dry_run:
                 if args.json:
                     return _emit_scaffold("adopt", adopt_result.findings, [], adopt_eco, True)
@@ -2238,15 +2486,14 @@ def main(argv: list[str] | None = None) -> int:
                 # repository" misnames it: the layer is already there and the plan
                 # beneath is entrypoint conversions.
                 if adopt_result.wired_only:
-                    print(
-                        "\nWiring vendor entrypoints into the existing layer "
+                    lead = (
+                        "Wiring vendor entrypoints into the existing layer "
                         f"(context root: {adopt_result.detected_root})."
                     )
                 else:
-                    print(
-                        f"\nAdopting the existing repository (context root: {adopt_result.detected_root})."
-                    )
-                print("\n" + render_write_plan(adopt_result.plan))
+                    lead = f"Adopting the existing repository (context root: {adopt_result.detected_root})."
+                _write_lines(["", _escape_controls(lead)])
+                _write_lines(("\n" + render_write_plan(adopt_shown.plan)).split("\n"))
                 print("\nNo files written (--dry-run). Re-run without --dry-run to apply.")
                 print("\n" + render_ecosystem_block(adopt_eco))
                 return 0
@@ -2254,14 +2501,14 @@ def main(argv: list[str] | None = None) -> int:
                 return _emit_scaffold(
                     "adopt", adopt_result.findings, adopt_result.written, adopt_eco, False
                 )
-            print(
-                f"\nWrote {len(adopt_result.written)} files (context root: {adopt_result.detected_root}):"
+            wrote = f"Wrote {len(adopt_result.written)} files (context root: {adopt_result.detected_root}):"
+            _write_lines(
+                ["", _escape_controls(wrote)]
+                + [_escape_controls(f"   {rel}") for rel in adopt_result.written]
             )
-            for rel in adopt_result.written:
-                print(f"   {rel}")
             index_failed = _report_scaffold_index(adopt_result.findings)
-            # --json is a single-document mode, so it is never interactive: nothing
-            # prompts, and no package manager can run under it.
+            # Under --json this run returned above, so the offers below never run in it:
+            # none prompts, and no package manager runs.
             interactive = not args.yes and not args.json and _stdin_is_tty()
             # A wire-only run scaffolds no layer, so it makes no declaration offer.
             dependency_failed = False
@@ -2296,7 +2543,7 @@ def main(argv: list[str] | None = None) -> int:
                 cwd=adopt_result.root,
                 mcp=mcp,
             ):
-                print(entering_adopted(adopt_result))
+                _write_lines(entering_adopted(adopt_shown).split("\n"))
             # The layer is written either way; a consented add that failed means the
             # durable setup this run promised was not reached, and the exit says so.
             return 1 if (index_failed or dependency_failed) else 0
@@ -2313,6 +2560,7 @@ def main(argv: list[str] | None = None) -> int:
                 agent=args.agent,
                 mode=args.mode,
                 ignore_context=ignore_context,
+                question_text=_escape_controls,
             )
             init_eco = detect_ecosystem(init_result.root)
             if init_result.dry_run:
@@ -2364,10 +2612,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if (index_failed or dependency_add_failed(offer)) else 0
 
         if args.command == "start":
-            # --json is a single-document mode, so it is never interactive: nothing
-            # prompts, nothing launches, and no repair can run under it. `start`
-            # doesn't document --yes, so it's never set; getattr keeps parity with
-            # the Node `!flags.yes` default.
+            # Under --json this run is not interactive: it prompts for nothing, launches
+            # nothing, and runs no repair. `start` doesn't document --yes, so it's never
+            # set; getattr keeps parity with the Node `!flags.yes` default.
             interactive = not getattr(args, "yes", False) and not args.json and _stdin_is_tty()
             report = _setup_report("start", args, interactive)
             if isinstance(report, int):
@@ -2378,11 +2625,11 @@ def main(argv: list[str] | None = None) -> int:
             preflight = report.preflight
             detected = report.detected
             if args.json:
-                # Report only: the launch-selection arguments are accepted and have no
-                # effect, and a gap is reported rather than blocking (`ready` is the
-                # scriptable signal).
-                print(
-                    json.dumps(
+                # Report only: nothing launches, and a gap is reported rather than
+                # blocking (`ready` is the scriptable signal). `--agent` chooses the host
+                # the MCP checks report on.
+                _write_lines(
+                    _json_document_lines(
                         {
                             "command": "start",
                             "ok": True,
@@ -2391,15 +2638,14 @@ def main(argv: list[str] | None = None) -> int:
                             # four keys, and a field the renderer needs is not one.
                             "checks": [check_document(c) for c in preflight.checks],
                             "ecosystem": start_eco.to_json(),
-                        },
-                        indent=2,
+                        }
                     )
                 )
                 return 0
             # The one place color is decided: a terminal question, asked at the
             # boundary and injected, so the block itself never consults the process.
             color = color_decision(sys.stdout.isatty(), os.environ)
-            print("\n" + render_preflight(preflight.checks, color))
+            _print_setup(preflight.checks, color, True)
             offer_preflight_fixes(
                 args.root,
                 start_host,
@@ -2422,7 +2668,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             if outcome == "fallback":
-                print(entering_via_boot(report.manifest, host_args))
+                shown = {
+                    **report.manifest,
+                    "bootProfilePath": _escape_controls(report.manifest["bootProfilePath"]),
+                }
+                shown_args = None if host_args is None else [_escape_controls(a) for a in host_args]
+                _write_lines(entering_via_boot(shown, shown_args).split("\n"))
             return 0
 
         if args.command == "doctor":
@@ -2436,21 +2687,20 @@ def main(argv: list[str] | None = None) -> int:
                 # The document `start --json` prints, apart from `command`: `ok` says
                 # the report was produced, and `ready` (with the exit status) is the
                 # verdict.
-                print(
-                    json.dumps(
+                _write_lines(
+                    _json_document_lines(
                         {
                             "command": "doctor",
                             "ok": True,
                             "ready": doctor_ready,
                             "checks": [check_document(c) for c in doctor_report.preflight.checks],
                             "ecosystem": doctor_report.ecosystem.to_json(),
-                        },
-                        indent=2,
+                        }
                     )
                 )
             else:
                 color = color_decision(sys.stdout.isatty(), os.environ)
-                print("\n" + render_preflight(doctor_report.preflight.checks, color, launch=False))
+                _print_setup(doctor_report.preflight.checks, color, False)
             return 0 if doctor_ready else 1
 
         if args.command == "ci":
@@ -2471,20 +2721,33 @@ def main(argv: list[str] | None = None) -> int:
                     }
                     if hook.action == "manual":
                         hook_out["reason"] = hook.reason
+                        if hook.reason == "non-shell-hook":
+                            hook_out["interpreter"] = hook.interpreter
                         hook_out["snippet"] = hook.snippet
                     hook_out["ecosystem"] = ci_eco.to_json()
-                    print(json.dumps(hook_out, indent=2, ensure_ascii=False))
+                    _write_lines(_json_document_lines(hook_out))
                 elif hook.action == "manual":
+                    # A hooks dir outside the repository, or a hook that is not a POSIX
+                    # shell script (a binary one names no interpreter): the block is
+                    # printed for the hook to run itself.
                     if hook.reason == "outside-root":
                         lead = (
                             f"{hook.path} resolves outside the repository "
                             "(core.hooksPath); add this yourself where your hooks run:"
                         )
+                    elif hook.interpreter:
+                        lead = (
+                            f"{hook.path} was not modified (its #! line runs "
+                            f"{hook.interpreter}, not a POSIX shell leji recognizes); "
+                            "have the hook run these two checks itself:"
+                        )
                     else:
                         lead = (
-                            f"{hook.path} was not modified (not leji-managed); add this yourself:"
+                            f"{hook.path} was not modified (it is a binary file, not a "
+                            "shell script); have the hook run these two checks itself:"
                         )
-                    print(f"{lead}\n\n{hook.snippet}")
+                    _write_lines([_escape_controls(lead)])
+                    print(f"\n{hook.snippet}")
                 elif hook.managed == "block":
                     if hook.action == "unchanged":
                         lead = f"Hook block already current in {hook.path}"
@@ -2492,16 +2755,18 @@ def main(argv: list[str] | None = None) -> int:
                         lead = f"Wrote leji hook block to {hook.path}"
                     else:
                         lead = f"Merged leji hook block into {hook.path}"
-                    print(
+                    hook_line = (
                         f"{lead} (validate + index --check before every "
                         "commit; remove the leji block to opt out)."
                     )
+                    _write_lines([_escape_controls(hook_line)])
                 else:
                     verb = "Hook already current" if hook.action == "unchanged" else "Wrote"
-                    print(
+                    hook_line = (
                         f"{verb} {hook.path} (validate + index --check before every "
                         "commit; per-clone, delete to opt out)."
                     )
+                    _write_lines([_escape_controls(hook_line)])
                 if not args.json:
                     print(render_ecosystem_line(ci_eco))
                 return 0
@@ -2512,11 +2777,12 @@ def main(argv: list[str] | None = None) -> int:
                 origin = git_origin_url(args.root)
                 inferred = ci_provider_from_remote(origin)
                 provider = inferred or "github"
-                if not args.json:
+                if not args.json and inferred:
+                    origin_line = f"No --provider given; origin remote ({origin}) → {inferred}."
+                    _write_lines([_escape_controls(origin_line)])
+                elif not args.json:
                     print(
-                        f"No --provider given; origin remote ({origin}) → {inferred}."
-                        if inferred
-                        else "No --provider given and no recognizable origin remote; "
+                        "No --provider given and no recognizable origin remote; "
                         "defaulting to github."
                     )
             if provider not in ("github", "gitlab", "circleci", "azure"):
@@ -2539,11 +2805,12 @@ def main(argv: list[str] | None = None) -> int:
                     "created": ci_result.action == "created",
                 }
                 if ci_result.action == "manual":
+                    out["reason"] = ci_result.reason
                     out["snippet"] = ci_result.snippet
                 if ci_result.note:
                     out["note"] = ci_result.note
                 out["ecosystem"] = ci_eco.to_json()
-                print(json.dumps(out, indent=2, ensure_ascii=False))
+                _write_lines(_json_document_lines(out))
             else:
                 if ci_result.action == "created":
                     print(f"Wrote {ci_result.path}")
@@ -2552,12 +2819,20 @@ def main(argv: list[str] | None = None) -> int:
                 elif ci_result.action == "unchanged":
                     print(f"{ci_result.path} already present; nothing to do.")
                 else:  # manual
-                    # Not leji's file: it was written by hand, or a generated one was
-                    # edited. Either way the edit is the opt-out, and it is honored.
-                    print(
-                        f"{ci_result.path} already exists and was not generated by leji; "
-                        f"not modifying it. Add this yourself:\n\n{ci_result.snippet}"
-                    )
+                    # Not leji's to replace: a generated file was edited, or it was
+                    # written by hand. Either way it is left alone, and the sentence
+                    # says which one it is.
+                    if ci_result.reason == "edited":
+                        lead = (
+                            f"{ci_result.path} was generated by leji and edited since; "
+                            "not modifying it. Merge this yourself:"
+                        )
+                    else:
+                        lead = (
+                            f"{ci_result.path} already exists and was not generated by leji; "
+                            "not modifying it. Add this yourself:"
+                        )
+                    print(f"{lead}\n\n{ci_result.snippet}")
                 if ci_result.note:
                     print(ci_result.note)
                 print(render_ecosystem_line(ci_eco))
@@ -2589,7 +2864,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 if agent_result.note:
                     agent_out["note"] = agent_result.note
-                print(json.dumps(agent_out, indent=2, ensure_ascii=False))
+                _write_lines(_json_document_lines(agent_out))
             else:
                 lines = [
                     f"Wrote {agent_result.profile_path}"
@@ -2608,16 +2883,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if agent_result.note:
                     lines.append(agent_result.note)
-                print("\n".join(lines))
+                _write_lines([_escape_controls(line) for line in lines])
             return 0
 
         print(f'leji: unknown command "{args.command}"\n', file=sys.stderr)
         print(USAGE, file=sys.stderr)
         return 2
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - the CLI boundary: any command error exits 2
         # Catch-all mirrors the Node CLI: any command error exits 2 with a clean
         # `leji: <message>` rather than leaking a traceback.
-        print(f"leji: {e}", file=sys.stderr)
+        _error_line(str(e))
         return 2
 
 
@@ -2634,6 +2909,109 @@ def _self_entry() -> str | None:
         return None
 
 
+def _reader_gone(exc: OSError, platform: str, stream: TextIO | None = None) -> bool:
+    """Whether a failed write means the reader of a pipe or a socket has gone. POSIX
+    reports a closed pipe as EPIPE, and Windows as EPIPE or as EINVAL, by the moment the
+    reader closed. A stream socket can report ENOTCONN instead: on macOS the socket pair a
+    Node program gives a child sometimes does, when the reader closes while the command is
+    writing, and a socket nobody connected does for every write, having no reader to take
+    one. ENOTCONN counts only on a socket, so the stream's descriptor is read when the write
+    fails. On anything else ENOTCONN is a write error like any other, and so it is where
+    there is no stream or its descriptor cannot be read: the caller raises it."""
+    if isinstance(exc, BrokenPipeError):
+        return True
+    if exc.errno == errno.ENOTCONN:
+        try:
+            return stream is not None and stat.S_ISSOCK(os.fstat(stream.fileno()).st_mode)
+        except Exception:  # noqa: BLE001 - any failure to read the kind: raise the write's error
+            return False
+    return platform == "win32" and exc.errno == errno.EINVAL
+
+
+class _ReaderGuard:
+    """Standard output or standard error, for the installed console script. A reader
+    that closes the pipe early (``leji validate --json | head -c 100``) has chosen what
+    it reads, and that is not an error of the command: the write that finds the reader
+    gone is dropped, and so is every later one, so the command finishes and its own
+    exit status stands, as it does in the Node and Go CLIs. ``gone`` keeps the error, so
+    that a question, whose answer must never be read once it could not be shown, can
+    raise it (``leji.dependency.read_answer``). Any other write error is raised as it
+    came. The binary stream under it is guarded the same way, on the same ``gone``,
+    since a caller that writes bytes there (the findings printer writes each line as
+    UTF-8) meets the same closed reader. Everything else is the wrapped stream's own."""
+
+    def __init__(self, stream: TextIO, platform: str) -> None:
+        self._stream = stream
+        self._platform = platform
+        self.gone: OSError | None = None
+        self._buffer: _BufferGuard | None = None
+
+    @property
+    def buffer(self) -> _BufferGuard:
+        # A stream with no binary stream under it (io.StringIO) raises AttributeError
+        # here and again in __getattr__, so a caller finds no buffer, as on that stream.
+        if self._buffer is None:
+            self._buffer = _BufferGuard(self)
+        return self._buffer
+
+    def write(self, text: str) -> int:
+        if self.gone is None:
+            try:
+                return self._stream.write(text)
+            except OSError as exc:
+                if not _reader_gone(exc, self._platform, self._stream):
+                    raise
+                self.gone = exc
+        return len(text)
+
+    def flush(self) -> None:
+        if self.gone is None:
+            try:
+                self._stream.flush()
+            except OSError as exc:
+                if not _reader_gone(exc, self._platform, self._stream):
+                    raise
+                self.gone = exc
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._stream, name)
+
+
+class _BufferGuard:
+    """The binary stream under a guarded standard stream. A caller that writes bytes
+    under the text stream (the findings printer writes each line as UTF-8 there) meets
+    the same closed reader, and its write must end the same way, so this keeps the text
+    guard's rule on the text guard's one ``gone``: once either finds the reader gone,
+    every later write to both is dropped. Any other write error is raised as it came.
+    Everything else is the wrapped binary stream's own."""
+
+    def __init__(self, guard: _ReaderGuard) -> None:
+        self._guard = guard
+        self._stream = guard._stream.buffer
+
+    def write(self, data: bytes) -> int:
+        if self._guard.gone is None:
+            try:
+                return self._stream.write(data)
+            except OSError as exc:
+                if not _reader_gone(exc, self._guard._platform, self._guard._stream):
+                    raise
+                self._guard.gone = exc
+        return len(data)
+
+    def flush(self) -> None:
+        if self._guard.gone is None:
+            try:
+                self._stream.flush()
+            except OSError as exc:
+                if not _reader_gone(exc, self._guard._platform, self._guard._stream):
+                    raise
+                self._guard.gone = exc
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._stream, name)
+
+
 def entry() -> int:
     """The INSTALLED console script (`leji`), which is the only place the hand-off
     lives. Before anything is parsed: inside a repository that declares the Leji CLI and
@@ -2644,11 +3022,36 @@ def entry() -> int:
     # shared root scan, and a library user of `main` never loads the launcher at all.
     from .localcli import launch_local_cli, resolve_local_cli
 
-    argv = sys.argv[1:]
-    local = resolve_local_cli(argv, os.environ, sys.platform, _self_entry())
-    if local is not None:
-        launch_local_cli(local)
-    return main(argv)
+    # Both streams are guarded first, before the hand-off, whose one failure line goes
+    # to standard error too. A stream the process was started without is None, and
+    # stays None.
+    guarded: list[tuple[str, TextIO, _ReaderGuard]] = []
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is not None:
+            guard = _ReaderGuard(stream, sys.platform)
+            guarded.append((name, stream, guard))
+            setattr(sys, name, cast(TextIO, guard))
+    try:
+        argv = sys.argv[1:]
+        local = resolve_local_cli(argv, os.environ, sys.platform, _self_entry())
+        if local is not None:
+            launch_local_cli(local)
+        return main(argv)
+    finally:
+        # What the command left unwritten is flushed here, through the guard, so a
+        # reader that has gone costs nothing at the interpreter's exit. A stream whose
+        # reader is still there is handed back: any other write error the interpreter
+        # then meets in its own flush at exit is reported in the interpreter's own
+        # words. This runs however the run ends, a usage error's SystemExit
+        # or an interrupt included, so no ending skips the flush or the hand-back.
+        for name, stream, guard in guarded:
+            try:
+                guard.flush()
+            except OSError:
+                pass
+            if guard.gone is None:
+                setattr(sys, name, stream)
 
 
 if __name__ == "__main__":

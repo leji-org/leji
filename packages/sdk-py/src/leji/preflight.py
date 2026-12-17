@@ -13,6 +13,7 @@ scriptable signal.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -21,11 +22,11 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
-from .detect import DetectedHost, mcp_command, mcp_json_config, spec_by_id
-from .ecosystem import EcosystemReport, manager_install_argv, runner_argv
-from .fsx import resolved_within_root
+from .detect import MCP_SERVER_NAME, DetectedHost, mcp_command, mcp_json_config, spec_by_id
+from .ecosystem import EcosystemReport, _reject_non_finite, manager_install_argv, runner_argv
+from .fsx import guard_root, resolved_within_root, rooted
+from .gitutil import GIT_NO_ANSWER, git_answer
 from .init_cmd import (
     HandoffIO,
     HookReport,
@@ -56,7 +57,7 @@ class Check:
     status: str
     detail: str
     # The exact commands that close this gap, or None when there is nothing to run.
-    fix: Optional[list[str]]
+    fix: list[str] | None
     # How the fix prints: a "command" line takes the "$ " prompt, a "snippet" is pasted
     # as it stands (a config block, a hook body). Render-only, and never a key of the
     # --json projection below.
@@ -122,12 +123,12 @@ _TEXT_MCP_NONE = "no coding agent detected"
 _TEXT_MCP_SHARED_OTHER = "none for this host"
 _TEXT_MCP_SHARED_NO_HOST = "no host selected"
 _TEXT_HOOK_NO_GIT = "not a git repository"
+_TEXT_HOOK_NO_ANSWER = GIT_NO_ANSWER
 _TEXT_HOOK_ABSENT_PERSONAL = "none yet (per clone)"
 _TEXT_SUMMARY_COMPLETE = "Setup complete."
 _TEXT_OFFER_HOOK = "Install the pre-commit hook for this clone (validate + index --check)?"
 _TEXT_OFFER_HOOK_FAILED = "The hook could not be written here; add it yourself:"
-_OFFER_PROMPT = "Y/n"
-_AGENT_FIX_LINE = "leji start --agent <name>"
+_OFFER_PROMPT = "y/N"
 
 
 def _text_cli_ok(version: str, runner: str) -> str:
@@ -169,6 +170,24 @@ def _text_mcp_manual_path(config: str, scope: str) -> str:
 
 def _text_mcp_unresolved(hosts: list[str]) -> str:
     return f"pick one: {', '.join(hosts)}"
+
+
+_SHELL_SAFE = re.compile(r"[A-Za-z0-9@%_+=:,./-]+")
+
+
+def _shell_quote(s: str) -> str:
+    """``s`` as one word for a POSIX shell: bare when every character is safe there,
+    else single-quoted, each ``'`` inside written ``'\\''``."""
+    return s if _SHELL_SAFE.fullmatch(s) else "'" + s.replace("'", "'\\''") + "'"
+
+
+def _text_mcp_pick(ids: list[str], root: str | None) -> list[str]:
+    """The unresolved row's fixes: `leji start` asks which on a terminal, and each
+    `doctor --agent` form answers for one host. ``root`` is the inspected root when it
+    is not the working directory: every line then names it, quoted for the shell, so
+    each works from where the reader stands."""
+    lines = ["leji start", *(f"leji doctor --agent {i}" for i in ids)]
+    return lines if root is None else [f"{line} --root {_shell_quote(root)}" for line in lines]
 
 
 def _text_hook_outside_root(target: str) -> str:
@@ -261,7 +280,7 @@ def _pass_through(names: list[str], into: dict[str, str]) -> None:
             into[name] = value
 
 
-def _spawned_probe_env(manager: Optional[str]) -> dict[str, str]:
+def _spawned_probe_env(manager: str | None) -> dict[str, str]:
     """The environment for a probe that has to find a program on the caller's PATH (a
     package manager, or the ambient ``leji``): PATH and HOME survive because the manager
     cannot answer without them, plus the manager's own named configuration. Nothing else
@@ -305,7 +324,7 @@ class _ProbePlan:
     kind: str  # "direct" | "spawned" | "absent"
     bin: str = ""
     args: tuple[str, ...] = ()
-    env: Optional[dict[str, str]] = None
+    env: dict[str, str] | None = None
 
 
 def _bin_candidates() -> list[str]:
@@ -314,13 +333,13 @@ def _bin_candidates() -> list[str]:
     return ["leji.cmd", "leji.exe", "leji"] if sys.platform == "win32" else ["leji"]
 
 
-def _installed_node_bin(root: str) -> Optional[str]:
+def _installed_node_bin(root: str) -> str | None:
     """The installed shim's absolute path, or None. Every condition is checked before the
     path is ever executed: a regular file after symlinks are followed (npm installs the
     shim AS a symlink, so links are expected), resolving inside the real repository root,
     and executable where the platform records that."""
     for name in _bin_candidates():
-        abs_path = Path(root) / "node_modules" / ".bin" / name
+        abs_path = rooted(root, f"node_modules/.bin/{name}")
         if not resolved_within_root(root, abs_path):
             continue
         try:
@@ -358,7 +377,7 @@ def _plan_probe(root: str, report: EcosystemReport) -> _ProbePlan:
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$")
 
 
-def _parse_version(stdout: str) -> Optional[tuple[str, int]]:
+def _parse_version(stdout: str) -> tuple[str, int] | None:
     for raw in stdout.split("\n"):
         line = raw.strip()
         if line == "":
@@ -368,7 +387,7 @@ def _parse_version(stdout: str) -> Optional[tuple[str, int]]:
     return None
 
 
-def _probe_version(root: str, plan: _ProbePlan, io: HandoffIO) -> Optional[tuple[str, int]]:
+def _probe_version(root: str, plan: _ProbePlan, io: HandoffIO) -> tuple[str, int] | None:
     """Ask the CLI this repository would run for its version. Argv, never a shell; cwd
     pinned to the root; stdin closed; output and time bounded; a sanitized environment;
     and never a package manager's script runner. Every failure mode (a missing
@@ -422,7 +441,7 @@ def _cli_check(root: str, manifest: Manifest, report: EcosystemReport, io: Hando
     node_shim = plan.kind in ("direct", "absent")
     shown = NODE_BIN_REL if node_shim else _argv_line(runner)
     install_argv = manager_install_argv(selected.manager) if selected.manager else None
-    fix: Optional[list[str]] = None
+    fix: list[str] | None = None
     if install_argv:
         fix = [_argv_line(install_argv)]
         # A Node repository whose shim is absent gets the install command AND the way to
@@ -446,7 +465,7 @@ def _cli_check(root: str, manifest: Manifest, report: EcosystemReport, io: Hando
     return Check(CHECK_CLI, "ok", _text_cli_ok(found[0], shown), None)
 
 
-def _personal_mcp_add(host_id: str) -> Optional[tuple[str, list[str]]]:
+def _personal_mcp_add(host_id: str) -> tuple[str, list[str]] | None:
     """The argv that registers the server for THIS USER on a host, or None when the host
     has no registration command at all."""
     spec = spec_by_id(host_id)
@@ -456,17 +475,80 @@ def _personal_mcp_add(host_id: str) -> Optional[tuple[str, list[str]]]:
     return (spec.bins[0], argv) if argv else None
 
 
+# The largest shared file read as a registration. A host writes a few hundred bytes.
+_SHARED_FILE_MAX_BYTES = 1024 * 1024
+
+
+def _shared_file_registers(root: str, rel: str) -> bool:
+    """True when a project-scope file at the repository root names the server: by the
+    host's own contract that file IS a registration, whatever its query answers. Read
+    containment-first, so a link out of the root is never read; a file that is
+    unreadable, over the size cap, not strict UTF-8, not JSON, or without the key
+    registers nothing and is no finding of its own. The bytes are read here rather
+    than through ``read_text_within``, which returns decoded text: the size bound is on
+    the bytes, and the two bounds are what keep the three implementations' readers
+    agreeing on the same file."""
+    path = rooted(root, rel)
+    try:
+        if not resolved_within_root(root, path) or not path.is_file():
+            return False
+        data = path.read_bytes()
+        if len(data) > _SHARED_FILE_MAX_BYTES:
+            return False
+        # Strict, so an invalid sequence refuses the file rather than being replaced.
+        text = data.decode("utf-8", errors="strict")
+        # parse_constant: JSON.parse refuses NaN and Infinity, so this read must too.
+        doc = json.loads(text, parse_constant=_reject_non_finite)
+    except (OSError, ValueError, RecursionError):
+        return False
+    servers = doc.get("mcpServers") if isinstance(doc, dict) else None
+    return isinstance(servers, dict) and MCP_SERVER_NAME in servers
+
+
+def _is_registered(root: str, host: StartHost, io: HandoffIO) -> bool:
+    """Whether the server is registered for ``host``: its own query exits 0, or, failing
+    that, its shared file at the repository root names the server."""
+    spec = spec_by_id(host.id)
+    if spec is not None and spec.mcp_check and io.run is not None:
+        res = io.run(host.bin, spec.mcp_check, root, RunOptions(quiet=True))
+        if res.started and res.error is None:
+            return True
+    shared = spec.mcp_shared_file if spec is not None else None
+    return shared is not None and _shared_file_registers(root, shared)
+
+
+def _registered_hosts(
+    root: str, host: StartHost | None, detected: list[DetectedHost], io: HandoffIO
+) -> list[StartHost]:
+    """With no host selected and several launchable, the hosts this machine shows
+    registered, in launch order: the MCP rows answer for them instead of asking which.
+    Empty in every other case. It feeds the report only; nothing is offered or launched
+    from it."""
+    if host is not None:
+        return []
+    launchable = start_hosts(detected)
+    return [h for h in launchable if _is_registered(root, h, io)] if len(launchable) > 1 else []
+
+
 def _mcp_check(
-    root: str, host: Optional[StartHost], detected: list[DetectedHost], io: HandoffIO
+    root: str,
+    host: StartHost | None,
+    detected: list[DetectedHost],
+    registered: list[StartHost],
+    io: HandoffIO,
+    fix_root: str | None,
 ) -> Check:
     if host is None:
         launchable = start_hosts(detected)
         if len(launchable) > 1:
+            if registered:
+                names = ", ".join(h.name for h in registered)
+                return Check(CHECK_MCP, "ok", f"registered for {names}", None)
             return Check(
                 CHECK_MCP,
                 "unresolved",
                 _text_mcp_unresolved([h.name for h in launchable]),
-                [_AGENT_FIX_LINE],
+                _text_mcp_pick([h.id for h in launchable], fix_root),
             )
         # A host Leji cannot register for is still worth a row: the person can add the
         # standard configuration by hand, which is the only fix that exists for it.
@@ -486,11 +568,8 @@ def _mcp_check(
             )
         return Check(CHECK_MCP, "skipped", _TEXT_MCP_NONE, None)
 
-    spec = spec_by_id(host.id)
-    if spec is not None and spec.mcp_check and io.run is not None:
-        res = io.run(host.bin, spec.mcp_check, root, RunOptions(quiet=True))
-        if res.started and res.error is None:
-            return Check(CHECK_MCP, "ok", f"registered for {host.name}", None)
+    if _is_registered(root, host, io):
+        return Check(CHECK_MCP, "ok", f"registered for {host.name}", None)
     personal = _personal_mcp_add(host.id)
     fix = [f"{personal[0]} {_argv_line(personal[1])}"] if personal else None
     return Check(CHECK_MCP, "missing", f"not registered for {host.name}", fix)
@@ -498,28 +577,38 @@ def _mcp_check(
 
 def _committed_file(root: str, rel: str) -> bool:
     """True when a regular file stands at ``rel`` directly inside the repository root."""
-    abs_path = Path(root) / rel
+    abs_path = rooted(root, rel)
+    if not resolved_within_root(root, abs_path):
+        return False
     try:
-        if not abs_path.is_file():
-            return False
+        return abs_path.is_file()
     except OSError:
         return False
-    return resolved_within_root(root, abs_path)
 
 
-def _mcp_shared_check(root: str, host: Optional[StartHost]) -> Check:
+def _mcp_shared_check(root: str, selected: StartHost | None, registered: list[StartHost]) -> Check:
+    # With no host selected, the first registered host that has a shared form answers.
+    host = (
+        selected
+        if selected is not None
+        else next(
+            (h for h in registered if (s := spec_by_id(h.id)) is not None and s.mcp_shared_file),
+            None,
+        )
+    )
     if host is None:
-        return Check(CHECK_MCP_SHARED, "n/a", _TEXT_MCP_SHARED_NO_HOST, None)
+        detail = _TEXT_MCP_SHARED_OTHER if registered else _TEXT_MCP_SHARED_NO_HOST
+        return Check(CHECK_MCP_SHARED, "n/a", detail, None)
     spec = spec_by_id(host.id)
     if spec is None or not spec.mcp_shared_file or not spec.mcp_add:
         return Check(CHECK_MCP_SHARED, "n/a", _TEXT_MCP_SHARED_OTHER, None)
     file = spec.mcp_shared_file
     if _committed_file(root, file):
-        return Check(CHECK_MCP_SHARED, "ok", f"{file} committed", None)
+        return Check(CHECK_MCP_SHARED, "ok", f"found at the repository root: {file}", None)
     return Check(
         CHECK_MCP_SHARED,
         "shared-gap",
-        f"no {file} committed",
+        f"not found at the repository root: {file}",
         [mcp_command(spec, spec.mcp_add)],
     )
 
@@ -527,9 +616,13 @@ def _mcp_shared_check(root: str, host: Optional[StartHost]) -> Check:
 _HOOK_FIX = ["leji ci --hooks"]
 
 
-def _hook_check(status: HookReport) -> Check:
+def _hook_check(status: HookReport, root: str) -> Check:
+    """The Git hook row. Where git names no hooks directory, the row says there is no
+    repository only when ``root`` has none; otherwise git gave no answer."""
     if status.ownership == "no-git":
-        return Check(CHECK_HOOK, "missing", _TEXT_HOOK_NO_GIT, None)
+        no_repository = git_answer(root) == "no-repository"
+        detail = _TEXT_HOOK_NO_GIT if no_repository else _TEXT_HOOK_NO_ANSWER
+        return Check(CHECK_HOOK, "missing", detail, None)
     if status.state == "current":
         return Check(
             CHECK_HOOK,
@@ -537,17 +630,35 @@ def _hook_check(status: HookReport) -> Check:
             f"runs leji checks before each commit: {status.path}",
             None,
         )
+    # `leji ci --hooks` adds the block to a shell hook of the repository's own; a hook it
+    # refuses to write (not a POSIX shell script) gets the block to paste instead, so
+    # the row never names a command that would decline.
     if status.ownership == "personal":
         if status.state == "absent":
             return Check(CHECK_HOOK, "missing", _TEXT_HOOK_ABSENT_PERSONAL, list(_HOOK_FIX))
+        if status.non_shell:
+            return Check(
+                CHECK_HOOK,
+                "missing",
+                f"not leji-managed; add the block to {status.path}",
+                status.snippet.split("\n"),
+                "snippet",
+            )
         return Check(
             CHECK_HOOK,
             "missing",
             f"not leji-managed; add the block to {status.path}",
-            status.snippet.split("\n"),
-            "snippet",
+            list(_HOOK_FIX),
         )
     if status.ownership == "shared":
+        if status.non_shell:
+            return Check(
+                CHECK_HOOK,
+                "shared-gap",
+                f"not leji-managed; add the block to {status.path}",
+                status.snippet.split("\n"),
+                "snippet",
+            )
         return Check(
             CHECK_HOOK,
             "shared-gap",
@@ -557,7 +668,7 @@ def _hook_check(status: HookReport) -> Check:
     if status.ownership == "outside-root":
         # A linked worktree's hooks live in the common git directory, outside this
         # working tree. It is still per-clone state, but the writer refuses anything
-        # outside the repository root, so the only honest answer is the snippet.
+        # outside the repository root, so the only honest answer is the block.
         return Check(
             CHECK_HOOK,
             "missing",
@@ -565,7 +676,7 @@ def _hook_check(status: HookReport) -> Check:
             status.snippet.split("\n"),
             "snippet",
         )
-    # Outside the repository entirely: reported with the snippet, never written.
+    # Outside the repository entirely: reported with the block, never written.
     return Check(
         CHECK_HOOK,
         "missing",
@@ -584,21 +695,29 @@ _READY_STATUSES = ("ok", "skipped", "n/a")
 def run_preflight(
     root: str,
     manifest: Manifest,
-    host: Optional[StartHost],
+    host: StartHost | None,
     detected: list[DetectedHost],
     report: EcosystemReport,
     io: HandoffIO,
 ) -> PreflightResult:
     """Run every check, in the fixed order, writing nothing. The only child processes
-    are the bounded version probe and the host's own registration query, both through
-    the injectable IO."""
+    are the bounded version probe and the hosts' own registration queries (the selected
+    host's, or each launchable host's when none was selected), all through the
+    injectable IO."""
     root_abs = os.path.abspath(root)
+    # A printed command names the root as it was given, unless that root is the working
+    # directory itself (compared resolved, so another spelling of it still is).
+    fix_root = None if guard_root(root_abs) == guard_root(os.getcwd()) else root
     hook = hook_status(root_abs, runner_argv(report))
+    # The version probe runs first and the registration queries after it, in that fixed
+    # order; both MCP rows then read the one answer.
+    cli = _cli_check(root_abs, manifest, report, io)
+    registered = _registered_hosts(root_abs, host, detected, io)
     checks = [
-        _cli_check(root_abs, manifest, report, io),
-        _mcp_check(root_abs, host, detected, io),
-        _mcp_shared_check(root_abs, host),
-        _hook_check(hook),
+        cli,
+        _mcp_check(root_abs, host, detected, registered, io, fix_root),
+        _mcp_shared_check(root_abs, host, registered),
+        _hook_check(hook, root_abs),
     ]
     ready = all(c.status in _READY_STATUSES for c in checks if c.id in _READY_IDS)
     return PreflightResult(ready=ready, checks=checks, hook=hook)
@@ -669,7 +788,7 @@ def render_preflight(checks: list[Check], color: bool = False, launch: bool = Tr
 
 def offer_preflight_fixes(
     root: str,
-    host: Optional[StartHost],
+    host: StartHost | None,
     result: PreflightResult,
     runner: list[str],
     interactive: bool,
@@ -683,7 +802,9 @@ def offer_preflight_fixes(
         return
 
     def yes(question: str) -> bool:
-        return io.read_line(question, _OFFER_PROMPT).lower() in ("", "y", "yes")
+        # A repair writes this user's or this clone's state, so it takes a typed yes:
+        # an empty line and the end of input both decline.
+        return io.read_line(question, _OFFER_PROMPT).lower() in ("y", "yes")
 
     mcp = next((c for c in result.checks if c.id == CHECK_MCP), None)
     personal = _personal_mcp_add(host.id) if host is not None else None
@@ -704,4 +825,8 @@ def offer_preflight_fixes(
             print(_TEXT_OFFER_HOOK_FAILED)
             print(f"\n{written.snippet or ''}")
         else:
-            print(f"Wrote {written.path}; it runs before every commit in this clone.")
+            done = f"Wrote {written.path}; it runs before every commit in this clone."
+            if io.print_line is not None:
+                io.print_line(done)
+            else:
+                print(done)

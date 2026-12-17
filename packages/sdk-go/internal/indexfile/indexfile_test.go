@@ -4,7 +4,11 @@
 // the one thing three runtimes cannot be trusted to agree on by themselves.
 package indexfile
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+)
 
 func entryPaths(p Parsed) []string {
 	out := make([]string, 0, len(p.Entries))
@@ -66,5 +70,78 @@ func TestParseFenceCarryingJunkIsAReportableBlock(t *testing.T) {
 	}
 	if got := entryPaths(parsed); len(got) != 1 || parsed.Entries[0].Kind != KindIntent {
 		t.Fatalf("entries = %v kind = %q", got, parsed.Entries[0].Kind)
+	}
+}
+
+// The grammar splits lines on LF, with one CR directly before it tolerated, so a
+// carriage return that no line feed follows, U+2028 and U+2029 are characters of the
+// line they stand in. The rows are the reference suite's, in its order, and the Python
+// suite holds them too. Each character is written as an escape, so a row is legible in
+// a diff.
+func TestParseLineIsSplitOnLFAlone(t *testing.T) {
+	const fence = "```"
+	const unterminated = "unterminated leji-index block (no closing fence)"
+	const noBlock = "no leji-index block found in this index file"
+	block := func(lines ...string) string {
+		return fence + "leji-index\n" + strings.Join(lines, "\n") + "\n" + fence + "\n"
+	}
+	twoEntries := block("- path: docs/a/", "- path: docs/b/")
+	for _, row := range []struct {
+		name    string
+		texts   []string
+		entries []string
+		errors  []string
+	}{
+		{"a carriage return inside a path is part of the path",
+			[]string{block("- path: docs/k\rx/")}, []string{"docs/k\rx/"}, nil},
+		{"U+2028 inside a path is part of the path",
+			[]string{block("- path: docs/k\u2028x/")}, []string{"docs/k\u2028x/"}, nil},
+		{"U+2029 inside a path is part of the path",
+			[]string{block("- path: docs/k\u2029x/")}, []string{"docs/k\u2029x/"}, nil},
+		{"an entry line ending CR, CR, LF keeps the first CR in the path",
+			[]string{fence + "leji-index\n- path: docs/t\r\r\n" + fence + "\n"}, []string{"docs/t\r"}, nil},
+		{"a last line ending in a CR with no LF keeps the CR, and the block is unterminated",
+			[]string{fence + "leji-index\n- path: docs/t\r"}, []string{"docs/t\r"}, []string{unterminated}},
+		{"a carriage return inside a trailing comment is part of the comment",
+			[]string{block("- path: docs/a/ # x\ry")}, []string{"docs/a/"}, nil},
+		{"U+2028 inside a trailing comment is part of the comment",
+			[]string{block("- path: docs/a/ # x\u2028y")}, []string{"docs/a/"}, nil},
+		{"U+2029 inside a path before a trailing comment is part of the path",
+			[]string{block("- path: docs/k\u2029x/ # c")}, []string{"docs/k\u2029x/"}, nil},
+		{"U+2028 as the last character of an entry line is part of the path",
+			[]string{block("- path: docs/a/\u2028")}, []string{"docs/a/\u2028"}, nil},
+		{"pin: a CRLF entry line loses the CR before its LF",
+			[]string{fence + "leji-index\n- path: docs/a/\r\n" + fence + "\n"}, []string{"docs/a/"}, nil},
+		{`pin: a carriage return between "- path:" and the path is not padding`,
+			[]string{block("- path:\rdocs/a/")}, nil,
+			[]string{`line 2: unparseable entry "- path:\rdocs/a/" (expected "- path: <path>")`}},
+		{"pin: a carriage return after the tag opens no block",
+			[]string{fence + "leji-index\r- path: docs/a/\n" + fence + "\n"}, nil, []string{noBlock}},
+		{"pin: U+2028 after the tag opens no block",
+			[]string{fence + "leji-index\u2028\n- path: docs/a/\n" + fence + "\n"}, nil, []string{noBlock}},
+		{"pin: a carriage return before the closing backticks makes no closing fence",
+			[]string{fence + "leji-index\n- path: docs/a/\n\r" + fence + "\n"}, []string{"docs/a/"},
+			[]string{"line 3: unparseable entry \"\\r```\" (expected \"- path: <path>\")", unterminated}},
+		{"pin: a file whose every line ends in a CR alone holds no block",
+			[]string{fence + "leji-index\r- path: docs/a/\r- path: docs/b/\r" + fence + "\r"}, nil, []string{noBlock}},
+		{"pin: a carriage return in the prose above a block adds nothing to a line number",
+			[]string{"# D\rmore\n\n" + block("- path: docs/a/", "not an entry")}, []string{"docs/a/"},
+			[]string{`line 5: unparseable entry "not an entry" (expected "- path: <path>")`}},
+		{"pin: U+2029 inside a full-line comment is part of the comment",
+			[]string{block("# a\u2029b", "- path: docs/a/")}, []string{"docs/a/"}, nil},
+		{"pin: a two-entry file reads the same with LF and with CRLF endings",
+			[]string{twoEntries, strings.ReplaceAll(twoEntries, "\n", "\r\n")}, []string{"docs/a/", "docs/b/"}, nil},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, text := range row.texts {
+				parsed := Parse(text)
+				if got := entryPaths(parsed); !slices.Equal(got, row.entries) {
+					t.Fatalf("Parse(%q) entries = %q, want %q", text, got, row.entries)
+				}
+				if !slices.Equal(parsed.Errors, row.errors) {
+					t.Fatalf("Parse(%q) errors = %q, want %q", text, parsed.Errors, row.errors)
+				}
+			}
+		})
 	}
 }

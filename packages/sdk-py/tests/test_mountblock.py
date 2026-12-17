@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 from helpers.copytree import copy_tree
+
 from leji.conformance import conformance_report
 from leji.manifest import load_manifest
 from leji.mountblock import parse_mount_blocks
@@ -175,7 +178,7 @@ def test_empty_padded_and_control_carrying_values_are_rejected() -> None:
         'mount "alpha" field "owner" is unusable: the value is empty',
         'mount "alpha" field "carries" is unusable: the value has leading or trailing whitespace',
         'mount "alpha" field "read-when" is unusable: '
-        "the value carries a control or line-separator character",
+        + "the value carries a control or line-separator character",
     ]
     assert [e.line for e in parsed.errors] == [2, 2, 2, 3, 4, 5]
 
@@ -194,7 +197,7 @@ def test_anything_after_the_tag_is_an_error_and_the_block_is_still_consumed() ->
         assert parsed.saw_block is True
         assert [e.message for e in parsed.errors] == [
             "the leji-mounts info string carries nothing after the tag, "
-            f'but this fence declares "{named}"'
+            + f'but this fence declares "{named}"'
         ]
         assert parsed.errors[0].line == 1
         assert [e.mount for e in parsed.entries] == ["alpha"]
@@ -224,7 +227,7 @@ def test_fence_whitespace_is_ascii_space_and_tab_only() -> None:
 
 
 def test_unterminated_block_and_a_record_off_column_one() -> None:
-    unterminated = "\n".join(["```leji-mounts", "- mount: alpha", "  owner: Alpha team"])
+    unterminated = "```leji-mounts\n- mount: alpha\n  owner: Alpha team"
     assert any(
         "unterminated leji-mounts block" in e.message
         for e in parse_mount_blocks(unterminated).errors
@@ -392,6 +395,164 @@ def test_surfacing_findings_reach_validate_as_errors_on_the_boot_profile(tmp_pat
     assert len(errors) == 1
     assert errors[0].severity == "error"
     assert errors[0].path == "docs/boot-profile.md"
+
+
+_MISSING = (
+    "mount-surfacing-missing",
+    'declared mount "acme-product-context" has no entry in the leji-mounts block',
+)
+_VALUE_REFUSED = [
+    (
+        "mount-surfacing-syntax",
+        'line 26: mount "acme-product-context" is missing the "carries" field',
+    ),
+    (
+        "mount-surfacing-syntax",
+        (
+            'line 28: mount "acme-product-context" field "carries" is unusable: the value '
+            "carries a control or line-separator character"
+        ),
+    ),
+    _MISSING,
+]
+_UNKNOWN_FIELD = [
+    (
+        "mount-surfacing-syntax",
+        'line 28: mount "acme-product-context" carries the unknown field "extra"',
+    ),
+    _MISSING,
+]
+
+
+def _edit_block(text: str, edit: Callable[[str], str]) -> str:
+    """The boot profile with its leji-mounts block, fence lines included, edited."""
+    start = text.index("```leji-mounts\n")
+    end = text.index("```\n", start + 4) + 4
+    return text[:start] + edit(text[start:end]) + text[end:]
+
+
+def _value_holding(ch: str) -> Callable[[str], str]:
+    return lambda b: b.replace("carries: product-side domain", f"carries: product-side{ch}domain")
+
+
+def _cr_line_endings(b: str) -> str:
+    return b[:-1].replace("\n", "\r") + "\n"
+
+
+def _extra_field(b: str) -> str:
+    return b.replace("  carries:", "  extra: x\n  carries:")
+
+
+# The block's grammar splits lines on LF alone, as the index grammar does, so the boot
+# profile reaches the parser with its line endings as the file has them. The expected
+# findings are the Node and Go CLIs' on the same bytes, in this check's own order. Each
+# character is written as an escape, so a row is legible in a diff.
+_MOUNT_ROWS = [
+    pytest.param(
+        lambda t: _edit_block(t, _value_holding("\r")),
+        True,
+        _VALUE_REFUSED,
+        id="a carriage return inside a value",
+    ),
+    pytest.param(
+        lambda t: _edit_block(
+            t,
+            lambda b: b.replace("- mount: acme-product-context", "- mount:\racme-product-context"),
+        ),
+        True,
+        [
+            (
+                "mount-surfacing-syntax",
+                'line 26: a "- mount:" record must start at column 1, followed by one space',
+            ),
+            (
+                "mount-surfacing-syntax",
+                'line 27: field "owner" appears before any "- mount:" record',
+            ),
+            (
+                "mount-surfacing-syntax",
+                'line 28: field "carries" appears before any "- mount:" record',
+            ),
+            (
+                "mount-surfacing-syntax",
+                'line 29: field "read-when" appears before any "- mount:" record',
+            ),
+            _MISSING,
+        ],
+        id='a carriage return between "- mount:" and the name',
+    ),
+    pytest.param(
+        lambda t: _edit_block(t, _cr_line_endings),
+        True,
+        [
+            (
+                "mount-surfacing-block",
+                (
+                    "1 mount(s) declared but the boot profile carries no leji-mounts block; "
+                    "surface each sibling there"
+                ),
+            )
+        ],
+        id="every line of the block ends in a CR alone, with mounts declared",
+    ),
+    pytest.param(
+        lambda t: _edit_block(t, _cr_line_endings),
+        False,
+        [],
+        id="every line of the block ends in a CR alone, with no mounts declared",
+    ),
+    pytest.param(
+        lambda t: _edit_block(t, _extra_field).replace("# ", "# A\rB ", 1),
+        True,
+        _UNKNOWN_FIELD,
+        id="a carriage return in the prose above the block adds nothing to a line number",
+    ),
+    pytest.param(
+        lambda t: _edit_block(t, lambda b: _value_holding("\r")(b).replace("\n", "\r\n")),
+        True,
+        _VALUE_REFUSED,
+        id="CRLF line endings on the block, and a carriage return inside a value",
+    ),
+    pytest.param(
+        lambda t: _edit_block(t, _value_holding("\u2028")),
+        True,
+        _VALUE_REFUSED,
+        id="pin: U+2028 inside a value",
+    ),
+    pytest.param(
+        lambda t: t.replace("\n", "\r\n"),
+        True,
+        [],
+        id="pin: the whole boot profile with CRLF line endings",
+    ),
+    pytest.param(
+        lambda t: _edit_block(t, _extra_field),
+        True,
+        _UNKNOWN_FIELD,
+        id="pin: the unknown field alone, with LF line endings",
+    ),
+    pytest.param(
+        lambda t: re.sub(r"(\n  carries: [^\n]*)\n", "\\1\r\r\n", t, count=1),
+        True,
+        _VALUE_REFUSED,
+        id="a value line ending CR, CR, LF keeps the first CR in the value",
+    ),
+]
+
+
+@pytest.mark.parametrize(("shape", "declared", "expected"), _MOUNT_ROWS)
+def test_the_boot_profile_is_read_for_its_leji_mounts_block_with_its_line_endings_kept(
+    tmp_path: Path,
+    shape: Callable[[str], str],
+    declared: bool,
+    expected: list[tuple[str, str]],
+) -> None:
+    directory = host_layer(tmp_path)
+    if not declared:
+        set_mounts(directory, None)
+    p = directory / "docs" / "boot-profile.md"
+    p.write_bytes(shape(p.read_bytes().decode("utf-8")).encode("utf-8"))
+    assert surfacing(directory) == expected
 
 
 # --- conformance ---

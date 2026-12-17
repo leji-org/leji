@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { conformanceReport, loadManifest, validateLayer } from '../dist/index.js';
 import { mountSurfacingFindings } from '../dist/commands/validate.js';
@@ -24,11 +24,18 @@ function block(...lines: string[]): string {
 }
 
 /** A copy of the federated host example (one declared mount, one entry for it). */
+const temps: string[] = [];
+
 function hostLayer(): string {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-mountblock-'));
+   temps.push(dir);
    copyTree(hostExample, dir);
    return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** Replace the example's shipped block with `replacement` (empty string removes it). */
 function setBlock(dir: string, replacement: string): void {

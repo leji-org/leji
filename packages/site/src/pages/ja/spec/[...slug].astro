@@ -15,11 +15,7 @@ import {
 import { SPEC_DOCS, specDocTitle, specPath } from '../../../data/spec-docs';
 import { specBannerStrings, translationStrings } from '../../../data/i18n';
 import { correctionLinks } from '../../../i18n';
-import Base from '../../../layouts/Base.astro';
-import SiteHeader from '../../../components/SiteHeader.astro';
-import SiteFooter from '../../../components/SiteFooter.astro';
-import SectionNav from '../../../components/SectionNav.astro';
-import PageHeader from '../../../components/PageHeader.astro';
+import Doc from '../../../layouts/Doc.astro';
 import SpecTranslationBanner from '../../../components/SpecTranslationBanner.astro';
 
 export const getStaticPaths = () => getSpecI18nStaticPaths('ja');
@@ -35,7 +31,8 @@ const editHrefs: Record<string, string> = Object.fromEntries(
 
 const doc = entry ? parseSpecI18nId(entry.id).doc : null;
 const sections = entries ? await buildSpecI18nFull(locale, entries) : null;
-const Content = entry ? (await renderSpecI18nEntry(entry)).Content : null;
+const rendered = entry ? await renderSpecI18nEntry(entry) : null;
+const Content = rendered?.Content ?? null;
 
 // The document titles a Japanese reader sees, in the specification's reading order.
 // The ids are the English documents'; only the labels are in the reader's language.
@@ -59,6 +56,21 @@ const description = doc
    ? `${title(doc)}。AI ネイティブなチームの共有コンテキストレイヤーを定義する Leji 仕様の一部を参考訳として掲載しています。`
    : 'Leji 仕様の参考訳全文を 1 ページにまとめています。規範となるのは英語版の各文書です。';
 
+// The same contents list the English document page builds: a view over the anchors the
+// headings already carry, worth showing from three sections up.
+interface TocEntry {
+   slug: string;
+   text: string;
+   children: { slug: string; text: string }[];
+}
+const label = (text: string) => text.replace(/#$/, '').trimEnd();
+const contents: TocEntry[] = [];
+for (const h of rendered?.headings ?? []) {
+   if (h.depth === 2) contents.push({ slug: h.slug, text: label(h.text), children: [] });
+   else if (h.depth === 3) contents.at(-1)?.children.push({ slug: h.slug, text: label(h.text) });
+}
+const showContents = contents.length >= 3;
+
 // The same reading order the English pages carry, so a reader can move through the
 // specification without going back to the sidebar.
 const order = doc ? SPEC_DOCS.findIndex((d) => d.id === doc) : -1;
@@ -67,86 +79,97 @@ const next = order >= 0 && order < SPEC_DOCS.length - 1 ? SPEC_DOCS[order + 1] :
 const localePath = (slug: string) => (slug === 'readme' ? '/ja/spec/' : `/ja/spec/${slug}/`);
 ---
 
-<Base lang="ja" title={pageTitle} description={description}>
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current={doc ? specPath(doc) : '/spec/full/'} />
-         <main id="content" class="prose">
-            <PageHeader kind="normative" />
-            {
-               entries && sections ? (
-                  <div class="spec-full">
-                     <SpecTranslationBanner strings={strings} note={note} href="/spec/full/" />
-                     <h1>{fullTitle}</h1>
-                     <p class="sp-lede">
-                        規範となる仕様の参考訳全文を、読む順に 1
-                        ページへまとめています。通読にも検索にも利用できます。各セクションから、見出しごとに引用用アンカーを備えた個別ページへ移動できます。
-                     </p>
+<Doc lang="ja" kind="normative" title={pageTitle} description={description}>
+   {
+      entries && sections ? (
+         <div class="spec-full">
+            <SpecTranslationBanner strings={strings} note={note} href="/spec/full/" />
+            <h1>{fullTitle}</h1>
+            <p class="sp-lede">
+               規範となる仕様の参考訳全文を、読む順に 1
+               ページへまとめています。通読にも検索にも利用できます。各セクションから、見出しごとに引用用アンカーを備えた個別ページへ移動できます。
+            </p>
 
-                     <nav class="doc-toc onepage-toc" aria-label="目次">
-                        <p class="toc-title">目次</p>
-                        <ol>
-                           {sections.map((s) => (
-                              <li>
-                                 <a href={`#sec-${s.id}`}>{title(s.id)}</a>
-                              </li>
-                           ))}
-                        </ol>
-                     </nav>
+            <nav class="doc-toc onepage-toc" aria-label="目次">
+               <p class="toc-title">目次</p>
+               <ol>
+                  {sections.map((s) => (
+                     <li>
+                        <a href={`#sec-${s.id}`}>{title(s.id)}</a>
+                     </li>
+                  ))}
+               </ol>
+            </nav>
 
-                     {sections.map(({ id, html }) => (
-                        <section class="spec-section" id={`sec-${id}`}>
-                           <p class="sec-meta">
-                              <a href={localePath(id)}>{title(id)} ↗</a>
-                              <a class="sec-edit" href={editHrefs[id]}>
-                                 {note.editLinkText}
-                              </a>
-                           </p>
-                           <Fragment set:html={html} />
-                        </section>
-                     ))}
-                  </div>
-               ) : (
-                  entry &&
-                  doc &&
-                  Content && (
-                     <Fragment>
-                        <SpecTranslationBanner strings={strings} note={note} href={specPath(doc)} />
-                        {doc === 'readme' && (
-                           <p class="spec-find">
-                              仕様内を検索するには、<a href="/ja/spec/full/">1 ページ版</a>
-                              を開き、ブラウザのページ内検索を使用してください。
-                           </p>
-                        )}
-                        <Content />
-                        {(prev || next) && (
-                           <nav class="doc-seq" aria-label="仕様の並び順">
-                              {prev ? (
-                                 <a class="doc-seq-prev" href={localePath(prev.id)}>
-                                    <span>前へ</span>
-                                    {title(prev.id)}
-                                 </a>
-                              ) : (
-                                 <span />
+            {sections.map(({ id, html }) => (
+               <section class="spec-section" id={`sec-${id}`}>
+                  <p class="sec-meta">
+                     <a href={localePath(id)}>{title(id)} ↗</a>
+                     <a class="sec-edit" href={editHrefs[id]}>
+                        {note.editLinkText}
+                     </a>
+                  </p>
+                  <Fragment set:html={html} />
+               </section>
+            ))}
+         </div>
+      ) : (
+         entry &&
+         doc &&
+         Content && (
+            <Fragment>
+               <SpecTranslationBanner strings={strings} note={note} href={specPath(doc)} />
+               {doc === 'readme' && (
+                  <p class="spec-find">
+                     仕様内を検索するには、<a href="/ja/spec/full/">1 ページ版</a>
+                     を開き、ブラウザのページ内検索を使用してください。
+                  </p>
+               )}
+               {showContents && (
+                  <nav class="doc-toc" aria-label="目次">
+                     <p class="toc-title">目次</p>
+                     <ol>
+                        {contents.map((h) => (
+                           <li>
+                              <a href={`#${h.slug}`}>{h.text}</a>
+                              {h.children.length > 0 && (
+                                 <ol>
+                                    {h.children.map((c) => (
+                                       <li>
+                                          <a href={`#${c.slug}`}>{c.text}</a>
+                                       </li>
+                                    ))}
+                                 </ol>
                               )}
-                              {next && (
-                                 <a class="doc-seq-next" href={localePath(next.id)}>
-                                    <span>次へ</span>
-                                    {title(next.id)}
-                                 </a>
-                              )}
-                           </nav>
-                        )}
-                     </Fragment>
-                  )
-               )
-            }
-         </main>
-      </div>
-   </div>
-   <SiteFooter />
-</Base>
+                           </li>
+                        ))}
+                     </ol>
+                  </nav>
+               )}
+               <Content />
+               {(prev || next) && (
+                  <nav class="doc-seq" aria-label="仕様の並び順">
+                     {prev ? (
+                        <a class="doc-seq-prev" href={localePath(prev.id)}>
+                           <span>前へ</span>
+                           {title(prev.id)}
+                        </a>
+                     ) : (
+                        <span />
+                     )}
+                     {next && (
+                        <a class="doc-seq-next" href={localePath(next.id)}>
+                           <span>次へ</span>
+                           {title(next.id)}
+                        </a>
+                     )}
+                  </nav>
+               )}
+            </Fragment>
+         )
+      )
+   }
+</Doc>
 
 <style>
    .spec-find {

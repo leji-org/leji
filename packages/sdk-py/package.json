@@ -1,13 +1,13 @@
 {
    "name": "@leji-internal/sdk-py",
-   "version": "1.5.2",
+   "version": "1.5.3",
    "private": true,
    "description": "npm workspace stub for the Python SDK; the real package metadata is pyproject.toml. Lets `npm test --workspaces` run the pytest suite. Never published to npm.",
    "scripts": {
       "setup:py": "sh setup.sh",
-      "build": "PY=./.venv/bin/python; [ -x \"$PY\" ] || { echo 'sdk-py: .venv missing — run: npm run setup:py' >&2; exit 1; }; \"$PY\" -m build --outdir dist",
-      "lint": "PY=./.venv/bin/python; [ -x \"$PY\" ] || { echo 'sdk-py: .venv missing — run: npm run setup:py' >&2; exit 1; }; \"$PY\" -m ruff check . && \"$PY\" -m ruff format --check . && \"$PY\" -m mypy src",
-      "test": "PY=./.venv/bin/python; [ -x \"$PY\" ] || { echo 'sdk-py: .venv missing — run: npm run setup:py' >&2; exit 1; }; \"$PY\" -m pytest -q",
-      "coverage": "PY=./.venv/bin/python; [ -x \"$PY\" ] || { echo 'sdk-py: .venv missing — run: npm run setup:py' >&2; exit 1; }; \"$PY\" -m coverage run -m pytest -q && \"$PY\" -m coverage report"
+      "build": "PY=./.venv/bin/python; [ -x \"$PY\" ] || { echo 'sdk-py: .venv missing. Run: npm run setup:py' >&2; exit 1; }; \"$PY\" -m build --outdir dist",
+      "lint": "PY=./.venv/bin/python; [ -x \"$PY\" ] || { echo 'sdk-py: .venv missing. Run: npm run setup:py' >&2; exit 1; }; \"$PY\" -m ruff check . && \"$PY\" -m ruff format --check . && \"$PY\" -m mypy src",
+      "test": "PY=./.venv/bin/python; [ -x \"$PY\" ] || { echo 'sdk-py: .venv missing. Run: npm run setup:py' >&2; exit 1; }; \"$PY\" -m pytest -q",
+      "coverage": "PY=./.venv/bin/python; [ -x \"$PY\" ] || { echo 'sdk-py: .venv missing. Run: npm run setup:py' >&2; exit 1; }; \"$PY\" -m coverage run -m pytest -q && \"$PY\" -m coverage report"
    }
 }

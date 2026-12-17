@@ -225,13 +225,14 @@ func Run(root string, m *manifest.Manifest, opts Options) (Result, error) {
 	if selection.Reason != "" {
 		return refuse(selection.Reason, nil, degraded(selection.Reason, effectiveRef)), nil
 	}
+	managedStore := selection.ComparisonRepository == "managed-store"
 
 	// (d) The target: an explicit `--to` must be held by the repository the
 	// comparison ran in; otherwise the witness tip itself.
 	target := selection.TipOid
 	if opts.HasTo {
 		target = opts.To
-		if !mounts.RunGit([]string{"-C", selection.Repo, "cat-file", "-e", opts.To + "^{commit}"}, "").OK {
+		if !mounts.RunGit(append(mounts.GitRepoArgs(selection.Repo, managedStore), "cat-file", "-e", opts.To+"^{commit}"), "").OK {
 			rep := degraded("mount-target-unavailable", effectiveRef)
 			rep.ComparisonRepository = strPtr(selection.ComparisonRepository)
 			rep.WitnessProvenance = strPtr(selection.WitnessProvenance)
@@ -240,7 +241,7 @@ func Run(root string, m *manifest.Manifest, opts Options) (Result, error) {
 	}
 
 	// (e) The report, computed from the same snapshot `status` would report from.
-	comparison := mounts.ComparePins(selection.Repo, mount.Pin, selection.TipOid)
+	comparison := mounts.ComparePins(selection.Repo, mount.Pin, selection.TipOid, managedStore)
 	mountBlock := MountBlock{
 		Name:           mount.Name,
 		SourceIdentity: strPtr(identity),
@@ -291,7 +292,7 @@ func Run(root string, m *manifest.Manifest, opts Options) (Result, error) {
 		return settled(ActionUnchanged, false, nil), nil
 	}
 	override := false
-	ancestor := mounts.RunGit([]string{"-C", selection.Repo, "merge-base", "--is-ancestor", mount.Pin, target}, "")
+	ancestor := mounts.RunGit(append(mounts.GitRepoArgs(selection.Repo, managedStore), "merge-base", "--is-ancestor", mount.Pin, target), "")
 	if !ancestor.OK {
 		// Exit 1 is the answer "no"; anything else is the repository unable to answer.
 		// A "no" from truncated history is not an answer either, so an incomplete
@@ -335,7 +336,7 @@ func Run(root string, m *manifest.Manifest, opts Options) (Result, error) {
 
 	// (h) The rewrite, through the verified read the trust boundary requires.
 	rootReal := fsx.GuardRoot(root)
-	manifestAbs := filepath.Join(root, manifest.Filename)
+	manifestAbs := filepath.Join(rootReal, manifest.Filename)
 	read, err := fsx.VerifiedTargetRead(rootReal, manifestAbs, "")
 	if err != nil {
 		return Result{}, err
@@ -413,7 +414,8 @@ func declarationUnchanged(text string, declaration declarationSnapshot) bool {
 			Mounts []map[string]json.RawMessage `json:"mounts"`
 		} `json:"federation"`
 	}
-	if err := json.Unmarshal([]byte(text), &parsed); err != nil || parsed.Federation == nil {
+	// Read as LoadManifest read the declaration being compared: the last member.
+	if err := json.Unmarshal([]byte(manifest.LastMemberText(text)), &parsed); err != nil || parsed.Federation == nil {
 		return false
 	}
 	for _, members := range parsed.Federation.Mounts {

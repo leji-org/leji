@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
-import * as fs from 'node:fs';
+import fs from '../lib/diskfs.js';
+import { jsonText } from '../lib/diskname.js';
 import * as http from 'node:http';
 import * as path from 'node:path';
-import { finding } from '../lib/findings.js';
-import { openVerifiedSource, resolvedPath, resolvedWithinRoot, stripSlash, walkTree } from '../lib/fsx.js';
+import { guardRoot, joinUnderRoot, openVerifiedSource, resolvedUnderRoot, stripSlash } from '../lib/fsx.js';
 import { VIEWER_REL, servablePath, writableTarget } from '../lib/layout.js';
 import { type Manifest, effectiveIndexPath, loadManifest } from '../lib/manifest.js';
 import { generateIndex } from './indexgen.js';
@@ -11,13 +11,18 @@ import {
    type IndexEntryLite,
    ACTIVE_EXTENSIONS,
    DECISIONS_REL,
+   NOT_FOUND_REL,
    OVERVIEW_REL,
+   ROUTES_REL,
    assembleSidebar,
-   declaresInherits,
+   buildRoutesJson,
+   enumerateLiveRoutes,
    relativeToRoot,
    renderOverview,
    resolvedProfilePage,
-   unresolvedProfilePage,
+   servedLocation,
+   servedProfilePage,
+   walkLiveRoutes,
 } from './viewer.js';
 
 /**
@@ -109,28 +114,55 @@ export function serveViewer(
    rootRel = '',
    opts: { log?: (line: string) => void; entries?: IndexEntryLite[] } = {},
 ): Promise<http.Server> {
-   const rootAbs = fs.realpathSync(path.resolve(root));
+   const rootAbs = guardRoot(root);
    const base = stripSlash(rootRel);
    const contentAbs = base && base !== '.' ? path.join(rootAbs, base) : rootAbs;
-   // The CLI passes a validated rootPath, but a direct SDK caller could pass an
-   // escaping rootRel (e.g. ".."); refuse to mount content outside the layer root.
-   if (!resolvedWithinRoot(rootAbs, contentAbs)) {
+   // The content mount as it really is on disk: the boundary a resolved source is
+   // judged against has to be a location itself, or a symlinked `rootPath` component
+   // would put every legitimate document outside its own mount. The CLI passes a
+   // validated rootPath, but a direct SDK caller could pass an escaping rootRel (e.g.
+   // ".."); refuse to mount content outside the layer root.
+   const contentReal = resolvedUnderRoot(rootAbs, contentAbs);
+   if (contentReal === null) {
       throw new Error(`viewer root "${rootRel}" escapes the layer root`);
    }
    const viewerAbs = path.join(rootAbs, VIEWER_REL);
-   // The content mount as it really is on disk: the boundary a resolved source is
-   // judged against has to be resolved itself, or a symlinked `rootPath` component
-   // would put every legitimate document outside its own mount.
-   const contentReal = resolvedPath(contentAbs) ?? contentAbs;
+   /** The content mount's repository spelling: '' when it is the repository root. */
+   const contentRel = base && base !== '.' ? base : '';
    /** True when a RESOLVED path lies under the content mount. */
    const withinContent = (resolved: string): boolean => resolved.startsWith(contentReal + path.sep);
+   /** The manifest as it reads now, or null; read only once a file is known to need it. */
+   const load = (): Manifest | null => loadManifest(rootAbs).manifest;
+   /** The repository spelling of `name` under a mount spelled `mountRel`. */
+   const repoSpelling = (mountRel: string, name: string): string => (mountRel === '' ? name : `${mountRel}/${name}`);
+   /** Send a profile page, or a profile's findings page, in place of a file. */
+   const sendPage = (res: http.ServerResponse, page: string): void => {
+      res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
+      res.end(page);
+   };
 
-   // Serve `sub` (a clean relative path) from under `mountRoot`; '' -> index.html.
-   // realpath-contains the resolved target under its mount so a symlink can't escape.
-   // `inert` marks the layer's own content mount, whose files are never given an
-   // active content type however they are named.
-   const serveFrom = (res: http.ServerResponse, mountRoot: string, sub: string, inert = false): void => {
-      let abs = sub === '' ? path.join(mountRoot, 'index.html') : path.join(mountRoot, sub);
+   // Serve `sub` (a clean relative path) from under `mountRoot`, whose repository
+   // spelling is `mountRel`; '' -> index.html. The target is walked from the root and
+   // its location is contained under the mount's own location, so a symlink can't
+   // escape, and nothing outside the root is followed to decide: a path the walk
+   // cannot place inside the root is forbidden. `inert` marks the layer's own content
+   // mount, whose files are never given an active content type however they are named.
+   //
+   // A file that declares `inherits` is never sent as authored unless it is no profile
+   // of the layer: after every check and selection here, the bytes about to be sent
+   // are judged by `servedProfilePage`, and a page goes out in their place. `claimed`
+   // marks the content mount, where a spelling the manifest claims as a profile whose
+   // file lies outside the mount is answered with its own profile's page rather than
+   // refused; any route added later that sends a file makes the same judgment.
+   const serveFrom = (
+      res: http.ServerResponse,
+      mountRoot: string,
+      mountRel: string,
+      sub: string,
+      inert = false,
+      claimed = false,
+   ): void => {
+      const abs = sub === '' ? path.join(mountRoot, 'index.html') : path.join(mountRoot, sub);
       if (abs !== mountRoot && !abs.startsWith(mountRoot + path.sep)) {
          res.writeHead(403).end('forbidden');
          return;
@@ -142,18 +174,41 @@ export function serveViewer(
          res.writeHead(404).end('not found');
          return;
       }
+      const repoRel = repoSpelling(mountRel, sub === '' ? 'index.html' : sub);
       try {
-         if (fs.statSync(abs).isDirectory()) abs = path.join(abs, 'index.html');
-         const real = fs.realpathSync(abs);
-         if (real !== mountRoot && !real.startsWith(mountRoot + path.sep)) {
+         const mount = resolvedUnderRoot(rootAbs, mountRoot);
+         const place = (candidate: string): string | 403 | 404 => servedLocation(rootAbs, mount, candidate);
+         let real = place(abs);
+         if (typeof real === 'string' && fs.statSync(real).isDirectory()) real = place(path.join(real, 'index.html'));
+         if (real === 403) {
+            // A claimed spelling is judged by that spelling. A manifest that cannot be
+            // read, or anything that fails here, leaves the mount's refusal.
+            let page: string | null = null;
+            if (claimed) {
+               try {
+                  const manifest = load();
+                  if (manifest !== null) page = resolvedProfilePage(rootAbs, manifest, repoRel);
+               } catch {
+                  // the mount's refusal
+               }
+            }
+            if (page !== null) {
+               sendPage(res, page);
+               return;
+            }
             res.writeHead(403).end('forbidden');
             return;
          }
-         if (!servablePath(rootAbs, real)) {
+         if (real === 404) {
             res.writeHead(404).end('not found');
             return;
          }
          const body = fs.readFileSync(real);
+         const page = servedProfilePage(rootAbs, load, real, body, repoRel);
+         if (page !== null) {
+            sendPage(res, page);
+            return;
+         }
          const ext = path.extname(real).toLowerCase();
          res.writeHead(200, {
             'content-type':
@@ -168,36 +223,70 @@ export function serveViewer(
    };
 
    // Live-sidebar cache, invalidated by a tree fingerprint: one stat pass over
-   // leji.json + every markdown file under the content root (paths, mtimes,
-   // sizes, no content reads). The common unchanged-tree reload serves the
-   // cached string at stat cost; any create, delete, or edit still lands on the
-   // very next fetch. walkTree skips dotdirs, so the viewer's own artifacts
-   // never invalidate the cache.
+   // leji.json, every markdown file the live route list walks under the content root,
+   // and every `agents`-bound profile path, each keyed by its location and by what
+   // stands there (paths, mtimes, sizes, no content reads). That covers every input of
+   // the route list, whose walk is wider than the sidebar's, and of the sidebar with
+   // it. The common unchanged-tree reload serves the cached string at stat cost;
+   // any create, delete, or edit still lands on the very next fetch. The walk skips
+   // dot entries, so the viewer's own artifacts never invalidate the cache.
    let sidebarCache: {
       key: string;
       body: string;
       indexJson: string | null;
+      /** Null when the live route walk reached its cap: the route then has no list. */
+      routesJson: string | null;
       manifest: Manifest;
       entries: IndexEntryLite[];
    } | null = null;
    const treeFingerprint = (): string => {
       const parts: string[] = [];
+      // The metadata of a location the route walk gave, read without following anything.
+      const meta = (loc: string): string => {
+         try {
+            const st = fs.lstatSync(loc);
+            return `${st.mtimeMs}\u0000${st.size}`;
+         } catch {
+            return 'gone';
+         }
+      };
+      // A path the layer spells (the manifest, a bound profile), which may be a link, is
+      // keyed as a listed name is: by its spelling, the location the walk from the root
+      // gives it, what stands there, and its own entry's metadata, so a link retargeted
+      // between two files alike in size and mtime still changes the key. A spelling the
+      // walk cannot place, such as a link that leaves the root, reads as gone.
       const add = (rel: string): void => {
          try {
-            const st = fs.statSync(path.join(rootAbs, rel));
-            parts.push(`${rel}\u0000${st.mtimeMs}\u0000${st.size}`);
+            const abs = path.join(rootAbs, rel);
+            const loc = resolvedUnderRoot(rootAbs, abs);
+            const dir = resolvedUnderRoot(rootAbs, path.dirname(abs));
+            if (loc === null || dir === null) throw new Error('not placed');
+            parts.push([rel, loc, meta(loc), meta(path.join(dir, path.basename(abs)))].join('\u0000'));
          } catch {
             parts.push(`${rel}\u0000gone`);
          }
       };
       add('leji.json');
-      for (const rel of walkTree(rootAbs, base || '.')) add(rel);
+      const { manifest } = loadManifest(rootAbs);
+      if (manifest !== null) {
+         // Each listed name is keyed by where it is served from as well as by what stands
+         // there, and a link by its own metadata too, so a link retargeted between two
+         // files alike in size and mtime still changes the key.
+         const { entries, capped } = walkLiveRoutes(rootAbs, manifest);
+         for (const e of entries) {
+            const part = [joinUnderRoot(manifest.rootPath, e.rel), e.loc, meta(e.loc)];
+            if (e.link !== null) part.push(meta(e.link));
+            parts.push(part.join('\u0000'));
+         }
+         if (capped) parts.push('capped');
+         for (const bound of Object.values(manifest.agents ?? {})) add(bound);
+      }
       return parts.join('\n');
    };
 
    /** One live index generation behind every generated route, cached by the same
-    * fingerprint: the sidebar, the served context index, and the overview map are
-    * projections of ONE index per tree state, never of three. Null when the layer
+    * fingerprint: the sidebar, the served context index, the route list, and the
+    * overview map are projections of ONE tree state, never of four. Null when the layer
     * cannot be indexed right now (no manifest, an error finding, or a generator that
     * threw), which is each route's cue to fall back. */
    const liveIndex = (cachedKey?: string): { manifest: Manifest; entries: IndexEntryLite[] } | null => {
@@ -213,10 +302,12 @@ export function serveViewer(
          const idx = generateIndex(rootAbs, manifest);
          if (idx.findings.some((f) => f.severity === 'error')) return null;
          const entries = idx.index?.entries ?? [];
+         const routes = enumerateLiveRoutes(rootAbs, manifest);
          sidebarCache = {
             key,
             body: assembleSidebar(rootAbs, manifest, entries, []),
-            indexJson: idx.index ? JSON.stringify(idx.index, null, 2) + '\n' : null,
+            indexJson: idx.index ? jsonText(idx.index, 2) + '\n' : null,
+            routesJson: routes === null ? null : buildRoutesJson(routes),
             manifest,
             entries,
          };
@@ -296,7 +387,35 @@ export function serveViewer(
             res.end(sidebarCache.body);
             return;
          }
-         serveFrom(res, viewerAbs, '_sidebar.md');
+         serveFrom(res, viewerAbs, VIEWER_REL, '_sidebar.md');
+         return;
+      }
+      // The route list the boot script reads before each document fetch: the live list,
+      // from the sidebar's own generation so the two never disagree about what exists,
+      // or computed from the manifest when the tree will not index. Never the generated
+      // file, which is the export's list and leaves out the pages this server serves
+      // through a link. With no list to give (the manifest cannot be read, the walk
+      // fails, or it reached its cap) the answer is 503, which the boot script reads as
+      // no list, letting every route through for that navigation.
+      if (rel === `content/${ROUTES_REL}`) {
+         let body: string | null = null;
+         if (liveIndex() !== null && sidebarCache !== null) {
+            body = sidebarCache.routesJson;
+         } else {
+            try {
+               const { manifest } = loadManifest(rootAbs);
+               const routes = manifest === null ? null : enumerateLiveRoutes(rootAbs, manifest);
+               if (routes !== null) body = buildRoutesJson(routes);
+            } catch {
+               // no list
+            }
+         }
+         if (body === null) {
+            res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' }).end('unavailable');
+            return;
+         }
+         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+         res.end(body);
          return;
       }
       // The stored context index is served live (same fingerprint cache as the
@@ -318,12 +437,12 @@ export function serveViewer(
             // fall through to the stored artifact
          }
       }
-      // The generated Manifest and Decisions pages live in the viewer dir
-      // (gitignored chrome) but are linked from the sidebar and fetched under the
-      // content root, like _sidebar.md. Reserved underscore names; served from the
-      // last generation, so a layer that generated no Decisions page 404s here.
-      if (rel === 'content/_manifest.md' || rel === `content/${DECISIONS_REL}`) {
-         serveFrom(res, viewerAbs, rel.slice('content/'.length));
+      // The generated Manifest, Decisions, and not-found pages live in the viewer dir
+      // (gitignored chrome) but are fetched under the content root, like _sidebar.md.
+      // Reserved underscore names; served from the last generation, so a layer that
+      // generated no Decisions page 404s here.
+      if (rel === 'content/_manifest.md' || rel === `content/${DECISIONS_REL}` || rel === `content/${NOT_FOUND_REL}`) {
+         serveFrom(res, viewerAbs, VIEWER_REL, rel.slice('content/'.length));
          return;
       }
       // The overview homepage is served RENDERED: the source bytes with the layer map
@@ -341,6 +460,10 @@ export function serveViewer(
       // closes: a link swapped in between resolves somewhere else (inside the
       // repository, outside the content mount) and the read follows it past a check
       // that judged the old target.
+      //
+      // A start page that declares `inherits` is never sent as authored unless it is
+      // no profile of the layer: the verified bytes are judged by `servedProfilePage`
+      // after every check and refusal here, before the map is rendered.
       if (rel === `content/${OVERVIEW_REL}`) {
          const abs = path.join(contentAbs, OVERVIEW_REL);
          // By name first, exactly as `serveFrom` does, before anything is resolved.
@@ -348,7 +471,13 @@ export function serveViewer(
             res.writeHead(404).end('not found');
             return;
          }
-         const resolvedRoot = resolvedPath(rootAbs) ?? rootAbs;
+         // The overview is walked from the root before anything is opened: a path the
+         // walk cannot place inside the root is forbidden, decided here and never by
+         // the shape of the open's answer.
+         if (resolvedUnderRoot(rootAbs, abs) === null) {
+            res.writeHead(403).end('forbidden');
+            return;
+         }
          let source: Buffer | null = null;
          let landed: string | null = null;
          try {
@@ -357,7 +486,8 @@ export function serveViewer(
                (resolved) =>
                   withinContent(resolved) &&
                   servablePath(rootAbs, resolved) &&
-                  writableTarget(resolvedRoot, resolved, null).ok,
+                  writableTarget(rootAbs, resolved, null).ok,
+               (p) => resolvedUnderRoot(rootAbs, p),
             );
             landed = real;
             if (fd !== null) {
@@ -379,6 +509,11 @@ export function serveViewer(
             );
             return;
          }
+         const page = servedProfilePage(rootAbs, load, landed!, source, repoSpelling(contentRel, OVERVIEW_REL));
+         if (page !== null) {
+            sendPage(res, page);
+            return;
+         }
          // A live generation that fails outright (an unreadable content root, an
          // invalid manifest, a document the walk cannot read) serves the last map that
          // did generate; before the first one ever did, the source bytes as they are.
@@ -393,45 +528,11 @@ export function serveViewer(
       }
       if (rel === 'content' || rel.startsWith('content/')) {
          const sub = rel === 'content' ? '' : rel.slice('content/'.length);
-         // An agent profile that declares `inherits` is served resolved: the file
-         // on disk is one half, and presenting it as the effective profile is the
-         // thing a consumer must not do. So this branch fails closed. If anything
-         // at all goes wrong, a file that declares `inherits` still gets a findings
-         // page; only a file that is not half a profile falls through to disk.
-         if (sub.endsWith('.md')) {
-            const repoRel = base && base !== '.' ? `${base}/${sub}` : sub;
-            let page: string | null = null;
-            try {
-               const { manifest } = loadManifest(rootAbs);
-               page = manifest === null ? null : resolvedProfilePage(rootAbs, manifest, repoRel);
-               if (page === null && manifest === null && declaresInherits(rootAbs, repoRel)) {
-                  page = unresolvedProfilePage(repoRel, [
-                     finding('artifact-parse', 'error', 'the layer manifest could not be read', 'leji.json'),
-                  ]);
-               }
-            } catch (e) {
-               page = declaresInherits(rootAbs, repoRel)
-                  ? unresolvedProfilePage(repoRel, [
-                       finding(
-                          'artifact-parse',
-                          'error',
-                          `the viewer could not resolve this profile: ${(e as Error).message}`,
-                          repoRel,
-                       ),
-                    ])
-                  : null;
-            }
-            if (page !== null) {
-               res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
-               res.end(page);
-               return;
-            }
-         }
-         serveFrom(res, contentAbs, sub, true);
+         serveFrom(res, contentAbs, contentRel, sub, true, true);
          return;
       }
       // Everything else (`/`, /index.html, /assets/*) is viewer chrome.
-      serveFrom(res, viewerAbs, rel);
+      serveFrom(res, viewerAbs, VIEWER_REL, rel);
    });
    return new Promise((resolve, reject) => {
       server.once('error', reject);

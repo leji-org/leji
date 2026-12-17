@@ -76,9 +76,9 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
                   <li>
                      Before it launched, <code>leji start</code> printed a Setup block for this clone: whether the Leji CLI
                      this repository declares resolves here at the version the layer's spec line needs, whether the MCP server
-                     is registered for the host it selected, whether a shared <code>.mcp.json</code> is committed, and whether
-                     the pre-commit hook is installed. Each gap is reported with the command that closes it, and none of them
-                     blocks entry.
+                     is registered for the host it selected, whether a shared <code>.mcp.json</code> exists as a file at the
+                     repository root, and whether the pre-commit hook is installed. Each gap is reported with the command
+                     that closes it, and none of them blocks entry.
                   </li>
                   <li>
                      Checking the layer itself is separate: <code>leji validate</code> for schemas and lint rules, <code

@@ -18,7 +18,7 @@ import TranslationNote from '../../components/TranslationNote.astro';
 import { translationStrings } from '../../data/i18n';
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 
-const source = 'b0b0cac2e8a7af68d6ece52a9b80e8a7c07b2702';
+const source = 'd1bc691c891a44628c0c6b97202c6dbd08cb719a';
 const strings = translationStrings('ja');
 
 // Commands and code stay in the source language: they are typed, not read.
@@ -81,7 +81,7 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                   インストールから適合性の判定まで、必要なコマンドは 5 つです。leji
                   のすべての機能はパッケージに同梱され、オフラインで動作します。ネットワークへアクセスする処理は、利用者が明示的に呼び出します。<code
                      >leji init</code
-                  > と <code>leji adopt</code>
+                  > と <code>leji adopt</code>{' '}
                   の依存関係に関する処理では、同意した場合に限り、手元のパッケージマネージャーが実行されます。フェデレーションでネットワークに触れるのは、明示的に指定したリポジトリへ接続する次の
                   3 つだけです。
                   <code>leji mounts hydrate --fetch</code>、<code>leji mounts update-pin --fetch</code>、そして{' '}
@@ -96,17 +96,19 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                   <div class="step-text">
                      <h2><span class="step-num">01</span>ツールをインストールする</h2>
                      <p>
-                        3 つとも同じフィクスチャ一式でテストされているため、CI にどれをインストールしても、フラグ、JSON
-                        出力、終了コードは同一です。
+                        3 つとも、共有の同じフィクスチャ一式でテストされています。CI
+                        にどれをインストールしても、その一式が検査するすべてのケースで同じ結果になります。
                      </p>
                      <p>
                         CI も、pre-commit
                         フックも、すべての貢献者も、ピン留めした同じバージョンを実行できるようにするには、開発用依存として宣言します。コマンドを自分で調べる必要はありません。
-                        <code>leji init</code> と <code>leji adopt</code>
-                        は、リポジトリで実際に使われているパッケージマネージャーを検出し、明示的に同意した場合に限り、そのパッケージマネージャーの追加コマンドを実行するか確認します。対象は
+                        <code>leji init</code> と <code>leji adopt</code>{' '}
+                        は、リポジトリで実際に使われているパッケージマネージャーを検出し、明示的に同意した場合に限り、そのパッケージマネージャーの追加コマンドを実行するか確認します。対象は{
+                           ' '
+                        }
                         <code>npm</code>、<code>pnpm</code>、<code>yarn</code>、<code>bun</code>、
-                        <code>uv</code>、<code>poetry</code>、<code>pdm</code>、<code>pipenv</code>、そして
-                        <code>go get -tool</code>（これには Go 1.24 以降が必要で、Go の CLI 自体のビルドには Go 1.26.6
+                        <code>uv</code>、<code>poetry</code>、<code>pdm</code>、<code>pipenv</code>、そして{' '}
+                        <code>go get -tool</code>（これには Go 1.24 以降が必要で、Go の CLI 自体のビルドには Go 1.26.12
                         以降が必要です）。pip の場合、leji
                         はコマンドを実行せず、追加すべき行を表示します。グローバルインストールが干渉することはありません。特定のバージョンをピン留めしているリポジトリ内では、Node
                         と Python の CLI は毎回そのバージョンを実行します（<a href="/ja/cli/#pinned-cli"
@@ -124,7 +126,7 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                         >新しいコンテキストレイヤーを作る、または既存のリポジトリに導入する
                      </h2>
                      <p>
-                        作成されるのは、リポジトリルートの <code>leji.json</code>
+                        作成されるのは、リポジトリルートの <code>leji.json</code>{' '}
                         マニフェスト、ブートプロファイル、ひな型となるカテゴリ文書、最初の決定記録、オンボーディングブリーフです。さらに、コンテキストルート外に置かれるファイルが
                         2 つあります。リポジトリにまだない場合に作られる、ポインタだけの <code>AGENTS.md</code>（<code
                            >--no-agents</code
@@ -138,10 +140,14 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                         > を付けるとこの確認が省略されるため、CI を無人で実行できます。
                      </p>
                      <p>
-                        一人で作業していますか。<code>--mode solo</code> では、identity と writing-style の出発点が用意され、ブリーフは所有者へのインタビュー形式になります。回答は入力、添付、フォルダへの配置のいずれでも構いません。コンテキストになるのは、承認した統合結果だけであり、元の素材はリポジトリルートの
+                        一人で作業していますか。<code>--mode solo</code> では、identity と writing-style の出発点が用意され、ブリーフは所有者へのインタビュー形式になります。回答は入力、添付、フォルダへの配置のいずれでも構いません。コンテキストになるのは、承認した統合結果だけであり、元の素材はリポジトリルートの{
+                           ' '
+                        }
                         <code>.leji/</code> にある gitignore された作業場所にとどまります。<code>init</code> と <code
                            >adopt</code
-                        > はその ignore ルールを書き込み、その配下に git の追跡対象が 1 つでもあるかぎり、どちらも実行自体を拒否します。コンテキストレイヤーの内容が整うと、エージェントがその成果物を削除します。
+                        > はその ignore ルールを書き込み、コンテキストレイヤーをスキャフォールドする実行では、<code
+                           >.leji/</code
+                        > の配下に git の追跡対象が 1 つでもあるかぎり、どちらも処理を拒否します。コンテキストレイヤーの内容が整うと、エージェントがその成果物を削除します。
                      </p>
                      <aside class="map-note">
                         <strong>すでに <code>docs/</code> のツリーがありますか。</strong>
@@ -166,7 +172,7 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                            ブートプロファイル、インデックスファイル、通常のドキュメントにはスキーマがありません。宣言されたファイルは実在しなければならず、変更履歴は{
                               ' '
                            }
-                           <code>HEAD</code> に対して追記のみです。<code>indexed</code>
+                           <code>HEAD</code> に対して追記のみです。<code>indexed</code>{' '}
                            以上では、古いインデックスは失敗として扱われます。
                         </li>
                      </ul>
@@ -183,7 +189,7 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                   <div class="step-text">
                      <h2><span class="step-num">04</span>レベルを宣言し、検証する</h2>
                      <p>
-                        段階的に導入できるよう設計されています。<code>core</code>
+                        段階的に導入できるよう設計されています。<code>core</code>{' '}
                         から始め、各レベルは前のレベルを含みます。宣言はマニフェストが行い、
                         <code>leji conformance</code> がそれに照らしてコンテキストレイヤーを判定します。
                      </p>
@@ -208,7 +214,7 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
 
             <section class="duo">
                <div class="duo-cell">
-                  <h2>CI で正直な状態を保つ</h2>
+                  <h2>CI で実態に合わせて保つ</h2>
                   <p>
                      プロバイダーは <code>origin</code> リモートから推定され、判別できない場合は GitHub とみなされます。
                   </p>
@@ -243,8 +249,10 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                <p class="fine">
                   <code>init</code> と <code>adopt</code> は、Claude Code にはプロジェクト単位、Codex にはユーザー単位で登録するか確認します。上のコマンドは、その確認をスキップした場合に使います。<code
                      >--scope project</code
-                  > を <code>--scope user</code>
-                  に変えると、このリポジトリ単位ではなく、ユーザー単位で 1 回だけ登録されます。どの MCP クライアントでも利用できます。ツールの一覧は
+                  > を <code>--scope user</code>{' '}
+                  に変えると、このリポジトリ単位ではなく、ユーザー単位で 1 回だけ登録されます。どの MCP クライアントでも利用できます。ツールの一覧は{
+                     ' '
+                  }
                   <a href="/ja/mcp/">MCP サーバー</a>のページにあります。
                </p>
             </section>

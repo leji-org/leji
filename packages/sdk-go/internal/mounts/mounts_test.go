@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -511,37 +512,57 @@ func withSourceRewrite(t *testing.T, sibling string, fn func() mounts.Reachabili
 	return fn()
 }
 
-// witnessTransactionHook installs a `reference-transaction` hook in the managed
-// store, firing only on the canonical witness ref. "abort" fails the swap the way
-// a lock, a permission error or a full disk does. "publish" writes oid into the ref
-// and then fails, which is the state a run finds when another writer published
-// between its read of <oldvalue> and its own swap; the interleaving itself is not
-// reachable in a single process, so the fixture reproduces what it leaves behind.
-func witnessTransactionHook(t *testing.T, store, witnessRef, mode, oid string) {
+// withAnotherWriter runs fn with another writer that publishes oid onto the canonical
+// witness ref just before this process's compare-and-swap on it: the state a run
+// finds when another writer published between its read of <oldvalue> and its own
+// swap. No hook runs on the resolver's git commands, so the other writer is a
+// stand-in `git` first on PATH: where this process starts the swap's git, it
+// publishes with the real git and then runs the swap itself as git's own. It reports
+// how many swaps git refused. The stand-in is a POSIX shell script.
+func withAnotherWriter(t *testing.T, store, witnessRef, oid string, fn func()) (swapsLost int) {
 	t.Helper()
-	hooks := filepath.Join(store, "hooks")
-	if err := os.MkdirAll(hooks, 0o755); err != nil {
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal("no git on PATH")
+	}
+	dir := t.TempDir()
+	lost := filepath.Join(dir, "lost")
+	// The swap is `update-ref <ref> <new> <old>`; the temporary's delete and every
+	// other ref pass through untouched.
+	script := fmt.Sprintf(`#!/bin/sh
+at=0
+i=0
+for a in "$@"; do
+  i=$((i + 1))
+  if [ "$a" = update-ref ]; then at=$i; fi
+done
+if [ "$at" -gt 0 ] && [ "$#" -eq $((at + 3)) ]; then
+  eval "ref=\${$((at + 1))}"
+  if [ "$ref" = '%[1]s' ]; then
+    '%[2]s' -C '%[3]s' update-ref '%[1]s' '%[4]s'
+    '%[2]s' "$@"
+    status=$?
+    [ "$status" -eq 0 ] || echo lost >> '%[5]s'
+    exit "$status"
+  fi
+fi
+exec '%[2]s' "$@"
+`, witnessRef, real, store, oid, lost)
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	publish := ""
-	if mode == "publish" {
-		publish = fmt.Sprintf("mkdir -p \"$(dirname \"%s/%s\")\"\nprintf '%%s\\n' '%s' > \"%s/%s\"\n",
-			store, witnessRef, oid, store, witnessRef)
-	}
-	// Each stdin line is "<old> <new> <ref>"; every other ref (the fetched temporary,
-	// the pin ref) passes through untouched.
-	script := fmt.Sprintf("#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\ngrep -q \" %s$\" || exit 0\n%sexit 1\n",
-		witnessRef, publish)
-	if err := os.WriteFile(filepath.Join(hooks, "reference-transaction"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	prev := os.Getenv("PATH")
+	os.Setenv("PATH", dir+string(os.PathListSeparator)+prev)
+	defer os.Setenv("PATH", prev)
+	fn()
+	raw, _ := os.ReadFile(lost)
+	return strings.Count(string(raw), "lost\n")
 }
 
 // TestMountsLostCompareAndSwapIsAConfirmedMismatch mirrors the TS reference's
-// reference-transaction test. It is also the only reachable path to the witness
-// act's SECOND frozen failure class: a tracking ref that arrived and a canonical
-// ref that would not take it, whose reason travels into `Reasons` and from there
-// into the finding's `detail`.
+// witness test. It is also the only path to the witness act's failure on a tracking
+// ref that arrived and a canonical ref that would not take it, whose reason travels
+// into `Reasons` and from there into the finding's `detail`.
 func TestMountsLostCompareAndSwapIsAConfirmedMismatch(t *testing.T) {
 	host, sibling, pin := mountedPair(t)
 	git(t, sibling, "config", "uploadpack.allowAnySHA1InWant", "true")
@@ -560,7 +581,6 @@ func TestMountsLostCompareAndSwapIsAConfirmedMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	git(t, host, "init", "--bare", "-q", store)
-	witnessTransactionHook(t, store, witnessRef, "publish", pin)
 	var r mounts.HydrateResult
 	hydrate := func() {
 		t.Helper()
@@ -572,21 +592,41 @@ func TestMountsLostCompareAndSwapIsAConfirmedMismatch(t *testing.T) {
 			return mounts.ReachabilityResult{}
 		})
 	}
-	hydrate()
-	if r.Outcomes[0].WitnessRefreshFailed {
-		t.Fatal("another writer publishing is a valid outcome")
-	}
-	if got := git(t, store, "rev-parse", witnessRef); got != pin {
-		t.Fatalf("the other writer's witness stands, got %s", got)
-	}
-	if reason, carried := r.Reasons["acme-product-context"]; carried {
-		t.Fatalf("a valid outcome names no failed act, got %q", reason)
+	if runtime.GOOS == "windows" {
+		// The other writer leaves the witness it published, which is where the second
+		// half starts. The store holds no object yet, so the pin is fetched first.
+		t.Log("skipped, the lost compare-and-swap: the other writer is a stand-in git written as a POSIX shell script")
+		git(t, store, "fetch", "-q", "--no-write-fetch-head", sibling, pin)
+		git(t, store, "update-ref", witnessRef, pin)
+	} else {
+		if lost := withAnotherWriter(t, store, witnessRef, pin, hydrate); lost != 1 {
+			t.Fatalf("git refused the swap once, as the ref no longer held what this run read; refused %d", lost)
+		}
+		if r.Outcomes[0].WitnessRefreshFailed {
+			t.Fatal("another writer publishing is a valid outcome")
+		}
+		if got := git(t, store, "rev-parse", witnessRef); got != pin {
+			t.Fatalf("the other writer's witness stands, got %s", got)
+		}
+		if reason, carried := r.Reasons["acme-product-context"]; carried {
+			t.Fatalf("a valid outcome names no failed act, got %q", reason)
+		}
 	}
 	// The same failed swap, with the ref holding exactly what this run expected: no
 	// one published, so this is the disk, the permissions or a lock, and it may not
-	// pass as a refresh that happened.
-	witnessTransactionHook(t, store, witnessRef, "abort", "")
+	// pass as a refresh that happened. Here it is a lock: git takes no ref whose lock
+	// file is already there.
+	lock := filepath.Join(store, filepath.FromSlash(witnessRef)+".lock")
+	if err := os.MkdirAll(filepath.Dir(lock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	hydrate()
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
 	if r.Outcomes[0].StoreFetched == nil || !*r.Outcomes[0].StoreFetched {
 		t.Fatal("the store was established; only the swap failed")
 	}

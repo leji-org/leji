@@ -9,7 +9,7 @@
       "/properties/role/description": "Định danh vai trò mà profile này đảm nhận, được gắn trong map agents của manifest.",
       "/properties/purpose/description": "Một dòng nói vai trò này để làm gì.",
       "/properties/version/description": "Phiên bản của profile này; không bắt buộc.",
-      "/properties/inherits/description": "id của một profile core duy nhất mà profile này kế thừa các mảng tư thế và phần thân, được phân giải theo bản đặc tả. Việc phân giải chỉ một cấp: đích phải tồn tại, phải là duy nhất, và phải khai báo role là core. Một profile có khai báo inherits được phép bỏ qua requiredRead và mustAskWhen ở những chỗ profile gốc đã cung cấp.",
+      "/properties/inherits/description": "id của một profile core duy nhất mà profile này kế thừa các mảng quy tắc ứng xử và phần thân, được phân giải theo bản đặc tả. Việc phân giải chỉ một cấp: đích phải tồn tại, phải là duy nhất, và phải khai báo role là core. Một profile có khai báo inherits được phép bỏ qua requiredRead và mustAskWhen ở những chỗ profile gốc đã cung cấp.",
       "/properties/requiredRead/description": "Các đường dẫn vai trò này nạp trước bất kỳ tác vụ nào.",
       "/properties/defaultContext/description": "Các danh mục vai trò này nạp mặc định.",
       "/properties/mustAskWhen/description": "Những điều kiện mà ở đó vai trò phải dừng lại và hỏi một con người.",
@@ -104,7 +104,7 @@
       "/properties/mounts/items/properties/requiredWhen/description": "Những điều kiện tác vụ mà ở đó người đọc phải phân giải mount này, nếu không thì dừng an toàn."
     },
     "example": {
-      "source": "1fccbf70bba6d629e338183ef7f1ddae193eb5f8",
+      "source": "83a6b6af79705bc23987d8a2b9a1bd3aeba902ce",
       "strings": {
         "/entries/0/title": "Áp dụng lớp ngữ cảnh Leji",
         "/entries/1/title": "Bảng thuật ngữ",
@@ -115,7 +115,7 @@
     }
   },
   "context-manifest": {
-    "source": "dbf1d5fc26c5c68854e503831edc76143697ab43",
+    "source": "099fda48ac13af8ed19bb8f2bb4e78889da8778a",
     "strings": {
       "/title": "Context manifest của Leji (leji.json)",
       "/description": "Điểm vào cho máy của một lớp ngữ cảnh Leji. Nằm ở gốc kho mã nguồn với tên leji.json.",
@@ -168,10 +168,10 @@
       "/properties/viewer/properties/pins/description": "Các trang được ghim lên đầu thanh bên: đường dẫn markdown tương đối so với gốc kho mã nguồn, hoặc {path, label} nếu muốn nhãn tự biên soạn. Ghim boot profile sẽ thay cho dòng mặc định của nó.",
       "/properties/viewer/properties/groupOrder/description": "Trình tự nhóm trên thanh bên do người dùng biên soạn, theo đúng nhãn nhóm (chính là H1 của tệp index). Những nhóm được liệt kê xếp trước theo thứ tự này; các nhóm còn lại theo sau theo thứ tự suy ra.",
       "/properties/viewer/properties/theme/description": "Ghi đè chủ đề của viewer.",
-      "/properties/viewer/properties/theme/properties/primary/description": "Màu chính/màu nhấn dạng màu CSS hex (ví dụ \"#009F71\"). Nó chi phối khung viewer, các trạng thái đang hoạt động và màu nhấn của sơ đồ; còn liên kết trong phần thân và mã nội dòng dùng tông màu dễ tiếp cận đã cố định, trừ khi viewer.theme.link cung cấp một màu vượt qua được ngưỡng tương phản.",
-      "/properties/viewer/properties/theme/properties/link/description": "Màu liên kết dạng màu CSS hex (ví dụ \"#5A50F9\"). Chỉ áp dụng cho liên kết trong phần thân và mã nội dòng khi nó đạt tỉ lệ 4,5:1 so với nền mã nội dòng, là nền hẹp hơn trong hai nền mà chúng nằm lên; nếu không, tông màu dễ tiếp cận đã cố định vẫn được giữ và `leji view` / `leji export` sẽ cảnh báo.",
+      "/properties/viewer/properties/theme/properties/primary/description": "Màu chính/màu nhấn dạng màu CSS hex (ví dụ \"#009F71\"). Nó chi phối khung viewer, các trạng thái đang hoạt động và màu nhấn của sơ đồ. Khi được đặt, nó còn tô cho liên kết trong phần thân, mã nội dòng và tiêu đề bằng một sắc độ khác của chính màu đó: ở chế độ sáng, sắc độ này được làm tối dần cho tới khi đạt tỉ lệ 4,5:1 trên mọi nền sáng mà nó nằm lên (mã nội dòng nằm trên một nền nhạt pha từ chính màu đó), còn ở chế độ tối thì được làm sáng lên so với các nền tối. Nếu không đặt, viewer giữ nguyên các tông màu cố định của Leji.",
+      "/properties/viewer/properties/theme/properties/link/description": "Màu liên kết dạng màu CSS hex (ví dụ \"#5A50F9\"). Chỉ áp dụng cho liên kết trong phần thân và mã nội dòng ở chế độ sáng, và chỉ khi nó đạt tỉ lệ 4,5:1 trên mọi nền sáng mà chúng nằm lên; nếu không, tông màu suy ra từ viewer.theme.primary vẫn được giữ (là tông màu dễ tiếp cận đã cố định khi không đặt primary) và `leji view` / `leji export` sẽ cảnh báo. Chế độ tối không bao giờ dùng màu liên kết được khai báo.",
       "/properties/viewer/properties/theme/properties/appearance/description": "Chế độ màu mà viewer kết xuất: `system` (mặc định) đi theo hệ điều hành của người đọc; `light` và `dark` kết xuất theo chế độ đó trên mọi hệ thống. Không có nút chuyển cho người đọc; lựa chọn thuộc về lớp.",
-      "/properties/viewer/properties/mermaid/description": "Kết xuất các khối mã ```mermaid có rào thành sơ đồ trong viewer. Mặc định là true.",
+      "/properties/viewer/properties/mermaid/description": "Kết xuất các khối mã mermaid có rào thành sơ đồ trong viewer. Mặc định là true.",
       "/properties/viewer/properties/poweredBy/description": "Hiển thị dấu hiệu nhỏ \"Powered by Leji\" ở góc viewer. Mặc định là true; đặt false để bỏ đi.",
       "/properties/viewer/properties/categoryEmojis/description": "Ghi đè emoji mặc định hiển thị bên cạnh mỗi danh mục trong bản đồ lớp được sinh ra. (Các nhóm trên thanh bên được đặt nhãn theo chính H1 của mỗi tệp index.)"
     },

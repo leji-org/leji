@@ -23,6 +23,9 @@ export interface ScannedDoc {
    kind: DocKind;
    frontmatter: Record<string, unknown> | null;
    body: string;
+   /** The reader's error when the document opens a frontmatter block it refused;
+    * `frontmatter` is null beside it. Validation reports it; nothing else reads it. */
+   frontmatterError?: string;
 }
 
 export interface ScannedProfile {
@@ -76,21 +79,52 @@ function rank(s: Selector): number {
    return s.isFileSelector ? Number.MAX_SAFE_INTEGER : s.depth;
 }
 
+/** An entry path with `./` segments and doubled or trailing slashes folded, so
+ * two spellings of one path compare equal; case is left as authored. The parser
+ * has already refused a leading `/`, a `..` segment and a backslash. */
+function normalizeEntryPath(p: string): string {
+   return path.posix.normalize(p).replace(/\/+$/, '');
+}
+
+/** What stands at a path a layer authors relative to its root. */
+export type EntryStanding = 'escapes' | 'missing' | 'file' | 'directory' | 'other';
+
+/** The standing of one authored entry, an index entry or a profile's `requiredRead`
+ * entry alike: every entry a layer authors is judged in this one order, so the
+ * order cannot drift between the rules that read them. */
+export function entryStanding(root: string, entryPath: string): EntryStanding {
+   // Containment, existence and kind read the folded spelling, so a trailing separator never changes the path
+   // judged (POSIX refuses `file/`); a caller's own tests, such as the index's `.md` test, keep the authored spelling.
+   const abs = path.join(root, normalizeEntryPath(entryPath));
+   // Judged once, before any existence or kind test: an entry that leaves the root is
+   // the escape whether it is a file, a directory, or a link whose target is missing.
+   if (!resolvedWithinRoot(path.resolve(root), abs)) return 'escapes';
+   if (!exists(abs)) return 'missing';
+   if (isFile(abs)) return 'file';
+   if (isDir(abs)) return 'directory';
+   return 'other';
+}
+
 /** Expand one parsed entry to its markdown paths, with per-entry diagnostics
- * (a typo, a non-markdown file, and an empty directory each get a distinct
- * finding instead of collapsing to one warning). */
+ * (a typo and a non-markdown file each get a distinct finding instead of
+ * collapsing to one warning). Whether a directory that yields no markdown is
+ * empty is the caller's decision: it depends on the rest of the index. */
 function expandEntry(
    root: string,
    indexRel: string,
    entryPath: string,
    findings: Finding[],
 ): { covered: string[]; isFileSelector: boolean; skippedReadmes: string[] } | null {
-   const abs = path.join(root, entryPath);
-   if (!exists(abs)) {
+   const standing = entryStanding(root, entryPath);
+   if (standing === 'escapes') {
+      findings.push(finding('index-entry-missing', 'error', `entry "${entryPath}" escapes the layer root`, indexRel));
+      return null;
+   }
+   if (standing === 'missing') {
       findings.push(finding('index-entry-missing', 'error', `entry "${entryPath}" does not exist`, indexRel));
       return null;
    }
-   if (isFile(abs)) {
+   if (standing === 'file') {
       if (!entryPath.endsWith('.md')) {
          findings.push(
             finding('index-entry-not-markdown', 'error', `entry "${entryPath}" is not a markdown file`, indexRel),
@@ -106,18 +140,14 @@ function expandEntry(
       }
       return { covered: md, isFileSelector: true, skippedReadmes: [] };
    }
-   if (isDir(abs)) {
+   if (standing === 'directory') {
       // Directory expansion skips READMEs (repo furniture by default); an
       // explicit file selector includes one deliberately. The skips are reported
-      // so the carve-out is never silent (leji status surfaces them).
+      // so the carve-out is never silent (leji status surfaces them). An empty
+      // result is not judged here: collectSelectors decides it against the index.
       const all = walkMd(root, entryPath);
       const md = all.filter((p) => path.posix.basename(p).toLowerCase() !== 'readme.md');
       const skippedReadmes = all.filter((p) => path.posix.basename(p).toLowerCase() === 'readme.md');
-      if (md.length === 0) {
-         findings.push(
-            finding('index-entry-empty', 'warning', `directory entry "${entryPath}" contains no markdown`, indexRel),
-         );
-      }
       return { covered: md, isFileSelector: false, skippedReadmes };
    }
    findings.push(
@@ -160,11 +190,43 @@ function collectSelectors(
          for (const err of parsed.errors) {
             findings.push(finding('index-file-parse', 'error', err, indexRel));
          }
+         // README files this index lists, spelled canonically. A README-only directory
+         // entry is empty unless the index names a README file under it: the README's
+         // own file selector governs it, so the decision reads the index's entries,
+         // never the walk, which skips READMEs and symlinks. A listed path counts only
+         // when its own file entry accepts it. The authored spelling must pass that
+         // entry's case-sensitive `.md` test, before folding, so a `README.MD` or a
+         // `README.md/.` entry, which errors as not markdown, governs nothing; then
+         // containment and the stat keep the rule to files inside the root: a link
+         // out of the tree, a directory named README.md, a dangling link or a missing
+         // path governs nothing either.
+         const listedReadmes = parsed.entries
+            .filter((e) => e.path.endsWith('.md'))
+            .map((e) => normalizeEntryPath(e.path))
+            .filter((p) => {
+               if (path.posix.basename(p).toLowerCase() !== 'readme.md') return false;
+               const abs = path.join(root, p);
+               return resolvedWithinRoot(path.resolve(root), abs) && isFile(abs);
+            });
          // The entry's own index carries its authored position, so an entry that
          // fails to expand still spends its place and the others keep theirs.
          for (const [pos, entry] of parsed.entries.entries()) {
             const expanded = expandEntry(root, indexRel, entry.path, findings);
             if (!expanded) continue;
+            if (!expanded.isFileSelector && expanded.covered.length === 0) {
+               const dir = normalizeEntryPath(entry.path);
+               const under = dir === '.' ? '' : `${dir}/`;
+               if (!listedReadmes.some((p) => p.startsWith(under))) {
+                  findings.push(
+                     finding(
+                        'index-entry-empty',
+                        'warning',
+                        `directory entry "${entry.path}" contains no markdown`,
+                        indexRel,
+                     ),
+                  );
+               }
+            }
             selectors.push({
                path: entry.path,
                category,
@@ -287,10 +349,13 @@ export function resolveCategoryAssignments(
    }
 
    // A README skipped by directory expansion is only reportable while it stays
-   // ungoverned: an explicit file selector elsewhere resolves the carve-out.
+   // ungoverned: an explicit file selector elsewhere resolves the carve-out, under
+   // whatever spelling its entry authored (the keys fold as the emptiness decision
+   // folds; case does not).
+   const governed = new Set([...assignments.keys()].map(normalizeEntryPath));
    const seenSkip = new Set<string>();
    const skippedReadmes = rawSkips.filter(({ indexRel, path: rel }) => {
-      if (assignments.has(rel)) return false;
+      if (governed.has(rel)) return false;
       const key = `${indexRel}\u0000${rel}`;
       if (seenSkip.has(key)) return false;
       seenSkip.add(key);
@@ -328,7 +393,9 @@ export function scanCategories(root: string, manifest: Manifest): CategoryScan {
             );
          }
       }
-      docs.push({ relPath, category: a.category, kind, frontmatter: fm.data, body: fm.body });
+      const doc: ScannedDoc = { relPath, category: a.category, kind, frontmatter: fm.data, body: fm.body };
+      if (fm.error !== undefined) doc.frontmatterError = fm.error;
+      docs.push(doc);
    }
    return { docs, findings };
 }
@@ -678,14 +745,16 @@ export function duplicateIdFindings(items: { id: unknown; relPath: string }[], s
 /** Read a declared JSON artifact; returns parsed value or a finding. */
 export function readJsonArtifact(root: string, relPath: string): { data: unknown; finding?: Finding } {
    const abs = path.join(root, relPath);
-   if (!isFile(abs)) {
-      return { data: null };
-   }
+   // Containment first: an artifact linked out of the tree is the escape even when
+   // its target is missing, never an absent artifact.
    if (!resolvedWithinRoot(path.resolve(root), abs)) {
       return {
          data: null,
          finding: finding('artifact-parse', 'error', `artifact ${relPath} resolves outside the layer root`, relPath),
       };
+   }
+   if (!isFile(abs)) {
+      return { data: null };
    }
    try {
       return { data: JSON.parse(readText(abs)) };

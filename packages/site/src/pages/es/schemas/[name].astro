@@ -7,15 +7,11 @@
 // every field description, and the prose inside the example beside it) comes from the
 // locale's schema map, which carries one translation per place a string lives.
 import { Code } from 'astro:components';
-import PageHeader from '../../../components/PageHeader.astro';
 import SchemaFields from '../../../components/SchemaFields.astro';
-import SectionNav from '../../../components/SectionNav.astro';
-import SiteFooter from '../../../components/SiteFooter.astro';
-import SiteHeader from '../../../components/SiteHeader.astro';
 import TranslationNote from '../../../components/TranslationNote.astro';
 import { translationStrings } from '../../../data/i18n';
 import type { ExampleNoteKey } from '../../../data/schema-examples';
-import Base from '../../../layouts/Base.astro';
+import Doc from '../../../layouts/Doc.astro';
 import { checkedExample, localizeSchema, readSchemaSources, schemaMap, schemaMapInputs } from '../../../schema-i18n';
 import lejiSyntaxTheme from '../../../styles/shiki-leji.json';
 
@@ -49,58 +45,49 @@ const schema = localizeSchema(entry.schema, translated.strings);
 const exampleText = checkedExample(entry.parsed, translated.example, entry.schema, `es ${entry.name} example`);
 ---
 
-<Base
+<Doc
    lang="es"
+   kind="normative"
    title={`${schema.title ?? entry.file} · Leji`}
    description={`El esquema JSON «${schema.title ?? entry.file}», que forma parte de la especificación de Leji para la capa de contexto compartida de los equipos nativos de IA.`}
 >
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current={`/schemas/${entry.name}/`} />
-         <main id="content" class="prose">
-            <PageHeader kind="normative" />
-            <h1>{schema.title ?? entry.file}</h1>
-            <TranslationNote strings={strings.note} href={`/schemas/${entry.name}/`} />
-            {schema.description && <p class="sp-lede">{schema.description}</p>}
+   <h1>{schema.title ?? entry.file}</h1>
+   <TranslationNote strings={strings.note} href={`/schemas/${entry.name}/`} />
+   {schema.description && <p class="sp-lede">{schema.description}</p>}
 
-            <p class="schema-meta">
-               <strong><code>$id</code> canónico:</strong>{' '}
-               <code>{schema.$id}</code><br />
-               <strong>Archivo original:</strong>{' '}
-               <a href={`/schemas/v1.0/${entry.file}`}><code>{entry.file}</code></a>
-            </p>
+   <p class="schema-meta">
+      <strong><code>$id</code> canónico:</strong>{' '}
+      <code>{schema.$id}</code><br />
+      <strong>Archivo original:</strong>{' '}
+      <a href={`/schemas/v1.0/${entry.file}`}><code>{entry.file}</code></a>
+   </p>
 
-            <h2>Campos</h2>
-            <SchemaFields schema={schema} />
+   <h2>Campos</h2>
+   <SchemaFields schema={schema} />
 
-            <h2>Esquema y ejemplo</h2>
-            <div class="tabs">
-               <input type="radio" name="schema-tabs" id="tab-schema" checked />
-               <input type="radio" name="schema-tabs" id="tab-example" />
-               <div class="tab-bar">
-                  <label for="tab-schema">Esquema</label>
-                  <label for="tab-example">
-                     Ejemplo · <code>{entry.example.label}</code>
-                  </label>
-               </div>
-               <div class="tab-panels">
-                  <div class="tab-panel" data-panel="schema">
-                     <Code code={entry.raw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
-                  </div>
-                  <div class="tab-panel" data-panel="example">
-                     <p class="example-note">{EXAMPLE_NOTES[entry.example.noteKey]}</p>
-                     <Code code={exampleText} lang={entry.example.format} theme={lejiSyntaxTheme} wrap />
-                  </div>
-               </div>
-            </div>
-
-            <p class="all-schemas"><a href="/es/schemas/">← Todos los esquemas</a></p>
-         </main>
+   <h2>Esquema y ejemplo</h2>
+   <div class="tabs">
+      <input type="radio" name="schema-tabs" id="tab-schema" checked />
+      <input type="radio" name="schema-tabs" id="tab-example" />
+      <div class="tab-bar">
+         <label for="tab-schema">Esquema</label>
+         <label for="tab-example">
+            Ejemplo · <code>{entry.example.label}</code>
+         </label>
+      </div>
+      <div class="tab-panels">
+         <div class="tab-panel" data-panel="schema">
+            <Code code={entry.raw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
+         </div>
+         <div class="tab-panel" data-panel="example">
+            <p class="example-note">{EXAMPLE_NOTES[entry.example.noteKey]}</p>
+            <Code code={exampleText} lang={entry.example.format} theme={lejiSyntaxTheme} wrap />
+         </div>
       </div>
    </div>
-   <SiteFooter />
-</Base>
+
+   <p class="all-schemas"><a href="/es/schemas/">← Todos los esquemas</a></p>
+</Doc>
 
 <style>
    .schema-meta {

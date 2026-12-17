@@ -17,7 +17,6 @@ import shutil
 from pathlib import Path
 
 import pytest
-
 from helpers.copytree import copy_tree
 from helpers.snapshot import snapshot_tree
 

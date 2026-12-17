@@ -45,10 +45,13 @@ const exampleRaw = fs.readFileSync(path.join(SITE_ROOT, 'src', 'data', 'manifest
       than a load order, so binding one never causes it to be read.
    </p>
    <p>
-      Two fields are conditional rather than declarative: <code>viewer.theme.primary</code> applies only when it is a hex
-      color, and any other value, an empty string included, is reported as a warning while Leji green stays;{' '}
-      <code>viewer.theme.link</code> colors body links and inline code only when it reaches 4.5:1 against the viewer's inline-code
-      background, and a value that misses the floor is reported as a warning while the fixed accessible tone stays.
+      Two fields take effect only under a condition. <code>viewer.theme.primary</code> applies only when it is a hex color.
+      Any other value, an empty string included, is reported as a warning, and the viewer keeps Leji green.{' '}
+      <code>viewer.theme.link</code> colors body links and inline code in the light scheme only. It applies only when its
+      contrast ratio is at least 4.5:1 against each light background they appear on: the page, a striped table row and the
+      inline-code background. A value below that ratio is reported as a warning, and the viewer keeps the tone it derives
+      from <code>viewer.theme.primary</code>, or a fixed accessible tone when no primary is set. The dark scheme never
+      uses an authored link color.
    </p>
    <div class="manifest-example">
       <Code code={exampleRaw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />

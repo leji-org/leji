@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 import { type Finding, finding, sortFindings } from '../lib/findings.js';
-import { gitToplevel } from '../lib/git.js';
-import { exists, isFile } from '../lib/fsx.js';
+import { GIT_NO_ANSWER, gitAnswer } from '../lib/git.js';
+import { exists, isFile, resolvedWithinRoot } from '../lib/fsx.js';
 import { scanAgentProfiles } from '../lib/layer.js';
 import {
    type ConformanceLevel,
@@ -27,13 +27,17 @@ export type ItemStatus = 'pass' | 'fail' | 'manual' | 'unknown' | 'not-applicabl
  *   gate, a CI job, an external consumer); the team stands behind it.
  * - `unknown`: a machine requirement whose evidence was unobtainable in this run
  *   (pin reachability without source access; append-only discipline with no git
- *   baseline). It never awards a level and never refutes an honest claim.
+ *   baseline; a repository git gave no answer for). It never awards a level and never
+ *   refutes an honest claim.
  * - `not-applicable`: a conditional machine requirement that does not apply to this
  *   layer (the federated mount items when no mounts are declared). Not scored.
  *
  * Conformance evaluates the directory it is given, not a canonical layer that
  * directory might represent: a copy outside a git repository fails `core`'s git
- * requirement rather than leaving it unknown. */
+ * requirement rather than leaving it unknown. That requirement is `unknown` only where
+ * git gave no answer and the run cannot rule a repository out: a `.git` entry stands, an
+ * entry on the way up cannot be read, or `GIT_DIR`, `GIT_WORK_TREE` or `GIT_COMMON_DIR`
+ * is inherited. */
 export interface ChecklistItem {
    id: string;
    level: ConformanceLevel;
@@ -109,15 +113,22 @@ export function conformanceReport(
 
    // Git is a hard core MUST (context-layer.md). Conformance evaluates the directory
    // it was given, so "this copy is not in a repository" is gathered evidence, not
-   // missing evidence: it is a `fail`. `validate` says the same thing in its
-   // `git-required` finding; the two no longer contradict each other.
-   const inGit = gitToplevel(root) !== null;
+   // missing evidence: it is a `fail`. Where git gave no answer and the run cannot rule
+   // a repository out (a `.git` entry stands, an entry on the way up cannot be read, or
+   // `GIT_DIR`, `GIT_WORK_TREE` or `GIT_COMMON_DIR` is inherited), the evidence was
+   // unobtainable: it is `unknown`. `validate` says the same thing in its `git-required`
+   // finding.
+   const answer = gitAnswer(root);
    add(
       'git',
       'core',
       'the context layer lives in a git repository, versioned with the work it describes',
-      inGit ? 'pass' : 'fail',
-      inGit ? undefined : 'not a git repository here; a degraded copy cannot verify conformance',
+      answer === 'repository' ? 'pass' : answer === 'no-repository' ? 'fail' : 'unknown',
+      answer === 'repository'
+         ? undefined
+         : answer === 'no-repository'
+           ? 'not a git repository here; a degraded copy cannot verify conformance'
+           : `${GIT_NO_ANSWER}; this run could not confirm the repository`,
    );
 
    if (!manifest) {
@@ -167,7 +178,9 @@ export function conformanceReport(
    add('owner', 'core', 'a named primary owner', manifest.owners?.primary?.name ? 'pass' : 'fail');
 
    const vendorErrors = errorsBy(['vendor-adapter-redirect']).concat(
-      errorsBy(['missing-declared-file']).filter((f) => (manifest.vendorAdapters ?? []).includes(f.path ?? '')),
+      errorsBy(['missing-declared-file', 'path-escapes-root']).filter((f) =>
+         (manifest.vendorAdapters ?? []).includes(f.path ?? ''),
+      ),
    );
    add(
       'vendor-redirects',
@@ -188,7 +201,12 @@ export function conformanceReport(
    );
 
    const changelogRel = effectiveChangelogPath(manifest);
-   if (isFile(path.join(root, changelogRel))) {
+   const changelogAbs = path.join(root, changelogRel);
+   // An escaping changelog is read too, so the item fails as the escape rather than
+   // as a changelog that does not exist.
+   const changelogEscapes = !resolvedWithinRoot(path.resolve(root), changelogAbs);
+   const changelogExists = !changelogEscapes && isFile(changelogAbs);
+   if (changelogExists || changelogEscapes) {
       const changelog = checkChangelogAppendOnly(root, changelogRel);
       const changelogErrors = changelog.findings.filter((f) => f.severity === 'error');
       if (changelogErrors.length > 0) {

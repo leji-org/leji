@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { generateViewer, loadManifest, resolvedProfilePage, serveViewer, validateLayer } from '../dist/index.js';
@@ -18,11 +18,18 @@ const BASE_POSTURE = { requiredRead: ['docs/boot-profile.md'], mustAskWhen: ['as
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const exampleDir = path.join(repoRoot, 'examples', 'monorepo');
 
+const temps: string[] = [];
+
 function copyExample(): string {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-inh-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** Write an agent profile into a copied example layer. */
 function writeProfile(dir: string, name: string, frontmatter: string, body = `\n# ${name}\n`): void {

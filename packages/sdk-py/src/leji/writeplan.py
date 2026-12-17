@@ -8,8 +8,9 @@ surface).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
+
+from .fsx import resolved_within_root, rooted
 
 PlanStatus = Literal["create", "skip-exists", "wont-modify", "overwrite"]
 
@@ -20,6 +21,8 @@ class PlannedWrite:
 
     rel: str
     content: str
+    note: str | None = None
+    """What an overwrite of this file does, where the conversion note does not say it."""
 
 
 @dataclass
@@ -28,14 +31,14 @@ class PlanEntry:
 
     rel: str
     status: PlanStatus
-    note: Optional[str] = None
+    note: str | None = None
 
 
 def build_write_plan(
     root_abs: str,
     writes: list[PlannedWrite],
-    wont_modify: Optional[list[str]] = None,
-    overwrite: Optional[list[str]] = None,
+    wont_modify: list[str] | None = None,
+    overwrite: list[str] | None = None,
 ) -> list[PlanEntry]:
     """Classify each intended write against the filesystem: ``create`` when absent,
     ``skip-exists`` when present (Leji refuses to overwrite), ``wont-modify`` for
@@ -45,13 +48,20 @@ def build_write_plan(
     allow_overwrite = set(overwrite or [])
     entries: list[PlanEntry] = []
     for w in writes:
-        exists = (Path(root_abs) / w.rel).exists()
+        # Walked from the root before the test: a path through a link that leaves the
+        # root is not present here, and the guarded write that follows refuses it.
+        target = rooted(root_abs, w.rel)
+        exists = resolved_within_root(root_abs, target) and target.exists()
         if exists and w.rel in allow_overwrite:
             entries.append(
                 PlanEntry(
                     rel=w.rel,
                     status="overwrite",
-                    note="convert to a boot-profile redirect (content migrated first)",
+                    note=(
+                        w.note
+                        if w.note is not None
+                        else "convert to a boot-profile redirect (content migrated first)"
+                    ),
                 )
             )
         else:

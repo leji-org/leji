@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
-import re
 from dataclasses import dataclass
 
+from .diskname import name_key
 from .findings import Finding, sort_findings
+from .horizon import read_review_after
 from .layer import scan_agent_profiles, scan_categories
 from .manifest import Manifest
-
-_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 @dataclass
@@ -19,14 +18,6 @@ class FreshnessReport:
     upcoming: list[dict]
     declared: int
     findings: list[Finding]
-
-
-def _review_after_of(fm: dict | None) -> str | None:
-    freshness = (fm or {}).get("freshness")
-    if not isinstance(freshness, dict):
-        return None
-    v = freshness.get("reviewAfter")
-    return v if isinstance(v, str) and _DATE.fullmatch(v) else None
 
 
 def freshness_report(root: str, manifest: Manifest, strict: bool = False) -> FreshnessReport:
@@ -41,14 +32,14 @@ def freshness_report(root: str, manifest: Manifest, strict: bool = False) -> Fre
         # no review horizon (a horizon on a record is a validation error).
         if doc.kind == "record":
             continue
-        review_after = _review_after_of(doc.frontmatter)
+        _, review_after = read_review_after(doc.frontmatter)
         if review_after:
             items.append({"path": doc.rel_path, "reviewAfter": review_after})
     for profile in scan_agent_profiles(root, manifest):
-        review_after = _review_after_of(profile.frontmatter)
+        _, review_after = read_review_after(profile.frontmatter)
         if review_after:
             items.append({"path": profile.rel_path, "reviewAfter": review_after})
-    items.sort(key=lambda i: (i["reviewAfter"], i["path"]))
+    items.sort(key=lambda i: (i["reviewAfter"], name_key(i["path"])))
 
     expired = [i for i in items if i["reviewAfter"] < today]
     upcoming = [i for i in items if today <= i["reviewAfter"] <= horizon]

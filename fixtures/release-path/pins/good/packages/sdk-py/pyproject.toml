@@ -2,7 +2,7 @@
 # (library etiquette on PyPI), which rule 6 must not object to.
 
 [build-system]
-requires = ["hatchling==1.32.0"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -16,7 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest==9.1.1",
-    "coverage==7.16.1",
+    "pytest==9.2.0",
+    "coverage==7.16.2",
     "build==1.6.1",
 ]

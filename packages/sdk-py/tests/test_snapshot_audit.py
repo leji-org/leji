@@ -47,7 +47,7 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "test_badge.py#test_an_out_whose_parent_resolves_outside_the_repository_is_refused_and_reads_nothing": (
         1,
         "lists an out-of-repository directory to prove nothing was created there; "
-        "one level, no walk",
+        + "one level, no walk",
     ),
     "test_badge.py#test_an_out_whose_parent_resolves_into_leji_is_refused_at_any_depth": (
         1,

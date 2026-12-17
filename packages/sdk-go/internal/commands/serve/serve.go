@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,13 +79,23 @@ var contentTypes = map[string]string{
 }
 
 // serveFrom serves `sub` (clean relative path; "" -> index.html) from mountRoot.
-// Lexically contains the target, applies the servable-roots whitelist by name,
-// follows a dir to index.html, then realpath-checks so a symlink can't escape and
-// judges the resolved path by the whitelist too. Mirrors Node: 200 ok, 403
-// containment violation, 404 on a denied name or any stat/read failure. `inert`
-// marks the layer's own content mount, whose files are never given an active
-// content type however they are named.
-func serveFrom(w http.ResponseWriter, rootAbs, mountRoot, sub string, inert bool) {
+// Lexically contains the target and applies the servable-roots whitelist by name;
+// then the target is walked from the root and its location is contained under the
+// mount's own location, so a symlink can't escape and nothing outside the root is
+// followed to decide: a path the walk cannot place inside the root is forbidden. The
+// location is judged by the whitelist too, a directory takes the same walk for its
+// index.html, and the bytes are the location's. Mirrors Node: 200 ok, 403 containment
+// violation, 404 on a denied name or any stat/read failure. mountRel is the mount's
+// repository spelling. `inert` marks the layer's own content mount, whose files are
+// never given an active content type however they are named.
+//
+// A file that declares `inherits` is never sent as authored unless it is no profile of
+// the layer: after every check and selection here, the bytes about to be sent are
+// judged by viewer.ServedProfilePage, and a page goes out in their place. `claimed`
+// marks the content mount, where a spelling the manifest claims as a profile whose file
+// lies outside the mount is answered with its own profile's page rather than refused;
+// any route added later that sends a file makes the same judgment.
+func serveFrom(w http.ResponseWriter, rootAbs, mountRoot, mountRel, sub string, inert, claimed bool) {
 	var abs string
 	if sub == "" {
 		abs = filepath.Join(mountRoot, "index.html")
@@ -104,21 +115,41 @@ func serveFrom(w http.ResponseWriter, rootAbs, mountRoot, sub string, inert bool
 		_, _ = w.Write([]byte("not found"))
 		return
 	}
-	if info, err := os.Stat(abs); err == nil && info.IsDir() {
-		abs = filepath.Join(abs, "index.html")
+	name := sub
+	if name == "" {
+		name = "index.html"
 	}
-	real, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte("not found"))
-		return
+	repoRel := name
+	if mountRel != "" {
+		repoRel = mountRel + "/" + name
 	}
-	if real != mountRoot && !strings.HasPrefix(real, mountRoot+string(filepath.Separator)) {
+	load := func() *manifest.Manifest { return manifest.LoadManifest(rootAbs).Manifest }
+	mount, mountFound := fsx.ResolvedUnderRoot(rootAbs, mountRoot)
+	place := func(candidate string) (string, int) {
+		return viewer.ServedLocation(rootAbs, mount, mountFound, candidate)
+	}
+	real, refused := place(abs)
+	if refused == 0 {
+		if info, err := os.Stat(real); err == nil && info.IsDir() {
+			real, refused = place(filepath.Join(real, "index.html"))
+		}
+	}
+	if refused == http.StatusForbidden && claimed {
+		// A claimed spelling is judged by that spelling. A manifest that cannot be read
+		// leaves the mount's refusal.
+		if m := load(); m != nil {
+			if page, ok := viewer.ResolvedProfilePage(rootAbs, m, repoRel); ok {
+				sendPage(w, page)
+				return
+			}
+		}
+	}
+	switch refused {
+	case http.StatusForbidden:
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte("forbidden"))
 		return
-	}
-	if !layout.ServablePath(rootAbs, real) {
+	case http.StatusNotFound:
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte("not found"))
 		return
@@ -127,6 +158,10 @@ func serveFrom(w http.ResponseWriter, rootAbs, mountRoot, sub string, inert bool
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte("not found"))
+		return
+	}
+	if page, ok := viewer.ServedProfilePage(rootAbs, load, real, body, repoRel); ok {
+		sendPage(w, page)
 		return
 	}
 	ext := strings.ToLower(path.Ext(real))
@@ -142,18 +177,28 @@ func serveFrom(w http.ResponseWriter, rootAbs, mountRoot, sub string, inert bool
 	_, _ = w.Write(body)
 }
 
+// sendPage sends a profile page, or a profile's findings page, in place of a file.
+func sendPage(w http.ResponseWriter, page string) {
+	w.Header().Set("content-type", "text/markdown; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(page))
+}
+
 // sidebarCache is the live-sidebar cache entry: the tree fingerprint it was built
 // from, the assembled sidebar, (when the index generated cleanly) the serialized
 // context index served live for the classification chip, and the manifest and entries
 // that index projected, so the overview map is a projection of the same generation
-// rather than a second one.
+// rather than a second one. hasRoutes is false when the live route walk reached its
+// cap: the route then has no list.
 type sidebarCache struct {
-	key       string
-	body      string
-	indexJSON string
-	hasIndex  bool
-	manifest  *manifest.Manifest
-	entries   []indexgen.IndexEntry
+	key        string
+	body       string
+	indexJSON  string
+	routesJSON string
+	hasIndex   bool
+	hasRoutes  bool
+	manifest   *manifest.Manifest
+	entries    []indexgen.IndexEntry
 }
 
 // layerIndex is one clean generation of the layer: the manifest and the entries the
@@ -210,52 +255,86 @@ func (w *statusWriter) WriteHeader(code int) {
 // The generated sidebar and the stored context index are served live from the
 // tree (fingerprint-cached), so a long-running viewer never shows a deleted or
 // moved document. logf, when set, receives one terse access-log line per request.
-func newHandler(rootAbs, base, contentAbs, viewerAbs string, logf func(string), opts Options) http.Handler {
-	// The content mount as it really is on disk: the boundary a resolved source is
-	// judged against has to be resolved itself, or a symlinked rootPath component would
-	// put every legitimate document outside its own mount.
-	contentReal := contentAbs
-	if resolved, ok := fsx.ResolvedPath(contentAbs); ok {
-		contentReal = resolved
-	}
+//
+// rootAbs is the judged root (GuardRoot), and contentReal the content mount as it
+// really is on disk: the location the walk from the root gives contentAbs. The
+// boundary a resolved source is judged against has to be a location itself, or a
+// symlinked rootPath component would put every legitimate document outside its own
+// mount.
+func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf func(string), opts Options) http.Handler {
 	// withinContent reports whether a RESOLVED path lies under the content mount.
 	withinContent := func(resolved string) bool {
 		return strings.HasPrefix(resolved, contentReal+string(filepath.Separator))
 	}
-	// The layer root in the same resolved, absolute form: rootAbs is whatever the
-	// caller named (the CLI's default `--root .` stays relative through EvalSymlinks),
-	// and the guards below judge a path the resolver has already absolutized. Judging
-	// an absolute source against a relative root reads as "outside the repository" and
-	// refuses every page.
-	resolvedRoot := rootAbs
-	if resolved, ok := fsx.ResolvedPath(rootAbs); ok {
-		resolvedRoot = resolved
+	// contentRel is the content mount's repository spelling: "" when it is the
+	// repository root.
+	contentRel := base
+	if base == "." {
+		contentRel = ""
 	}
 	// Live-sidebar cache, invalidated by a tree fingerprint: one stat pass over
-	// leji.json + every markdown file under the content root (paths, mtimes,
-	// sizes, no content reads). The common unchanged-tree reload serves the
-	// cached string at stat cost; any create, delete, or edit still lands on the
-	// very next fetch. WalkTree skips dotdirs, so the viewer's own artifacts
-	// never invalidate the cache.
+	// leji.json, every markdown file the live route list walks under the content root,
+	// and every `agents`-bound profile path, each keyed by its location and by what
+	// stands there (paths, mtimes, sizes, no content reads). That covers every input of the route
+	// list, whose walk is wider than the sidebar's, and of the sidebar with it. The
+	// common unchanged-tree reload serves the cached string at stat cost; any create,
+	// delete, or edit still lands on the very next fetch. The walk skips dot entries,
+	// so the viewer's own artifacts never invalidate the cache.
 	var mu sync.Mutex
 	var cache *sidebarCache
 	treeFingerprint := func() string {
 		var parts []string
-		add := func(rel string) {
-			st, err := os.Stat(filepath.Join(rootAbs, rel))
+		// meta is the metadata of a location the route walk gave, read without following
+		// anything.
+		meta := func(loc string) string {
+			st, err := os.Lstat(loc)
 			if err != nil {
+				return "gone"
+			}
+			return fmt.Sprintf("%d\x00%d", st.ModTime().UnixNano(), st.Size())
+		}
+		// add keys a path the layer spells (the manifest, a bound profile), which may be a
+		// link, as a listed name is keyed: by its spelling, the location the walk from the
+		// root gives it, what stands there, and its own entry's metadata, so a link
+		// retargeted between two files alike in size and mtime still changes the key. A
+		// spelling the walk cannot place, such as a link that leaves the root, reads as
+		// gone.
+		add := func(rel string) {
+			abs := filepath.Join(rootAbs, rel)
+			loc, ok := fsx.ResolvedUnderRoot(rootAbs, abs)
+			dir, dirOK := fsx.ResolvedUnderRoot(rootAbs, filepath.Dir(abs))
+			if !ok || !dirOK {
 				parts = append(parts, rel+"\x00gone")
 				return
 			}
-			parts = append(parts, fmt.Sprintf("%s\x00%d\x00%d", rel, st.ModTime().UnixNano(), st.Size()))
+			parts = append(parts, strings.Join([]string{rel, loc, meta(loc), meta(filepath.Join(dir, filepath.Base(abs)))}, "\x00"))
 		}
 		add("leji.json")
-		walkBase := base
-		if walkBase == "" {
-			walkBase = "."
-		}
-		for _, rel := range fsx.WalkTree(rootAbs, walkBase) {
-			add(rel)
+		if m := manifest.LoadManifest(rootAbs).Manifest; m != nil {
+			// Each listed name is keyed by where it is served from as well as by what
+			// stands there, and a link by its own metadata too, so a link retargeted
+			// between two files alike in size and mtime still changes the key.
+			entries, capped := viewer.WalkLiveRoutes(rootAbs, m)
+			for _, e := range entries {
+				part := []string{fsx.JoinUnderRoot(m.RootPath, e.Rel), e.Loc, meta(e.Loc)}
+				if e.Link != "" {
+					part = append(part, meta(e.Link))
+				}
+				parts = append(parts, strings.Join(part, "\x00"))
+			}
+			if capped {
+				parts = append(parts, "capped")
+			}
+			// In a fixed order: a map's iteration order varies, and a key that moves
+			// with it would never match the cache.
+			bound := make([]string, 0, len(m.Agents))
+			for _, rel := range m.Agents {
+				bound = append(bound, rel)
+			}
+			sort.Strings(bound)
+			for _, rel := range bound {
+				add(rel)
+			}
 		}
 		return strings.Join(parts, "\n")
 	}
@@ -297,12 +376,16 @@ func newHandler(rootAbs, base, contentAbs, viewerAbs string, logf func(string), 
 			c.indexJSON = indexgen.SerializeIndex(idx.Index)
 			c.hasIndex = true
 		}
+		if routes, listed := viewer.EnumerateLiveRoutes(rootAbs, load.Manifest); listed {
+			c.routesJSON = viewer.BuildRoutesJSON(routes)
+			c.hasRoutes = true
+		}
 		cache = c
 		return c
 	}
 	// liveIndex is the one live index generation behind every generated route, cached
-	// by the same fingerprint: the sidebar, the served context index, and the overview
-	// map are projections of ONE index per tree state, never of three. Nil when the
+	// by the same fingerprint: the sidebar, the served context index, the route list,
+	// and the overview map are projections of ONE tree state, never of four. Nil when the
 	// layer cannot be indexed right now (no manifest, an error finding, or a generator
 	// that failed), which is each route's cue to fall back.
 	liveIndex := func() *sidebarCache {
@@ -384,7 +467,32 @@ func newHandler(rootAbs, base, contentAbs, viewerAbs string, logf func(string), 
 				serveText(w, "text/markdown; charset=utf-8", c.body)
 				return
 			}
-			serveFrom(w, rootAbs, viewerAbs, "_sidebar.md", false)
+			serveFrom(w, rootAbs, viewerAbs, layout.ViewerRel, "_sidebar.md", false, false)
+			return
+		}
+		// The route list the boot script reads before each document fetch: the live list,
+		// from the sidebar's own generation so the two never disagree about what exists,
+		// or computed from the manifest when the tree will not index. Never the generated
+		// file, which is the export's list and leaves out the pages this server serves
+		// through a link. With no list to give (the manifest cannot be read, or the walk
+		// reached its cap) the answer is 503, which the boot script reads as no list,
+		// letting every route through for that navigation.
+		if rel == "content/"+viewer.RoutesRel {
+			body, listed := "", false
+			if c := liveIndex(); c != nil {
+				body, listed = c.routesJSON, c.hasRoutes
+			} else if m := manifest.LoadManifest(rootAbs).Manifest; m != nil {
+				if routes, ok := viewer.EnumerateLiveRoutes(rootAbs, m); ok {
+					body, listed = viewer.BuildRoutesJSON(routes), true
+				}
+			}
+			if !listed {
+				w.Header().Set("content-type", "text/plain; charset=utf-8")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("unavailable"))
+				return
+			}
+			serveText(w, "application/json; charset=utf-8", body)
 			return
 		}
 		// The stored context index is served live (same fingerprint cache as the
@@ -400,12 +508,12 @@ func newHandler(rootAbs, base, contentAbs, viewerAbs string, logf func(string), 
 				}
 			}
 		}
-		// The generated Manifest and Decisions pages live in the viewer dir
-		// (gitignored chrome) but are linked from the sidebar and fetched under the
-		// content root, like _sidebar.md. Reserved underscore names; served from the
-		// last generation, so a layer that generated no Decisions page 404s here.
-		if rel == "content/_manifest.md" || rel == "content/"+viewer.DecisionsRel {
-			serveFrom(w, rootAbs, viewerAbs, rel[len("content/"):], false)
+		// The generated Manifest, Decisions, and not-found pages live in the viewer dir
+		// (gitignored chrome) but are fetched under the content root, like _sidebar.md.
+		// Reserved underscore names; served from the last generation, so a layer that
+		// generated no Decisions page 404s here.
+		if rel == "content/_manifest.md" || rel == "content/"+viewer.DecisionsRel || rel == "content/"+viewer.NotFoundRel {
+			serveFrom(w, rootAbs, viewerAbs, layout.ViewerRel, rel[len("content/"):], false, false)
 			return
 		}
 		// The overview homepage is served RENDERED: the source bytes with the layer map
@@ -431,10 +539,18 @@ func newHandler(rootAbs, base, contentAbs, viewerAbs string, logf func(string), 
 				_, _ = w.Write([]byte("not found"))
 				return
 			}
-			src, err := fsx.OpenVerifiedSource(abs, func(resolved string) bool {
+			// The overview is walked from the root before anything is opened: a path the
+			// walk cannot place inside the root is forbidden, decided here and never by
+			// the shape of the open's answer.
+			if _, placed := fsx.ResolvedUnderRoot(rootAbs, abs); !placed {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("forbidden"))
+				return
+			}
+			src, err := fsx.OpenVerifiedSourceUnderRoot(rootAbs, abs, func(resolved string) bool {
 				ok := withinContent(resolved) &&
-					layout.ServablePath(resolvedRoot, resolved) &&
-					layout.WritableTarget(resolvedRoot, resolved, "").OK
+					layout.ServablePath(rootAbs, resolved) &&
+					layout.WritableTarget(rootAbs, resolved, "").OK
 				if ok && testHookAfterAuthorize != nil {
 					testHookAfterAuthorize()
 				}
@@ -465,6 +581,19 @@ func newHandler(rootAbs, base, contentAbs, viewerAbs string, logf func(string), 
 				}
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = w.Write([]byte("not found"))
+				return
+			}
+			// A start page that declares `inherits` is never sent as authored unless it is
+			// no profile of the layer: the verified bytes are judged by
+			// viewer.ServedProfilePage after every check and refusal here, before the map
+			// is rendered.
+			overviewRel := viewer.OverviewRel
+			if contentRel != "" {
+				overviewRel = contentRel + "/" + viewer.OverviewRel
+			}
+			load := func() *manifest.Manifest { return manifest.LoadManifest(rootAbs).Manifest }
+			if page, ok := viewer.ServedProfilePage(rootAbs, load, landed, source, overviewRel); ok {
+				sendPage(w, page)
 				return
 			}
 			// A live generation that fails outright (an unreadable content root, an
@@ -503,36 +632,11 @@ func newHandler(rootAbs, base, contentAbs, viewerAbs string, logf func(string), 
 			if rel != "content" {
 				sub = rel[len("content/"):]
 			}
-			// An agent profile that declares `inherits` is served resolved: the file
-			// on disk is one half, and presenting it as the effective profile is the
-			// thing a consumer must not do. So this branch fails closed. If anything
-			// at all goes wrong, a file that declares `inherits` still gets a findings
-			// page; only a file that is not half a profile falls through to disk.
-			if strings.HasSuffix(sub, ".md") {
-				repoRel := sub
-				if base != "" && base != "." {
-					repoRel = base + "/" + sub
-				}
-				page, served := "", false
-				load := manifest.LoadManifest(rootAbs)
-				if load.Manifest != nil {
-					page, served = viewer.ResolvedProfilePage(rootAbs, load.Manifest, repoRel)
-				} else if viewer.DeclaresInherits(rootAbs, repoRel) {
-					page = viewer.UnresolvedProfilePage(repoRel, []findings.Finding{
-						findings.New("artifact-parse", findings.Error, "the layer manifest could not be read", "leji.json"),
-					})
-					served = true
-				}
-				if served {
-					serveText(w, "text/markdown; charset=utf-8", page)
-					return
-				}
-			}
-			serveFrom(w, rootAbs, contentAbs, sub, true)
+			serveFrom(w, rootAbs, contentAbs, contentRel, sub, true, true)
 			return
 		}
 		// Everything else (`/`, /index.html, /assets/*) is viewer chrome.
-		serveFrom(w, rootAbs, viewerAbs, rel, false)
+		serveFrom(w, rootAbs, viewerAbs, layout.ViewerRel, rel, false, false)
 	})
 	if logf == nil {
 		return inner
@@ -554,15 +658,6 @@ func decodePath(u *url.URL) (string, error) {
 	return u.Path, nil
 }
 
-// resolveRoot resolves symlinks in root, falling back to its absolute path.
-func resolveRoot(root string) string {
-	rootAbs, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		rootAbs, _ = filepath.Abs(root)
-	}
-	return rootAbs
-}
-
 // urlPathToRel turns a request URL path into a clean relative route key.
 // Separators fold to "/" and the path is cleaned against a root, so one request
 // has one route key on any platform. filepath.Clean follows the host and
@@ -579,15 +674,18 @@ func urlPathToRel(urlPath string) string {
 // viewer may hand over the index snapshot it projected as the initial layer map;
 // one that passes none gets a live generation at startup instead.
 func Serve(root string, port int, rootRel string, logf func(string), opts ...Options) (net.Listener, *http.Server, error) {
-	rootAbs := resolveRoot(root)
+	rootAbs := fsx.GuardRoot(root)
 	base := fsx.StripSlash(rootRel)
 	contentAbs := rootAbs
 	if base != "" && base != "." {
 		contentAbs = filepath.Join(rootAbs, base)
 	}
-	// A direct SDK caller could pass an escaping rootRel (e.g. ".."); refuse to mount
+	// The content mount as it really is on disk, once: the location the walk from the
+	// root gives it. A direct SDK caller could pass an escaping rootRel (e.g. ".."), and
+	// a context root linked out of the repository has no location; refuse to mount
 	// content outside the layer root.
-	if !fsx.ResolvedWithinRoot(rootAbs, contentAbs) {
+	contentReal, ok := fsx.ResolvedUnderRoot(rootAbs, contentAbs)
+	if !ok {
 		return nil, nil, fmt.Errorf("viewer root %q escapes the layer root", rootRel)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
@@ -599,7 +697,7 @@ func Serve(root string, port int, rootRel string, logf func(string), opts ...Opt
 	if len(opts) > 0 {
 		options = opts[0]
 	}
-	srv := &http.Server{Handler: newHandler(rootAbs, base, contentAbs, viewerAbs, logf, options)}
+	srv := &http.Server{Handler: newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs, logf, options)}
 	return ln, srv, nil
 }
 

@@ -1,0 +1,19 @@
+{
+  "validate": {
+    "exit": 1,
+    "findings": [
+      {
+        "rule": "index-entry-missing",
+        "severity": "error",
+        "path": "docs/context/domain.md",
+        "message": "entry \"docs/domain/back.md\" escapes the layer root"
+      },
+      {
+        "rule": "profile-read-missing",
+        "severity": "warning",
+        "path": "docs/agents/core.md",
+        "message": "requiredRead entry \"docs/domain/back.md\" escapes the layer root"
+      }
+    ]
+  }
+}

@@ -50,6 +50,7 @@ export const NAV_LABELS = {
    manifestFile: 'Manifest (leji.json)',
    agentReady: 'Agent-ready',
    aiNative: 'AI-native teams',
+   adopters: 'Adopters',
    trust: 'Trust',
    translation: 'Translation',
 } as const;

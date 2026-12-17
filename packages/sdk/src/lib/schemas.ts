@@ -1,4 +1,4 @@
-import * as fs from 'node:fs';
+import fs from './diskfs.js';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Ajv2020, type ValidateFunction } from 'ajv/dist/2020.js';

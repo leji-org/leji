@@ -1,12 +1,13 @@
 """Behavioral tests mirroring packages/sdk/test/sdk.test.ts."""
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
-
 from helpers.copytree import copy_tree
+
 from leji import (
     check_index,
     conformance_report,
@@ -130,6 +131,91 @@ def test_init_writes_gitignore(tmp_path: Path) -> None:
     assert ".gitignore" not in result.written
 
 
+# Mirrors units.test.ts "init: a .gitignore that is not UTF-8 keeps its bytes".
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(
+            b"node_modules/\n# caf\xe9 \xff\n",
+            b"node_modules/\n# caf\xe9 \xff\n.leji/\n",
+            id="a trailing line feed",
+        ),
+        pytest.param(
+            b"node_modules/\n# caf\xe9",
+            b"node_modules/\n# caf\xe9\n.leji/\n",
+            id="no trailing line feed",
+        ),
+        pytest.param(
+            b"node_modules/\n# caf\xe9\n.leji/\n",
+            b"node_modules/\n# caf\xe9\n.leji/\n",
+            id="already ignoring .leji/",
+        ),
+    ],
+)
+def test_init_keeps_the_bytes_of_a_gitignore_that_is_not_utf8(
+    tmp_path: Path, before: bytes, after: bytes
+) -> None:
+    (tmp_path / ".gitignore").write_bytes(before)
+    init_layer(str(tmp_path), yes=True, name="demo-context")
+    assert (tmp_path / ".gitignore").read_bytes() == after
+
+
+# Mirrors units.test.ts "init: a .gitignore whose .leji/ line ends in CRLF gets no second line".
+# A checkout that converts line endings hands the line back as `.leji/` then CRLF, and it
+# is still the line. Only a CR directly before a line feed is read that way: a lone CR, or
+# CR CR LF, leaves a line that is not `.leji/`, so one is appended.
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(
+            b"node_modules/\r\n.leji/\r\n", b"node_modules/\r\n.leji/\r\n", id="CRLF on every line"
+        ),
+        pytest.param(
+            b"node_modules/\n.leji/\r\n",
+            b"node_modules/\n.leji/\r\n",
+            id="CRLF on the .leji/ line only",
+        ),
+        pytest.param(
+            b".leji/\r\n# mine\r\n",
+            b".leji/\r\n# mine\r\n",
+            id=".leji/ first, then a comment, CRLF",
+        ),
+        pytest.param(b"node_modules/\n.leji/\n", b"node_modules/\n.leji/\n", id="LF on every line"),
+        pytest.param(
+            b"node_modules/\r\n.leji/",
+            b"node_modules/\r\n.leji/",
+            id="CRLF, then .leji/ with no final line break",
+        ),
+        pytest.param(
+            b"node_modules/\n.leji/\r",
+            b"node_modules/\n.leji/\r\n.leji/\n",
+            id="a lone CR after .leji/ at the end",
+        ),
+        pytest.param(
+            b"node_modules/\n.l\reji/\n",
+            b"node_modules/\n.l\reji/\n.leji/\n",
+            id="a lone CR inside the line",
+        ),
+        pytest.param(
+            b"node_modules/\r\r\n.leji/\r\r\n",
+            b"node_modules/\r\r\n.leji/\r\r\n.leji/\n",
+            id="CR CR LF on every line",
+        ),
+        pytest.param(
+            b"node_modules/\r\ndocs/.leji/\r\n",
+            b"node_modules/\r\ndocs/.leji/\r\n.leji/\n",
+            id="CRLF, and only docs/.leji/",
+        ),
+    ],
+)
+def test_init_a_gitignore_whose_leji_line_ends_in_crlf_gets_no_second_line(
+    tmp_path: Path, before: bytes, after: bytes
+) -> None:
+    (tmp_path / ".gitignore").write_bytes(before)
+    init_layer(str(tmp_path), yes=True, name="demo-context")
+    assert (tmp_path / ".gitignore").read_bytes() == after
+
+
 def test_init_emits_no_machine_block_core(tmp_path: Path) -> None:
     result = init_layer(str(tmp_path), yes=True)
     assert "machine" not in result.manifest, "in-memory manifest carries no machine key"
@@ -179,7 +265,7 @@ def test_changelog_append_only_detects_modified_entry(tmp_path: Path) -> None:
 def test_freshness_reports_expired(example_copy: Path) -> None:
     invariants = example_copy / "docs" / "system" / "invariants.md"
     invariants.write_text(
-        invariants.read_text().replace("reviewAfter: 2026-12-10", "reviewAfter: 2020-01-01")
+        re.sub(r"reviewAfter: [0-9-]+", "reviewAfter: 2020-01-01", invariants.read_text())
     )
     manifest = load_manifest(str(example_copy)).manifest
     report = freshness_report(str(example_copy), manifest)
@@ -196,8 +282,6 @@ def test_conformance_fails_overclaim(example_copy: Path) -> None:
     manifest["conformance"]["claimedLevel"] = "governed"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     invariants = example_copy / "docs" / "system" / "invariants.md"
-    import re
-
     invariants.write_text(
         re.sub(r"freshness:\n  reviewAfter: [0-9-]+\n", "", invariants.read_text())
     )

@@ -1,19 +1,14 @@
 ---
 // Spanish translation of src/pages/manifest.astro. The English page is the page of
 // record; `source` is its git blob sha at the revision this translation follows.
-// The Doc layout is composed here rather than imported so the page can declare its
-// own `lang`. The field rows and the lede come from the JSON Schema. The schema file
-// itself is a machine surface and is never translated; what this page shows of it is
-// read through the locale's schema map, the same one the translated schema reference
-// renders from, so the two pages state the same contract in the same words.
+// The field rows and the lede come from the JSON Schema. The schema file itself is a
+// machine surface and is never translated; what this page shows of it is read through the
+// locale's schema map, the same one the translated schema reference renders from, so the
+// two pages state the same contract in the same words.
 import fs from 'node:fs';
 import path from 'node:path';
 import { Code } from 'astro:components';
-import Base from '../../layouts/Base.astro';
-import SiteHeader from '../../components/SiteHeader.astro';
-import SiteFooter from '../../components/SiteFooter.astro';
-import SectionNav from '../../components/SectionNav.astro';
-import PageHeader from '../../components/PageHeader.astro';
+import Doc from '../../layouts/Doc.astro';
 import SchemaFields from '../../components/SchemaFields.astro';
 import TranslationNote from '../../components/TranslationNote.astro';
 import { translationStrings } from '../../data/i18n';
@@ -21,7 +16,7 @@ import { localizeSchema, readSchemaSources, schemaMap, schemaMapInputs } from '.
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 import { REPO_ROOT, SITE_ROOT } from '../../repo-root';
 
-const source = 'dc0b2b42f02a4c67591d53e8e36818f46b5028a3';
+const source = '5ac934cb64f9cc601f7a79eb781d1d04f0cf1ea0';
 const strings = translationStrings('es');
 
 // Field rows are generated from the schema, so this page can't drift from it.
@@ -32,71 +27,62 @@ const schema = localizeSchema(JSON.parse(schemaRaw), schemaMapEs['context-manife
 const exampleRaw = fs.readFileSync(path.join(SITE_ROOT, 'src', 'data', 'manifest-complete.json'), 'utf-8');
 ---
 
-<Base
+<Doc
    lang="es"
+   kind="reference"
    title="El manifiesto (leji.json) · Leji"
    description="El manifiesto leji.json: el punto de entrada para máquinas de una capa de contexto Leji, que declara su raíz del contexto, su perfil de arranque, sus archivos de índice de categoría y su declaración de conformidad."
 >
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current="/manifest/" />
-         <main id="content" class="prose">
-            <PageHeader kind="reference" />
-            <h1>El manifiesto: <code>leji.json</code></h1>
-            <TranslationNote strings={strings.note} href="/manifest/" />
-            <p class="sp-lede">{schema.description}</p>
+   <h1>El manifiesto: <code>leji.json</code></h1>
+   <TranslationNote strings={strings.note} href="/manifest/" />
+   <p class="sp-lede">{schema.description}</p>
 
-            <p>
-               El manifiesto es el único nombre de archivo fijo de Leji: el único archivo que el utillaje siempre puede
-               esperar en la raíz del repositorio.
-            </p>
-            <p>
-               Las filas de campos se generan a partir{' '}
-               <a href="/es/schemas/context-manifest/">del esquema</a>, por lo que el contenido siempre coincide con el
-               contrato. Esta página cubre los campos de primer nivel y algunos anidados; para formas más profundas,
-               como los roles y los comandos de un actor, lea el esquema mismo. Los campos obligatorios están marcados.
-            </p>
+   <p>
+      El manifiesto es el único nombre de archivo fijo de Leji: el único archivo que el utillaje siempre puede esperar
+      en la raíz del repositorio.
+   </p>
+   <p>
+      Las filas de campos se generan a partir{' '}
+      <a href="/es/schemas/context-manifest/">del esquema</a>, por lo que el contenido siempre coincide con el contrato.
+      Esta página cubre los campos de primer nivel y algunos anidados; para formas más profundas, como los roles y los
+      comandos de un actor, lea el esquema mismo. Los campos obligatorios están marcados.
+   </p>
 
-            <h2>Campos</h2>
-            <SchemaFields schema={schema} />
+   <h2>Campos</h2>
+   <SchemaFields schema={schema} />
 
-            <h2>Un ejemplo completo</h2>
-            <p>
-               Una capa de contexto federada, de ámbito organizativo, que monta una hermana y usa mucho más manifiesto
-               de lo que necesitaría una capa real. La mayoría de las capas de contexto declaran solo el subconjunto que
-               usan: <code>leji init</code> genera el andamiaje de un puñado de estos campos, y un manifiesto <code
-                  >core</code
-               > es mucho más corto.
-            </p>
-            <p>
-               Hay dos aspectos de esta estructura que suelen prestarse a confusión: cada categoría apunta a <strong
-                  >archivos de índice</strong
-               > escritos a mano, no a directorios de contenido, y <code>agents</code> vincula identificadores de rol con
-               documentos de perfil, un directorio de roles y no un orden de carga, de modo que vincular uno nunca provoca
-               su lectura.
-            </p>
-            <p>
-               Dos campos son condicionales en lugar de declarativos: <code>viewer.theme.primary</code> se aplica solo cuando
-               es un color hexadecimal, y cualquier otro valor, incluida una cadena vacía, se informa como aviso mientras
-               se mantiene el verde Leji; <code>viewer.theme.link</code> colorea los enlaces del cuerpo y el código en línea
-               solo cuando alcanza un contraste de 4,5:1 frente al fondo del código en línea del visor, y un valor que no
-               llega al mínimo se informa como aviso mientras se mantiene el tono accesible fijo.
-            </p>
-            <div class="manifest-example">
-               <Code code={exampleRaw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
-            </div>
-
-            <p>
-               Véase <a href="/es/spec/machine-readable-surface/">la superficie legible por máquinas</a> para saber cómo se
-               relaciona el manifiesto con el índice, el registro de cambios y los perfiles, y{' '}
-               <a href="/es/spec/versioning/">versionado</a> para la clave de línea de especificación <code>leji</code>.
-            </p>
-         </main>
-      </div>
+   <h2>Un ejemplo completo</h2>
+   <p>
+      Una capa de contexto federada, de ámbito organizativo, que monta una hermana y usa mucho más manifiesto de lo que
+      necesitaría una capa real. La mayoría de las capas de contexto declaran solo el subconjunto que usan: <code
+         >leji init</code
+      > genera el andamiaje de un puñado de estos campos, y un manifiesto <code>core</code> es mucho más corto.
+   </p>
+   <p>
+      Hay dos aspectos de esta estructura que suelen prestarse a confusión: cada categoría apunta a <strong
+         >archivos de índice</strong
+      > escritos a mano, no a directorios de contenido, y <code>agents</code> vincula identificadores de rol con documentos
+      de perfil, un directorio de roles y no un orden de carga, de modo que vincular uno nunca provoca su lectura.
+   </p>
+   <p>
+      Dos campos solo tienen efecto si se cumple una condición. <code>viewer.theme.primary</code> se aplica solo cuando es
+      un color hexadecimal. Cualquier otro valor, incluida una cadena vacía, se informa como aviso, y el visor mantiene el
+      verde Leji. <code>viewer.theme.link</code> colorea los enlaces del cuerpo y el código en línea solo en el esquema claro.
+      Se aplica solo cuando su relación de contraste es de al menos 4,5:1 sobre cada fondo claro en el que aparecen: la página,
+      una fila alterna de tabla y el fondo del código en línea. Un valor por debajo de esa relación se informa como aviso,
+      y el visor mantiene el tono que deriva de <code>viewer.theme.primary</code>, o un tono accesible fijo cuando no se
+      define ningún primary. El esquema oscuro nunca usa un color de enlace configurado.
+   </p>
+   <div class="manifest-example">
+      <Code code={exampleRaw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
    </div>
-   <SiteFooter />
-</Base>
+
+   <p>
+      Véase <a href="/es/spec/machine-readable-surface/">la superficie legible por máquinas</a> para saber cómo se relaciona
+      el manifiesto con el índice, el registro de cambios y los perfiles, y{' '}
+      <a href="/es/spec/versioning/">versionado</a> para la clave de línea de especificación <code>leji</code>.
+   </p>
+</Doc>
 
 <style>
    .manifest-example :global(.astro-code) {

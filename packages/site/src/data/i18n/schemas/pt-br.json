@@ -101,10 +101,10 @@
       "/properties/mounts/items/properties/role/description": "Descrição em prosa do que a irmã carrega.",
       "/properties/mounts/items/properties/categories/description": "Os escopos de categoria de conteúdo que esta irmã pode atender.",
       "/properties/mounts/items/properties/topics/description": "Rótulos curtos de tópico para roteamento por relevância.",
-      "/properties/mounts/items/properties/requiredWhen/description": "As condições de tarefa em que quem lê precisa resolver este mount ou então falhar fechado."
+      "/properties/mounts/items/properties/requiredWhen/description": "As condições de tarefa em que quem lê precisa resolver este mount ou então interromper em vez de prosseguir."
     },
     "example": {
-      "source": "1fccbf70bba6d629e338183ef7f1ddae193eb5f8",
+      "source": "83a6b6af79705bc23987d8a2b9a1bd3aeba902ce",
       "strings": {
         "/entries/0/title": "Adotar a camada de contexto Leji",
         "/entries/1/title": "Glossário",
@@ -115,7 +115,7 @@
     }
   },
   "context-manifest": {
-    "source": "dbf1d5fc26c5c68854e503831edc76143697ab43",
+    "source": "099fda48ac13af8ed19bb8f2bb4e78889da8778a",
     "strings": {
       "/title": "Manifesto de contexto do Leji (leji.json)",
       "/description": "O ponto de entrada de máquina de uma camada de contexto Leji. Fica na raiz do repositório, com o nome leji.json.",
@@ -156,7 +156,7 @@
       "/properties/federation/properties/mounts/items/properties/role/description": "O que esta camada irmã carrega, em prosa, por exemplo \"contexto do lado do produto\". É para pessoas; o roteamento usa os campos estruturados abaixo.",
       "/properties/federation/properties/mounts/items/properties/categories/description": "Os escopos de categoria de conteúdo que esta irmã pode atender. São apenas metadados de roteamento; o conteúdo da irmã continua na irmã. Obrigatório para a conformidade federated.",
       "/properties/federation/properties/mounts/items/properties/topics/description": "Rótulos curtos de tópico, visíveis para a hospedeira, usados para rotear uma tarefa até esta irmã, por exemplo \"billing\", \"checkout\". São apenas metadados de roteamento.",
-      "/properties/federation/properties/mounts/items/properties/requiredWhen/description": "As condições de tarefa em que quem lê precisa resolver este mount, ou então parar e relatar contexto incompleto se não conseguir (falhar fechado). É visível para a hospedeira; não pode revelar nada que o público da hospedeira não possa ver.",
+      "/properties/federation/properties/mounts/items/properties/requiredWhen/description": "As condições de tarefa em que quem lê precisa resolver este mount, ou então parar e relatar contexto incompleto se não conseguir (interromper em vez de prosseguir). É visível para a hospedeira; não pode revelar nada que o público da hospedeira não possa ver.",
       "/properties/vendorAdapters/description": "Os arquivos de ponto de entrada de fornecedores presentes neste repositório; cada um precisa redirecionar para o perfil de boot.",
       "/properties/viewer/description": "As preferências de apresentação que o `leji viewer` lê. É configuração de conveniência, não normativa; a apresentação em si está fora do escopo normativo.",
       "/properties/viewer/properties/port/description": "A porta preferida da pré-visualização local do `leji viewer serve`. A flag --port tem precedência; o padrão é 5354 (LEJI no teclado do telefone).",
@@ -168,10 +168,10 @@
       "/properties/viewer/properties/pins/description": "As páginas fixadas no topo da barra lateral: caminhos de markdown relativos à raiz do repositório, ou {path, label} para um rótulo curado. Fixar o perfil de boot substitui a linha padrão dele.",
       "/properties/viewer/properties/groupOrder/description": "A sequência curada dos grupos da barra lateral, pelo rótulo exato de cada grupo (o H1 do arquivo de índice). Os grupos listados vêm primeiro, nesta ordem; os não listados seguem na ordem derivada.",
       "/properties/viewer/properties/theme/description": "Ajustes de tema do visualizador.",
-      "/properties/viewer/properties/theme/properties/primary/description": "A cor principal, de destaque, como uma cor CSS em hexadecimal (por exemplo \"#009F71\"). Ela comanda a moldura do visualizador, os estados ativos e os destaques dos diagramas; os links no corpo do texto e o código em linha usam o tom acessível fixo, a menos que viewer.theme.link ofereça um que passe na verificação de contraste.",
-      "/properties/viewer/properties/theme/properties/link/description": "A cor dos links, como uma cor CSS em hexadecimal (por exemplo \"#5A50F9\"). Só é aplicada aos links no corpo do texto e ao código em linha quando alcança 4,5:1 sobre o fundo do código em linha, o mais estreito dos dois fundos em que eles pousam; caso contrário o tom acessível fixo permanece e o `leji view` / `leji export` avisam.",
+      "/properties/viewer/properties/theme/properties/primary/description": "A cor principal, de destaque, como uma cor CSS em hexadecimal (por exemplo \"#009F71\"). Ela comanda a moldura do visualizador, os estados ativos e os destaques dos diagramas. Quando definida, ela também colore os links no corpo do texto, o código em linha e os títulos com um tom do próprio matiz: no esquema claro, esse tom é escurecido até alcançar 4,5:1 sobre cada fundo claro em que pousa (o código em linha fica sobre um fundo levemente tingido do mesmo matiz), e no esquema escuro é clareado em relação aos fundos escuros. Sem ela, o visualizador mantém os tons fixos do Leji.",
+      "/properties/viewer/properties/theme/properties/link/description": "A cor dos links, como uma cor CSS em hexadecimal (por exemplo \"#5A50F9\"). Só é aplicada aos links no corpo do texto e ao código em linha no esquema claro, e apenas quando alcança 4,5:1 sobre cada fundo claro em que eles pousam; caso contrário, permanece o tom derivado de viewer.theme.primary (o tom acessível fixo quando nenhum primary é definido) e o `leji view` / `leji export` avisam. O esquema escuro nunca usa a cor de link configurada.",
       "/properties/viewer/properties/theme/properties/appearance/description": "O esquema de cores em que o visualizador renderiza: `system` (o padrão) segue o sistema operacional do leitor; `light` e `dark` renderizam esse esquema em todos os sistemas. Não há um botão de alternância para o leitor; a escolha é da camada.",
-      "/properties/viewer/properties/mermaid/description": "Renderiza os blocos de código ```mermaid cercados como diagramas no visualizador. O padrão é true.",
+      "/properties/viewer/properties/mermaid/description": "Renderiza os blocos de código mermaid cercados como diagramas no visualizador. O padrão é true.",
       "/properties/viewer/properties/poweredBy/description": "Mostra o pequeno selo \"Powered by Leji\" no canto do visualizador. O padrão é true; use false para removê-lo.",
       "/properties/viewer/properties/categoryEmojis/description": "Substitui os emojis padrão exibidos ao lado de cada categoria no mapa da camada gerado. (Os grupos da barra lateral são rotulados pelo próprio H1 de cada arquivo de índice.)"
     },

@@ -13,7 +13,7 @@ Leji định nghĩa năm danh mục nội dung theo **logic**. Các danh mục p
 | `domain` | Ngôn ngữ nghiệp vụ và ngữ nghĩa sản phẩm, bằng chính lời của nhóm: những danh từ cốt lõi nghĩa là gì, chúng liên hệ với nhau ra sao, những thuật ngữ có nghĩa riêng ở đây. Bản ghi về trạng thái nghiệp vụ (tình trạng một hợp đồng, một lát cắt thị trường) cũng thuộc về đây, dưới dạng bản ghi. |
 | `system` | Kiến trúc và các bất biến của nó: ranh giới dịch vụ, quyền sở hữu dữ liệu, hợp đồng tích hợp, mô hình nhất quán, hợp đồng khi lỗi, những ràng buộc mà mọi thay đổi đều phải sống chung. Các đánh giá kỹ thuật và báo cáo hệ thống thuộc về đây, dưới dạng bản ghi. |
 | `practice` | Những quy ước và khuôn mẫu được áp dụng một cách tự động: quy ước viết code, khuôn mẫu kiểm thử, cùng những khuôn mẫu về prompt và quy trình đã được chứng minh (xem cổng đúc kết bên dưới). Bản ghi về việc áp dụng một phương pháp (một buổi retro, nhật ký chạy một runbook) thuộc về đây, dưới dạng bản ghi. |
-| `governance` | Các ràng buộc bảo vệ cho agent và các quy tắc vận hành: agent được làm gì mà không cần hỏi, việc gì cần một cổng chặn có người, quy tắc xử lý dữ liệu, điều kiện leo thang, các kiểm soát tuân thủ. Bằng chứng quản trị (nhật ký kiểm toán, một báo cáo xem xét) thuộc về đây, dưới dạng bản ghi. |
+| `governance` | Các ràng buộc bảo vệ cho agent và các quy tắc vận hành: agent được làm gì mà không cần hỏi, việc gì cần một cổng chặn có người, quy tắc xử lý dữ liệu, điều kiện chuyển lên, các kiểm soát tuân thủ. Bằng chứng quản trị (nhật ký kiểm toán, một báo cáo xem xét) thuộc về đây, dưới dạng bản ghi. |
 | `decisions` | Bản ghi có ngày tháng về lý do mọi thứ lại như hiện nay, theo [decisions.md](/vi/spec/decisions/). |
 
 ## Chủ ý và bản ghi
@@ -51,7 +51,7 @@ Hai loại này tồn tại vì tài liệu của một kho mã nguồn thật v
 - path: docs/glossary.md
 ```
 
-Trạng thái vận hành được quản trị như bản ghi; chính sách leo thang vẫn là chủ ý.
+Trạng thái vận hành được quản trị như bản ghi; chính sách chuyển lên vẫn là chủ ý.
 
 ```leji-index record
 - path: docs/operations/

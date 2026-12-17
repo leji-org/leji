@@ -378,6 +378,42 @@
         "practice",
         "decisions"
       ]
+    },
+    {
+      "id": "trust-boundary-escape-reported-first",
+      "date": "2026-11-07",
+      "type": "changed",
+      "summary": "Trust boundary: a declared path that resolves outside the root is reported as the escape before anything about its target.",
+      "paths": [
+        "docs/practice/trust-boundary.md"
+      ],
+      "categories": [
+        "practice"
+      ]
+    },
+    {
+      "id": "trust-boundary-atomic-write",
+      "date": "2026-11-22",
+      "type": "changed",
+      "summary": "The trust-boundary practice describes the atomic guarded write as it works.",
+      "paths": [
+        "docs/practice/trust-boundary.md"
+      ],
+      "categories": [
+        "practice"
+      ]
+    },
+    {
+      "id": "trust-boundary-walk-from-root",
+      "date": "2026-12-09",
+      "type": "changed",
+      "summary": "The trust-boundary practice states the write rule as the walk from the root that refuses at the first step out.",
+      "paths": [
+        "docs/practice/trust-boundary.md"
+      ],
+      "categories": [
+        "practice"
+      ]
     }
   ]
 }

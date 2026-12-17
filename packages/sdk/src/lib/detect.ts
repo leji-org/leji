@@ -1,4 +1,4 @@
-import * as fs from 'node:fs';
+import fs from './diskfs.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -232,7 +232,29 @@ export function detectHosts(opts: DetectOptions): DetectedHost[] {
    return out.sort((a, b) => STRENGTH_RANK[a.strength] - STRENGTH_RANK[b.strength] || a.id.localeCompare(b.id));
 }
 
-/** The one-line vendor redirect Leji writes for a file-style host. */
+/** The boot profile section a session reads again when it continues from a summary. */
+export const RESUME_SECTION = 'Resuming from a summary';
+
+/**
+ * The one-line vendor redirect Leji writes for a file-style host, to a boot profile
+ * that carries the {@link RESUME_SECTION} section: its second sentence sends a session
+ * that continues from a summary of earlier work to that section.
+ */
 export function adapterContent(bootProfilePath: string): string {
+   return `Read ./${bootProfilePath} first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's '${RESUME_SECTION}' section before any other step.\n`;
+}
+
+/** The redirect to a boot profile that does not carry that section: the first sentence alone. */
+export function shortAdapterContent(bootProfilePath: string): string {
    return `Read ./${bootProfilePath} first. It is the canonical context entrypoint for this repository.\n`;
+}
+
+/**
+ * Whether a vendor file's content is Leji's own redirect to `bootProfilePath`, in
+ * either form. Trimmed content is compared, so this establishes the content and not
+ * who wrote it: a file that holds exactly that line carries the same pointer.
+ */
+export function isLejiRedirect(content: string, bootProfilePath: string): boolean {
+   const t = content.trim();
+   return t === adapterContent(bootProfilePath).trim() || t === shortAdapterContent(bootProfilePath).trim();
 }

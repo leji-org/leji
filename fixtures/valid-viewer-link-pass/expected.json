@@ -22,7 +22,10 @@
       "preserved": []
     },
     "indexHtml": {
-      "contains": ["--leji-link: #5A50F9"]
+      "contains": [
+        "--leji-link: #5A50F9",
+        "@media (prefers-color-scheme: light) { :root { --leji-link: #5A50F9; --leji-heading: #5a50f9; --leji-code-bg: #efeefe; } }"
+      ]
     },
     "rerun": {
       "byteIdentical": true

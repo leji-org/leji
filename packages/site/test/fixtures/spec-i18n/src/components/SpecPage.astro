@@ -1,11 +1,20 @@
 ---
 // What one locale's specification route renders: the banner, then either the one
 // document or the whole specification in reading order. This is the shape a locale's
-// route file composes; the fixture holds it once so its three routes stay identical.
-import { buildSpecI18nFull, parseSpecI18nId, renderSpecI18nEntry, type SpecI18nPageProps } from '@site/spec-i18n';
+// route file composes; the fixture holds it once so its four routes stay identical.
+import {
+   buildSpecI18nFull,
+   FULL_SLUG,
+   parseSpecI18nId,
+   renderSpecI18nEntry,
+   specI18nPath,
+   type SpecI18nPageProps,
+} from '@site/spec-i18n';
+import { correctionLinksFor } from '@site/correction-links';
 import { specDocTitle, specPath } from '@site/data/spec-docs';
 import SpecTranslationBanner from '@site/components/SpecTranslationBanner.astro';
 import Page from '../layouts/Page.astro';
+import { FIXTURE_INDEX } from '../registry';
 import { NOTE, SPEC_BANNER } from '../strings';
 
 const { locale, entry, entries } = Astro.props as SpecI18nPageProps;
@@ -13,13 +22,16 @@ const { locale, entry, entries } = Astro.props as SpecI18nPageProps;
 const doc = entry ? parseSpecI18nId(entry.id).doc : null;
 const sections = entries ? await buildSpecI18nFull(locale, entries) : null;
 const Content = entry ? (await renderSpecI18nEntry(entry)).Content : null;
+// The banner's links come from this fixture's own index rather than the site's.
+const route = specI18nPath(locale, doc ?? FULL_SLUG);
+const links = correctionLinksFor(FIXTURE_INDEX, { key: route.replace(/\/$/, ''), locale, href: route });
 ---
 
 <Page lang={locale} title={doc ? specDocTitle(doc) : 'The Leji Specification (one page)'}>
    {
       entries && sections ? (
          <main>
-            <SpecTranslationBanner strings={SPEC_BANNER} note={NOTE} href="/spec/full/" />
+            <SpecTranslationBanner strings={SPEC_BANNER} note={NOTE} href="/spec/full/" links={links} />
             <h1>The Leji Specification</h1>
             {sections.map((section) => (
                <section class="spec-section" id={`sec-${section.id}`}>
@@ -32,7 +44,7 @@ const Content = entry ? (await renderSpecI18nEntry(entry)).Content : null;
          doc &&
          Content && (
             <main>
-               <SpecTranslationBanner strings={SPEC_BANNER} note={NOTE} href={specPath(doc)} />
+               <SpecTranslationBanner strings={SPEC_BANNER} note={NOTE} href={specPath(doc)} links={links} />
                <Content />
             </main>
          )

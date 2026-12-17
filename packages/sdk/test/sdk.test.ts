@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
    checkIndex,
@@ -19,9 +19,17 @@ import { copyTree } from './helpers/copytree.ts';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const exampleDir = path.join(repoRoot, 'examples', 'monorepo');
 
+const temps: string[] = [];
+
 function tmpdir(): string {
-   return fs.mkdtempSync(path.join(os.tmpdir(), 'leji-test-'));
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-test-'));
+   temps.push(dir);
+   return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** A temp dir that is a real git repository. Conformance evaluates the directory it
  * is given, so a layer outside a repository fails `core`'s git requirement: any test
@@ -146,15 +154,18 @@ test('the scaffolded core profile fills its escalation placeholder', async () =>
    const dir = gitTmpdir();
    const result = await initLayer({ dir, yes: true });
    const owner = result.manifest.owners.primary.name;
+   // Git with no identity yields the fallback `<named owner>`, which the prose writes
+   // with its `<` escaped so it renders as text; a name from git is written as given.
+   const inProse = owner === '<named owner>' ? `\\${owner}` : owner;
    const core = fs.readFileSync(path.join(dir, 'docs', 'agents', 'core.md'), 'utf8');
    assert.ok(
-      core.includes(`Ask the primary owner (${owner}) whenever mustAskWhen applies`),
+      core.includes(`Ask the primary owner (${inProse}) whenever mustAskWhen applies`),
       'the escalation line names the owner',
    );
    // Nothing angle-bracketed survives into the written profile: a `<...>` in an agent
    // profile is exactly what `leji validate --content` flags as a placeholder. The owner
-   // name is removed first because git with no identity yields `<named owner>`, which is
-   // the manifest's own fallback rather than an unfilled template slot.
+   // name is removed first because the fallback is the manifest's own placeholder
+   // rather than an unfilled template slot.
    assert.equal(core.replaceAll(owner, '').includes('<'), false, core);
 });
 
@@ -208,7 +219,7 @@ test('freshness reports expired horizons', () => {
    const invariants = path.join(dir, 'docs', 'system', 'invariants.md');
    fs.writeFileSync(
       invariants,
-      fs.readFileSync(invariants, 'utf8').replace('reviewAfter: 2026-12-10', 'reviewAfter: 2020-01-01'),
+      fs.readFileSync(invariants, 'utf8').replace(/reviewAfter: [0-9-]+/, 'reviewAfter: 2020-01-01'),
    );
    const { manifest } = loadManifest(dir);
    const report = freshnessReport(dir, manifest!);

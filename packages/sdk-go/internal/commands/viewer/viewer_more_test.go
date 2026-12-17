@@ -60,6 +60,7 @@ func writeUnder(t *testing.T, dir, rel, text string) {
 
 func TestGenerateViewerProjectsViewer(t *testing.T) {
 	dir := exampleCopy(t)
+	os.Remove(filepath.Join(dir, "docs", "overview.md")) // drop the example's own overview so the seed runs
 	m := manifest.LoadManifest(dir).Manifest
 	res, err := GenerateViewer(dir, m)
 	if err != nil {
@@ -117,6 +118,8 @@ func TestGenerateViewerProjectsViewer(t *testing.T) {
 	want = append(want, rootDir+"/overview.md")
 	want = append(want, viewerRel+"/_manifest.md")
 	want = append(want, viewerRel+"/_decisions.md")
+	want = append(want, viewerRel+"/_routes.json")
+	want = append(want, viewerRel+"/_404.md")
 	if len(res.Written) != len(want) {
 		t.Fatalf("written = %v, want %v", res.Written, want)
 	}
@@ -193,8 +196,226 @@ func TestBuildSidebarProjection(t *testing.T) {
 	}
 }
 
+func TestBuildSidebarGroupsLabelsAGovernedProfileByName(t *testing.T) {
+	wd, _ := os.Getwd()
+	src := filepath.Join(wd, "..", "..", "..", "..", "..", "fixtures", "valid-sidebar-profile-label")
+	// groupsOf builds the sidebar of a fixture copy whose governed profile's name is
+	// rewritten to the YAML value given; an empty one keeps the fixture's.
+	groupsOf := func(t *testing.T, name string) map[string][]SidebarEntry {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.CopyFS(dir, withoutLeji{os.DirFS(src)}); err != nil {
+			t.Fatalf("copy fixture: %v", err)
+		}
+		if name != "" {
+			profile := filepath.Join(dir, "docs", "roles", "planner.md")
+			text, err := os.ReadFile(profile)
+			if err != nil {
+				t.Fatalf("read profile: %v", err)
+			}
+			blanked := strings.Replace(string(text), "name: Plan Writer", "name: "+name, 1)
+			if err := os.WriteFile(profile, []byte(blanked), 0o644); err != nil {
+				t.Fatalf("write profile: %v", err)
+			}
+		}
+		m := manifest.LoadManifest(dir).Manifest
+		idx, err := indexgen.WriteIndex(dir, m)
+		if err != nil || idx.Index == nil {
+			t.Fatalf("WriteIndex: %v", err)
+		}
+		byLabel := map[string][]SidebarEntry{}
+		for _, g := range BuildSidebarGroups(dir, m, idx.Index.Entries) {
+			byLabel[g.Label] = g.Entries
+		}
+		return byLabel
+	}
+
+	groups := groupsOf(t, "")
+	// docs/roles/planner.md is bound in `agents` and claimed by the governance
+	// index; its frontmatter name labels it, as the Agents group labels a profile.
+	// The plain document beside it keeps the filename label.
+	wantRoles := []SidebarEntry{{Rel: "roles/planner.md", Title: "Plan Writer"}, {Rel: "roles/charter.md", Title: "Charter"}}
+	if !slices.Equal(groups["Roles"], wantRoles) {
+		t.Fatalf("Roles entries: got %v, want %v", groups["Roles"], wantRoles)
+	}
+	// The Agents group keeps its members, the bound profile outside the directory
+	// not among them.
+	wantAgents := []SidebarEntry{{Rel: "agents/reviewer.md", Title: "Release Reviewer"}}
+	if !slices.Equal(groups["🤖 Agents"], wantAgents) {
+		t.Fatalf("Agents entries: got %v, want %v", groups["🤖 Agents"], wantAgents)
+	}
+	// A governed profile whose name is blank falls back to the filename.
+	if roles := groupsOf(t, `" "`)["Roles"]; len(roles) == 0 || roles[0].Title != "Planner" {
+		t.Fatalf("blank name: got Roles entries %v, want the first titled Planner", roles)
+	}
+	// So does one whose name is a lone BOM: the reference blank-checks with JS
+	// `.trim()`, which strips U+FEFF.
+	if roles := groupsOf(t, "\ufeff")["Roles"]; len(roles) == 0 || roles[0].Title != "Planner" {
+		t.Fatalf("BOM-only name: got Roles entries %q, want the first titled Planner", roles)
+	}
+}
+
+// The four label trims are the reference's JS `.trim()`, which strips U+FEFF where
+// strings.TrimSpace keeps it.
+func TestSidebarLabelTrimsMatchTheReference(t *testing.T) {
+	wd, _ := os.Getwd()
+	src := filepath.Join(wd, "..", "..", "..", "..", "..", "fixtures", "valid-sidebar-profile-label")
+	// groupsOf builds the sidebar of a fixture copy with one file rewritten.
+	groupsOf := func(t *testing.T, rel string, rewrite func(string) string) map[string][]SidebarEntry {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.CopyFS(dir, withoutLeji{os.DirFS(src)}); err != nil {
+			t.Fatalf("copy fixture: %v", err)
+		}
+		target := filepath.Join(dir, filepath.FromSlash(rel))
+		text, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if err := os.WriteFile(target, []byte(rewrite(string(text))), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+		m := manifest.LoadManifest(dir).Manifest
+		idx, err := indexgen.WriteIndex(dir, m)
+		if err != nil || idx.Index == nil {
+			t.Fatalf("WriteIndex: %v", err)
+		}
+		byLabel := map[string][]SidebarEntry{}
+		for _, g := range BuildSidebarGroups(dir, m, idx.Index.Entries) {
+			byLabel[g.Label] = g.Entries
+		}
+		return byLabel
+	}
+	m := &manifest.Manifest{RootPath: "docs/", BootProfilePath: "docs/boot-profile.md"}
+	linesOf := func(g SidebarGroup) []string {
+		return strings.Split(BuildSidebar(m, []SidebarGroup{g}, nil, nil, false), "\n")
+	}
+
+	t.Run("a governed document whose title is a lone BOM falls back to the filename", func(t *testing.T) {
+		roles := groupsOf(t, "docs/roles/charter.md", func(s string) string { return "---\ntitle: \ufeff\n---\n" + s })["Roles"]
+		want := SidebarEntry{Rel: "roles/charter.md", Title: "Charter"}
+		if len(roles) < 2 || roles[1] != want {
+			t.Fatalf("got Roles entries %q, want the second %q", roles, want)
+		}
+	})
+	t.Run("an index file's H1 ending in a BOM labels its group without it", func(t *testing.T) {
+		groups := groupsOf(t, "docs/context/governance.md", func(s string) string {
+			return strings.Replace(s, "# Roles\n", "# Roles\ufeff\n", 1)
+		})
+		want := []SidebarEntry{{Rel: "roles/planner.md", Title: "Plan Writer"}, {Rel: "roles/charter.md", Title: "Charter"}}
+		if !slices.Equal(groups["Roles"], want) {
+			t.Fatalf("got groups %q, want Roles holding %q", groups, want)
+		}
+	})
+	t.Run("an index file's H1 is matched as the reference's regex matches it", func(t *testing.T) {
+		// JS `\s` matches U+00A0 and not U+0085, where RE2's `\s` matches neither:
+		// `#` then U+00A0 is an H1, and the U+0085 after `# ` stays in the label.
+		want := []SidebarEntry{{Rel: "roles/planner.md", Title: "Plan Writer"}, {Rel: "roles/charter.md", Title: "Charter"}}
+		for _, c := range []struct{ h1, label string }{{"#\u00a0Roles\n", "Roles"}, {"# \u0085Roles\n", "\u0085Roles"}} {
+			groups := groupsOf(t, "docs/context/governance.md", func(s string) string {
+				return strings.Replace(s, "# Roles\n", c.h1, 1)
+			})
+			if !slices.Equal(groups[c.label], want) {
+				t.Errorf("H1 %q: got groups %q, want %q holding %q", c.h1, groups, c.label, want)
+			}
+		}
+	})
+	t.Run("a group directory ending in a BOM prettifies without it", func(t *testing.T) {
+		lines := linesOf(SidebarGroup{Label: "Roles", Entries: []SidebarEntry{
+			{Rel: "roles/a.md", Title: "A"},
+			{Rel: "roles/sub\ufeff/b.md", Title: "B"},
+		}})
+		if !slices.Contains(lines, "  - **Sub**") || slices.ContainsFunc(lines, func(l string) bool { return strings.Contains(l, "Sub\ufeff") }) {
+			t.Fatalf("want the directory labeled Sub without the BOM, got %q", lines)
+		}
+	})
+	t.Run("a group label ending in a BOM still hoists its matching directory", func(t *testing.T) {
+		// A pin: the label key drops every character but letters, digits and spaces
+		// before it trims, so the BOM is gone either way.
+		lines := linesOf(SidebarGroup{Label: "Roles\ufeff", Entries: []SidebarEntry{
+			{Rel: "roles/roles/a.md", Title: "A"},
+			{Rel: "roles/b.md", Title: "B"},
+		}})
+		if slices.Contains(lines, "  - **Roles**") || !slices.Contains(lines, "  - [A](/roles/roles/a.md)") {
+			t.Fatalf("want the roles level hoisted and A at the first indent, got %q", lines)
+		}
+	})
+	t.Run("an index file's `#` line with nothing after it is no heading", func(t *testing.T) {
+		members := []string{"roles/planner.md", "roles/charter.md"}
+		label := func(entries map[string][]SidebarEntry) (string, bool) {
+			for l, es := range entries {
+				var rels []string
+				for _, e := range es {
+					rels = append(rels, e.Rel)
+				}
+				if slices.Equal(rels, members) {
+					return l, true
+				}
+			}
+			return "", false
+		}
+		governance := "docs/context/governance.md"
+		for _, c := range []struct {
+			input   string
+			rewrite func(string) string
+			want    string
+		}{
+			{"#   , then prose", func(s string) string { return strings.Replace(s, "# Roles\n", "#   \n", 1) }, "governance"},
+			{`#   \n# Roles`, func(s string) string { return strings.Replace(s, "# Roles\n", "#   \n# Roles\n", 1) }, "Roles"},
+			{`#\nRoles`, func(s string) string { return strings.Replace(s, "# Roles\n", "#\nRoles\n", 1) }, "governance"},
+			{"the body ends in #   ", func(s string) string { return strings.Replace(s, "# Roles\n", "", 1) + "#   " }, "governance"},
+		} {
+			if got, ok := label(groupsOf(t, governance, c.rewrite)); !ok || got != c.want {
+				t.Errorf("%s: got label %q (found %v), want %q", c.input, got, ok, c.want)
+			}
+		}
+		// An index file moved to a name that prettifies to nothing labels its group with the name.
+		for _, c := range []struct{ name, want string }{{"--.md", "--"}, {".md", ".md"}} {
+			dir := t.TempDir()
+			if err := os.CopyFS(dir, withoutLeji{os.DirFS(src)}); err != nil {
+				t.Fatalf("copy fixture: %v", err)
+			}
+			moved := "docs/context/" + c.name
+			text, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(governance)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(moved)), []byte(strings.Replace(string(text), "# Roles\n", "#   \n", 1)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(dir, filepath.FromSlash(governance))); err != nil {
+				t.Fatal(err)
+			}
+			manifestPath := filepath.Join(dir, "leji.json")
+			raw, err := os.ReadFile(manifestPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(manifestPath, []byte(strings.Replace(string(raw), `"`+governance+`"`, `"`+moved+`"`, 1)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			mm := manifest.LoadManifest(dir).Manifest
+			if mm == nil {
+				t.Fatalf("the manifest naming %s must load", moved)
+			}
+			idx, err := indexgen.WriteIndex(dir, mm)
+			if err != nil || idx.Index == nil {
+				t.Fatalf("WriteIndex: %v", err)
+			}
+			byLabel := map[string][]SidebarEntry{}
+			for _, g := range BuildSidebarGroups(dir, mm, idx.Index.Entries) {
+				byLabel[g.Label] = g.Entries
+			}
+			if got, ok := label(byLabel); !ok || got != c.want {
+				t.Errorf("%s: #   , then prose: got label %q (found %v), want %q", moved, got, ok, c.want)
+			}
+		}
+	})
+}
+
 func TestGenerateViewerSeedsOverviewWithEmptyMarkers(t *testing.T) {
 	dir := exampleCopy(t)
+	os.Remove(filepath.Join(dir, "docs", "overview.md")) // drop the example's own overview so the seed runs
 	m := manifest.LoadManifest(dir).Manifest
 	if _, err := GenerateViewer(dir, m); err != nil {
 		t.Fatalf("GenerateViewer: %v", err)
@@ -228,6 +449,7 @@ func TestGenerateViewerSeedsOverviewWithEmptyMarkers(t *testing.T) {
 
 func TestGenerateViewerRendersTheMapAndNeverWritesTheSource(t *testing.T) {
 	dir := exampleCopy(t)
+	os.Remove(filepath.Join(dir, "docs", "overview.md")) // drop the example's own overview so the seed runs
 	m := manifest.LoadManifest(dir).Manifest
 	if _, err := GenerateViewer(dir, m); err != nil {
 		t.Fatalf("GenerateViewer: %v", err)
@@ -877,6 +1099,198 @@ func TestGenerateViewerAcceptsALinkThatClearsTheFloor(t *testing.T) {
 	}
 }
 
+// The tones a context layer's primary derives. A context layer that sets viewer.theme.primary gets
+// its link, inline-code and heading tones from that color's hue: shaded toward black
+// in the light scheme and tinted toward white in the dark one, at the smallest step
+// that reaches 4.5:1 on every ground the tone lands on. These cases hold the
+// derivation to that sentence; the contrast arithmetic is wcagContrast, this file's
+// own. Mirrors packages/sdk/test/viewer-tones.test.ts.
+
+var (
+	toneLightGrounds = []string{"#ffffff", "#f8f8f8"}
+	toneDarkGrounds  = []string{"#161e1d", "#1b2422"}
+)
+
+func clearsAll(tone string, grounds []string) bool {
+	for _, g := range grounds {
+		if wcagContrast(tone, g) < 4.5 {
+			return false
+		}
+	}
+	return true
+}
+
+// assertSmallestStep finds the step that produced tone from base and proves it is
+// the smallest: the tone clears every ground, and the step below it does not.
+func assertSmallestStep(t *testing.T, label string, base srgb, step func(srgb, int) srgb, tone string, grounds []string) {
+	t.Helper()
+	if !regexp.MustCompile(`^#[0-9a-f]{6}$`).MatchString(tone) {
+		t.Fatalf("%s: %q is not a lowercase #rrggbb value", label, tone)
+	}
+	n := 0
+	for n <= 100 && toHex(step(base, n)) != tone {
+		n++
+	}
+	if n > 100 {
+		t.Fatalf("%s: %s is not a step of the primary's own hue", label, tone)
+	}
+	for _, g := range grounds {
+		if r := wcagContrast(tone, g); r < 4.5 {
+			t.Errorf("%s: %s is %.2f:1 on %s, below 4.5:1", label, tone, r, g)
+		}
+	}
+	if clearsAll(toHex(base), grounds) {
+		if tone != toHex(base) {
+			t.Errorf("%s: a primary that clears is used unshaded, got %s", label, tone)
+		}
+	} else if clearsAll(toHex(step(base, n-1)), grounds) {
+		t.Errorf("%s: step %d already cleared", label, n-1)
+	}
+}
+
+// Orange, a dark blue, the Leji green, yellow, and a 4-digit hex with alpha, which
+// the derivation reads composited over white.
+func TestDerivedTonesClearTheFloorAtTheSmallestStep(t *testing.T) {
+	for _, primary := range []string{"#F97316", "#2244AA", "#009F71", "#FFFF00", "#F978"} {
+		base, ok := parseAccentColor(primary)
+		if !ok {
+			t.Fatalf("%s does not resolve", primary)
+		}
+		tones, ok := deriveTones(primary)
+		if !ok {
+			t.Fatalf("%s derives no tones", primary)
+		}
+		// The light code ground is the primary tinted 90 steps toward white.
+		if want := toHex(tint(base, 90)); tones.lightCodeBg != want {
+			t.Errorf("%s: code ground %s, want the 90-step tint %s", primary, tones.lightCodeBg, want)
+		}
+		assertSmallestStep(t, primary+" light", base, shade, tones.lightLink, append([]string{tones.lightCodeBg}, toneLightGrounds...))
+		assertSmallestStep(t, primary+" dark", base, tint, tones.darkLink, toneDarkGrounds)
+	}
+}
+
+// Each scheme has a primary that clears unshaded. The dark blue has to be lightened
+// for the dark scheme, and the sidebar ground is the lighter of the two it lands on,
+// so it is the one the step is set by.
+func TestDerivedTonesExerciseBothBranchesInEachScheme(t *testing.T) {
+	blue, _ := deriveTones("#2244AA")
+	yellow, _ := deriveTones("#FFFF00")
+	if blue.lightLink != "#2244aa" {
+		t.Errorf("a dark blue reads on the light grounds as it is, got %s", blue.lightLink)
+	}
+	if yellow.darkLink != "#ffff00" {
+		t.Errorf("yellow reads on the dark grounds as it is, got %s", yellow.darkLink)
+	}
+	if blue.darkLink != "#7287c9" {
+		t.Errorf("#2244AA dark tone = %s, want #7287c9", blue.darkLink)
+	}
+	for _, g := range toneDarkGrounds {
+		if r := wcagContrast(blue.darkLink, g); r < 4.5 {
+			t.Errorf("%s is %.2f:1 on %s, below 4.5:1", blue.darkLink, r, g)
+		}
+	}
+	// The derived values the three SDKs share.
+	if orange, _ := deriveTones("#F97316"); orange != (themeTones{lightLink: "#b35310", lightCodeBg: "#fef1e8", darkLink: "#f97316"}) {
+		t.Errorf("#F97316 derives %+v", orange)
+	}
+}
+
+func TestDerivedTonesFromAValueThatNamesNoColor(t *testing.T) {
+	for _, value := range []string{"rebeccapurple", "#12345", "", "currentColor"} {
+		if _, ok := deriveTones(value); ok {
+			t.Errorf("%q derives tones", value)
+		}
+	}
+}
+
+// 150 shaded one step is 148.5. Truncating it gives 148 and rounding it gives 149;
+// the three SDKs have to agree, so the step is integer arithmetic that rounds half
+// up, and this is the case that tells the two readings apart.
+func TestToneStepRoundsHalfUpInIntegers(t *testing.T) {
+	grey := srgb{150, 150, 150}
+	for _, tc := range []struct {
+		label     string
+		got, want srgb
+	}{
+		{"the shade rounds 148.5 up to 149, never 148", shade(grey, 1), srgb{149, 149, 149}},
+		{"the tint of 150 by one step is 151.05, so 151", tint(grey, 1), srgb{151, 151, 151}},
+		{"step 0 is the color itself", shade(grey, 0), grey},
+		{"step 100 is black", shade(grey, 100), srgb{0, 0, 0}},
+		{"and white", tint(grey, 100), srgb{255, 255, 255}},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: got %+v", tc.label, tc.got)
+		}
+	}
+}
+
+// #6E6E6E reaches 4.52:1 on the fixed mint ground, which a context layer without a primary
+// paints, and 4.32:1 on the tint #2244AA derives, which this context layer paints. A guard
+// that kept measuring on the mint would admit a link its own inline code cannot
+// carry; this one refuses it, and the derived tone stands.
+func TestLinkGuardMeasuresOnTheTintAPrimaryDerives(t *testing.T) {
+	primary, gray := "#2244AA", "#6E6E6E"
+	tones, _ := deriveTones(primary)
+	if r := wcagContrast(gray, "#E8F4EE"); math.Abs(r-4.52) >= 0.01 {
+		t.Errorf("%s on the mint ground = %.2f, want 4.52", gray, r)
+	}
+	if r := wcagContrast(gray, tones.lightCodeBg); math.Abs(r-4.32) >= 0.01 {
+		t.Errorf("%s on %s = %.2f, want 4.32", gray, tones.lightCodeBg, r)
+	}
+
+	dir := exampleCopy(t)
+	m := manifest.LoadManifest(dir).Manifest
+	m.Viewer = &manifest.Viewer{Theme: &manifest.Theme{Primary: &primary, Link: &gray}}
+	res, err := GenerateViewer(dir, m)
+	if err != nil {
+		t.Fatalf("GenerateViewer: %v", err)
+	}
+	warnings := linkWarnings(res.Findings)
+	if len(warnings) != 1 || warnings[0].Severity != findings.Warning {
+		t.Fatalf("expected one contrast warning, got %+v", warnings)
+	}
+	const want = `viewer.theme.link "#6E6E6E" reaches 4.32:1 against the inline-code ground; body links keep the tone the primary derives`
+	if warnings[0].Message != want {
+		t.Errorf("message = %q, want %q", warnings[0].Message, want)
+	}
+	page, err := os.ReadFile(filepath.Join(dir, ".leji", "viewer", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(page), "--leji-link: "+tones.lightLink+";") {
+		t.Error("the derived tone stands")
+	}
+	if strings.Contains(string(page), gray) {
+		t.Error("the refused link is emitted nowhere")
+	}
+}
+
+// A context layer that sets no viewer.theme keeps the stylesheets' fixed tones: the page
+// declares none of its own and the config block carries no lejiTones.
+func TestGenerateViewerWithNoThemeEmitsNoTones(t *testing.T) {
+	dir := exampleCopy(t)
+	m := manifest.LoadManifest(dir).Manifest
+	m.Viewer = nil
+	res, err := GenerateViewer(dir, m)
+	if err != nil {
+		t.Fatalf("GenerateViewer: %v", err)
+	}
+	for _, f := range res.Findings {
+		if strings.HasPrefix(f.Rule, "viewer-theme") {
+			t.Errorf("unexpected finding %s: %s", f.Rule, f.Message)
+		}
+	}
+	page, err := os.ReadFile(filepath.Join(dir, ".leji", "viewer", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"--leji-link:", "--leji-heading:", "--leji-code-bg:", "lejiTones"} {
+		if strings.Contains(string(page), token) {
+			t.Errorf("the page carries %s", token)
+		}
+	}
+}
+
 // A manifest label carrying HTML reaches the generated sidebar verbatim, so the
 // angle brackets are escaped there.
 func TestGenerateViewerEscapesHTMLInSidebarLabels(t *testing.T) {
@@ -1318,8 +1732,8 @@ func TestBuildDecisionsPageEmptyViewerTitle(t *testing.T) {
 	}
 }
 
-// JS `.trim()` counts U+FEFF and the U+2000 block as whitespace; Go's
-// strings.TrimSpace does not. The reference blank-checks the decision title and the
+// JS `.trim()` counts U+FEFF as whitespace; Go's strings.TrimSpace does not. The
+// reference blank-checks the decision title and the
 // supersession pointer with `.trim()`, so a BOM-only value is blank to it: the title
 // falls back to the file name and the pointer cell renders empty.
 func TestBuildDecisionsPageBlankChecksUseJSTrim(t *testing.T) {

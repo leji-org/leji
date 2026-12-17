@@ -1,6 +1,7 @@
 package initcmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -10,10 +11,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/leji-org/leji/packages/sdk-go/internal/detect"
 	"github.com/leji-org/leji/packages/sdk-go/internal/ecosystem"
 	"github.com/leji-org/leji/packages/sdk-go/internal/fsx"
+	"github.com/leji-org/leji/packages/sdk-go/internal/git"
 	"github.com/leji-org/leji/packages/sdk-go/internal/manifest"
 )
 
@@ -118,17 +121,17 @@ var startSubject = map[string]string{
 const (
 	startHeading = "Setup for this clone"
 
-	textCLIUndeclared          = "not declared in this repository"
-	textMCPNone                = "no coding agent detected"
-	textMCPSharedOther         = "none for this host"
-	textMCPSharedNoHost        = "no host selected"
-	textHookNoGit              = "not a git repository"
-	textHookAbsentPersonal     = "none yet (per clone)"
-	textSummaryComplete        = "Setup complete."
-	textOfferHook              = "Install the pre-commit hook for this clone (validate + index --check)?"
-	textOfferHookFailed        = "The hook could not be written here; add it yourself:"
-	textOfferPrompt            = "Y/n"
-	startPreflightAgentFixLine = "leji start --agent <name>"
+	textCLIUndeclared      = "not declared in this repository"
+	textMCPNone            = "no coding agent detected"
+	textMCPSharedOther     = "none for this host"
+	textMCPSharedNoHost    = "no host selected"
+	textHookNoGit          = "not a git repository"
+	textHookNoAnswer       = git.NoAnswerText
+	textHookAbsentPersonal = "none yet (per clone)"
+	textSummaryComplete    = "Setup complete."
+	textOfferHook          = "Install the pre-commit hook for this clone (validate + index --check)?"
+	textOfferHookFailed    = "The hook could not be written here; add it yourself:"
+	textOfferPrompt        = "y/N"
 )
 
 func textCLIOk(version, runner string) string {
@@ -176,12 +179,41 @@ func textMCPUnresolved(hosts []string) string {
 	return "pick one: " + strings.Join(hosts, ", ")
 }
 
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9@%_+=:,./-]+$`)
+
+// shellQuote is s as one word for a POSIX shell: bare when every character is safe
+// there, else single-quoted, each ' inside closing the quote, written \', and
+// reopening it.
+func shellQuote(s string) string {
+	if shellSafe.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// textMCPPick is the unresolved row's fixes: `leji start` asks which on a terminal,
+// and each `doctor --agent` form answers for one host. root is the inspected root when
+// it is not the working directory, else "": every line then names it, quoted for the
+// shell, so each works from where the reader stands.
+func textMCPPick(ids []string, root string) []string {
+	out := []string{"leji start"}
+	for _, id := range ids {
+		out = append(out, "leji doctor --agent "+id)
+	}
+	if root != "" {
+		for i := range out {
+			out[i] += " --root " + shellQuote(root)
+		}
+	}
+	return out
+}
+
 func textMCPSharedPresent(file string) string {
-	return file + " committed"
+	return "found at the repository root: " + file
 }
 
 func textMCPSharedAbsent(file string) string {
-	return "no " + file + " committed"
+	return "not found at the repository root: " + file
 }
 
 func textHookCurrent(target string) string {
@@ -559,15 +591,84 @@ func personalMcpAdd(hostID string) (string, []string) {
 	return spec.Bins[0], argv
 }
 
-func mcpRow(root string, host *StartHost, detected []detect.DetectedHost, hio *HandoffIO) Check {
+// sharedFileMaxBytes is the largest shared file read as a registration. A host writes
+// a few hundred bytes.
+const sharedFileMaxBytes = 1024 * 1024
+
+// sharedFileRegisters reports whether a project-scope file at the repository root
+// names the server: by the host's own contract that file IS a registration, whatever the
+// host's query answers. Read containment-first, so a link out of the root is never
+// read; a file that is unreadable, over the size cap, not strict UTF-8, not JSON, or
+// without the key registers nothing and is no finding of its own. ReadTextWithin
+// returns the file's bytes unchanged, so both bounds apply to them: the bounds are
+// what keep the three implementations' readers agreeing on the same file.
+func sharedFileRegisters(root, rel string) bool {
+	text, ok := fsx.ReadTextWithin(root, filepath.Join(root, rel))
+	if !ok || len(text) > sharedFileMaxBytes || !utf8.ValidString(text) {
+		return false
+	}
+	var doc any
+	if json.Unmarshal([]byte(text), &doc) != nil {
+		return false
+	}
+	top, _ := doc.(map[string]any)
+	servers, _ := top["mcpServers"].(map[string]any)
+	_, found := servers[detect.MCPServerName]
+	return found
+}
+
+// isRegistered reports whether the server is registered for host: its own query
+// exits 0, or, failing that, its shared file at the repository root names the server.
+func isRegistered(root string, host StartHost, hio *HandoffIO) bool {
+	spec := detect.SpecByID(host.ID)
+	if spec != nil && len(spec.McpCheck) > 0 && hio != nil && hio.Run != nil {
+		res := hio.Run(host.Bin, spec.McpCheck, root, RunOptions{Quiet: true})
+		if res.Started && res.Err == nil {
+			return true
+		}
+	}
+	return spec != nil && spec.McpSharedFile != "" && sharedFileRegisters(root, spec.McpSharedFile)
+}
+
+// registeredHosts is, with no host selected and several launchable, the hosts this
+// machine shows registered, in launch order: the MCP rows answer for them instead of
+// asking which. Empty in every other case. It feeds the report only; nothing is
+// offered or launched from it.
+func registeredHosts(root string, host *StartHost, detected []detect.DetectedHost, hio *HandoffIO) []StartHost {
+	if host != nil {
+		return nil
+	}
+	launchable := StartHosts(detected)
+	if len(launchable) < 2 {
+		return nil
+	}
+	var out []StartHost
+	for _, h := range launchable {
+		if isRegistered(root, h, hio) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func mcpRow(root string, host *StartHost, detected []detect.DetectedHost, registered []StartHost, hio *HandoffIO, fixRoot string) Check {
 	if host == nil {
 		launchable := StartHosts(detected)
 		if len(launchable) > 1 {
+			if len(registered) > 0 {
+				names := make([]string, 0, len(registered))
+				for _, h := range registered {
+					names = append(names, h.Name)
+				}
+				return newCheck(CheckMCP, "ok", textMCPRegistered(strings.Join(names, ", ")), nil)
+			}
 			names := make([]string, 0, len(launchable))
+			ids := make([]string, 0, len(launchable))
 			for _, h := range launchable {
 				names = append(names, h.Name)
+				ids = append(ids, h.ID)
 			}
-			return newCheck(CheckMCP, "unresolved", textMCPUnresolved(names), []string{startPreflightAgentFixLine})
+			return newCheck(CheckMCP, "unresolved", textMCPUnresolved(names), textMCPPick(ids, fixRoot))
 		}
 		// A host Leji cannot register for is still worth a row: the person can add the
 		// standard configuration by hand, which is the only fix that exists for it.
@@ -584,12 +685,8 @@ func mcpRow(root string, host *StartHost, detected []detect.DetectedHost, hio *H
 		}
 		return newCheck(CheckMCP, "skipped", textMCPNone, nil)
 	}
-	spec := detect.SpecByID(host.ID)
-	if spec != nil && len(spec.McpCheck) > 0 && hio != nil && hio.Run != nil {
-		res := hio.Run(host.Bin, spec.McpCheck, root, RunOptions{Quiet: true})
-		if res.Started && res.Err == nil {
-			return newCheck(CheckMCP, "ok", textMCPRegistered(host.Name), nil)
-		}
+	if isRegistered(root, *host, hio) {
+		return newCheck(CheckMCP, "ok", textMCPRegistered(host.Name), nil)
 	}
 	bin, argv := personalMcpAdd(host.ID)
 	var fix []string
@@ -603,15 +700,28 @@ func mcpRow(root string, host *StartHost, detected []detect.DetectedHost, hio *H
 // repository root.
 func committedFile(root, rel string) bool {
 	abs := filepath.Join(root, rel)
-	info, err := os.Stat(abs)
-	if err != nil || !info.Mode().IsRegular() {
+	if !fsx.ResolvedWithinRoot(root, abs) {
 		return false
 	}
-	return fsx.ResolvedWithinRoot(root, abs)
+	info, err := os.Stat(abs)
+	return err == nil && info.Mode().IsRegular()
 }
 
-func mcpSharedRow(root string, host *StartHost) Check {
+func mcpSharedRow(root string, selected *StartHost, registered []StartHost) Check {
+	// With no host selected, the first registered host that has a shared form answers.
+	host := selected
 	if host == nil {
+		for i := range registered {
+			if s := detect.SpecByID(registered[i].ID); s != nil && s.McpSharedFile != "" {
+				host = &registered[i]
+				break
+			}
+		}
+	}
+	if host == nil {
+		if len(registered) > 0 {
+			return newCheck(CheckMCPShared, "n/a", textMCPSharedOther, nil)
+		}
 		return newCheck(CheckMCPShared, "n/a", textMCPSharedNoHost, nil)
 	}
 	spec := detect.SpecByID(host.ID)
@@ -627,29 +737,43 @@ func mcpSharedRow(root string, host *StartHost) Check {
 
 var hookFix = []string{"leji ci --hooks"}
 
-func hookRow(status HookReport) Check {
+// hookRow is the Git hook row. Where git names no hooks directory, the row says there is
+// no repository only when root has none; otherwise git gave no answer.
+func hookRow(status HookReport, root string) Check {
 	if status.Ownership == "no-git" {
-		return newCheck(CheckHook, "missing", textHookNoGit, nil)
+		if git.Answer(root) == git.NoRepository {
+			return newCheck(CheckHook, "missing", textHookNoGit, nil)
+		}
+		return newCheck(CheckHook, "missing", textHookNoAnswer, nil)
 	}
 	if status.State == "current" {
 		return newCheck(CheckHook, "ok", textHookCurrent(status.Path), nil)
 	}
+	// `leji ci --hooks` adds the block to a shell hook of the repository's own; a hook it
+	// refuses to write (not a POSIX shell script) gets the block to paste instead, so the
+	// row never names a command that would decline.
 	if status.Ownership == "personal" {
 		if status.State == "absent" {
 			return newCheck(CheckHook, "missing", textHookAbsentPersonal, hookFix)
 		}
-		return newSnippetCheck(CheckHook, "missing", textHookForeign(status.Path), strings.Split(status.Snippet, "\n"))
+		if status.NonShell {
+			return newSnippetCheck(CheckHook, "missing", textHookForeign(status.Path), strings.Split(status.Snippet, "\n"))
+		}
+		return newCheck(CheckHook, "missing", textHookForeign(status.Path), hookFix)
 	}
 	if status.Ownership == "shared" {
+		if status.NonShell {
+			return newSnippetCheck(CheckHook, "shared-gap", textHookForeign(status.Path), strings.Split(status.Snippet, "\n"))
+		}
 		return newCheck(CheckHook, "shared-gap", textHookAbsentShared(status.Path), hookFix)
 	}
 	if status.Ownership == "outside-root" {
 		// A linked worktree's hooks live in the common git directory, outside this
 		// working tree. It is still per-clone state, but the writer refuses anything
-		// outside the repository root, so the only honest answer is the snippet.
+		// outside the repository root, so the only honest answer is the block.
 		return newSnippetCheck(CheckHook, "missing", textHookOutsideRoot(status.Path), strings.Split(status.Snippet, "\n"))
 	}
-	// Outside the repository entirely: reported with the snippet, never written.
+	// Outside the repository entirely: reported with the block, never written.
 	return newSnippetCheck(CheckHook, "missing", textHookExternal(status.Path), strings.Split(status.Snippet, "\n"))
 }
 
@@ -670,19 +794,30 @@ var readyIDs = map[string]bool{CheckCLI: true, CheckMCP: true, CheckHook: true}
 var readyStatuses = map[string]bool{"ok": true, "skipped": true, "n/a": true}
 
 // RunPreflight runs every check, in the fixed order, writing nothing. The only child
-// processes are the bounded version probe and the host's own registration query, both
-// through the injectable IO.
+// processes are the bounded version probe and the hosts' own registration queries (the
+// selected host's, or each launchable host's when none was selected), all through the
+// injectable IO.
 func RunPreflight(opts PreflightOptions, hio *HandoffIO) PreflightResult {
-	root, err := filepath.Abs(opts.Root)
+	root, err := fsx.Absolute(opts.Root)
 	if err != nil {
 		root = opts.Root
 	}
+	// A printed command names the root as it was given, unless that root is the working
+	// directory itself (compared resolved, so another spelling of it still is).
+	fixRoot := opts.Root
+	if cwd, err := os.Getwd(); err == nil && fsx.GuardRoot(root) == fsx.GuardRoot(cwd) {
+		fixRoot = ""
+	}
 	hook := HookStatus(root, ecosystem.RunnerArgv(opts.Report))
+	// The version probe runs first and the registration queries after it, in that fixed
+	// order; both MCP rows then read the one answer.
+	cli := cliRow(root, opts.Manifest, opts.Report, hio)
+	registered := registeredHosts(root, opts.Host, opts.Detected, hio)
 	checks := []Check{
-		cliRow(root, opts.Manifest, opts.Report, hio),
-		mcpRow(root, opts.Host, opts.Detected, hio),
-		mcpSharedRow(root, opts.Host),
-		hookRow(hook),
+		cli,
+		mcpRow(root, opts.Host, opts.Detected, registered, hio, fixRoot),
+		mcpSharedRow(root, opts.Host, registered),
+		hookRow(hook, root),
 	}
 	ready := true
 	for _, c := range checks {
@@ -807,7 +942,9 @@ func OfferPreflightFixes(opts PreflightOfferOptions, hio *HandoffIO, out io.Writ
 	}
 	yes := func(question string) bool {
 		a := strings.ToLower(hio.ReadLine(question, textOfferPrompt))
-		return a == "" || a == "y" || a == "yes"
+		// A repair writes this user's or this clone's state, so it takes a typed yes: an
+		// empty line and the end of input both decline.
+		return a == "y" || a == "yes"
 	}
 	byID := func(id string) *Check {
 		for i := range opts.Result.Checks {
@@ -839,6 +976,8 @@ func OfferPreflightFixes(opts PreflightOfferOptions, hio *HandoffIO, out io.Writ
 		if err != nil || written.Action == "manual" {
 			fmt.Fprintln(out, textOfferHookFailed)
 			fmt.Fprintf(out, "\n%s\n", written.Snippet)
+		} else if hio.PrintLine != nil {
+			hio.PrintLine(out, textOfferHookDone(written.Path))
 		} else {
 			fmt.Fprintln(out, textOfferHookDone(written.Path))
 		}

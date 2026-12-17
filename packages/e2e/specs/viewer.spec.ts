@@ -4,6 +4,7 @@ import { test } from '@playwright/test';
 import {
    ACCENT_VIEWER_URL,
    CUSTOM_ACCENT,
+   CUSTOM_ACCENT_TONES,
    DARK_TONES,
    DARK_VIEWER_URL,
    DEFAULT_ACCENT,
@@ -12,12 +13,17 @@ import {
    VIEWER_CONSOLE_ALLOWANCES,
    VIEWER_URL,
    assertDecisionsPage,
+   assertDerivedTones,
    assertDiagramFollowsScheme,
+   assertEdgeLabelsReadable,
    assertImageAtDepth,
    assertLayerHome,
+   assertLinkedRoute,
    assertManifestPage,
    assertRelativeLinkInApp,
+   assertRouteListUnavailable,
    assertSchemeSurfaces,
+   assertSearchIsolatedOnCachedNavigation,
    assertStampedScheme,
    assertTones,
    assertUnknownRouteInApp,
@@ -48,10 +54,28 @@ test.describe('viewer (served)', () => {
    test('an unknown route renders the in-app not-found page', async ({ page }) => {
       const errors = collectConsoleErrors(page);
       await assertUnknownRouteInApp(page, VIEWER_URL);
-      expectNoConsoleErrors(errors, [
-         ...VIEWER_CONSOLE_ALLOWANCES,
-         resourceNotFoundAllowance(`${VIEWER_URL}/content/does-not-exist.md`, VIEWER_URL),
-      ]);
+      expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
+   });
+
+   test('a page reached through a link inside the content root renders', async ({ page }) => {
+      const errors = collectConsoleErrors(page);
+      await assertLinkedRoute(page, VIEWER_URL, 'page');
+      expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
+   });
+
+   // The console is not read here: the route list answers 503 and a missing document
+   // answers 404, by design, and the browser reports both. The assertion counts the
+   // 404s on the response side.
+   test('a route list the server cannot give lets every route through', async ({ page }) => {
+      await assertRouteListUnavailable(page, VIEWER_URL);
+   });
+
+   test('a cached navigation never puts the not-found page into the search index', async ({ page }) => {
+      const errors = collectConsoleErrors(page);
+      const gone = await assertSearchIsolatedOnCachedNavigation(page, VIEWER_URL);
+      // The search plugin may ask for the document deleted under it, and that one
+      // request answers 404; nothing else may.
+      expectNoConsoleErrors(errors, [...VIEWER_CONSOLE_ALLOWANCES, resourceNotFoundAllowance(gone, VIEWER_URL)]);
    });
 
    test('the manifest page renders', async ({ page }) => {
@@ -68,13 +92,21 @@ test.describe('viewer (served)', () => {
 
    test('the text tones are the brand set and the chrome is the default accent', async ({ page }) => {
       const errors = collectConsoleErrors(page);
-      await assertTones(page, VIEWER_URL, { accent: DEFAULT_ACCENT });
+      await assertTones(page, VIEWER_URL, {
+         accent: DEFAULT_ACCENT,
+         link: LIGHT_TONES.link,
+         heading: LIGHT_TONES.text,
+      });
       expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
    });
 
-   test('a custom accent moves the chrome and leaves the text tones alone', async ({ page }) => {
+   test('a custom accent moves the chrome and the text tones derive from it', async ({ page }) => {
       const errors = collectConsoleErrors(page);
-      await assertTones(page, ACCENT_VIEWER_URL, { accent: CUSTOM_ACCENT });
+      await assertTones(page, ACCENT_VIEWER_URL, {
+         accent: CUSTOM_ACCENT,
+         link: CUSTOM_ACCENT_TONES.light,
+         heading: CUSTOM_ACCENT_TONES.light,
+      });
       expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
    });
 
@@ -109,6 +141,27 @@ test.describe('viewer (served, light scheme)', () => {
       expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
    });
 });
+
+// A context layer with a custom accent, once per scheme: the derived tone differs by scheme,
+// and so does the ground an edge label sits on. The edge-label test does not read the
+// console, because the diagram page carries a fence that is deliberately not valid
+// mermaid.
+
+for (const scheme of ['light', 'dark'] as const) {
+   test.describe(`viewer (served, a custom accent, ${scheme} scheme)`, () => {
+      test.use({ colorScheme: scheme });
+
+      test('links, inline code and headings take the derived tone, emphasis and the mark do not', async ({ page }) => {
+         const errors = collectConsoleErrors(page);
+         await assertDerivedTones(page, ACCENT_VIEWER_URL, scheme);
+         expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
+      });
+
+      test('flowchart edge labels read on their ground', async ({ page }) => {
+         await assertEdgeLabelsReadable(page, ACCENT_VIEWER_URL);
+      });
+   });
+}
 
 // A layer that names its scheme through `viewer.theme.appearance` gets it on every
 // system, so each of these runs under the system that says the opposite. The

@@ -4,15 +4,7 @@
 // the normative text, so these pages are informative translations of them: each carries
 // the translation banner and none emits article metadata that would present it as the
 // specification itself.
-//
-// The page composes the document shell itself rather than using `Doc.astro`, for the
-// same reason the other translated pages do: the shell has to declare the language the
-// page is written in, and the sidebar has to stay on the English route it highlights.
-import Base from '../../../layouts/Base.astro';
-import SiteHeader from '../../../components/SiteHeader.astro';
-import SiteFooter from '../../../components/SiteFooter.astro';
-import SectionNav from '../../../components/SectionNav.astro';
-import PageHeader from '../../../components/PageHeader.astro';
+import Doc from '../../../layouts/Doc.astro';
 import SpecTranslationBanner from '../../../components/SpecTranslationBanner.astro';
 import {
    buildSpecI18nFull,
@@ -64,9 +56,6 @@ const sections = entries ? await buildSpecI18nFull(locale, entries) : null;
 const rendered = entry ? await renderSpecI18nEntry(entry) : null;
 const Content = rendered?.Content ?? null;
 
-// The sidebar is the English one, so it is told the English route this page translates.
-const current = doc ? specPath(doc) : '/spec/full/';
-
 const title = doc ? `${docTitle(doc)} · Leji` : 'Leji 规范（单页版） · Leji';
 const description = doc
    ? doc === 'readme'
@@ -94,106 +83,96 @@ const prev = order > 0 ? SPEC_DOCS[order - 1] : null;
 const next = order >= 0 && order < SPEC_DOCS.length - 1 ? SPEC_DOCS[order + 1] : null;
 ---
 
-<Base lang={locale} title={title} description={description}>
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current={current} />
-         <main id="content" class="prose">
-            <PageHeader kind="normative" />
-            {
-               entries && sections ? (
-                  <div class="spec-full">
-                     <SpecTranslationBanner strings={strings} note={note} href="/spec/full/" />
-                     <h1>Leji 规范</h1>
-                     <p class="sp-lede">
-                        本页按阅读顺序汇集了规范全部规范性文档的资料性译文，便于从头通读或在整页中检索。每一节都链接到各自的独立页面，其中每个标题都带有引用锚点。规范性文本以英文原文为准。
-                     </p>
+<Doc lang={locale} kind="normative" title={title} description={description}>
+   {
+      entries && sections ? (
+         <div class="spec-full">
+            <SpecTranslationBanner strings={strings} note={note} href="/spec/full/" />
+            <h1>Leji 规范</h1>
+            <p class="sp-lede">
+               本页按阅读顺序汇集了规范全部规范性文档的资料性译文，便于从头通读或在整页中检索。每一节都链接到各自的独立页面，其中每个标题都带有引用锚点。规范性文本以英文原文为准。
+            </p>
 
-                     <nav class="doc-toc onepage-toc" aria-label="目录">
-                        <p class="toc-title">目录</p>
-                        <ol>
-                           {sections.map((section) => (
-                              <li>
-                                 <a href={`#sec-${section.id}`}>{docTitle(section.id)}</a>
-                              </li>
-                           ))}
-                        </ol>
-                     </nav>
+            <nav class="doc-toc onepage-toc" aria-label="目录">
+               <p class="toc-title">目录</p>
+               <ol>
+                  {sections.map((section) => (
+                     <li>
+                        <a href={`#sec-${section.id}`}>{docTitle(section.id)}</a>
+                     </li>
+                  ))}
+               </ol>
+            </nav>
 
-                     {sections.map((section) => (
-                        <section class="spec-section" id={`sec-${section.id}`}>
-                           <p class="sec-meta">
-                              <a href={section.href}>{docTitle(section.id)} ↗</a>
-                              <a class="sec-edit" href={editHrefs[section.id]}>
-                                 {note.editLinkText}
-                              </a>
-                           </p>
-                           <Fragment set:html={section.html} />
-                        </section>
-                     ))}
-                  </div>
-               ) : (
-                  doc &&
-                  entry &&
-                  Content && (
-                     <>
-                        <SpecTranslationBanner strings={strings} note={note} href={specPath(doc)} />
-                        {doc === 'readme' && hasFull && (
-                           <p class="spec-find">
-                              检索规范：打开<a href={specI18nPath(locale, FULL_SLUG)}>单页版</a>
-                              ，然后用浏览器的查找功能。
-                           </p>
-                        )}
-                        {showContents && (
-                           <nav class="doc-toc" aria-label="目录">
-                              <p class="toc-title">目录</p>
-                              <ol>
-                                 {contents.map((h) => (
-                                    <li>
-                                       <a href={`#${h.slug}`}>{h.text}</a>
-                                       {h.children.length > 0 && (
-                                          <ol>
-                                             {h.children.map((c) => (
-                                                <li>
-                                                   <a href={`#${c.slug}`}>{c.text}</a>
-                                                </li>
-                                             ))}
-                                          </ol>
-                                       )}
-                                    </li>
-                                 ))}
-                              </ol>
-                           </nav>
-                        )}
-                        <Content />
-                        {(prev || next) && (
-                           <nav class="doc-seq" aria-label="规范阅读顺序">
-                              {prev ? (
-                                 <a class="doc-seq-prev" href={specI18nPath(locale, prev.id)}>
-                                    <span>上一篇</span>
-                                    {docTitle(prev.id)}
-                                 </a>
-                              ) : (
-                                 <span />
+            {sections.map((section) => (
+               <section class="spec-section" id={`sec-${section.id}`}>
+                  <p class="sec-meta">
+                     <a href={section.href}>{docTitle(section.id)} ↗</a>
+                     <a class="sec-edit" href={editHrefs[section.id]}>
+                        {note.editLinkText}
+                     </a>
+                  </p>
+                  <Fragment set:html={section.html} />
+               </section>
+            ))}
+         </div>
+      ) : (
+         doc &&
+         entry &&
+         Content && (
+            <>
+               <SpecTranslationBanner strings={strings} note={note} href={specPath(doc)} />
+               {doc === 'readme' && hasFull && (
+                  <p class="spec-find">
+                     检索规范：打开<a href={specI18nPath(locale, FULL_SLUG)}>单页版</a>
+                     ，然后用浏览器的查找功能。
+                  </p>
+               )}
+               {showContents && (
+                  <nav class="doc-toc" aria-label="目录">
+                     <p class="toc-title">目录</p>
+                     <ol>
+                        {contents.map((h) => (
+                           <li>
+                              <a href={`#${h.slug}`}>{h.text}</a>
+                              {h.children.length > 0 && (
+                                 <ol>
+                                    {h.children.map((c) => (
+                                       <li>
+                                          <a href={`#${c.slug}`}>{c.text}</a>
+                                       </li>
+                                    ))}
+                                 </ol>
                               )}
-                              {next && (
-                                 <a class="doc-seq-next" href={specI18nPath(locale, next.id)}>
-                                    <span>下一篇</span>
-                                    {docTitle(next.id)}
-                                 </a>
-                              )}
-                           </nav>
-                        )}
-                     </>
-                  )
-               )
-            }
-         </main>
-      </div>
-   </div>
-   <SiteFooter />
-</Base>
+                           </li>
+                        ))}
+                     </ol>
+                  </nav>
+               )}
+               <Content />
+               {(prev || next) && (
+                  <nav class="doc-seq" aria-label="规范阅读顺序">
+                     {prev ? (
+                        <a class="doc-seq-prev" href={specI18nPath(locale, prev.id)}>
+                           <span>上一篇</span>
+                           {docTitle(prev.id)}
+                        </a>
+                     ) : (
+                        <span />
+                     )}
+                     {next && (
+                        <a class="doc-seq-next" href={specI18nPath(locale, next.id)}>
+                           <span>下一篇</span>
+                           {docTitle(next.id)}
+                        </a>
+                     )}
+                  </nav>
+               )}
+            </>
+         )
+      )
+   }
+</Doc>
 
 <style>
    .spec-find {

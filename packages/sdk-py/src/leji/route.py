@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
+from .diskname import name_key
 from .fsx import under_path
+from .horizon import read_review_after
 from .layer import scan_categories, scan_decision_records
 from .manifest import CATEGORY_IDS, Manifest
 
@@ -43,7 +45,7 @@ class RoutedDecision:
     matched_by: str
     # Decisions carry no review horizon (their schema forbids freshness), so these
     # are always None/False; present for a uniform routed shape.
-    review_after: Optional[str] = None
+    review_after: str | None = None
     expired: bool = False
 
 
@@ -51,7 +53,7 @@ class RoutedDecision:
 class RoutedDocument:
     path: str
     category: str
-    review_after: Optional[str] = None
+    review_after: str | None = None
     expired: bool = False
 
 
@@ -64,18 +66,17 @@ class RoutedRecord:
     path: str
     category: str
     # The record's frontmatter date, or None when it declares none.
-    date: Optional[str] = None
+    date: str | None = None
     required: bool = False
 
 
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d+)?Z)?$")
 
 
-def _freshness_of(fm: Any, as_of: str) -> tuple[Optional[str], bool]:
-    """A document's freshness.reviewAfter and whether it has passed as_of."""
-    fr = fm.get("freshness") if isinstance(fm, dict) else None
-    ra = fr.get("reviewAfter") if isinstance(fr, dict) else None
-    if not isinstance(ra, str):
+def _freshness_of(fm: Any, as_of: str) -> tuple[str | None, bool]:
+    """A document's review horizon and whether it has passed as_of."""
+    _, ra = read_review_after(fm)
+    if ra is None:
         return None, False
     expired = bool(as_of) and ra < as_of
     return ra, expired
@@ -115,7 +116,7 @@ def _paths_overlap(a: str, b: str) -> bool:
     return under_path(a, b) or under_path(b, a)
 
 
-def normalize_task_path(p: str) -> Optional[str]:
+def normalize_task_path(p: str) -> str | None:
     """Normalize one task-scope path (spec: Requirement 6 and Task routing items
     1-2): POSIX-style, root-relative, no leading ``./``, any trailing ``/``
     removed, and ``.`` and ``..`` segments resolved lexically. Never consults the
@@ -153,7 +154,7 @@ def _as_str_list(v: Any) -> list[str]:
     return [x for x in v if isinstance(x, str)]
 
 
-def _topic_defect(t: Any) -> Optional[str]:
+def _topic_defect(t: Any) -> str | None:
     """Why a value is not a valid topic, or None when it is one. A topic is a
     non-empty string of Unicode scalar values, so an unpaired surrogate (which has
     no UTF-8 encoding) is as invalid as an empty string. In Python a lone surrogate
@@ -272,8 +273,8 @@ def route(root: str, manifest: Manifest, scope: RouteInput) -> RouteResult:
         documents.append(
             RoutedDocument(path=p, category=category, review_after=review_after, expired=expired)
         )
-    documents.sort(key=lambda x: x.path)
-    records.sort(key=lambda x: x.path)
+    documents.sort(key=lambda x: name_key(x.path))
+    records.sort(key=lambda x: name_key(x.path))
 
     decisions: list[RoutedDecision] = []
     for rec in scan_decision_records(root, manifest):
@@ -288,7 +289,7 @@ def route(root: str, manifest: Manifest, scope: RouteInput) -> RouteResult:
         fm_id = fm.get("id")
         rid = fm_id if isinstance(fm_id, str) else ""
 
-        matched_by: Optional[str] = None
+        matched_by: str | None = None
         if not affected_paths and not affected_categories:
             matched_by = "unscoped"
         elif any(_paths_overlap(tp, ap) for tp in task_paths for ap in affected_paths):
@@ -322,6 +323,6 @@ def route(root: str, manifest: Manifest, scope: RouteInput) -> RouteResult:
         category_signals=category_signals,
         documents=documents,
         records=records,
-        decisions=sorted(decisions, key=lambda d: d.path),
+        decisions=sorted(decisions, key=lambda d: name_key(d.path)),
         mounts=mounts,
     )

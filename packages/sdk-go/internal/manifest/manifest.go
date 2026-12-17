@@ -189,7 +189,15 @@ var lineRe = regexp.MustCompile(`^\d+\.\d+$`)
 // LoadManifest reads and structurally validates leji.json at root.
 func LoadManifest(root string) Load {
 	abs := filepath.Join(root, Filename)
-	if !fsx.Exists(abs) || !fsx.IsFile(abs) {
+	// Containment first, so a leji.json linked out of the tree is the escape even when
+	// its target is missing. Only over a root that is a directory: containment fails
+	// closed on a root it cannot resolve, and nothing stands in a root that is not one.
+	if fsx.IsDir(root) && !fsx.ResolvedWithinRoot(root, abs) {
+		return Load{Manifest: nil, Findings: []findings.Finding{
+			findings.New("manifest-parse", findings.Error, Filename+" resolves outside the layer root", Filename),
+		}}
+	}
+	if !fsx.IsFile(abs) {
 		return Load{Manifest: nil, Findings: []findings.Finding{
 			findings.New("manifest-missing", findings.Error, "no "+Filename+" at the repository root", Filename),
 		}}
@@ -214,6 +222,9 @@ func LoadManifest(root string) Load {
 			findings.New("manifest-parse", findings.Error, "invalid JSON: "+err.Error(), Filename),
 		}}
 	}
+	// From here on the manifest is read as the other two SDKs read it: where an
+	// object names a member twice, the last member counts (LastMemberText).
+	text = LastMemberText(text)
 	// Before anything reads a value: a manifest string that is not a well-formed
 	// Unicode scalar sequence is refused whole, never carried into a hash, a sort,
 	// or output. The message quotes nothing back: echoing the offending text is
@@ -343,6 +354,144 @@ func hex4(raw []byte, off int) (int, bool) {
 	return v, true
 }
 
+// LastMemberText is text as JSON.parse and json.loads read it: where an object
+// names a member twice, the name keeps the position where it first appears and
+// takes the value of its last appearance, at every depth. Go reads a manifest
+// through two kinds of reader that do not do that on their own. encoding/json's
+// typed decode fills a repeated member into the value the earlier one left, so a
+// map keeps the earlier object's keys and a struct its fields. And a reader of the
+// raw text, the scalar check or a key order, sees every member, the ones no parser
+// keeps included. Both read this text instead, so they read the members the other
+// two SDKs read. A text that is not one JSON value, or in which no object names a
+// member twice, is returned unchanged.
+func LastMemberText(text string) string {
+	if !json.Valid([]byte(text)) {
+		return text
+	}
+	v, err := readJSONValue(text, skipJSONWs(text, 0))
+	if err != nil || !v.repeats {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	v.writeLastMembers(&b, text)
+	return b.String()
+}
+
+// memberName is a member name as a parser compares it: by its decoded value. A
+// name holding an unpaired surrogate is compared by its text instead, because Go
+// decodes every unpaired surrogate to U+FFFD and would make different names equal.
+// The scalar check refuses any such name that is kept, so the difference never
+// reaches another reader.
+type memberName struct {
+	value string
+	raw   bool
+}
+
+func memberNameOf(key string) memberName {
+	if !AllStringsScalar([]byte(key)) {
+		return memberName{value: key, raw: true}
+	}
+	var name memberName
+	_ = json.Unmarshal([]byte(key), &name.value)
+	return name
+}
+
+// jsonValue is one value of a valid JSON text, by its span, with an object's or an
+// array's members in text order. The text is read once into these and written once
+// from them, so the work is linear in the text whatever its depth.
+type jsonValue struct {
+	start, end int
+	object     bool
+	members    []jsonValueMember
+	repeats    bool // some object at or under this value names a member twice
+}
+
+type jsonValueMember struct {
+	key   string // the name's text, quotes included; empty in an array
+	name  memberName
+	value *jsonValue
+}
+
+func readJSONValue(text string, i int) (*jsonValue, error) {
+	v := &jsonValue{start: i}
+	if text[i] != '{' && text[i] != '[' {
+		end, err := skipJSONValue(text, i)
+		v.end = end
+		return v, err
+	}
+	v.object = text[i] == '{'
+	closer := byte(']')
+	if v.object {
+		closer = '}'
+	}
+	seen := map[memberName]bool{}
+	j := skipJSONWs(text, i+1)
+	for text[j] != closer {
+		if text[j] == ',' {
+			j = skipJSONWs(text, j+1)
+			continue
+		}
+		var m jsonValueMember
+		if v.object {
+			s, err := scanJSONString(text, j)
+			if err != nil {
+				return nil, err
+			}
+			m.key = text[j:s.end]
+			m.name = memberNameOf(m.key)
+			v.repeats = v.repeats || seen[m.name]
+			seen[m.name] = true
+			j = skipJSONWs(text, skipJSONWs(text, s.end)+1)
+		}
+		value, err := readJSONValue(text, j)
+		if err != nil {
+			return nil, err
+		}
+		m.value = value
+		v.repeats = v.repeats || value.repeats
+		v.members = append(v.members, m)
+		j = skipJSONWs(text, value.end)
+	}
+	v.end = j + 1
+	return v, nil
+}
+
+// writeLastMembers writes v with each object holding each name once, at its first
+// position, with its last value. A value with no repeat under it is written as its
+// own text.
+func (v *jsonValue) writeLastMembers(b *strings.Builder, text string) {
+	if !v.repeats {
+		b.WriteString(text[v.start:v.end])
+		return
+	}
+	members := v.members
+	if v.object {
+		at := map[memberName]int{}
+		members = nil
+		for _, m := range v.members {
+			if k, seen := at[m.name]; seen {
+				members[k].value = m.value
+				continue
+			}
+			at[m.name] = len(members)
+			members = append(members, m)
+		}
+	}
+	b.WriteByte(text[v.start])
+	for n, m := range members {
+		if n > 0 {
+			b.WriteByte(',')
+		}
+		if v.object {
+			b.WriteString(m.key)
+			b.WriteByte(':')
+		}
+		m.value.writeLastMembers(b, text)
+	}
+	b.WriteByte(text[v.end-1])
+}
+
 // ClaimedLevel returns the effective conformance claim; absent is core.
 func ClaimedLevel(m *Manifest) string {
 	if m.Conformance != nil && m.Conformance.ClaimedLevel != "" {
@@ -462,7 +611,7 @@ func BindAgentInManifestText(text, name, profileRel string) (string, bool, error
 	var parsed struct {
 		Agents map[string]json.RawMessage `json:"agents"`
 	}
-	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
+	if err := json.Unmarshal([]byte(LastMemberText(text)), &parsed); err != nil {
 		return "", false, err
 	}
 	if parsed.Agents != nil {
@@ -470,7 +619,7 @@ func BindAgentInManifestText(text, name, profileRel string) (string, bool, error
 			return text, false, nil
 		}
 	}
-	entry := "\"" + name + "\": \"" + profileRel + "\""
+	entry := quoteJSONString(name) + ": " + quoteJSONString(profileRel)
 	if parsed.Agents == nil {
 		out, err := insertBeforeOwners(text, []string{"  \"agents\": {", "    " + entry, "  },"})
 		return out, true, err

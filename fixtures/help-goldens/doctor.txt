@@ -4,9 +4,10 @@ Usage: leji doctor [--agent <name>] [--root <dir>] [--json]
 
 Checks whether the Leji CLI this repository declares resolves here and meets the
 minimum version for the context layer's spec line, whether the MCP server is
-registered for the selected host, whether the shared `.mcp.json` is committed,
-and whether the pre-commit hook is installed. Exits 1 when the clone is not
-ready. `leji start` runs the same report before it launches an agent.
+registered for the selected or inferred host, whether the shared `.mcp.json`
+exists as a file at the repository root, and whether the pre-commit hook is
+installed. Exits 1 when the clone is not ready. `leji start` runs the same
+report before it launches an agent.
 
 Details:
    - Prints the block `leji start` prints before it launches, with one
@@ -17,8 +18,9 @@ Details:
 
 Options:
    --agent <name>      Answer for a specific host (claude-code or codex) instead
-                       of auto-detecting; several detected hosts and no --agent
-                       leave the MCP row unresolved.
+                       of inferring it from the registrations found; with
+                       several hosts detected and none registered, the MCP row
+                       stays unresolved.
 
 Global options: see leji --help.
 

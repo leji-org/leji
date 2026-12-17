@@ -14,16 +14,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-
 from helpers.copytree import copy_tree
+
 from leji.conformance import conformance_report
 from leji.manifest import load_manifest
 from leji.mounts import (
     MountDecl,
     cache_key_for,
-    find_object_source,
     check_pin_reachability,
     federation_enforcement,
+    find_object_source,
     hydrate_mounts,
     locate_mount,
     mount_status,
@@ -346,39 +346,44 @@ def test_fetch_retains_the_pin_by_a_resolver_owned_ref_and_writes_no_fetch_head(
     assert not (store / "FETCH_HEAD").exists(), "still none after a witness refresh"
 
 
-def _witness_transaction_hook(store: Path, witness_ref: str, mode: str, oid: str = "") -> None:
-    """A ``reference-transaction`` hook in the managed store, firing only on the
-    canonical witness ref. ``abort`` fails the swap the way a lock, a permission
-    error or a full disk does. ``publish`` writes ``oid`` into the ref and then
-    fails, which is the state a run finds when another writer published between its
-    read of <oldvalue> and its own swap; the interleaving itself is not reachable in
-    a single process, so the fixture reproduces what it leaves behind."""
-    hooks = store / "hooks"
-    hooks.mkdir(parents=True, exist_ok=True)
-    publish = (
-        f'mkdir -p "$(dirname "{store}/{witness_ref}")"\n'
-        f"printf '%s\\n' '{oid}' > \"{store}/{witness_ref}\"\n"
-        if mode == "publish"
-        else ""
-    )
-    hook = hooks / "reference-transaction"
-    # Each stdin line is "<old> <new> <ref>"; every other ref (the fetched temporary,
-    # the pin ref) passes through untouched.
-    hook.write_text(
-        f'#!/bin/sh\n[ "$1" = prepared ] || exit 0\n'
-        f'grep -q " {witness_ref}$" || exit 0\n{publish}exit 1\n',
-        encoding="utf-8",
-    )
-    hook.chmod(0o755)
+@contextmanager
+def _another_writer(store: Path, witness_ref: str, oid: str, monkeypatch):
+    """Run the block with another writer that publishes ``oid`` onto the canonical
+    witness ref just before this process's compare-and-swap on it: the state a run
+    finds when another writer published between its read of <oldvalue> and its own
+    swap. No hook runs on the resolver's git commands, so the other writer acts where
+    this process starts the swap's git, and the swap itself is git's own. Yields the
+    count of swaps git refused."""
+    original = subprocess.run
+    swaps_lost = [0]
+
+    def run(argv, *args, **kwargs):
+        # The swap is `update-ref <ref> <new> <old>`; the temporary's delete and every
+        # other ref pass through untouched.
+        at = argv.index("update-ref") if "update-ref" in argv else -1
+        if at == -1 or argv[at + 1] != witness_ref or len(argv) != at + 4:
+            return original(argv, *args, **kwargs)
+        original(
+            ["git", "-C", str(store), "update-ref", witness_ref, oid],
+            capture_output=True,
+            check=True,
+        )
+        r = original(argv, *args, **kwargs)
+        if r.returncode != 0:
+            swaps_lost[0] += 1
+        return r
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", run)
+        yield swaps_lost
 
 
 def test_a_lost_compare_and_swap_is_a_mismatch_and_an_operational_failure_is_not(
-    tmp_path, capsys
+    tmp_path, capsys, monkeypatch
 ) -> None:
-    """Mirrors the TS reference's reference-transaction test. It is also the only
-    reachable path to the witness act's SECOND frozen failure class: a tracking ref
-    that arrived and a canonical ref that would not take it, whose reason travels
-    into ``reasons`` and from there into the finding's ``detail``."""
+    """Mirrors the TS reference's test. One failure of the witness act is a tracking ref
+    that arrived and a canonical ref that would not take it, whose reason travels into
+    ``reasons`` and from there into the finding's ``detail``."""
     from leji.cli import main
 
     host, sibling, pin = mounted_pair(tmp_path)
@@ -394,18 +399,34 @@ def test_a_lost_compare_and_swap_is_a_mismatch_and_an_operational_failure_is_not
     # a failure: the published witness stands and nothing is reported.
     store.mkdir(parents=True, exist_ok=True)
     git(Path(host), "init", "--bare", "-q", str(store))
-    _witness_transaction_hook(store, witness_ref, "publish", pin)
-    with _source_rewrite(sibling):
+    with (
+        _another_writer(store, witness_ref, pin, monkeypatch) as swaps_lost,
+        _source_rewrite(sibling),
+    ):
         r = hydrate_mounts(host, manifest, fetch=True)
+    assert swaps_lost[0] == 1, "git refused the swap: the ref no longer held what this run read"
     assert "witnessRefreshFailed" not in r.outcomes[0], "another writer publishing is valid"
     assert git(store, "rev-parse", witness_ref) == pin, "the other writer's witness stands"
     assert "acme-product-context" not in r.reasons, "a valid outcome names no failed act"
     # The same failed swap, with the ref holding exactly what this run expected: no
     # one published, so this is the disk, the permissions or a lock, and it may not
-    # pass as a refresh that happened.
-    _witness_transaction_hook(store, witness_ref, "abort")
-    with _source_rewrite(sibling):
-        r = hydrate_mounts(host, manifest, fetch=True)
+    # pass as a refresh that happened. Here it is a lock: git takes no ref whose lock
+    # file is already there.
+    lock = store / f"{witness_ref}.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text("", encoding="utf-8")
+    try:
+        with _source_rewrite(sibling):
+            r = hydrate_mounts(host, manifest, fetch=True)
+        capsys.readouterr()
+        with _source_rewrite(sibling):
+            code = main(["mounts", "hydrate", "--fetch", "--json", "--root", host])
+        payload = json.loads(capsys.readouterr().out)
+        with _source_rewrite(sibling):
+            human_code = main(["mounts", "hydrate", "--fetch", "--root", host])
+        human = capsys.readouterr().out
+    finally:
+        lock.unlink(missing_ok=True)
     assert r.outcomes[0]["storeFetched"] is True, "the store was established, the swap failed"
     assert r.outcomes[0]["witnessRefreshFailed"] is True
     assert git(store, "rev-parse", witness_ref) == pin, "the previous witness stays in place"
@@ -413,10 +434,6 @@ def test_a_lost_compare_and_swap_is_a_mismatch_and_an_operational_failure_is_not
     # arrived and would not publish, never a ref that never arrived.
     assert r.reasons["acme-product-context"] == "the witness ref could not be published"
     # And the same reason as the bytes `mounts hydrate --json` emits.
-    capsys.readouterr()
-    with _source_rewrite(sibling):
-        code = main(["mounts", "hydrate", "--fetch", "--json", "--root", host])
-    payload = json.loads(capsys.readouterr().out)
     assert code == 0, "best-effort: a witness that would not publish is a warning"
     assert [(f["rule"], f["severity"]) for f in payload["findings"]] == [
         ("mount-witness-refresh-failed", "warning")
@@ -424,9 +441,7 @@ def test_a_lost_compare_and_swap_is_a_mismatch_and_an_operational_failure_is_not
     assert payload["findings"][0]["detail"] == "witness: the witness ref could not be published"
     assert list(payload["findings"][0]) == ["rule", "severity", "path", "message", "detail"]
     # And the same act reaches a person, on the finding's own line.
-    with _source_rewrite(sibling):
-        assert main(["mounts", "hydrate", "--fetch", "--root", host]) == 0
-    human = capsys.readouterr().out
+    assert human_code == 0
     assert (
         "warning mount-witness-refresh-failed acme-product-context: the managed witness ref "
         "could not be refreshed by the requested fetch "
@@ -973,3 +988,26 @@ def test_read_text_within_reads_a_contained_file_and_refuses_an_escaping_one(
     assert read_text_within(str(root), root / "dir" / "up" / "real.json") is None
     assert read_text_within(str(root), root / "absent.json") is None
     assert read_text_within(str(root), root / "dir") is None
+
+
+def test_read_text_within_keeps_line_endings_only_when_asked(tmp_path: Path) -> None:
+    # The default read is the one every caller but the boot profile's leji-mounts read
+    # keeps; that read asks for the endings kept. Containment and the file test come
+    # first either way.
+    base = Path(os.path.realpath(tmp_path))
+    root = base / "host"
+    root.mkdir()
+    (base / "away.md").write_bytes(b"a\rb\r\nc")
+    (root / "mixed.md").write_bytes(b"a\rb\r\nc")
+    (root / "escape.md").symlink_to(base / "away.md")
+    (root / "bad.md").write_bytes(b"\xff")
+
+    assert read_text_within(str(root), root / "mixed.md") == "a\nb\nc"
+    assert read_text_within(str(root), root / "mixed.md", keep_line_endings=True) == "a\rb\r\nc"
+    assert read_text_within(str(root), root / "escape.md") is None
+    assert read_text_within(str(root), root / "escape.md", keep_line_endings=True) is None
+    with pytest.raises(UnicodeDecodeError) as translated:
+        read_text_within(str(root), root / "bad.md")
+    with pytest.raises(UnicodeDecodeError) as kept:
+        read_text_within(str(root), root / "bad.md", keep_line_endings=True)
+    assert str(kept.value) == str(translated.value)

@@ -90,8 +90,11 @@ const PROCESSING = /<\?[\s\S]*?\?>/y;
 const FOOTNOTE = /\[\^[^\][\n]+\]/y;
 
 /** A fence opener: three or more backticks or tildes. A backtick fence's info
- * string may carry no backtick, which is what keeps a code span off this path. */
-const FENCE_OPEN = /^(`{3,}|~{3,})(.*)$/;
+ * string may carry no backtick, which is what keeps a code span off this path.
+ * The `s` flag: lines were split on LF, so the info string is the rest of the
+ * line, and without the flag `.` stops at a carriage return, U+2028 and U+2029,
+ * which Go's and Python's `.` read, so a fence they open would open nothing here. */
+const FENCE_OPEN = /^(`{3,}|~{3,})(.*)$/s;
 /** A fence closer: the same character, at least as long, alone on its line. */
 const FENCE_CLOSE = /^(`{3,}|~{3,})[ \t]*$/;
 /** Escapable per CommonMark: ASCII punctuation, and nothing else. Shared with the
@@ -128,10 +131,15 @@ function lineOf(starts: number[], offset: number): number {
    return lo;
 }
 
-/** One line's text, without its line terminator (CRLF included). */
+/** One line's text, without its line terminator: one LF, then one CR. The CR goes
+ * whether or not an LF followed it, so a document that ends in a carriage return
+ * gives its last line the text a CRLF or an LF ending would give it, which is what
+ * the Go and Python ports give. */
 function lineTextAt(text: string, starts: number[], li: number): string {
    const end = li + 1 < starts.length ? starts[li + 1] : text.length;
-   return text.slice(starts[li], end).replace(/\r?\n$/, '');
+   let line = text.slice(starts[li], end);
+   if (line.endsWith('\n')) line = line.slice(0, -1);
+   return line.endsWith('\r') ? line.slice(0, -1) : line;
 }
 
 /** The offset just past a line's terminator. */

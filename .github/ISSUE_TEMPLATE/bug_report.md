@@ -22,4 +22,4 @@ labels: bug
 
 **Cross-SDK note (if relevant)**:
 
-<!-- The three SDKs are held to identical behavior by the shared `fixtures/` suite and the byte-level parity harness; if npm/PyPI/Go disagree, that alone is the bug. Say which two you compared. -->
+<!-- The three SDKs give the same results on every case the shared `fixtures/` suite and the byte-level parity harness check. If npm/PyPI/Go disagree, say which two you compared. -->

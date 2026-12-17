@@ -1,5 +1,5 @@
-leji mounts status: Report each mount's availability, integrity, and pin
-   ancestry.
+leji mounts status: Report each mount's availability and pin ancestry;
+   --check-integrity also verifies integrity.
 
 Usage: leji mounts status [--check-integrity] [--root <dir>] [--json]
 

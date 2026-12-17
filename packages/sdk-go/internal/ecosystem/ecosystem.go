@@ -397,13 +397,13 @@ var testHookAfterJudgment func(abs string)
 // own it leaves the entry free to become a link before the open, which the open
 // would then resolve and verify perfectly well: no swap back needed, and the name
 // would have evidenced a manager it never stood for. So the name is opened through
-// fsx.OpenVerifiedSource, which resolves, opens, and proves the descriptor is the
-// file it judged, and the descriptor's own stat must then report the same regular
-// file a FRESH lstat of the NAME does. A symlink's inode is never the inode of the
-// file it points at, so an entry that is a link at that instant cannot pass, and
-// neither can one that has become a different file, including the name renamed away
-// and linked back to its own inode, which every comparison against the FIRST lstat
-// accepts.
+// fsx.OpenVerifiedSourceUnderRoot, which resolves it by the walk from the root, opens,
+// and proves the descriptor is the file it judged, and the descriptor's own stat must
+// then report the same regular file a FRESH lstat of the NAME does. A symlink's inode
+// is never the inode of the file it points at, so an entry that is a link at that
+// instant cannot pass, and neither can one that has become a different file,
+// including the name renamed away and linked back to its own inode, which every
+// comparison against the FIRST lstat accepts.
 //
 // wantText takes the bytes from that same descriptor, so what decides is what was
 // judged. The descriptor is closed on every path: this asks a question, it does not
@@ -432,7 +432,7 @@ func verify(rootAbs, name string, wantText bool) verified {
 	if testHookAfterJudgment != nil {
 		testHookAfterJudgment(abs)
 	}
-	source, err := fsx.OpenVerifiedSource(abs, func(real string) bool {
+	source, err := fsx.OpenVerifiedSourceUnderRoot(rootAbs, abs, func(real string) bool {
 		return fsx.ResolvedWithinRoot(rootAbs, real)
 	})
 	if err != nil {
@@ -1221,7 +1221,7 @@ func splitLines(text string) []string {
 // Detect detects the dependency ecosystems gated by files directly under rootAbs.
 // Reads; never writes, never runs anything, never walks up.
 func Detect(rootAbs string) Report {
-	abs, err := filepath.Abs(rootAbs)
+	abs, err := fsx.Absolute(rootAbs)
 	if err != nil {
 		abs = rootAbs
 	}

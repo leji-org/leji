@@ -217,15 +217,15 @@ mkdir -p "$TMP/new-repo" "$TMP/existing-repo/docs"
 
 echo "== Node 22 (published-package floor) =="
 # create-leji and @leji-org/mcp publish `engines.node >=22`, and every layer above
-# runs on whatever node the release machine has (24). A floor nothing ever
+# runs on whatever node the release machine has. A floor nothing ever
 # executes is a claim, so the tarballs this run built are installed into a Node 22
 # container and driven there: the CLI, the router, and the MCP server, on the
-# oldest runtime the packages say they accept. The image names an exact patch for
-# the reason every other install on this path does - 22.23.2 is the current 22.x
-# LTS patch on Docker Hub, verified 2026-08-24. Unlike the create-leji layer this
-# one cannot be --offline: a fresh container has no npm cache, so the third-party
-# dependencies (ajv, yaml, the MCP SDK) come from the registry. The three Leji
-# packages never do, and the resolved SDK version is asserted below to prove it.
+# oldest runtime the packages say they accept. The image names an exact patch,
+# for the reason every other install on this path does. Unlike the create-leji
+# layer this one cannot be --offline: a fresh container has no npm cache, so the
+# third-party dependencies (ajv, yaml, the MCP SDK) come from the registry. The
+# three Leji packages never do, and the resolved SDK version is asserted below to
+# prove it.
 N22_OUT=""
 # One marker line per check, so a container that half-ran cannot read as a pass.
 n22_has() { printf '%s\n' "$N22_OUT" | grep -qF -- "$1"; }
@@ -258,7 +258,7 @@ else
       > "$TMP/n22/mcp-session.jsonl"
    # Both mounts are read-only: the container installs into its own /usr/local and
    # writes nothing back into the temp tree this run cleans up.
-   N22_OUT="$(docker run --rm -v "$TMP/n22":/w:ro -v "$EX":/layer:ro -w /w node:22.23.2-bookworm bash -c '
+   N22_OUT="$(docker run --rm -v "$TMP/n22":/w:ro -v "$EX":/layer:ro -w /w node:22.24.0-bookworm bash -c '
 set -u
 mkdir -p /tmp/n22-repo
 echo "n22-node $(node -v)"
@@ -385,7 +385,7 @@ chk 2 "go bogus command"            -- "$GO" bogus
 chk 1 "go doctor (example not ready)" -- "$GO" doctor --root "$EX"
 
 echo "== JSR (dry-run, no publish) =="
-( cd packages/sdk && npx --yes jsr@0.14.3 publish --dry-run --allow-dirty >/dev/null 2>&1 ) && ok "jsr publish --dry-run" || no "jsr publish --dry-run"
+( cd packages/sdk && npx --yes jsr@0.16.1 publish --dry-run --allow-dirty >/dev/null 2>&1 ) && ok "jsr publish --dry-run" || no "jsr publish --dry-run"
 
 echo "== Cross-SDK parity =="
 # Exit codes are part of the parity contract and are asserted per-battery above.

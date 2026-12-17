@@ -116,9 +116,42 @@ func TestValidLinksACodeSpanAndAFencedBlockAreCodeCRLFIncluded(t *testing.T) {
 	if !strings.Contains(string(crlf), "\r\n") {
 		t.Fatal("the fixture is stored with CRLF line endings")
 	}
-	assertTriples(t, triples(t, root, "docs/domain/crlf.md"), []triple{
-		{"overview.md", "docs/domain/overview.md", 6},
-	})
+	assertTriples(t, triples(t, root, "docs/domain/crlf.md"), crlfTriples)
+}
+
+// crlfTriples is the CRLF document's links: the inline link, then one reference
+// definition per form, each read without the carriage return that ends its line.
+var crlfTriples = []triple{
+	{"overview.md", "docs/domain/overview.md", 6},
+	{"overview.md", "docs/domain/overview.md", 16},
+	{"dir/with space.md", "docs/domain/dir/with space.md", 17},
+	{"../boot-profile.md", "docs/boot-profile.md", 18},
+	{"dir/README.md", "docs/domain/dir/README.md", 19},
+	{"/decisions/0001-adopt-leji.md", "docs/decisions/0001-adopt-leji.md", 20},
+	{"diagram.svg", "docs/domain/diagram.svg", 21},
+}
+
+func TestValidLinksTheCRLFDocumentWithLFLineEndingsReadsTheSameLinks(t *testing.T) {
+	crlf, err := os.ReadFile(filepath.Join(fixture(t, "valid-links"), "docs", "domain", "crlf.md"))
+	if err != nil {
+		t.Fatalf("read crlf.md: %v", err)
+	}
+	got := ScanLinks(strings.ReplaceAll(string(crlf), "\r\n", "\n"))
+	if len(got) != len(crlfTriples) {
+		t.Fatalf("got %d links, want %d: %+v", len(got), len(crlfTriples), got)
+	}
+	for i, want := range crlfTriples {
+		if got[i].Target != want.target || got[i].Line != want.line {
+			t.Errorf("link %d: got %+v, want (%q, %d)", i, got[i], want.target, want.line)
+		}
+	}
+}
+
+func TestACarriageReturnEndingTheTextStaysInTheDestination(t *testing.T) {
+	got := ScanLinks("[x]: a.md\r")
+	if len(got) != 1 || got[0].Target != "a.md\r" || got[0].Line != 1 {
+		t.Fatalf("got %+v, want one link (%q, 1)", got, "a.md\r")
+	}
 }
 
 func TestInvalidLinkSplitLineASplitBracketParenIsNotALink(t *testing.T) {

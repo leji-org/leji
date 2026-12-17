@@ -3,13 +3,13 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { run } from '../dist/index.js';
 import { copyTree } from './helpers/copytree.ts';
 // The scan is the export command's own policy rather than SDK surface, so it stays
 // inside the module an in-repo test reads directly.
-import { scanRenderConstructs } from '../dist/lib/renderlint.js';
+import { proseRegions, scanRenderConstructs } from '../dist/lib/renderlint.js';
 
 // Two halves of one contract. First the scan itself, family by family over the
 // edges the fixtures state in prose: what it reports, and (the half a lint lives
@@ -19,6 +19,12 @@ import { scanRenderConstructs } from '../dist/lib/renderlint.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const fixturesDir = path.join(repoRoot, 'fixtures');
+
+const temps: string[] = [];
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** The scan as `line:construct` strings, which is what a family assertion reads. */
 function hits(text: string): string[] {
@@ -246,6 +252,362 @@ test('family: a declaration takes an ASCII letter of either case, and a terminat
    assert.deepEqual(hits(['    <?php', '[^after]'].join('\n')), ['2:footnote']);
 });
 
+// --- family: what a fence opener's info string holds --------------------------
+
+// Lines are split on LF, so a fence's info string is the rest of its line: a carriage
+// return with more of the line after it, U+2028 and U+2029 are characters of it, and the
+// fence opens. The Go and Python ports hold the same rows. Each character is written
+// as an escape, so a row is legible in a diff.
+
+/** Four lines: the opener, an HTML line, the opener's run alone, then an inline tag.
+ * Where the fence holds lines 1 to 3, the one construct reported is on line 4. */
+const fencedHtml = (opener: string, closer: string): string =>
+   [opener, '<div>in</div>', closer, 'After <span>x</span>.'].join('\n');
+
+/** Four lines: the opener, a link, a closer, a link. Where the fence holds lines 1 to
+ * 3, the only prose the link check reads is line 4's. */
+const fencedLinks = (opener: string): string => [opener, '[in](in.md)', '```', '[out](out.md)'].join('\n');
+
+/** The prose regions as `line:column:text` strings. */
+function prose(text: string): string[] {
+   return [...proseRegions(text)].map((r) => `${r.line}:${r.column}:${r.text}`);
+}
+
+const FENCE_ROWS: { name: string; actual: () => string[]; expected: string[]; pin?: true }[] = [
+   {
+      name: 'a backtick fence opens with a carriage return in its info string',
+      actual: () => hits(fencedHtml('```lang\rx', '```')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a tilde fence opens with a carriage return in its info string',
+      actual: () => hits(fencedHtml('~~~lang\rx', '~~~')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a backtick fence opens with U+2028 in its info string',
+      actual: () => hits(fencedHtml('```lang\u2028x', '```')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a tilde fence opens with U+2028 in its info string',
+      actual: () => hits(fencedHtml('~~~lang\u2028x', '~~~')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a backtick fence opens with U+2029 in its info string',
+      actual: () => hits(fencedHtml('```lang\u2029x', '```')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a tilde fence opens with U+2029 in its info string',
+      actual: () => hits(fencedHtml('~~~lang\u2029x', '~~~')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a backtick fence opens with U+2028 as its whole info string',
+      actual: () => hits(fencedHtml('```\u2028', '```')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a tilde fence opens with U+2028 as its whole info string',
+      actual: () => hits(fencedHtml('~~~\u2028', '~~~')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a backtick fence opens with U+2029 as its whole info string',
+      actual: () => hits(fencedHtml('```\u2029', '```')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a tilde fence opens with U+2029 as its whole info string',
+      actual: () => hits(fencedHtml('~~~\u2029', '~~~')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a tilde fence opens with U+2028 and then a backtick in its info string',
+      actual: () => hits(fencedHtml('~~~lang\u2028`x', '~~~')),
+      expected: ['4:raw-html'],
+   },
+   {
+      name: 'a backtick fence with U+2028 and then a backtick in its info string opens nothing',
+      actual: () => hits(fencedHtml('```lang\u2028`x', '```')),
+      expected: ['2:raw-html'],
+      pin: true,
+   },
+   {
+      name: 'a backtick fence opens with CRLF line endings',
+      actual: () => hits(fencedHtml('```lang', '```').replace(/\n/g, '\r\n')),
+      expected: ['4:raw-html'],
+      pin: true,
+   },
+   {
+      name: 'a backtick fence opens with an ordinary info string',
+      actual: () => hits(fencedHtml('```lang x', '```')),
+      expected: ['4:raw-html'],
+      pin: true,
+   },
+   {
+      name: 'a tilde fence opens with an ordinary info string',
+      actual: () => hits(fencedHtml('~~~lang x', '~~~')),
+      expected: ['4:raw-html'],
+      pin: true,
+   },
+   {
+      name: 'a closing run followed by U+2028 closes nothing, so the fence runs to the end',
+      actual: () => hits(fencedHtml('```lang', '```\u2028')),
+      expected: [],
+      pin: true,
+   },
+   {
+      name: 'a closing run followed by U+2029 closes nothing, so the fence runs to the end',
+      actual: () => hits(fencedHtml('```lang', '```\u2029')),
+      expected: [],
+      pin: true,
+   },
+   {
+      name: 'the prose after a fence with a carriage return in its info string is what follows it',
+      actual: () => prose(fencedLinks('```lang\rx')),
+      expected: ['4:0:[out](out.md)'],
+   },
+   {
+      name: 'the prose after a fence with U+2028 in its info string is what follows it',
+      actual: () => prose(fencedLinks('```lang\u2028x')),
+      expected: ['4:0:[out](out.md)'],
+   },
+   {
+      name: 'the prose after a fence with U+2029 in its info string is what follows it',
+      actual: () => prose(fencedLinks('```lang\u2029x')),
+      expected: ['4:0:[out](out.md)'],
+   },
+   {
+      name: 'the prose after a fence with an ordinary info string is what follows it',
+      actual: () => prose(fencedLinks('```lang x')),
+      expected: ['4:0:[out](out.md)'],
+      pin: true,
+   },
+];
+
+test('family: a fence opens whatever its info string holds, a carriage return, U+2028 and U+2029 included', async (t) => {
+   for (const row of FENCE_ROWS) {
+      await t.test(row.pin ? `pin: ${row.name}` : row.name, () => {
+         assert.deepEqual(row.actual(), row.expected);
+      });
+   }
+});
+
+// --- family: a carriage return that ends the document -------------------------
+
+test('family: a carriage return that ends the document is not part of its last line', () => {
+   // A line's text is taken without one LF and then without one CR, so a document
+   // that ends in a carriage return alone gives its last line the text it would have
+   // with a CRLF ending, an LF, or none. A tag name written last then ends its line,
+   // which is what opens an HTML block.
+   assert.deepEqual(hits('Prose.\n\n<div\r'), ['3:raw-html']);
+   assert.deepEqual(hits('Prose.\n\n</div\r'), ['3:raw-html']);
+   assert.deepEqual(hits('Prose.\n\n<script\r'), ['3:raw-html']);
+   assert.deepEqual(hits('~~~\n<div>\n~~~\r\n\n<div\r'), ['5:raw-html']);
+   // The other endings of the same last line read the same.
+   assert.deepEqual(hits('Prose.\n\n<div\r\n'), ['3:raw-html']);
+   assert.deepEqual(hits('Prose.\n\n<div\n'), ['3:raw-html']);
+   assert.deepEqual(hits('Prose.\n\n<div'), ['3:raw-html']);
+   // One carriage return goes, not every one: a second stays in the line, so the tag
+   // name does not end it.
+   assert.deepEqual(hits('Prose.\n\n<div\r\r'), []);
+   assert.deepEqual(hits('Prose.\n\n<div\r\r\n'), []);
+   // Unchanged around it: a tag name that opens no block is prose, a complete tag
+   // alone on its line is a block, and a last line that is only the carriage return
+   // is the blank line an HTML block runs to.
+   assert.deepEqual(hits('Prose.\n\n<span\r'), []);
+   assert.deepEqual(hits('Prose.\n\n<span>\r'), ['3:raw-html']);
+   assert.deepEqual(hits('<div>\ninner\n\r'), ['1:raw-html']);
+   // A fence on that last line: an opener opens a block that holds the line, and a
+   // closer ends its block where the document ends.
+   assert.deepEqual(hits('Prose.\n\n~~~ <b>x</b>\r'), []);
+   assert.deepEqual(hits('~~~\n<div>\n~~~\r'), []);
+   // The prose a link scan reads is the document's own bytes, the carriage return
+   // included, and a fence on the last line stays outside it.
+   assert.deepEqual(prose('Prose.\n\n~~~ [a](x.md)\r'), ['1:0:Prose.\n\n']);
+   assert.deepEqual(prose('Prose.\n\n[a](x.md)\r'), ['1:0:Prose.\n\n[a](x.md)\r']);
+   assert.deepEqual(prose('~~~\ncode\n~~~\r'), []);
+});
+
+// --- family: a blank line -----------------------------------------------------
+
+// The scan asks whether a line is blank in three places: the line before a tag alone
+// on its line, the line that ends an HTML block, and the rest of a line after such a
+// tag. A line is blank when `trim` leaves nothing of it, and `trim` strips exactly
+// the characters below. The Go and Python ports carry this list in place of their
+// runtimes' own whitespace sets, and their suites hold these rows too. The rows pin
+// the reference's answers. Each character is built from its code point, so a row is
+// legible in a diff.
+const BLANK_LIST = [
+   0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+   0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+];
+
+function codePointName(cp: number): string {
+   return `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+// A line feed is in the list and never reaches a test, since lines are split on it.
+// The rows that are not blank are `x`, the characters a port's own set took as blank,
+// and two that older Unicode tables called white space.
+const BLANK_ROWS: { name: string; text: string; blank: boolean }[] = [
+   { name: 'the empty line', text: '', blank: true },
+   ...BLANK_LIST.filter((cp) => cp !== 0x0a).map((cp) => ({
+      name: codePointName(cp),
+      text: String.fromCodePoint(cp),
+      blank: true,
+   })),
+   { name: 'x', text: 'x', blank: false },
+   ...[0x85, 0x1c, 0x1d, 0x1e, 0x1f, 0x180e, 0x200b].map((cp) => ({
+      name: codePointName(cp),
+      text: String.fromCodePoint(cp),
+      blank: false,
+   })),
+];
+
+const BLANK_SHAPES: { name: string; doc: (c: string) => string; blank: string[]; notBlank: string[] }[] = [
+   {
+      name: 'the line before a tag alone on its line',
+      doc: (c) => ['Prose.', c, '<span>', 'after <b>x</b>.'].join('\n'),
+      blank: ['3:raw-html'],
+      notBlank: ['3:raw-html', '4:raw-html'],
+   },
+   {
+      name: 'the line that ends an HTML block',
+      doc: (c) => ['<div>', 'inside', c, 'after <span>x</span>.'].join('\n'),
+      blank: ['1:raw-html', '4:raw-html'],
+      notBlank: ['1:raw-html'],
+   },
+   {
+      name: 'the rest of a line after a tag',
+      doc: (c) => ['', `<span>${c}`, 'after <b>x</b>.'].join('\n'),
+      blank: ['2:raw-html'],
+      notBlank: ['2:raw-html', '3:raw-html'],
+   },
+   {
+      // No finding on one answer and one on the other, which is where `--strict` can
+      // move: a blank line lets the tag open a block, which the code span stops at; a
+      // line that is not blank does not, so the code span runs on and holds the tag.
+      name: 'a tag that a code span hides unless a block opens',
+      doc: (c) => ['Text `code', c, '<span>', 'tail` end.'].join('\n'),
+      blank: ['3:raw-html'],
+      notBlank: [],
+   },
+];
+
+test('family: a blank line is one the reference trims to nothing, at each place the scan asks', async (t) => {
+   for (const shape of BLANK_SHAPES) {
+      for (const row of BLANK_ROWS) {
+         await t.test(`${shape.name}: ${row.name} is ${row.blank ? 'blank' : 'not blank'}`, () => {
+            assert.deepEqual(hits(shape.doc(row.text)), row.blank ? shape.blank : shape.notBlank);
+         });
+      }
+   }
+});
+
+// The one set here that follows a runtime's Unicode tables is `trim`'s own. Over every
+// scalar value it must be the list the ports carry, so a runtime whose tables move a
+// character into or out of it fails here, where the three would otherwise part
+// without a diff.
+test('the trim set of this runtime is the fixed list the ports carry', () => {
+   const fixed = new Set(BLANK_LIST);
+   const differ: string[] = [];
+   for (let cp = 0; cp <= 0x10ffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      if ((String.fromCodePoint(cp).trim() === '') !== fixed.has(cp)) differ.push(codePointName(cp));
+   }
+   assert.deepEqual(differ, []);
+});
+
+// --- family: raw-text tag names -----------------------------------------------
+
+// A line that opens with `<script`, `<pre`, `<style` or `<textarea` starts a raw-text
+// block (CommonMark HTML block type 1), which runs to the line holding a closing tag of
+// one of the four. A name matches in ASCII letters of either case and in nothing else.
+// Unicode case rules relate U+017F to `s`, and U+0130 and U+0131 to `i`, so the four
+// names spelled with them below are no raw-text tag and their lines are read as text. A
+// `u` or `v` flag on either pattern would fold U+017F and fail here. The Go and Python
+// suites hold the same rows. Each letter outside ASCII is written as an escape, so a row
+// is legible in a diff.
+const NOT_RAW_TEXT_NAMES: { label: string; name: string; imitates: string }[] = [
+   { label: 'U+017F for the s of script', name: '\u017fcript', imitates: 'script' },
+   { label: 'U+017F for the s of style', name: '\u017ftyle', imitates: 'style' },
+   { label: 'U+0130 for the i of script', name: 'scr\u0130pt', imitates: 'script' },
+   { label: 'U+0131 for the i of script', name: 'scr\u0131pt', imitates: 'script' },
+];
+const RAW_TEXT_NAMES = ['script', 'pre', 'style', 'textarea', 'SCRIPT', 'PRE', 'STYLE', 'TEXTAREA'];
+
+// The open and close shapes have a finding on either answer, so a scan that sees nothing
+// fails them. The alone shape has one on one answer only, which is where `--strict` can
+// move. In the close shape a name that is no raw-text tag follows the opener it imitates.
+const RAW_TEXT_SHAPES: {
+   name: string;
+   doc: (name: string, opener: string) => string;
+   raw: string[];
+   other: string[];
+}[] = [
+   {
+      name: 'open',
+      doc: (n) => [`<${n}>`, 'inside [^a]', '', 'after [^b]'].join('\n'),
+      raw: ['1:raw-html'],
+      other: ['2:footnote', '4:footnote'],
+   },
+   {
+      name: 'close',
+      doc: (n, opener) => [`<${opener}>`, 'inside [^a]', `</${n}>`, 'after [^b]'].join('\n'),
+      raw: ['1:raw-html', '4:footnote'],
+      other: ['1:raw-html'],
+   },
+   { name: 'alone', doc: (n) => [`<${n}>`, 'inside'].join('\n'), raw: ['1:raw-html'], other: [] },
+];
+
+test('family: a raw-text tag name matches in ASCII letters of either case, and in no other letter', () => {
+   const rows: { name: string; text: string; want: string[] }[] = [];
+   for (const n of NOT_RAW_TEXT_NAMES) {
+      for (const shape of RAW_TEXT_SHAPES) {
+         rows.push({ name: `${shape.name}: ${n.label}`, text: shape.doc(n.name, n.imitates), want: shape.other });
+      }
+   }
+   for (const n of RAW_TEXT_NAMES) {
+      for (const shape of RAW_TEXT_SHAPES) {
+         rows.push({ name: `${shape.name}: ${n}`, text: shape.doc(n, n), want: shape.raw });
+      }
+   }
+   // The rest of the two patterns: what may follow the name, and where the closer is found.
+   const tail = ['inside [^a]', '', 'after [^b]'];
+   rows.push(
+      { name: 'the line ends after the name', text: ['<script', ...tail].join('\n'), want: ['1:raw-html'] },
+      {
+         name: 'a space after the name',
+         text: ['<script src="a.js">', ...tail].join('\n'),
+         want: ['1:raw-html'],
+      },
+      { name: 'a tab after the name', text: ['<script\tdefer>', ...tail].join('\n'), want: ['1:raw-html'] },
+      {
+         // A longer name is no raw-text tag, so the block ends at the empty line.
+         name: 'a longer name',
+         text: ['<scripts>', ...tail].join('\n'),
+         want: ['1:raw-html', '4:footnote'],
+      },
+      {
+         // The closer is found anywhere on its line, and the whole line is the block's.
+         name: 'a closer inside its line',
+         text: ['<script>', 'inside [^a]', 'x </SCRIPT> [^c]', 'after [^b]'].join('\n'),
+         want: ['1:raw-html', '4:footnote'],
+      },
+   );
+   const differ: string[] = [];
+   for (const row of rows) {
+      const got = hits(row.text);
+      if (got.join(' ') !== row.want.join(' ')) differ.push(`${row.name}: got [${got}], want [${row.want}]`);
+   }
+   assert.equal(rows.length, 41);
+   assert.deepEqual(differ, []);
+});
+
 // --- the shared render fixtures -----------------------------------------------
 
 interface ExpectedFinding {
@@ -362,6 +724,7 @@ for (const name of fs.readdirSync(fixturesDir).sort()) {
 
    test(`fixture ${name}: the export block, its findings, and its golden tree`, async () => {
       const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'leji-render-')));
+      temps.push(dir);
       copyTree(path.join(fixturesDir, name), dir);
 
       const preservedBefore = new Map<string, string>();
@@ -445,6 +808,16 @@ for (const name of fs.readdirSync(fixturesDir).sort()) {
                `${name}: exported bytes differ from the golden for content/${rel}`,
             );
          }
+         // The route list the boot script reads names exactly the markdown the content
+         // tree carries, so live and exported cannot disagree about what exists.
+         const listed = JSON.parse(fs.readFileSync(path.join(contentDir, '_routes.json'), 'utf8')) as {
+            routes: string[];
+         };
+         assert.deepEqual(
+            [...listed.routes].sort(),
+            filesUnder(contentDir).filter((rel) => path.extname(rel).toLowerCase() === '.md'),
+            `${name}: content/_routes.json lists exactly the markdown under content/`,
+         );
 
          // Everything else (chrome, vendored assets, fonts) by digest and size. The
          // two sets are disjoint by construction and exhaustive by this comparison.
@@ -475,6 +848,5 @@ for (const name of fs.readdirSync(fixturesDir).sort()) {
             'a second run is a byte-level no-op across the whole working tree',
          );
       }
-      fs.rmSync(dir, { recursive: true, force: true });
    });
 }

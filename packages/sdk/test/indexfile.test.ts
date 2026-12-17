@@ -166,3 +166,150 @@ test('parser: a fence carrying junk after the tag is a reportable block, not a s
    ]);
    assert.deepEqual(parsed.entries, [{ path: 'docs/a.md', kind: 'intent' }]);
 });
+
+// The grammar splits lines on LF, with one CR directly before it tolerated, so a
+// carriage return that no line feed follows, U+2028 and U+2029 are characters of the
+// line they stand in. The Go and Python ports hold the same rows. Each character is
+// written as an escape, so a row is legible in a diff.
+const FENCE = '```';
+const UNTERMINATED = 'unterminated leji-index block (no closing fence)';
+const NO_BLOCK = 'no leji-index block found in this index file';
+const indexBlock = (...lines: string[]): string => `${FENCE}leji-index\n${lines.join('\n')}\n${FENCE}\n`;
+
+const LINE_ROWS: { name: string; text: string | string[]; entries: string[]; errors: string[]; pin?: true }[] = [
+   {
+      name: 'a carriage return inside a path is part of the path',
+      text: indexBlock('- path: docs/k\rx/'),
+      entries: ['docs/k\rx/'],
+      errors: [],
+   },
+   {
+      name: 'U+2028 inside a path is part of the path',
+      text: indexBlock('- path: docs/k\u2028x/'),
+      entries: ['docs/k\u2028x/'],
+      errors: [],
+   },
+   {
+      name: 'U+2029 inside a path is part of the path',
+      text: indexBlock('- path: docs/k\u2029x/'),
+      entries: ['docs/k\u2029x/'],
+      errors: [],
+   },
+   {
+      name: 'an entry line ending CR, CR, LF keeps the first CR in the path',
+      text: `${FENCE}leji-index\n- path: docs/t\r\r\n${FENCE}\n`,
+      entries: ['docs/t\r'],
+      errors: [],
+   },
+   {
+      name: 'a last line ending in a CR with no LF keeps the CR, and the block is unterminated',
+      text: `${FENCE}leji-index\n- path: docs/t\r`,
+      entries: ['docs/t\r'],
+      errors: [UNTERMINATED],
+   },
+   {
+      name: 'a carriage return inside a trailing comment is part of the comment',
+      text: indexBlock('- path: docs/a/ # x\ry'),
+      entries: ['docs/a/'],
+      errors: [],
+   },
+   {
+      name: 'U+2028 inside a trailing comment is part of the comment',
+      text: indexBlock('- path: docs/a/ # x\u2028y'),
+      entries: ['docs/a/'],
+      errors: [],
+   },
+   {
+      name: 'U+2029 inside a path before a trailing comment is part of the path',
+      text: indexBlock('- path: docs/k\u2029x/ # c'),
+      entries: ['docs/k\u2029x/'],
+      errors: [],
+   },
+   {
+      name: 'U+2028 as the last character of an entry line is part of the path',
+      text: indexBlock('- path: docs/a/\u2028'),
+      entries: ['docs/a/\u2028'],
+      errors: [],
+   },
+   {
+      name: 'a CRLF entry line loses the CR before its LF',
+      text: `${FENCE}leji-index\n- path: docs/a/\r\n${FENCE}\n`,
+      entries: ['docs/a/'],
+      errors: [],
+      pin: true,
+   },
+   {
+      name: 'a carriage return between "- path:" and the path is not padding',
+      text: indexBlock('- path:\rdocs/a/'),
+      entries: [],
+      errors: ['line 2: unparseable entry "- path:\\rdocs/a/" (expected "- path: <path>")'],
+      pin: true,
+   },
+   {
+      name: 'a carriage return after the tag opens no block',
+      text: `${FENCE}leji-index\r- path: docs/a/\n${FENCE}\n`,
+      entries: [],
+      errors: [NO_BLOCK],
+      pin: true,
+   },
+   {
+      name: 'U+2028 after the tag opens no block',
+      text: `${FENCE}leji-index\u2028\n- path: docs/a/\n${FENCE}\n`,
+      entries: [],
+      errors: [NO_BLOCK],
+      pin: true,
+   },
+   {
+      name: 'a carriage return before the closing backticks makes no closing fence',
+      text: `${FENCE}leji-index\n- path: docs/a/\n\r${FENCE}\n`,
+      entries: ['docs/a/'],
+      errors: ['line 3: unparseable entry "\\r```" (expected "- path: <path>")', UNTERMINATED],
+      pin: true,
+   },
+   {
+      name: 'a file whose every line ends in a CR alone holds no block',
+      text: `${FENCE}leji-index\r- path: docs/a/\r- path: docs/b/\r${FENCE}\r`,
+      entries: [],
+      errors: [NO_BLOCK],
+      pin: true,
+   },
+   {
+      name: 'a carriage return in the prose above a block adds nothing to a line number',
+      text: `# D\rmore\n\n${indexBlock('- path: docs/a/', 'not an entry')}`,
+      entries: ['docs/a/'],
+      errors: ['line 5: unparseable entry "not an entry" (expected "- path: <path>")'],
+      pin: true,
+   },
+   {
+      name: 'U+2029 inside a full-line comment is part of the comment',
+      text: indexBlock('# a\u2029b', '- path: docs/a/'),
+      entries: ['docs/a/'],
+      errors: [],
+      pin: true,
+   },
+   {
+      name: 'a two-entry file reads the same with LF and with CRLF endings',
+      text: [
+         indexBlock('- path: docs/a/', '- path: docs/b/'),
+         indexBlock('- path: docs/a/', '- path: docs/b/').replace(/\n/g, '\r\n'),
+      ],
+      entries: ['docs/a/', 'docs/b/'],
+      errors: [],
+      pin: true,
+   },
+];
+
+test('parser: a line is split on LF alone, so a lone CR, U+2028 and U+2029 stay in it', async (t) => {
+   for (const row of LINE_ROWS) {
+      await t.test(row.pin ? `pin: ${row.name}` : row.name, () => {
+         for (const text of [row.text].flat()) {
+            const parsed = parseIndexFile(text);
+            assert.deepEqual(
+               parsed.entries.map((e) => e.path),
+               row.entries,
+            );
+            assert.deepEqual(parsed.errors, row.errors);
+         }
+      });
+   }
+});

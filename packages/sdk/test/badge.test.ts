@@ -172,6 +172,45 @@ test('the target file decides the action, by its bytes and nothing else', () => 
    }
 });
 
+test('a canonical badge with CRLF line endings is recognized, and any other byte is still refused', async (t) => {
+   // A checkout that converts line endings hands the badge back with CRLF, and it is
+   // still that badge: each CRLF is read as LF, and nothing else is.
+   const dir = committedFixture('valid-badge-governed');
+   const target = path.join(dir, 'leji-badge.svg');
+   const own = renderBadge('governed');
+   const crlf = (text: string) => text.replace(/\n/g, '\r\n');
+   const at = own.indexOf('\n') + 3;
+   const ROWS: [string, string, 'unchanged' | 'overwrote' | 'refused'][] = [
+      ['this level, CRLF on every line', crlf(own), 'unchanged'],
+      ['this level, CRLF on the first line only', own.replace('\n', '\r\n'), 'unchanged'],
+      ['another level, CRLF on every line', crlf(renderBadge('indexed')), 'overwrote'],
+      ['this level, a CR inside the second line', own.slice(0, at) + '\r' + own.slice(at), 'refused'],
+      ['this level, a CR in place of the last LF', own.slice(0, -1) + '\r', 'refused'],
+      ['this level, CR CR LF on every line', own.replace(/\n/g, '\r\r\n'), 'refused'],
+      ['this level, CRLF on every line, one line added', crlf(own + '<!-- mine -->\n'), 'refused'],
+      ['not a badge, CRLF', 'not a badge\r\n', 'refused'],
+   ];
+   try {
+      for (const [label, before, outcome] of ROWS) {
+         await t.test(label, () => {
+            fs.writeFileSync(target, Buffer.from(before, 'utf8'));
+            const r = badgeRun(dir);
+            if (outcome === 'refused') {
+               assert.equal(r.refusal, 'leji-badge.svg exists and is not a leji badge; remove or rename it');
+               assert.ok(r.findings.some((f) => f.rule === 'badge-target-foreign' && f.severity === 'error'));
+               assert.equal(r.action, null);
+            } else {
+               assert.equal(r.refusal, undefined);
+               assert.equal(r.action, outcome);
+            }
+            assert.equal(fs.readFileSync(target, 'utf8'), outcome === 'overwrote' ? own : before);
+         });
+      }
+   } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+   }
+});
+
 test('a nested --out creates its parent directories only when the write happens', () => {
    const dir = committedFixture('valid-records'); // claims core, verifies core
    try {
