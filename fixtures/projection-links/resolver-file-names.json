@@ -1,0 +1,130 @@
+{
+  "cases": [
+    {
+      "name": "file-metadata-json",
+      "note": "A regular file at metadata.json in the top directory.",
+      "mode": "100644",
+      "path": "metadata.json",
+      "refusal": "unsupported entry 100644 metadata.json in the pinned tree"
+    },
+    {
+      "name": "file-complete",
+      "note": "A regular file at complete in the top directory.",
+      "mode": "100644",
+      "path": "complete",
+      "refusal": "unsupported entry 100644 complete in the pinned tree"
+    },
+    {
+      "name": "executable-complete",
+      "note": "An executable file at complete: the message carries its mode.",
+      "mode": "100755",
+      "path": "complete",
+      "refusal": "unsupported entry 100755 complete in the pinned tree"
+    },
+    {
+      "name": "file-metadata-json-mixed-case",
+      "note": "ASCII letter case is ignored, and the message keeps the committed spelling.",
+      "mode": "100644",
+      "path": "Metadata.JSON",
+      "refusal": "unsupported entry 100644 Metadata.JSON in the pinned tree"
+    },
+    {
+      "name": "file-complete-upper-case",
+      "note": "ASCII letter case is ignored, and the message keeps the committed spelling.",
+      "mode": "100644",
+      "path": "COMPLETE",
+      "refusal": "unsupported entry 100644 COMPLETE in the pinned tree"
+    },
+    {
+      "name": "link-complete",
+      "note": "A link at complete in the top directory.",
+      "mode": "120000",
+      "path": "complete",
+      "refusal": "unsupported entry 120000 complete in the pinned tree"
+    },
+    {
+      "name": "link-metadata-json-upper-case",
+      "note": "A link at metadata.json in another ASCII letter case.",
+      "mode": "120000",
+      "path": "METADATA.JSON",
+      "refusal": "unsupported entry 120000 METADATA.JSON in the pinned tree"
+    },
+    {
+      "name": "gitlink-metadata-json",
+      "note": "A gitlink is not projected, so it is not refused.",
+      "mode": "160000",
+      "path": "metadata.json",
+      "refusal": null
+    },
+    {
+      "name": "gitlink-complete",
+      "note": "A gitlink is not projected, so it is not refused.",
+      "mode": "160000",
+      "path": "complete",
+      "refusal": null
+    },
+    {
+      "name": "file-below-metadata-json",
+      "note": "The name below the top directory is an ordinary file.",
+      "mode": "100644",
+      "path": "docs/metadata.json",
+      "refusal": null
+    },
+    {
+      "name": "file-below-complete",
+      "note": "The name two directories below the top is an ordinary file.",
+      "mode": "100644",
+      "path": "docs/sub/complete",
+      "refusal": null
+    },
+    {
+      "name": "link-below-complete",
+      "note": "A link at the name below the top directory.",
+      "mode": "120000",
+      "path": "docs/complete",
+      "refusal": null
+    },
+    {
+      "name": "beneath-complete",
+      "note": "An entry beneath the name; a directory at the name is refused when the entry is published.",
+      "mode": "100644",
+      "path": "complete/held.md",
+      "refusal": null
+    },
+    {
+      "name": "beneath-metadata-json",
+      "note": "An entry beneath the name; a directory at the name is refused when the entry is published.",
+      "mode": "100644",
+      "path": "metadata.json/x.md",
+      "refusal": null
+    },
+    {
+      "name": "extends-complete",
+      "note": "A name that extends complete.",
+      "mode": "100644",
+      "path": "complete.md",
+      "refusal": null
+    },
+    {
+      "name": "extends-metadata-json",
+      "note": "A name that extends metadata.json.",
+      "mode": "100644",
+      "path": "metadata.jsonl",
+      "refusal": null
+    },
+    {
+      "name": "contains-complete",
+      "note": "A name that contains complete.",
+      "mode": "100644",
+      "path": ".complete",
+      "refusal": null
+    },
+    {
+      "name": "long-s",
+      "note": "U+017F for the s of json: some filesystems treat it as metadata.json; this rule folds ASCII letters only.",
+      "mode": "100644",
+      "path": "metadata.jſon",
+      "refusal": null
+    }
+  ]
+}

@@ -7,10 +7,14 @@ markdown line that embeds it. Self-attested: the badge states the level `leji
 conformance` verified in this offline run, never more than the layer claims and
 possibly less, and a claim this run could not confirm is named beside it.
 Nothing is sent anywhere and no service or registry is involved; the bytes are
-constants, and the file is yours to commit. A run with an error finding, or one
-that verified no level at all, writes nothing and exits 1. An existing target is
-replaced only when its bytes are a badge this command wrote, which is how a
-level change regenerates; any other file is left untouched and the run refuses.
+constants, and the file is yours to commit. A run with a conformance error
+finding, or one that verified no level at all, writes nothing and exits 1. An
+absent target is written. An existing target is replaced only when its bytes are
+a badge this command wrote, which is how a level change regenerates, and is left
+as it is when they already match. Any other existing file, and a target that
+resolves outside the repository, under `.leji/`, or to an entry that is not a
+regular file (a directory, a link that leads nowhere), is refused: the run
+writes nothing and exits 2.
 
 Options:
    --out <path>        Where to write the badge (default: leji-badge.svg). A

@@ -3,7 +3,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 // `leji start` end to end, through the real bin. Everything the command could reach
@@ -14,9 +14,17 @@ import { fileURLToPath } from 'node:url';
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const cli = path.join(pkgRoot, 'dist', 'cli.js');
 
+const temps: string[] = [];
+
 function tmpdir(prefix: string): string {
-   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   temps.push(dir);
+   return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** The real `git` binary, the one program these runs cannot stub: the hook check asks
  * git where hooks live. */
@@ -170,7 +178,7 @@ test('start --json with several hosts and no --agent leaves the MCP row unresolv
    const doc = JSON.parse(r.stdout) as { checks: { id: string; status: string; fix: string[] | null }[] };
    const mcp = doc.checks.find((c) => c.id === 'mcp');
    assert.equal(mcp?.status, 'unresolved');
-   assert.deepEqual(mcp?.fix, ['leji start --agent <name>']);
+   assert.deepEqual(mcp?.fix, ['leji start', 'leji doctor --agent claude-code', 'leji doctor --agent codex']);
    assert.equal(doc.checks.find((c) => c.id === 'mcp-shared')?.status, 'n/a');
 });
 

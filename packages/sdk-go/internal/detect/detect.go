@@ -340,9 +340,33 @@ func DetectHosts(opts Options) []DetectedHost {
 	return out
 }
 
-// AdapterContent is the one-line vendor redirect Leji writes for a file-style host.
+// ResumeSection is the boot profile section a session reads again when it continues
+// from a summary.
+const ResumeSection = "Resuming from a summary"
+
+// AdapterContent is the one-line vendor redirect Leji writes for a file-style host,
+// to a boot profile that carries the ResumeSection section: its second sentence sends
+// a session that continues from a summary of earlier work to that section.
 func AdapterContent(bootProfilePath string) string {
+	return "Read ./" + bootProfilePath + " first. It is the canonical context entrypoint for this repository." +
+		" If this conversation begins with a summary of earlier work, read that file's '" + ResumeSection +
+		"' section before any other step.\n"
+}
+
+// ShortAdapterContent is the redirect to a boot profile that does not carry that
+// section: the first sentence alone.
+func ShortAdapterContent(bootProfilePath string) string {
 	return "Read ./" + bootProfilePath + " first. It is the canonical context entrypoint for this repository.\n"
+}
+
+// IsLejiRedirect reports whether a vendor file's content is Leji's own redirect to
+// bootProfilePath, in either form. Trimmed content is compared, so this establishes
+// the content and not who wrote it: a file that holds exactly that line carries the
+// same pointer.
+func IsLejiRedirect(content, bootProfilePath string) bool {
+	t := strings.TrimSpace(content)
+	return t == strings.TrimSpace(AdapterContent(bootProfilePath)) ||
+		t == strings.TrimSpace(ShortAdapterContent(bootProfilePath))
 }
 
 // SpecByID returns the host spec for a canonical id, or nil when unknown.

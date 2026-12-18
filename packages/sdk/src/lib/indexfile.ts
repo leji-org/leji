@@ -45,8 +45,11 @@ export interface ParsedIndexFile {
 const FENCE_CLOSE = /^[ \t]*`{3,}[ \t]*$/;
 /** An entry line, on the same ASCII alphabet: `\s` is a different set of characters
  * in JavaScript, Go's `regexp`, and Python's `re`, and a grammar three SDKs parse
- * cannot be spelled in a class they disagree about. */
-const ENTRY = /^-[ \t]+path:[ \t]+(.*)$/;
+ * cannot be spelled in a class they disagree about. The `s` flag is for the same
+ * reason: lines were split on LF, so whatever else a line holds is the entry's, and
+ * without the flag `.` stops at a carriage return, U+2028 and U+2029, which Go's and
+ * Python's `.` read. */
+const ENTRY = /^-[ \t]+path:[ \t]+(.*)$/s;
 /** A trailing comment opens on a whitespace-preceded `#`, whitespace again meaning
  * space or tab and nothing else, so a `#` inside a path is kept. */
 const TRAILING_COMMENT = /[ \t]#/;

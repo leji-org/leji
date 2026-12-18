@@ -6,14 +6,22 @@ package export
 // of each pairing stays with the generator.
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/leji-org/leji/packages/sdk-go/internal/commands/serve"
+	"github.com/leji-org/leji/packages/sdk-go/internal/commands/viewer"
 	"github.com/leji-org/leji/packages/sdk-go/internal/manifest"
 )
 
@@ -473,5 +481,624 @@ func TestBuildViewerCarriesNoDecisionsPageWithoutTheCategory(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(res.Out), "content", "_decisions.md")); !os.IsNotExist(err) {
 		t.Fatalf("the export should carry no decisions page: %v", err)
+	}
+}
+
+// The route list and the not-found page read identically from the local server and
+// from the export: the two generated files route-equivalence covers in the
+// reference suite, whose crawl of every other route the byte-identical tree carries.
+func TestBuildViewerRouteListAndNotFoundPageMatchTheServedOnes(t *testing.T) {
+	dir := exampleCopy(t)
+	m := manifest.LoadManifest(dir).Manifest
+	res, err := BuildViewer(dir, m, "", Options{})
+	if err != nil {
+		t.Fatalf("BuildViewer: %v", err)
+	}
+	ln, srv, err := serve.Serve(dir, 0, m.RootPath, nil)
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	go func() { _ = srv.Serve(ln) }()
+	for _, rel := range []string{viewer.RoutesRel, viewer.NotFoundRel} {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/content/" + rel)
+		if err != nil {
+			t.Fatalf("GET /content/%s: %v", rel, err)
+		}
+		served, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /content/%s: status %d (%v), want 200", rel, resp.StatusCode, err)
+		}
+		exported, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(res.Out), "content", rel))
+		if err != nil {
+			t.Fatalf("the export carries %s: %v", rel, err)
+		}
+		if !bytes.Equal(served, exported) {
+			t.Fatalf("served and exported bytes differ for %s:\n%s\n---\n%s", rel, served, exported)
+		}
+	}
+}
+
+// --- a carried file of a profile that inherits is exported as the server answers it --
+
+const onWindows = runtime.GOOS == "windows"
+
+// inheritedMarker is the marker a resolved profile page keeps where its base's body
+// begins.
+const inheritedMarker = "<!-- inherited from: core -->"
+
+const reviewerProfile = "---\n" +
+	"id: reviewer\n" +
+	"name: Reviewer\n" +
+	"role: reviewer\n" +
+	"purpose: Reviews a change before it lands.\n" +
+	"inherits: core\n" +
+	"requiredRead:\n" +
+	"  - docs/boot-profile.md\n" +
+	"mustAskWhen:\n" +
+	"  - the change deletes customer data\n" +
+	"---\n" +
+	"\n" +
+	"# Reviewer\n" +
+	"\n" +
+	"Reads the diff.\n"
+
+// profileText is the reviewer profile under another id.
+func profileText(id string) string {
+	return strings.Replace(reviewerProfile, "id: reviewer\n", "id: "+id+"\n", 1)
+}
+
+// plantLink plants a symlink at rel under dir whose target is target, a relative path
+// written with "/", or an absolute one.
+func plantLink(t *testing.T, dir, rel, target string) {
+	t.Helper()
+	abs := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatalf("mkdir for %s: %v", rel, err)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.FromSlash(target)
+	}
+	if err := os.Symlink(target, abs); err != nil {
+		t.Fatalf("link %s: %v", rel, err)
+	}
+}
+
+func bindAgent(t *testing.T, dir, name, rel string) {
+	t.Helper()
+	file := filepath.Join(dir, "leji.json")
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read leji.json: %v", err)
+	}
+	var data map[string]any
+	if err := json.Unmarshal(raw, &data); err != nil {
+		t.Fatalf("parse leji.json: %v", err)
+	}
+	agents, _ := data["agents"].(map[string]any)
+	if agents == nil {
+		agents = map[string]any{}
+	}
+	agents[name] = rel
+	data["agents"] = agents
+	out, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		t.Fatalf("encode leji.json: %v", err)
+	}
+	if err := os.WriteFile(file, append(out, '\n'), 0o644); err != nil {
+		t.Fatalf("write leji.json: %v", err)
+	}
+}
+
+// realExampleCopy is exampleCopy at its real path: on macOS the temp dir is a symlink,
+// which the export resolves.
+func realExampleCopy(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(exampleCopy(t))
+	if err != nil {
+		t.Fatalf("resolve the copy: %v", err)
+	}
+	return dir
+}
+
+// openings are the openings of a profile's frontmatter, by the id of the file that
+// carries it.
+var openings = []struct {
+	id   string
+	open func(string) string
+}{
+	{"o1", func(s string) string { return s }},
+	{"o2", func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }},
+	{"o3", func(s string) string { return strings.ReplaceAll(s, "\n", "\r") }},
+	{"o4", func(s string) string { return "\uFEFF" + s }},
+	{"o5", func(s string) string { return " " + s }},
+	{"o6", func(s string) string { return "\n" + s }},
+	{"o7", func(s string) string { return "-" + s }},
+}
+
+// profileLayer is the example layer with inheriting profiles reached under every
+// spelling the export carries or leaves out. Bound profiles inside and outside the
+// content root and under names that are not markdown; links to them by file, by
+// directory, in a chain, through an ancestor and from a directory's index.html; files a
+// binding or a link under the profiles directory reaches that the profile scan does not
+// read; a profile whose fence ends in a lone CR; the openings of a frontmatter block
+// under a name that is not markdown; a file that is not markdown and opens a block that
+// declares nothing, executable where the platform has the bits; and links that leave
+// the content root, enter a private role, leave the repository or dangle.
+func profileLayer(t *testing.T) string {
+	t.Helper()
+	dir := realExampleCopy(t)
+	files := [][2]string{
+		{"docs/agents/broken.md", strings.Replace(profileText("broken"), "inherits: core\n", "inherits: ghost\n", 1)},
+		{"docs/library/reviewer.md", reviewerProfile},
+		{"shared/outer.md", profileText("outer")},
+		{"shared/far.md", profileText("far")},
+		{"shared/farx.md", profileText("farx")},
+		{"shared/outmd.md", profileText("outmd")},
+		{"docs/library/stray.md", profileText("stray")},
+		{"docs/drafts/draft.md", profileText("draft")},
+		{"docs/extra/deep.md", profileText("deep")},
+		{"docs/notes/loose.md", profileText("loose")},
+		{"docs/roles/notes.txt", profileText("notes")},
+		{"docs/agents/cr.md", strings.ReplaceAll(profileText("cr"), "\n", "\r")},
+		{".leji/work/role.md", profileText("role")},
+		{"docs/library/plain.txt", profileText("plain")},
+		{"docs/library/inward.md", profileText("inward")},
+		{"docs/notes/run.txt", "---\nkind: note\n---\nbody\n"},
+	}
+	for _, o := range openings {
+		files = append(files, [2]string{"docs/agents/" + o.id + ".txt", o.open(profileText(o.id))})
+	}
+	for _, f := range files {
+		writeUnder(t, dir, f[0], f[1])
+	}
+	if err := os.Chmod(filepath.Join(dir, "docs", "notes", "run.txt"), 0o755); err != nil {
+		t.Fatalf("chmod run.txt: %v", err)
+	}
+	for _, a := range [][2]string{
+		{"reviewer", "docs/roles/reviewer.md"},
+		{"outer", "shared/outer.md"},
+		{"far", "docs/roles/far.md"},
+		{"lib", "docs/agents/lib.md"},
+		{"notes", "docs/roles/notes.txt"},
+		{"farx", "docs/roles/far.txt"},
+		{"outmd", "docs/roles/OUT.MD"},
+		{"plain", "docs/roles/plain.md"},
+		{"inward", "shared/inward.md"},
+	} {
+		bindAgent(t, dir, a[0], a[1])
+	}
+	for _, l := range [][2]string{
+		{"docs/roles/reviewer.md", "../library/reviewer.md"},
+		{"docs/roles/far.md", "../../shared/far.md"},
+		{"docs/roles/far.txt", "../../shared/farx.md"},
+		{"docs/roles/OUT.MD", "../../shared/outmd.md"},
+		{"docs/roles/plain.md", "../library/plain.txt"},
+		{"shared/inward.md", "../docs/library/inward.md"},
+		{"docs/partner.md", "agents/thought-partner.md"},
+		{"docs/team", "agents"},
+		{"docs/agents/alias.md", "thought-partner.md"},
+		{"docs/hop.md", "partner.md"},
+		{"docs/chain.md", "hop.md"},
+		{"docs/P.MD", "agents/thought-partner.md"},
+		{"docs/lost.md", "agents/broken.md"},
+		{"docs/base.md", "agents/core.md"},
+		{"docs/outer.md", "../shared/outer.md"},
+		{"docs/private.md", "../.leji/work/role.md"},
+		{"docs/gone.md", "agents/missing.md"},
+		{"docs/notes.txt", "agents/thought-partner.md"},
+		{"docs/domain/loop", ".."},
+		{"docs/agents/lib.md", "../library/stray.md"},
+		{"docs/stray.md", "library/stray.md"},
+		{"docs/agents/ext.md", "../drafts/draft.md"},
+		{"docs/agents/more", "../extra"},
+		{"docs/notes-alias.md", "roles/notes.txt"},
+		{"docs/cr.md", "agents/cr.md"},
+		{"docs/page.md/index.html", "../agents/thought-partner.md"},
+	} {
+		plantLink(t, dir, l[0], l[1])
+	}
+	away, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve the outside dir: %v", err)
+	}
+	writeUnder(t, away, "away.md", profileText("away"))
+	plantLink(t, dir, "docs/away.md", filepath.Join(away, "away.md"))
+	return dir
+}
+
+// captured runs fn with the process's standard output and standard error read into
+// the two strings it hands back.
+func captured(t *testing.T, fn func()) (string, string) {
+	t.Helper()
+	origOut, origErr := os.Stdout, os.Stderr
+	rOut, wOut, _ := os.Pipe()
+	rErr, wErr, _ := os.Pipe()
+	os.Stdout, os.Stderr = wOut, wErr
+	outc, errc := make(chan []byte), make(chan []byte)
+	go func() { b, _ := io.ReadAll(rOut); outc <- b }()
+	go func() { b, _ := io.ReadAll(rErr); errc <- b }()
+	func() {
+		defer func() {
+			wOut.Close()
+			wErr.Close()
+			os.Stdout, os.Stderr = origOut, origErr
+		}()
+		fn()
+	}()
+	return string(<-outc), string(<-errc)
+}
+
+// exportLayer exports dir and hands back the run's result and what it wrote to
+// standard output and standard error.
+func exportLayer(t *testing.T, dir string) (BuildResult, string, string) {
+	t.Helper()
+	m := manifest.LoadManifest(dir).Manifest
+	if m == nil {
+		t.Fatal("the layer's manifest reads")
+	}
+	var res BuildResult
+	var err error
+	stdout, stderr := captured(t, func() { res, err = BuildViewer(dir, m, "", Options{}) })
+	if err != nil || !res.Wrote {
+		t.Fatalf("the layer exports: %v %v", err, res.Findings)
+	}
+	return res, stdout, stderr
+}
+
+type getter func(rel string) (int, []byte)
+
+// exportedAndServed exports dir, then hands body the exported content directory and a
+// GET of the same layer's local server.
+func exportedAndServed(t *testing.T, dir string, body func(outContent string, get getter)) {
+	t.Helper()
+	exportLayer(t, dir)
+	m := manifest.LoadManifest(dir).Manifest
+	ln, srv, err := serve.Serve(dir, 0, m.RootPath, nil)
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Serve(ln) }()
+	body(filepath.Join(dir, ".leji", "dist", "content"), func(rel string) (int, []byte) {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/content/" + rel)
+		if err != nil {
+			t.Fatalf("GET /content/%s: %v", rel, err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read /content/%s: %v", rel, err)
+		}
+		return resp.StatusCode, b
+	})
+}
+
+// exportedProblem says why the exported rel is not what expected and the server's
+// answer say, with sameAs another exported path whose bytes it must equal; "" when it
+// is. expected is a profile's page ("page"), the findings page for a file the profile
+// scan did not reach, naming its repository path ("unreached"), a profile's findings
+// page ("unresolved"), the source file's bytes ("file"), or the server's answer alone
+// ("served"); "absent": the export carries nothing at the path.
+func exportedProblem(dir, outContent string, get getter, rel, expected, sameAs string) string {
+	at := filepath.Join(outContent, filepath.FromSlash(rel))
+	if expected == "absent" {
+		if _, err := os.Lstat(at); err == nil {
+			return "is exported"
+		}
+		return ""
+	}
+	data, err := os.ReadFile(at)
+	if err != nil {
+		return "is not exported"
+	}
+	text := string(data)
+	status, served := get(rel)
+	if status != http.StatusOK {
+		return fmt.Sprintf("the server answers %d", status)
+	}
+	if !bytes.Equal(data, served) {
+		return "is not the server's answer"
+	}
+	if sameAs != "" {
+		other, err := os.ReadFile(filepath.Join(outContent, filepath.FromSlash(sameAs)))
+		if err != nil || !bytes.Equal(data, other) {
+			return "is not the exported " + sameAs
+		}
+	}
+	repoRel := "docs/" + rel
+	source := func() []byte {
+		b, _ := os.ReadFile(filepath.Join(dir, filepath.FromSlash(repoRel)))
+		return b
+	}
+	switch expected {
+	case "page":
+		if !strings.Contains(text, inheritedMarker) {
+			return "does not hold " + inheritedMarker
+		}
+		if strings.HasPrefix(text, "---") {
+			return "opens with ---"
+		}
+	case "unreached":
+		for _, words := range []string{"unresolved profile", "the profile scan did not reach this file", repoRel} {
+			if !strings.Contains(text, words) {
+				return "does not hold " + words
+			}
+		}
+		if strings.HasPrefix(text, "---") {
+			return "opens with ---"
+		}
+		if bytes.Equal(data, source()) {
+			return "is the file"
+		}
+	case "unresolved":
+		if !strings.Contains(text, "unresolved profile") {
+			return "does not hold unresolved profile"
+		}
+		if strings.HasPrefix(text, "---") {
+			return "opens with ---"
+		}
+	case "file":
+		if !bytes.Equal(data, source()) {
+			return "is not the file"
+		}
+	}
+	return ""
+}
+
+type exportedRow struct {
+	rels     []string
+	expected string
+	sameAs   string
+}
+
+// exportedRows are every path the profile layer's export is pinned at, under
+// content/: what the exported bytes are, and another exported path they equal.
+var exportedRows = []exportedRow{
+	{[]string{"library/reviewer.md"}, "page", "roles/reviewer.md"},
+	{[]string{"library/stray.md"}, "unreached", ""},
+	{[]string{"drafts/draft.md"}, "unreached", ""},
+	{[]string{"extra/deep.md"}, "unreached", ""},
+	{[]string{"agents/thought-partner.md"}, "page", ""},
+	{[]string{"roles/reviewer.md"}, "page", ""},
+	{[]string{"agents/broken.md"}, "unresolved", ""},
+	{[]string{"agents/core.md"}, "file", ""},
+	{[]string{"domain/glossary.md"}, "file", ""},
+	{[]string{"notes/loose.md"}, "file", ""},
+	{[]string{"roles/notes.txt"}, "page", ""},
+	{[]string{"roles/far.md", "roles/far.txt", "roles/OUT.MD"}, "page", ""},
+	{[]string{"agents/cr.md"}, "served", ""},
+	{[]string{"library/plain.txt"}, "page", "roles/plain.md"},
+	{[]string{"library/inward.md"}, "page", ""},
+	{[]string{"notes/run.txt"}, "file", ""},
+	{[]string{
+		"partner.md",
+		"team",
+		"agents/alias.md",
+		"hop.md",
+		"chain.md",
+		"P.MD",
+		"lost.md",
+		"base.md",
+		"outer.md",
+		"private.md",
+		"gone.md",
+		"away.md",
+		"notes.txt",
+		"domain/loop",
+		"agents/lib.md",
+		"stray.md",
+		"agents/ext.md",
+		"agents/more",
+		"notes-alias.md",
+		"cr.md",
+		"page.md/index.html",
+	}, "absent", ""},
+}
+
+// openingRows are the openings of a frontmatter block under a name that is not
+// markdown.
+var openingRows = []exportedRow{
+	{[]string{"agents/o1.txt", "agents/o2.txt"}, "unreached", ""},
+	{[]string{"agents/o3.txt"}, "served", ""},
+	{[]string{"agents/o4.txt", "agents/o5.txt", "agents/o6.txt", "agents/o7.txt"}, "file", ""},
+}
+
+// exportedProblems are the problems of every path of rows in the export of dir.
+func exportedProblems(t *testing.T, dir string, rows []exportedRow) []string {
+	t.Helper()
+	var problems []string
+	exportedAndServed(t, dir, func(outContent string, get getter) {
+		for _, row := range rows {
+			for _, rel := range row.rels {
+				if p := exportedProblem(dir, outContent, get, rel, row.expected, row.sameAs); p != "" {
+					problems = append(problems, rel+": "+p)
+				}
+			}
+		}
+	})
+	return problems
+}
+
+func TestAnExportWritesEveryCarriedFileAsTheLocalServerAnswersIt(t *testing.T) {
+	dir := profileLayer(t)
+	if problems := exportedProblems(t, dir, exportedRows); len(problems) > 0 {
+		t.Fatalf("%d paths differ:\n%s", len(problems), strings.Join(problems, "\n"))
+	}
+}
+
+func TestAFileUnderANameThatIsNotMarkdownIsJudgedByItsBytes(t *testing.T) {
+	dir := profileLayer(t)
+	if problems := exportedProblems(t, dir, openingRows); len(problems) > 0 {
+		t.Fatalf("%d paths differ:\n%s", len(problems), strings.Join(problems, "\n"))
+	}
+	if !onWindows {
+		info, err := os.Stat(filepath.Join(dir, ".leji", "dist", "content", "notes", "run.txt"))
+		if err != nil || info.Mode().Perm() != 0o755 {
+			t.Fatalf("the executable bits are kept: %v %v", info, err)
+		}
+	}
+}
+
+// startPages are each start page: how docs/overview.md is planted on a copy of the
+// example layer, and what its export must be. "map": it opens with --- and carries the
+// rendered map between its markers.
+var startPages = []struct {
+	name     string
+	plant    func(t *testing.T, dir string)
+	expected string
+	sameAs   string
+}{
+	{"the file behind a bound link", func(t *testing.T, dir string) {
+		writeUnder(t, dir, "docs/overview.md", profileText("home"))
+		bindAgent(t, dir, "home", "docs/roles/home.md")
+		plantLink(t, dir, "docs/roles/home.md", "../overview.md")
+	}, "page", "roles/home.md"},
+	{"a file a bound link the profile scan does not read names", func(t *testing.T, dir string) {
+		writeUnder(t, dir, "docs/overview.md", profileText("home"))
+		bindAgent(t, dir, "home", "docs/agents/home.md")
+		plantLink(t, dir, "docs/agents/home.md", "../overview.md")
+	}, "unreached", ""},
+	{"a bound profile at its own path", func(t *testing.T, dir string) {
+		writeUnder(t, dir, "docs/overview.md", profileText("home"))
+		bindAgent(t, dir, "home", "docs/overview.md")
+	}, "page", ""},
+	{"a page that declares inherits and is no profile", func(t *testing.T, dir string) {
+		writeUnder(t, dir, "docs/overview.md",
+			"---\ninherits: core\n---\n# Home\n\n<!-- leji:generated-map:start -->\n<!-- leji:generated-map:end -->\n")
+	}, "map", ""},
+}
+
+func TestAStartPageThatInheritsIsWrittenAsThePageTheLocalServerAnswers(t *testing.T) {
+	var problems []string
+	for _, sp := range startPages {
+		dir := realExampleCopy(t)
+		if err := os.Remove(filepath.Join(dir, "docs", "overview.md")); err != nil {
+			t.Fatalf("remove the overview: %v", err)
+		}
+		sp.plant(t, dir)
+		exportedAndServed(t, dir, func(outContent string, get getter) {
+			if sp.expected != "map" {
+				if p := exportedProblem(dir, outContent, get, "overview.md", sp.expected, sp.sameAs); p != "" {
+					problems = append(problems, sp.name+": "+p)
+				}
+				return
+			}
+			exported, _ := os.ReadFile(filepath.Join(outContent, "overview.md"))
+			status, served := get("overview.md")
+			if status != http.StatusOK || !bytes.Equal(exported, served) {
+				problems = append(problems, sp.name+": not the server's answer")
+			}
+			m := manifest.LoadManifest(dir).Manifest
+			gen, err := viewer.GenerateViewer(dir, m)
+			if err != nil {
+				t.Fatalf("GenerateViewer: %v", err)
+			}
+			source, _ := os.ReadFile(filepath.Join(dir, "docs", "overview.md"))
+			want, markersFound := viewer.RenderOverview(string(source), m, gen.IndexEntries)
+			text := string(exported)
+			if !strings.HasPrefix(text, "---\ninherits: core\n---\n") {
+				problems = append(problems, sp.name+": does not open with its block")
+			}
+			if !markersFound || !strings.Contains(want, "```mermaid\n") || text != want {
+				problems = append(problems, sp.name+": does not carry the map between its markers")
+			}
+		})
+	}
+	if len(problems) > 0 {
+		t.Fatalf("%d start pages differ:\n%s", len(problems), strings.Join(problems, "\n"))
+	}
+}
+
+func TestAnExportThatWritesAFindingsPageReportsNothingMore(t *testing.T) {
+	dir := profileLayer(t)
+	res, stdout, _ := exportLayer(t, dir)
+	found, err := json.Marshal(res.Findings)
+	if err != nil {
+		t.Fatalf("encode the findings: %v", err)
+	}
+	for _, words := range []string{"unresolved profile", "the profile scan did not reach this file"} {
+		if strings.Contains(stdout, words) || strings.Contains(string(found), words) {
+			t.Fatalf("the output or the findings hold %s: %s %s", words, stdout, found)
+		}
+	}
+	exported, err := os.ReadFile(filepath.Join(dir, ".leji", "dist", "content", viewer.RoutesRel))
+	if err != nil {
+		t.Fatalf("the export carries the route list: %v", err)
+	}
+	generated, _ := os.ReadFile(filepath.Join(dir, ".leji", "viewer", viewer.RoutesRel))
+	if !bytes.Equal(exported, generated) {
+		t.Fatal("the exported route list is the generated one")
+	}
+	var list struct{ Routes []string }
+	if err := json.Unmarshal(exported, &list); err != nil {
+		t.Fatalf("parse the route list: %v", err)
+	}
+	for _, rel := range []string{"library/reviewer.md", "library/stray.md"} {
+		if !slices.Contains(list.Routes, rel) {
+			t.Fatalf("%s is listed: %v", rel, list.Routes)
+		}
+	}
+}
+
+// warnedBlock is a frontmatter block that declares no inherits, read without error, for
+// which the TypeScript reader reports a YAML warning: an unknown tag, read as text.
+const warnedBlock = "---\ntitle: !custom Tagged\n---\nbody\n"
+
+// layerStderr is what an export of each warning layer writes to standard error.
+var layerStderr = map[string]string{"plain": "", "scanned": ""}
+
+// warnedLayer is the example layer plus a markdown file and a file that is not
+// markdown, each opening with the block that draws a warning; with scanned, also a
+// profile whose block draws the same warning and a profile behind a bound link, so the
+// file behind the link is judged with the profile set read.
+func warnedLayer(t *testing.T, scanned bool) string {
+	t.Helper()
+	dir := realExampleCopy(t)
+	writeUnder(t, dir, "docs/notes/warn.md", warnedBlock)
+	writeUnder(t, dir, "docs/notes/warn.txt", warnedBlock)
+	if err := os.Chmod(filepath.Join(dir, "docs", "notes", "warn.txt"), 0o600); err != nil {
+		t.Fatalf("chmod warn.txt: %v", err)
+	}
+	if scanned {
+		writeUnder(t, dir, "docs/agents/noisy.md",
+			strings.Replace(profileText("noisy"), "inherits: core\n", "title: !custom Tagged\n", 1))
+		writeUnder(t, dir, "docs/library/reviewer.md", reviewerProfile)
+		bindAgent(t, dir, "reviewer", "docs/roles/reviewer.md")
+		plantLink(t, dir, "docs/roles/reviewer.md", "../library/reviewer.md")
+	}
+	return dir
+}
+
+func TestAnExportPrintsNothingMoreForAFileWhoseFrontmatterDrawsAWarning(t *testing.T) {
+	plain := warnedLayer(t, false)
+	if _, _, stderr := exportLayer(t, plain); stderr != layerStderr["plain"] {
+		t.Fatalf("the standard error is the same: %q", stderr)
+	}
+	content := filepath.Join(plain, ".leji", "dist", "content", "notes")
+	for _, name := range []string{"warn.md", "warn.txt"} {
+		if got, _ := os.ReadFile(filepath.Join(content, name)); string(got) != warnedBlock {
+			t.Fatalf("%s is the file: %q", name, got)
+		}
+	}
+	if !onWindows {
+		if info, err := os.Stat(filepath.Join(content, "warn.txt")); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("with its mode: %v %v", info, err)
+		}
+	}
+
+	scanned := warnedLayer(t, true)
+	if _, _, stderr := exportLayer(t, scanned); stderr != layerStderr["scanned"] {
+		t.Fatalf("the standard error is the same: %q", stderr)
+	}
+	exported := filepath.Join(scanned, ".leji", "dist", "content")
+	page, _ := os.ReadFile(filepath.Join(exported, "library", "reviewer.md"))
+	if !strings.Contains(string(page), inheritedMarker) {
+		t.Fatalf("the file behind the bound link is a page: %s", page)
+	}
+	own, _ := os.ReadFile(filepath.Join(exported, "roles", "reviewer.md"))
+	if !bytes.Equal(page, own) {
+		t.Fatal("and its member's page")
 	}
 }

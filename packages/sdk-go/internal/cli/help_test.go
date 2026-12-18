@@ -36,7 +36,7 @@ func goldenName(command string) string {
 // hasDash reports U+2013 or U+2014: the house rule is that no line the CLI prints
 // carries either.
 func hasDash(s string) bool {
-	return strings.ContainsAny(s, "–—")
+	return strings.ContainsAny(s, "\u2013\u2014")
 }
 
 // --- cli.json integrity: the grouping four consumers read ---------------------

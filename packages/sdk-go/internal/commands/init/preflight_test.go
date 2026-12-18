@@ -2,6 +2,7 @@ package initcmd
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -204,8 +205,9 @@ func TestHookStatusGlobalHooksPathIsExternalAndReportOnly(t *testing.T) {
 	}
 	hio, _, _ := probeIO(okProbe())
 	row := rowByID(t, runFor(t, dir, nil, nil, hio).Checks, CheckHook)
-	if row.Status != "missing" || !strings.Contains(strings.Join(row.Fix, "\n"), "leji pre-commit (managed)") {
-		t.Fatalf("row = %+v", row)
+	if row.Status != "missing" || len(row.Fix) == 0 || row.Fix[0] != "# >>> leji hooks (managed) >>>" ||
+		strings.Contains(strings.Join(row.Fix, "\n"), "#!/bin/sh") {
+		t.Fatalf("the block, not a whole hook file, is the fix: %+v", row)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "pre-commit")); !os.IsNotExist(err) {
 		t.Fatalf("the report wrote into the external hooks dir")
@@ -231,8 +233,9 @@ func TestHookStatusLinkedWorktreeResolvesSharedHooksDirAsPersonal(t *testing.T) 
 	res := runFor(t, wt, nil, nil, hio)
 	row := rowByID(t, res.Checks, CheckHook)
 	if row.Status != "missing" || !strings.Contains(row.Detail, "hooks dir is outside this worktree") ||
-		!strings.Contains(strings.Join(row.Fix, "\n"), "leji pre-commit (managed)") {
-		t.Fatalf("row = %+v", row)
+		len(row.Fix) == 0 || row.Fix[0] != "# >>> leji hooks (managed) >>>" ||
+		strings.Contains(strings.Join(row.Fix, "\n"), "#!/bin/sh") {
+		t.Fatalf("the block, not a whole hook file, is the fix: %+v", row)
 	}
 	OfferPreflightFixes(PreflightOfferOptions{Root: wt, Host: nil, Result: res, Runner: []string{"leji"}, Interactive: true}, hio, &strings.Builder{})
 	if len(*questions) != 0 {
@@ -247,6 +250,127 @@ func TestHookStatusNonRepositoryIsNoGit(t *testing.T) {
 	s := HookStatus(t.TempDir(), []string{"leji"})
 	if s.Ownership != "no-git" || s.Path != "" {
 		t.Fatalf("status = %+v", s)
+	}
+}
+
+// --- HookStatus: what stands in a pre-commit that already exists -------------------
+// Mirrors the same group in preflight.test.ts.
+
+const pythonHook = "#!/usr/bin/env python3\nprint(\"mine\")\n"
+
+// layerWithHook is a layer whose pre-commit at rel holds body, with core.hooksPath set
+// when hooksPath is not empty.
+func layerWithHook(t *testing.T, rel, body, hooksPath string) string {
+	t.Helper()
+	dir := preflightGitLayer(t)
+	if hooksPath != "" {
+		gitConfigAt(t, dir, "core.hooksPath", hooksPath)
+	}
+	writeAt(t, dir, rel, body)
+	return dir
+}
+
+// assertBlockRow holds a hook row to its status and detail, with the block as the fix
+// to paste.
+func assertBlockRow(t *testing.T, row Check, status, detail string) {
+	t.Helper()
+	block := golden(t, "husky-fallback.sh")
+	if row.Status != status || row.Detail != detail || !reflect.DeepEqual(row.Fix, strings.Split(block, "\n")) ||
+		row.fixKind != "snippet" {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+func TestHookStatusHookCarryingTheBlockReadsCurrent(t *testing.T) {
+	for _, c := range []struct{ rel, hooksPath string }{
+		{"githooks/pre-commit", "githooks"},
+		{".git/hooks/pre-commit", ""},
+	} {
+		dir := layerWithHook(t, c.rel, "#!/bin/sh\n"+golden(t, "husky-fallback.sh")+"\necho mine\n", c.hooksPath)
+		if s := HookStatus(dir, []string{"leji"}); s.State != "current" || s.Managed != "block" || s.NonShell {
+			t.Fatalf("%s: status %+v", c.rel, s)
+		}
+		hio, _, _ := probeIO(okProbe())
+		if row := rowByID(t, runFor(t, dir, nil, nil, hio).Checks, CheckHook); row.Status != "ok" {
+			t.Fatalf("%s: row %+v", c.rel, row)
+		}
+	}
+}
+
+func TestHookStatusGatesWithoutTheBlockReadForeign(t *testing.T) {
+	gates := "#!/bin/sh\n'leji' validate || exit 1\n'leji' index --check || exit 1\n"
+	s := HookStatus(layerWithHook(t, "githooks/pre-commit", gates, "githooks"), []string{"leji"})
+	if s.State != "foreign" || s.NonShell {
+		t.Fatalf("status %+v", s)
+	}
+}
+
+func TestHookStatusPersonalShellHookNamesTheCommand(t *testing.T) {
+	dir := layerWithHook(t, ".git/hooks/pre-commit", "#!/bin/sh\necho mine\n", "")
+	hio, _, _ := probeIO(okProbe())
+	row := rowByID(t, runFor(t, dir, nil, nil, hio).Checks, CheckHook)
+	if row.Status != "missing" || row.Detail != "not leji-managed; add the block to .git/hooks/pre-commit" ||
+		!reflect.DeepEqual(row.Fix, []string{"leji ci --hooks"}) || row.fixKind != "command" {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+func TestHookStatusPersonalPythonHookCarriesTheBlock(t *testing.T) {
+	dir := layerWithHook(t, ".git/hooks/pre-commit", pythonHook, "")
+	if s := HookStatus(dir, []string{"leji"}); s.State != "foreign" || !s.NonShell || s.Snippet != golden(t, "husky-fallback.sh") {
+		t.Fatalf("status %+v", s)
+	}
+	hio, _, _ := probeIO(okProbe())
+	row := rowByID(t, runFor(t, dir, nil, nil, hio).Checks, CheckHook)
+	assertBlockRow(t, row, "missing", "not leji-managed; add the block to .git/hooks/pre-commit")
+}
+
+func TestHookStatusSharedPythonHookIsASharedGapWithTheBlock(t *testing.T) {
+	dir := layerWithHook(t, "githooks/pre-commit", pythonHook, "githooks")
+	hio, _, _ := probeIO(okProbe())
+	row := rowByID(t, runFor(t, dir, nil, nil, hio).Checks, CheckHook)
+	assertBlockRow(t, row, "shared-gap", "not leji-managed; add the block to githooks/pre-commit")
+}
+
+func TestHookStatusSharedPythonHookCarryingBothMarkersIsNeverOK(t *testing.T) {
+	body := "#!/usr/bin/env python3\n" + golden(t, "husky-fallback.sh") + "print(\"mine\")\n"
+	dir := layerWithHook(t, "githooks/pre-commit", body, "githooks")
+	if s := HookStatus(dir, []string{"leji"}); s.State != "foreign" || !s.NonShell {
+		t.Fatalf("status %+v", s)
+	}
+	hio, _, _ := probeIO(okProbe())
+	row := rowByID(t, runFor(t, dir, nil, nil, hio).Checks, CheckHook)
+	assertBlockRow(t, row, "shared-gap", "not leji-managed; add the block to githooks/pre-commit")
+}
+
+func TestHookStatusManagedIsFileForStandaloneAndBlockForMerged(t *testing.T) {
+	dir := preflightGitLayer(t)
+	if _, err := EnsureLocalHook(dir, []string{"leji"}); err != nil {
+		t.Fatal(err)
+	}
+	if s := HookStatus(dir, []string{"leji"}); s.State != "current" || s.Managed != "file" {
+		t.Fatalf("standalone %+v", s)
+	}
+	writeAt(t, dir, ".git/hooks/pre-commit", "#!/bin/sh\necho mine\n")
+	if _, err := EnsureLocalHook(dir, []string{"leji"}); err != nil {
+		t.Fatal(err)
+	}
+	if s := HookStatus(dir, []string{"leji"}); s.State != "current" || s.Managed != "block" {
+		t.Fatalf("merged %+v", s)
+	}
+}
+
+func TestHookStatusHuskyStartMarkerWithoutEndMarkerIsNotABlock(t *testing.T) {
+	body := "#!/bin/sh\n# >>> leji hooks (managed) >>>\nnpm test\n"
+	if s := HookStatus(layerWithHook(t, ".husky/pre-commit", body, ".husky/_"), []string{"leji"}); s.State != "foreign" {
+		t.Fatalf("status %+v", s)
+	}
+}
+
+func TestHookStatusHuskyNeverJudgesTheShebang(t *testing.T) {
+	s := HookStatus(layerWithHook(t, ".husky/pre-commit", pythonHook, ".husky/_"), []string{"leji"})
+	if s.State != "foreign" || s.NonShell {
+		t.Fatalf("status %+v", s)
 	}
 }
 
@@ -455,13 +579,235 @@ func TestMcpCodexRegistersAtUserLevelAndHasNoSharedForm(t *testing.T) {
 	}
 }
 
-func TestMcpSeveralHostsAndNoPickIsUnresolved(t *testing.T) {
+// queryIO answers the registration query with the status given for each host bin (an
+// unlisted bin is not registered), and every other run as a version probe answering
+// 1.4.0. The queries are recorded in the order they ran.
+func queryIO(status map[string]int) (*HandoffIO, *[]string) {
+	queried := []string{}
+	hio := &HandoffIO{
+		ReadLine: func(_, _ string) string { return "n" },
+		Launch: func(_, _, _ string, _ []string) LaunchResult {
+			panic("the preflight never launches")
+		},
+		Run: func(bin string, args []string, _ string, _ RunOptions) LaunchResult {
+			if strings.Join(args, " ") != "mcp get leji" {
+				return LaunchResult{Started: true, Stdout: "1.4.0\n"}
+			}
+			queried = append(queried, bin)
+			code, listed := status[bin]
+			if listed && code == 0 {
+				return LaunchResult{Started: true}
+			}
+			return LaunchResult{Started: true, Err: errors.New("exit status 1")}
+		},
+	}
+	return hio, &queried
+}
+
+var twoHosts = []detect.DetectedHost{claudeHost, codexHost}
+
+const lejiMcpJSON = `{"mcpServers":{"leji":{"command":"npx","args":["-y","@leji-org/mcp"]}}}` + "\n"
+
+// rowOf is a row without its id, for comparing status, detail and fix at once.
+func rowOf(t *testing.T, checks []Check, id string) Check {
+	t.Helper()
+	c := rowByID(t, checks, id)
+	return Check{Status: c.Status, Detail: c.Detail, Fix: c.Fix}
+}
+
+func TestMcpSeveralHostsAndNoneRegisteredIsUnresolvedNamingTheCommandsThatPickOne(t *testing.T) {
 	dir := preflightGitLayer(t)
-	hio, _, _ := probeIO(okProbe())
-	row := rowByID(t, runFor(t, dir, nil, []detect.DetectedHost{claudeHost, codexHost}, hio).Checks, CheckMCP)
-	if row.Status != "unresolved" || !strings.Contains(row.Detail, "Claude Code, Codex") ||
-		!reflect.DeepEqual(row.Fix, []string{"leji start --agent <name>"}) {
-		t.Fatalf("row = %+v", row)
+	hio, queried := queryIO(nil)
+	checks := runFor(t, dir, nil, twoHosts, hio).Checks
+	// This root is not the working directory, so each command names it.
+	want := Check{Status: "unresolved", Detail: "pick one: Claude Code, Codex",
+		Fix: []string{"leji start --root " + dir, "leji doctor --agent claude-code --root " + dir, "leji doctor --agent codex --root " + dir}}
+	if got := rowOf(t, checks, CheckMCP); !reflect.DeepEqual(got, want) {
+		t.Fatalf("mcp = %+v", got)
+	}
+	if !reflect.DeepEqual(*queried, []string{"claude", "codex"}) {
+		t.Fatalf("each host's own query runs, in launch order: %q", *queried)
+	}
+	if got := rowOf(t, checks, CheckMCPShared); !reflect.DeepEqual(got, Check{Status: "n/a", Detail: "no host selected"}) {
+		t.Fatalf("mcp-shared = %+v", got)
+	}
+}
+
+func TestShellQuotePrintsASafeRootBareAndSingleQuotesAnyOther(t *testing.T) {
+	for _, safe := range []string{"/tmp/leji-x", "a@b%c_d+e=f:g,h.i/j-k", "Repo2"} {
+		if got := shellQuote(safe); got != safe {
+			t.Fatalf("shellQuote(%q) = %q", safe, got)
+		}
+	}
+	for in, want := range map[string]string{
+		"a b": "'a b'", "it's": `'it'\''s'`, "$HOME": "'$HOME'", "a;b": "'a;b'", "*": "'*'",
+		"a\tb": "'a\tb'", "café": "'café'", "": "''",
+	} {
+		if got := shellQuote(in); got != want {
+			t.Fatalf("shellQuote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestMcpSeveralHostsAndNoPickAnswersForTheOneRegisteredHere(t *testing.T) {
+	dir := preflightGitLayer(t)
+	claudeIO, _ := queryIO(map[string]int{"claude": 0})
+	claude := runFor(t, dir, nil, twoHosts, claudeIO).Checks
+	if got := rowOf(t, claude, CheckMCP); !reflect.DeepEqual(got, Check{Status: "ok", Detail: "registered for Claude Code"}) {
+		t.Fatalf("mcp = %+v", got)
+	}
+	// The shared row answers for the registered host that has a shared form.
+	if got := rowByID(t, claude, CheckMCPShared); got.Status != "shared-gap" {
+		t.Fatalf("mcp-shared = %+v", got)
+	}
+
+	codexIO, _ := queryIO(map[string]int{"codex": 0})
+	codex := runFor(t, dir, nil, twoHosts, codexIO).Checks
+	if got := rowOf(t, codex, CheckMCP); !reflect.DeepEqual(got, Check{Status: "ok", Detail: "registered for Codex"}) {
+		t.Fatalf("mcp = %+v", got)
+	}
+	if got := rowOf(t, codex, CheckMCPShared); !reflect.DeepEqual(got, Check{Status: "n/a", Detail: "none for this host"}) {
+		t.Fatalf("mcp-shared = %+v", got)
+	}
+}
+
+func TestMcpBothHostsRegisteredIsOneOkRowNamingBothInLaunchOrder(t *testing.T) {
+	dir := preflightGitLayer(t)
+	hio, _ := queryIO(map[string]int{"claude": 0, "codex": 0})
+	checks := runFor(t, dir, nil, twoHosts, hio).Checks
+	if got := rowOf(t, checks, CheckMCP); !reflect.DeepEqual(got, Check{Status: "ok", Detail: "registered for Claude Code, Codex"}) {
+		t.Fatalf("mcp = %+v", got)
+	}
+	ids := []string{}
+	for _, c := range checks {
+		ids = append(ids, c.ID)
+	}
+	if !reflect.DeepEqual(ids, []string{CheckCLI, CheckMCP, CheckMCPShared, CheckHook}) {
+		t.Fatalf("ids = %q", ids)
+	}
+}
+
+func TestMcpMcpJSONAtTheRepositoryRootCarryingLejiRegistersClaudeCodeWhateverItsQueryAnswers(t *testing.T) {
+	dir := preflightGitLayer(t)
+	writeAt(t, dir, ".mcp.json", lejiMcpJSON)
+	hio, _ := queryIO(nil)
+	inferred := runFor(t, dir, nil, twoHosts, hio).Checks
+	if got := rowOf(t, inferred, CheckMCP); !reflect.DeepEqual(got, Check{Status: "ok", Detail: "registered for Claude Code"}) {
+		t.Fatalf("mcp = %+v", got)
+	}
+	if got := rowOf(t, inferred, CheckMCPShared); !reflect.DeepEqual(got, Check{Status: "ok", Detail: "found at the repository root: .mcp.json"}) {
+		t.Fatalf("mcp-shared = %+v", got)
+	}
+	// The same definition holds when the host was selected.
+	pinnedIO, _ := queryIO(nil)
+	pinned := runFor(t, dir, claudeStartHost, []detect.DetectedHost{claudeHost}, pinnedIO).Checks
+	if got := rowOf(t, pinned, CheckMCP); !reflect.DeepEqual(got, Check{Status: "ok", Detail: "registered for Claude Code"}) {
+		t.Fatalf("pinned mcp = %+v", got)
+	}
+}
+
+func TestMcpMcpJSONWithoutTheLejiKeyOrNotJSONRegistersNothingAndAddsNoFinding(t *testing.T) {
+	dir := preflightGitLayer(t)
+	for _, body := range []string{
+		`{"mcpServers":{}}` + "\n",
+		`{"mcpServers":{"other":{}}}` + "\n",
+		`{"leji":{}}` + "\n",
+		`{"mcpServers":["leji"]}` + "\n",
+		"{ not json\n",
+	} {
+		writeAt(t, dir, ".mcp.json", body)
+		hio, _ := queryIO(nil)
+		inferred := runFor(t, dir, nil, twoHosts, hio).Checks
+		if got := rowByID(t, inferred, CheckMCP); got.Status != "unresolved" {
+			t.Fatalf("%q: mcp = %+v", body, got)
+		}
+		if len(inferred) != 4 {
+			t.Fatalf("%q: checks = %+v", body, inferred)
+		}
+		pinnedIO, _ := queryIO(nil)
+		pinned := runFor(t, dir, claudeStartHost, []detect.DetectedHost{claudeHost}, pinnedIO).Checks
+		want := Check{Status: "missing", Detail: "not registered for Claude Code",
+			Fix: []string{"claude mcp add leji --scope user -- npx -y @leji-org/mcp"}}
+		if got := rowOf(t, pinned, CheckMCP); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%q: pinned mcp = %+v", body, got)
+		}
+		// The Team MCP row asks only whether the file is present at the root, so it is unchanged.
+		if got := rowByID(t, pinned, CheckMCPShared); got.Status != "ok" {
+			t.Fatalf("%q: mcp-shared = %+v", body, got)
+		}
+	}
+}
+
+func TestMcpMcpJSONCarryingLejiRegistersOnlyWithinTheSizeCapAndAsStrictUTF8(t *testing.T) {
+	dir := preflightGitLayer(t)
+	const capBytes = 1024 * 1024
+	head, tail := `{"mcpServers":{"leji":{}},"note":"`, `"}`+"\n"
+	padded := func(size int) string { return head + strings.Repeat("x", size-len(head)-len(tail)) + tail }
+	for _, tc := range []struct {
+		label, body, status string
+	}{
+		{"an invalid byte in an unrelated string", head + "\xff" + tail, "unresolved"},
+		{"a leading byte-order mark", "\xef\xbb\xbf" + padded(64), "unresolved"},
+		{"one byte past 1 MiB", padded(capBytes + 1), "unresolved"},
+		{"exactly 1 MiB", padded(capBytes), "ok"},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, ".mcp.json"), []byte(tc.body), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		hio, _ := queryIO(nil)
+		inferred := runFor(t, dir, nil, twoHosts, hio).Checks
+		if got := rowByID(t, inferred, CheckMCP); got.Status != tc.status {
+			t.Fatalf("%s: mcp = %+v", tc.label, got)
+		}
+		if len(inferred) != 4 {
+			t.Fatalf("%s: checks = %+v", tc.label, inferred)
+		}
+	}
+}
+
+func TestMcpMcpJSONSymlinkedOutsideTheRepositoryIsNeverRead(t *testing.T) {
+	dir := preflightGitLayer(t)
+	outside := filepath.Join(t.TempDir(), "mcp.json")
+	if err := os.WriteFile(outside, []byte(lejiMcpJSON), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, ".mcp.json")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	hio, _ := queryIO(nil)
+	if got := rowByID(t, runFor(t, dir, nil, twoHosts, hio).Checks, CheckMCP); got.Status != "unresolved" {
+		t.Fatalf("mcp = %+v", got)
+	}
+	pinnedIO, _ := queryIO(nil)
+	if got := rowByID(t, runFor(t, dir, claudeStartHost, []detect.DetectedHost{claudeHost}, pinnedIO).Checks, CheckMCP); got.Status != "missing" {
+		t.Fatalf("pinned mcp = %+v", got)
+	}
+}
+
+func TestMcpAgentStillPinsTheHostTheRowsAnswerForAndAnUnknownOneIsAUsageError(t *testing.T) {
+	dir := preflightGitLayer(t)
+	writeAt(t, dir, ".mcp.json", lejiMcpJSON)
+	pinned, err := ResolveStartHost(twoHosts, "codex", false, nil, io.Discard)
+	if err != nil || !reflect.DeepEqual(pinned, codexStartHost) {
+		t.Fatalf("pinned = %+v, %v", pinned, err)
+	}
+	// Claude Code is registered twice over here, and the rows still answer for Codex alone.
+	hio, queried := queryIO(map[string]int{"claude": 0})
+	checks := runFor(t, dir, pinned, twoHosts, hio).Checks
+	want := Check{Status: "missing", Detail: "not registered for Codex",
+		Fix: []string{"codex mcp add leji -- npx -y @leji-org/mcp"}}
+	if got := rowOf(t, checks, CheckMCP); !reflect.DeepEqual(got, want) {
+		t.Fatalf("mcp = %+v", got)
+	}
+	if !reflect.DeepEqual(*queried, []string{"codex"}) {
+		t.Fatalf("no other host is asked: %q", *queried)
+	}
+	if got := rowByID(t, checks, CheckMCPShared); got.Status != "n/a" {
+		t.Fatalf("mcp-shared = %+v", got)
+	}
+	if _, err := ResolveStartHost(twoHosts, "nosuchhost", false, nil, io.Discard); err == nil ||
+		!strings.Contains(err.Error(), "--agent must be a launchable host") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
@@ -520,7 +866,7 @@ func TestMcpSharedPresenceAndAbsence(t *testing.T) {
 	absentIO, _, _ := probeIO([]LaunchResult{{Started: true, Stdout: "1.4.0\n"}, {Started: true}})
 	res := runFor(t, dir, claudeStartHost, []detect.DetectedHost{claudeHost}, absentIO)
 	gap := rowByID(t, res.Checks, CheckMCPShared)
-	if gap.Status != "shared-gap" ||
+	if gap.Status != "shared-gap" || gap.Detail != "not found at the repository root: .mcp.json" ||
 		!reflect.DeepEqual(gap.Fix, []string{"claude mcp add leji --scope project -- npx -y @leji-org/mcp"}) {
 		t.Fatalf("row = %+v", gap)
 	}
@@ -529,7 +875,8 @@ func TestMcpSharedPresenceAndAbsence(t *testing.T) {
 	}
 	writeAt(t, dir, ".mcp.json", `{"mcpServers":{}}`+"\n")
 	presentIO, _, _ := probeIO([]LaunchResult{{Started: true, Stdout: "1.4.0\n"}, {Started: true}})
-	if row := rowByID(t, runFor(t, dir, claudeStartHost, []detect.DetectedHost{claudeHost}, presentIO).Checks, CheckMCPShared); row.Status != "ok" {
+	if row := rowByID(t, runFor(t, dir, claudeStartHost, []detect.DetectedHost{claudeHost}, presentIO).Checks, CheckMCPShared); row.Status != "ok" ||
+		row.Detail != "found at the repository root: .mcp.json" {
 		t.Fatalf("row = %+v", row)
 	}
 }
@@ -588,7 +935,7 @@ var startScenarios = []struct {
 		checks: []Check{
 			checkRow(CheckCLI, "shared-gap", "not declared in this repository", "npm i -D @leji-org/leji"),
 			checkRow(CheckMCP, "ok", "registered for Claude Code"),
-			checkRow(CheckMCPShared, "shared-gap", "no .mcp.json committed", mcpProjectFix),
+			checkRow(CheckMCPShared, "shared-gap", "not found at the repository root: .mcp.json", mcpProjectFix),
 			checkRow(CheckHook, "shared-gap", "no leji block in .husky/pre-commit", "leji ci --hooks"),
 		},
 		want: strings.Join([]string{
@@ -597,7 +944,7 @@ var startScenarios = []struct {
 			"  team  Leji CLI    not declared in this repository",
 			"        $ npm i -D @leji-org/leji",
 			"  ok    MCP server  registered for Claude Code",
-			"  team  Team MCP    no .mcp.json committed",
+			"  team  Team MCP    not found at the repository root: .mcp.json",
 			"        $ " + mcpProjectFix,
 			"  team  Git hook    no leji block in .husky/pre-commit",
 			"        $ leji ci --hooks",
@@ -611,7 +958,7 @@ var startScenarios = []struct {
 		checks: []Check{
 			checkRow(CheckCLI, "shared-gap", "not declared here (PATH has your own 1.4.0)", "npm i -D @leji-org/leji"),
 			checkRow(CheckMCP, "ok", "registered for Claude Code"),
-			checkRow(CheckMCPShared, "ok", ".mcp.json committed"),
+			checkRow(CheckMCPShared, "ok", "found at the repository root: .mcp.json"),
 			checkRow(CheckHook, "shared-gap", "no leji block in .husky/pre-commit", "leji ci --hooks"),
 		},
 		want: strings.Join([]string{
@@ -620,7 +967,7 @@ var startScenarios = []struct {
 			"  team  Leji CLI    not declared here (PATH has your own 1.4.0)",
 			"        $ npm i -D @leji-org/leji",
 			"  ok    MCP server  registered for Claude Code",
-			"  ok    Team MCP    .mcp.json committed",
+			"  ok    Team MCP    found at the repository root: .mcp.json",
 			"  team  Git hook    no leji block in .husky/pre-commit",
 			"        $ leji ci --hooks",
 			"",
@@ -633,7 +980,7 @@ var startScenarios = []struct {
 		checks: []Check{
 			checkRow(CheckCLI, "ok", "1.4.0 (node_modules/.bin/leji)"),
 			checkRow(CheckMCP, "missing", "not registered for Claude Code", mcpUserFix),
-			checkRow(CheckMCPShared, "shared-gap", "no .mcp.json committed", mcpProjectFix),
+			checkRow(CheckMCPShared, "shared-gap", "not found at the repository root: .mcp.json", mcpProjectFix),
 			checkRow(CheckHook, "ok", "runs leji checks before each commit: .git/hooks/pre-commit"),
 		},
 		want: strings.Join([]string{
@@ -642,7 +989,7 @@ var startScenarios = []struct {
 			"  ok    Leji CLI    1.4.0 (node_modules/.bin/leji)",
 			"  you   MCP server  not registered for Claude Code",
 			"        $ " + mcpUserFix,
-			"  team  Team MCP    no .mcp.json committed",
+			"  team  Team MCP    not found at the repository root: .mcp.json",
 			"        $ " + mcpProjectFix,
 			"  ok    Git hook    runs leji checks before each commit: .git/hooks/pre-commit",
 			"",
@@ -658,7 +1005,7 @@ func TestRenderPreflightScenarios(t *testing.T) {
 			if block != sc.want {
 				t.Fatalf("block =\n%s\nwant\n%s", block, sc.want)
 			}
-			if strings.ContainsAny(block, "–—") {
+			if strings.ContainsAny(block, "\u2013\u2014") {
 				t.Fatalf("no en or em dash reaches the terminal: %q", block)
 			}
 		})
@@ -692,7 +1039,7 @@ var doctorClosing = []struct {
 		checks: []Check{
 			checkRow(CheckCLI, "ok", "1.4.0 (node_modules/.bin/leji)"),
 			checkRow(CheckMCP, "missing", "not registered for Claude Code", mcpUserFix),
-			checkRow(CheckMCPShared, "ok", ".mcp.json committed"),
+			checkRow(CheckMCPShared, "ok", "found at the repository root: .mcp.json"),
 			checkRow(CheckHook, "missing", "none yet (per clone)", "leji ci --hooks"),
 		},
 		closing: "  2 fixes for you.",
@@ -705,7 +1052,7 @@ var doctorClosing = []struct {
 		checks: []Check{
 			checkRow(CheckCLI, "ok", "1.4.0 (node_modules/.bin/leji)"),
 			checkRow(CheckMCP, "ok", "registered for Claude Code"),
-			checkRow(CheckMCPShared, "ok", ".mcp.json committed"),
+			checkRow(CheckMCPShared, "ok", "found at the repository root: .mcp.json"),
 			checkRow(CheckHook, "ok", "runs leji checks before each commit: .git/hooks/pre-commit"),
 		},
 		closing: "  Setup complete.",
@@ -777,7 +1124,7 @@ func TestRenderPreflightColorOnWrapsTheStatusWordOnly(t *testing.T) {
 	block := RenderPreflight([]Check{
 		checkRow(CheckCLI, "ok", "1.4.0 (node_modules/.bin/leji)"),
 		checkRow(CheckMCP, "missing", "not registered for Claude Code"),
-		checkRow(CheckMCPShared, "shared-gap", "no .mcp.json committed"),
+		checkRow(CheckMCPShared, "shared-gap", "not found at the repository root: .mcp.json"),
 		checkRow(CheckHook, "n/a", "not a git repository"),
 	}, true, true)
 	want := strings.Join([]string{
@@ -785,7 +1132,7 @@ func TestRenderPreflightColorOnWrapsTheStatusWordOnly(t *testing.T) {
 		"",
 		"  \x1b[32mok\x1b[0m    Leji CLI    1.4.0 (node_modules/.bin/leji)",
 		"  \x1b[33myou\x1b[0m   MCP server  not registered for Claude Code",
-		"  \x1b[36mteam\x1b[0m  Team MCP    no .mcp.json committed",
+		"  \x1b[36mteam\x1b[0m  Team MCP    not found at the repository root: .mcp.json",
 		"  \x1b[2mn/a\x1b[0m   Git hook    not a git repository",
 		"",
 		"  1 fix for you, 1 for a maintainer. The agent starts either way.",
@@ -875,6 +1222,52 @@ func TestOfferPreflightFixesNeverOffersASharedGap(t *testing.T) {
 	}
 }
 
+// acceptHookOffer writes the clone's hook under a hooks path holding control characters,
+// the offer accepted: what the run prints, and each line it hands to the IO's line
+// printer when withPrinter gives it one.
+func acceptHookOffer(t *testing.T, withPrinter bool) (string, []string, string) {
+	t.Helper()
+	hooks := ".git/git\u001b[31mhooks\u007f\u009b"
+	dir := preflightGitLayer(t)
+	gitConfigAt(t, dir, "core.hooksPath", hooks)
+	hio, _, _ := probeIO(okProbe(), "y")
+	var printed []string
+	if withPrinter {
+		hio.PrintLine = func(_ io.Writer, line string) { printed = append(printed, line) }
+	}
+	res := runFor(t, dir, nil, nil, hio)
+	out := &strings.Builder{}
+	OfferPreflightFixes(PreflightOfferOptions{Root: dir, Host: nil, Result: res, Runner: []string{"leji"}, Interactive: true}, hio, out)
+	if _, err := os.Stat(filepath.Join(dir, hooks, "pre-commit")); err != nil {
+		t.Fatalf("the clone hook was not written: %v", err)
+	}
+	return out.String(), printed, hooks
+}
+
+func TestTheHookLineAHooksPathHoldingControlCharactersPrintsThemAsEscapes(t *testing.T) {
+	// The library hands the line to the caller's printer, which escapes it, and prints
+	// nothing of it itself.
+	out, printed, hooks := acceptHookOffer(t, true)
+	line := "Wrote " + hooks + "/pre-commit; it runs before every commit in this clone."
+	if !reflect.DeepEqual(printed, []string{line}) || out != "" {
+		t.Fatalf("printed %q, out %q", printed, out)
+	}
+	// Without a printer the line is printed as it is.
+	if out, _, _ := acceptHookOffer(t, false); out != line+"\n" {
+		t.Fatalf("out %q", out)
+	}
+}
+
+func TestTheLibrarysSetupBlockIsUnchangedRenderPreflightReturnsADetailAsItIs(t *testing.T) {
+	dir := preflightGitLayer(t)
+	gitConfigAt(t, dir, "core.hooksPath", "git\u001b[31mhooks\u007f\u009b")
+	hio, _, _ := probeIO(okProbe())
+	text := RenderPreflight(runFor(t, dir, nil, nil, hio).Checks, false, true)
+	if !strings.Contains(text, "no leji block in git\u001b[31mhooks\u007f\u009b/pre-commit") {
+		t.Fatalf("%q", text)
+	}
+}
+
 func TestOfferPreflightFixesDeclinesCleanly(t *testing.T) {
 	dir := preflightGitLayer(t)
 	hio, _, questions := probeIO([]LaunchResult{{Started: true, Stdout: "1.4.0\n"}, {Started: true, Err: errors.New("exit status 1")}}, "n")
@@ -951,7 +1344,7 @@ func TestCaptureReplacesTheEnvironmentRatherThanExtendingIt(t *testing.T) {
 	// The parent has it; the probe's environment does not, because Env replaces.
 	res := captureRun(stub, nil, dir, RunOptions{
 		Capture: true, TimeoutMs: 10000, MaxBytes: 4096, Env: map[string]string{"PATH": "/usr/bin:/bin"},
-	})
+	}, probeWaitDelay)
 	if !res.Started || res.Err != nil {
 		t.Fatalf("res = %+v", res)
 	}
@@ -963,7 +1356,7 @@ func TestCaptureReplacesTheEnvironmentRatherThanExtendingIt(t *testing.T) {
 	kept := captureRun(stub, nil, dir, RunOptions{
 		Capture: true, TimeoutMs: 10000, MaxBytes: 4096,
 		Env: map[string]string{"PATH": "/usr/bin:/bin", captureCanaryVar: "named"},
-	})
+	}, probeWaitDelay)
 	if kept.Stdout != "named" {
 		t.Fatalf("a named variable did not reach the probe: %+v", kept)
 	}
@@ -973,9 +1366,9 @@ func TestCaptureKillsAChildThatStreamsPastTheCap(t *testing.T) {
 	dir := t.TempDir()
 	// 1 MiB in 1 KiB writes, far past the cap, then a slow tail: a run that did not
 	// kill the child at the cap would still be waiting when the deadline arrives.
-	stub := captureStub(t, dir, "flood", "i=0\nwhile [ $i -lt 1024 ]; do printf '%1024s' ''; i=$((i+1)); done\n"+stubHold)
+	stub := captureStub(t, dir, "flood", "i=0\nwhile [ $i -lt 1024 ]; do printf '%1024s' ''; i=$((i+1)); done\nexec "+stubHold)
 	started := time.Now()
-	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: overflowTimeoutMs, MaxBytes: 4096})
+	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: overflowTimeoutMs, MaxBytes: 4096}, probeWaitDelay)
 	elapsed := time.Since(started)
 	if !res.Started || res.Err == nil || res.Err.Error() != "probe output exceeded the cap" {
 		t.Fatalf("res = %+v", res)
@@ -994,9 +1387,9 @@ func TestCaptureEndsASparseOverflowPromptly(t *testing.T) {
 	// EOF, or the run would sit until the deadline.
 	dir := t.TempDir()
 	const cap = 64
-	stub := captureStub(t, dir, "trickle", "printf '%"+strconv.Itoa(cap+1)+"s' ''\n"+stubHold)
+	stub := captureStub(t, dir, "trickle", "printf '%"+strconv.Itoa(cap+1)+"s' ''\nexec "+stubHold)
 	started := time.Now()
-	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: overflowTimeoutMs, MaxBytes: cap})
+	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: overflowTimeoutMs, MaxBytes: cap}, probeWaitDelay)
 	elapsed := time.Since(started)
 	if !res.Started || res.Err == nil || res.Err.Error() != "probe output exceeded the cap" {
 		t.Fatalf("res = %+v", res)
@@ -1020,7 +1413,7 @@ func TestCaptureCapBoundary(t *testing.T) {
 	} {
 		stub := captureStub(t, dir, "size-"+tc.name[:5]+strconv.Itoa(tc.size),
 			"printf '%"+strconv.Itoa(tc.size)+"s' ''")
-		res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: 10000, MaxBytes: cap})
+		res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: 10000, MaxBytes: cap}, probeWaitDelay)
 		gotCapped := res.Err != nil && res.Err.Error() == "probe output exceeded the cap"
 		if gotCapped != tc.capped {
 			t.Fatalf("%s (%d bytes): capped = %v, want %v (res %+v)", tc.name, tc.size, gotCapped, tc.capped, res)
@@ -1033,9 +1426,9 @@ func TestCaptureCapBoundary(t *testing.T) {
 
 func TestCaptureTimesOutAChildThatNeverFinishes(t *testing.T) {
 	dir := t.TempDir()
-	stub := captureStub(t, dir, "hang", stubHold)
+	stub := captureStub(t, dir, "hang", "exec "+stubHold)
 	started := time.Now()
-	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: 500, MaxBytes: 4096})
+	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: 500, MaxBytes: 4096}, probeWaitDelay)
 	elapsed := time.Since(started)
 	if !res.Started || res.Err == nil {
 		t.Fatalf("res = %+v", res)
@@ -1044,5 +1437,148 @@ func TestCaptureTimesOutAChildThatNeverFinishes(t *testing.T) {
 	// from the child's own 60s, with room for a loaded runner.
 	if elapsed >= promptWithin {
 		t.Fatalf("the timeout did not end the run (%s)", elapsed)
+	}
+}
+
+// --- a probe that leaves a process holding its stdout -------------------------
+// The run's result is the direct child's own exit. Once it has exited, the capture
+// reads on for a short grace and then lets go of the pipe, whatever still holds the
+// other end; a bound while the child runs ends it with no grace at all.
+
+// holder is the process a probe leaves behind: it writes a newline a second to the
+// stdout it inherited. It ignores SIGPIPE, so the first write after leji has let go of
+// the pipe fails, creates <stub>.released beside the stub and ends it, which lets a test
+// see the release without a process id. The first write comes a second in, past the
+// grace, so a healthy run captures none of it, and after 30 turns it gives up, so a
+// capture that never lets go fails an assertion instead of leaving it behind.
+const holder = `( trap '' PIPE; i=0; while [ $i -lt 30 ] && /bin/sleep 1; do echo 2>/dev/null || { : > "$0.released"; exit 0; }; i=$((i+1)); done ) &`
+
+// holderStub is a stub that runs body, starts the holder, and ends with tail.
+func holderStub(t *testing.T, dir, name, body, tail string) string {
+	t.Helper()
+	return captureStub(t, dir, name, body+"\n"+holder+"\n"+tail)
+}
+
+// pipeReleased reports whether the holder saw the pipe released within promptWithin.
+func pipeReleased(stub string) bool {
+	until := time.Now().Add(promptWithin)
+	for time.Now().Before(until) {
+		if _, err := os.Stat(stub + ".released"); err == nil {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
+}
+
+// longGrace is far longer than every other time in these tests, so that what ends a run
+// inside it can only be the deadline or the cap, never the grace.
+const longGrace = 20 * time.Second
+
+func TestCaptureAProbeThatLeavesAHolderReturnsItsOwnExit(t *testing.T) {
+	dir := t.TempDir()
+	stub := holderStub(t, dir, "holder", "echo 1.4.0", "exit 0")
+	started := time.Now()
+	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: overflowTimeoutMs, MaxBytes: 4096}, probeWaitDelay)
+	elapsed := time.Since(started)
+	if !res.Started || res.Err != nil || strings.Split(res.Stdout, "\n")[0] != "1.4.0" {
+		t.Fatalf("res = %+v", res)
+	}
+	if elapsed >= promptWithin {
+		t.Fatalf("the run waited on the holder: %s", elapsed)
+	}
+	if !pipeReleased(stub) {
+		t.Fatalf("the run never let go of the pipe")
+	}
+}
+
+func TestCaptureAFailingProbeThatLeavesAHolderIsItsExit(t *testing.T) {
+	dir := t.TempDir()
+	stub := holderStub(t, dir, "holder", "echo 1.4.0", "exit 3")
+	started := time.Now()
+	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: overflowTimeoutMs, MaxBytes: 4096}, probeWaitDelay)
+	elapsed := time.Since(started)
+	var exitErr *exec.ExitError
+	if !res.Started || !errors.As(res.Err, &exitErr) || exitErr.ExitCode() != 3 {
+		t.Fatalf("res = %+v", res)
+	}
+	if elapsed >= promptWithin {
+		t.Fatalf("the run waited on the holder: %s", elapsed)
+	}
+}
+
+func TestCaptureADeadlineInsideTheGraceEndsTheReading(t *testing.T) {
+	// The child exits at once and the holder keeps the pipe; the deadline then falls
+	// inside the grace. It ends the reading there, and the result is still the exit.
+	dir := t.TempDir()
+	stub := holderStub(t, dir, "holder", "echo 1.4.0", "exit 0")
+	started := time.Now()
+	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: 2000, MaxBytes: 4096}, longGrace)
+	elapsed := time.Since(started)
+	if !res.Started || res.Err != nil || strings.Split(res.Stdout, "\n")[0] != "1.4.0" {
+		t.Fatalf("the deadline made the answer a failure: %+v", res)
+	}
+	if elapsed >= promptWithin {
+		t.Fatalf("the grace outlasted the deadline: %s", elapsed)
+	}
+}
+
+func TestCaptureBytesPastTheCapInsideTheGraceAreTheCapFailure(t *testing.T) {
+	// The child exits at once; a second later what it left behind writes past the cap.
+	dir := t.TempDir()
+	const cap = 64
+	stub := captureStub(t, dir, "late-flood", "echo 1.4.0\n( /bin/sleep 1; printf '%"+strconv.Itoa(cap*2)+"s' '' ) &\nexit 0")
+	started := time.Now()
+	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: overflowTimeoutMs, MaxBytes: cap}, longGrace)
+	elapsed := time.Since(started)
+	if !res.Started || res.Err != errProbeCapped {
+		t.Fatalf("res = %+v", res)
+	}
+	if elapsed >= promptWithin {
+		t.Fatalf("the cap was not checked inside the grace: %s", elapsed)
+	}
+}
+
+func TestCaptureABoundWithAHolderOnThePipeReturnsAtTheBound(t *testing.T) {
+	// The child itself hangs, so the deadline ends it, and no grace follows a bound:
+	// the pipe is let go at once although the holder still has it.
+	dir := t.TempDir()
+	stub := holderStub(t, dir, "holder", ":", "exec /bin/sleep 60")
+	started := time.Now()
+	res := captureRun(stub, nil, dir, RunOptions{Capture: true, TimeoutMs: 500, MaxBytes: 4096}, probeWaitDelay)
+	elapsed := time.Since(started)
+	var exitErr *exec.ExitError
+	if !res.Started || !errors.As(res.Err, &exitErr) || exitErr.ExitCode() != -1 {
+		t.Fatalf("want the deadline's kill, got %+v", res)
+	}
+	if elapsed >= promptWithin {
+		t.Fatalf("the deadline did not hold: %s, against a 500ms deadline", elapsed)
+	}
+	if !pipeReleased(stub) {
+		t.Fatalf("the run never let go of the pipe")
+	}
+}
+
+func TestCLIRowForAShimThatLeavesAHolderIsItsOwnExit(t *testing.T) {
+	for _, tc := range []struct {
+		exit   int
+		status string
+		detail string
+	}{
+		{0, "ok", "1.4.0 (node_modules/.bin/leji)"},
+		{3, "missing", "node_modules/.bin/leji reported no version here"},
+	} {
+		dir := preflightGitLayer(t)
+		writeAt(t, dir, "package.json", `{"name":"app","devDependencies":{"@leji-org/leji":"^1"}}`+"\n")
+		writeAt(t, dir, "package-lock.json", `{"lockfileVersion":3}`+"\n")
+		shim := installNodeBin(t, dir)
+		body := "#!/bin/sh\necho 1.4.0\n" + holder + "\nexit " + strconv.Itoa(tc.exit) + "\n"
+		if err := os.WriteFile(shim, []byte(body), 0o755); err != nil {
+			t.Fatalf("write shim: %v", err)
+		}
+		row := rowByID(t, runFor(t, dir, nil, nil, DefaultHandoffIO(strings.NewReader(""), io.Discard)).Checks, CheckCLI)
+		if row.Status != tc.status || row.Detail != tc.detail || (tc.exit == 0 && row.Fix != nil) {
+			t.Fatalf("exit %d: row = %+v", tc.exit, row)
+		}
 	}
 }

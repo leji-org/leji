@@ -16,19 +16,26 @@ Setup report without launching an agent.
 Details:
    - Before the agent starts, prints a Setup block for this clone: whether the
      Leji CLI this repository declares resolves here and meets the minimum
-     version for the layer's spec line, whether the MCP server is registered for
-     the selected host, whether the shared `.mcp.json` is committed, and whether
-     the pre-commit hook is installed.
+     version for the context layer's spec line, whether the MCP server is
+     registered for the selected or inferred host, whether the shared
+     `.mcp.json` exists as a file at the repository root, and whether the
+     pre-commit hook is installed.
    - Each row is personal or shared. Personal state (your host's MCP
      registration, this clone's `.git` hook) is offered on a real terminal and
      printed as an exact command otherwise; shared state (the dependency
      declaration, a committed `.mcp.json`, a hooks directory inside the working
      tree) is only ever reported, with the command a maintainer runs and
      commits. A gap never blocks entry: the agent still boots.
-   - `--json` makes it report-only: one document with `ready` and the same
-     checks, no prompts and no launch, exit 0 even when `ready` is false. The
-     launch-selection arguments are accepted and have no effect there; an
-     `--agent` naming no launchable host is still a usage error.
+   - `--json` makes it report-only: one document, no prompts and no launch. With
+     no `leji.json` that loads, the document is the findings report other
+     commands print, with no `ready` or `checks`, and the exit is 1. When the
+     manifest's `bootProfilePath` is absolute, starts with `./`, holds a `..`
+     segment or a backslash, or names no file, the document has `ready: false`,
+     `error: "boot-missing"` and empty `checks`, and the exit is 1. Otherwise
+     the document has `ready` and the same checks, and the exit is 0 even when
+     `ready` is false. In this mode `--agent` chooses the host the MCP checks
+     report on. An `--agent` naming no launchable host is still a usage error.
+     Host flags after `--` are accepted and ignored, because nothing launches.
 
 Options:
    --agent <name>      Launch a specific host (claude-code or codex) instead of

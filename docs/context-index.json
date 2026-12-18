@@ -1,7 +1,7 @@
 {
   "$schema": "https://leji.org/schemas/v1.0/context-index.schema.json",
   "schemaVersion": "1.0",
-  "generatedAt": "2026-09-27T13:13:25.143Z",
+  "generatedAt": "2026-12-09T18:43:44.155Z",
   "generator": {
     "name": "leji",
     "version": "1.5.2"
@@ -146,8 +146,8 @@
       "category": "practice",
       "kind": "intent",
       "summary": "What the leji CLI guarantees about where it writes and what it reads, and the one mechanism in each SDK that holds the guarantee.",
-      "lastModified": "2026-09-27",
-      "contentHash": "sha256:1a849fe6e2f13e01",
+      "lastModified": "2026-12-09",
+      "contentHash": "sha256:238736dde1892023",
       "freshness": {
         "reviewAfter": "2027-02-17"
       }

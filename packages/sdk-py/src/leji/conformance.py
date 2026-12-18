@@ -4,21 +4,20 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Optional
 
 from .findings import Finding, sort_findings
 from .freshness import freshness_report
-from .gitutil import git_toplevel
+from .fsx import resolved_within_root, rooted
+from .gitutil import GIT_NO_ANSWER, git_answer
 from .indexgen import check_index
 from .layer import scan_agent_profiles
+from .leji_ignore import LejiIgnoreContext
 from .manifest import (
     CONFORMANCE_LEVELS,
     claimed_level,
     effective_changelog_path,
     load_manifest,
 )
-from .leji_ignore import LejiIgnoreContext
 from .mounts import MountDecl, check_pin_reachability, normalize_source
 from .validate import check_changelog_append_only, mount_surfacing_findings, validate_layer
 
@@ -33,7 +32,7 @@ class ChecklistItem:
     level: str
     description: str
     status: str  # pass | fail | manual | unknown
-    detail: Optional[str] = None
+    detail: str | None = None
 
     def to_dict(self) -> dict:
         out = {
@@ -49,8 +48,8 @@ class ChecklistItem:
 
 @dataclass
 class ConformanceResult:
-    claimed_level: Optional[str]
-    verified_level: Optional[str]
+    claimed_level: str | None
+    verified_level: str | None
     # process_attested counts the fixed set the spec tags (process-attested): review
     # gate, CI, external consumption, stale-pin. Those are now the only items ever
     # reported ``manual``: unobtainable evidence is ``unknown`` and a requirement that
@@ -111,7 +110,7 @@ def conformance_report(
         return out
 
     def add(
-        item_id: str, level: str, description: str, status: str, detail: Optional[str] = None
+        item_id: str, level: str, description: str, status: str, detail: str | None = None
     ) -> None:
         items.append(ChecklistItem(item_id, level, description, status, detail))
 
@@ -129,15 +128,21 @@ def conformance_report(
 
     # Git is a hard core MUST (context-layer.md). Conformance evaluates the directory
     # it was given, so "not in a repository" is gathered evidence, not missing
-    # evidence: a "fail". validate says the same thing in its git-required finding;
-    # the two no longer contradict each other.
-    in_git = git_toplevel(root) is not None
+    # evidence: a "fail". Where git gave no answer and the run cannot rule a repository
+    # out (a .git entry stands, an entry on the way up cannot be read, or GIT_DIR,
+    # GIT_WORK_TREE or GIT_COMMON_DIR is inherited), the evidence was unobtainable: it is
+    # "unknown". validate says the same thing in its git-required finding.
+    answer = git_answer(root)
     add(
         "git",
         "core",
         "the context layer lives in a git repository, versioned with the work it describes",
-        "pass" if in_git else "fail",
-        None if in_git else "not a git repository here; a degraded copy cannot verify conformance",
+        {"repository": "pass", "no-repository": "fail", "no-answer": "unknown"}[answer],
+        None
+        if answer == "repository"
+        else "not a git repository here; a degraded copy cannot verify conformance"
+        if answer == "no-repository"
+        else f"{GIT_NO_ANSWER}; this run could not confirm the repository",
     )
 
     if manifest is None:
@@ -191,7 +196,7 @@ def conformance_report(
 
     declared_adapters = manifest.get("vendorAdapters") or []
     vendor_errors = errors_by(["vendor-adapter-redirect"]) + errors_by(
-        ["missing-declared-file"], lambda p: p in declared_adapters
+        ["missing-declared-file", "path-escapes-root"], lambda p: p in declared_adapters
     )
     add(
         "vendor-redirects",
@@ -213,7 +218,12 @@ def conformance_report(
 
     changelog_rel = effective_changelog_path(manifest)
     changelog_desc = "a machine-readable changelog; layer changes append entries"
-    if (Path(root) / changelog_rel).is_file():
+    changelog_abs = rooted(root, changelog_rel)
+    # An escaping changelog is read too, so the item fails as the escape rather than
+    # as a changelog that does not exist.
+    changelog_escapes = not resolved_within_root(root, changelog_abs)
+    changelog_exists = not changelog_escapes and changelog_abs.is_file()
+    if changelog_exists or changelog_escapes:
         changelog = check_changelog_append_only(root, changelog_rel)
         changelog_errors = [f for f in changelog.findings if f.severity == "error"]
         if changelog_errors:
@@ -293,7 +303,7 @@ def conformance_report(
         # truthiness test standing in for it: a source that is merely nonempty is not
         # the thing the checklist line and distribution.md name, and an item that
         # passes on one claims evidence it never gathered.
-        def _declaration_defect(m: dict) -> Optional[str]:
+        def _declaration_defect(m: dict) -> str | None:
             source = m.get("source")
             if not isinstance(source, str) or normalize_source(source) is None:
                 return "declares a source that is not a normalizable locator"
@@ -312,7 +322,7 @@ def conformance_report(
         # Pin reachability needs source access (the networked `--federation` probe);
         # without it the result is unknown, and unknown never awards the level.
         if federation:
-            bad: Optional[tuple[str, str, Optional[str]]] = None
+            bad: tuple[str, str, str | None] | None = None
             for m in mounts:
                 r = check_pin_reachability(
                     root,
@@ -406,7 +416,7 @@ def conformance_report(
         )
 
     # --- scoring ---
-    verified: Optional[str] = None
+    verified: str | None = None
     for level in CONFORMANCE_LEVELS:
         machine_items = [
             i for i in items if i.level == level and i.status not in ("manual", "not-applicable")
@@ -469,7 +479,7 @@ def render_explain(result: ConformanceResult) -> str:
     verified_idx = levels.index(result.verified_level) if result.verified_level else -1
     lines = [
         f"Verified level: {result.verified_level or 'none'} "
-        f"(claimed: {result.claimed_level or 'none'})."
+        + f"(claimed: {result.claimed_level or 'none'})."
     ]
     next_idx = verified_idx + 1
     if next_idx >= len(levels):
@@ -503,7 +513,7 @@ def render_explain(result: ConformanceResult) -> str:
         [
             "",
             "Content quality (not a conformance gate): run `leji validate --content` "
-            "for placeholder and thin-content warnings.",
+            + "for placeholder and thin-content warnings.",
         ]
     )
     return "\n".join(lines)

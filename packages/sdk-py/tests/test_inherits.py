@@ -11,9 +11,10 @@ import json
 import threading
 import urllib.request
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from helpers.copytree import copy_tree
+
 from leji.findings import Finding
 from leji.layer import (
     ScannedProfile,
@@ -23,8 +24,8 @@ from leji.layer import (
 )
 from leji.manifest import load_manifest
 from leji.schemas import schema_errors
-from leji.validate import validate_layer
 from leji.serve_cmd import serve_viewer
+from leji.validate import validate_layer
 from leji.viewer_cmd import generate_viewer, resolved_profile_page
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -43,13 +44,13 @@ def copy_example(tmp_path: Path, name: str = "layer") -> Path:
     return dest
 
 
-def write_profile(directory: Path, name: str, frontmatter: str, body: Optional[str] = None) -> None:
+def write_profile(directory: Path, name: str, frontmatter: str, body: str | None = None) -> None:
     text = f"---\n{frontmatter}---\n{body if body is not None else f'{chr(10)}# {name}{chr(10)}'}"
     (directory / "docs" / "agents" / f"{name}.md").write_text(text, encoding="utf-8")
 
 
 def write_out_of_dir_profile(
-    directory: Path, name: str, frontmatter: str, body: Optional[str] = None
+    directory: Path, name: str, frontmatter: str, body: str | None = None
 ) -> str:
     """Write a profile OUTSIDE the declared agentProfilesPath and return its rel."""
     (directory / "docs" / "roles").mkdir(parents=True, exist_ok=True)
@@ -65,7 +66,7 @@ def bind_agent(directory: Path, role: str, rel: str) -> None:
     p.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
-def profile(rel_path: str, frontmatter: Optional[dict[str, Any]], body: str = "") -> ScannedProfile:
+def profile(rel_path: str, frontmatter: dict[str, Any] | None, body: str = "") -> ScannedProfile:
     return ScannedProfile(rel_path=rel_path, frontmatter=frontmatter, body=body, findings=[])
 
 

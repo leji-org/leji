@@ -493,3 +493,50 @@ func TestExportStrictGateIsDrivenByARealLintFinding(t *testing.T) {
 		t.Fatal("and still byte-untouched")
 	}
 }
+
+func TestExportStrictRefusalSaysTheExportIsNotWritten(t *testing.T) {
+	// The fixture's documents carry lint findings, so `--strict` refuses. By then the run
+	// has regenerated the chrome and seeded the overview page, so the line names what it
+	// did not write: the export.
+	dir := fixtureCopy(t, "valid-render-lint-strict")
+	code, refused, _ := captureRun(t, []string{"export", "--root", dir, "--strict"})
+	if code != 1 {
+		t.Fatalf("a strict refusal must exit 1, got %d: %s", code, refused)
+	}
+	if !strings.HasSuffix(refused, "\nfailed (0 errors, 20 warnings; strict, the export is not written)\n") {
+		t.Fatalf("the closing line: %s", refused)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".leji", "viewer", "index.html")); err != nil {
+		t.Fatal("the chrome must be regenerated")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "docs", "overview.md")); err != nil {
+		t.Fatal("the overview page must be seeded")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".leji", "dist")); err == nil {
+		t.Fatal("the export must not be written")
+	}
+
+	// One operation, two names: the same bytes under `viewer build`.
+	twin := fixtureCopy(t, "valid-render-lint-strict")
+	other, otherOut, _ := captureRun(t, []string{"viewer", "build", "--root", twin, "--strict"})
+	if other != 1 {
+		t.Fatalf("the other name must exit 1, got %d: %s", other, otherOut)
+	}
+	if otherOut != refused {
+		t.Fatalf("the two names must print the same bytes:\n%s\n%s", refused, otherOut)
+	}
+
+	// The note is `--strict`'s: without the flag a refused export closes on the counts.
+	broken := t.TempDir()
+	if err := os.WriteFile(filepath.Join(broken, "leji.json"), []byte("{ this is not a manifest\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plainCode, plain, _ := captureRun(t, []string{"export", "--root", broken})
+	if plainCode != 1 || !strings.HasSuffix(plain, "\nfailed (1 error, 0 warnings)\n") {
+		t.Fatalf("no note: exit %d: %s", plainCode, plain)
+	}
+	strictCode, strict, _ := captureRun(t, []string{"export", "--root", broken, "--strict"})
+	if strictCode != 1 || !strings.HasSuffix(strict, "\nfailed (1 error, 0 warnings; strict, the export is not written)\n") {
+		t.Fatalf("the closing line: exit %d: %s", strictCode, strict)
+	}
+}

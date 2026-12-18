@@ -6,6 +6,7 @@
 // review horizon for the stale-required stop/ask rule (governance.md, Freshness).
 import { byteCompare } from './text.js';
 import { underPath } from './fsx.js';
+import { readReviewAfter } from './horizon.js';
 import { scanCategories, scanDecisionRecords } from './layer.js';
 import { type CategoryId, type Manifest, CATEGORY_IDS } from './manifest.js';
 
@@ -49,9 +50,10 @@ export interface RoutedDecision {
 export interface RoutedDocument {
    path: string;
    category: CategoryId;
-   /** The document's `freshness.reviewAfter`, or null if it declares none. */
+   /** The document's review horizon, or null if it declares none or its
+    * `freshness.reviewAfter` is not one. */
    reviewAfter: string | null;
-   /** True when `reviewAfter` is set, has passed `asOf`, and `asOf` was provided. */
+   /** True when the document has a horizon, it has passed `asOf`, and `asOf` was provided. */
    expired: boolean;
 }
 
@@ -175,11 +177,7 @@ function freshnessOf(
    fm: Record<string, unknown> | null,
    asOf?: string,
 ): { reviewAfter: string | null; expired: boolean } {
-   const fr =
-      fm && typeof fm.freshness === 'object' && fm.freshness !== null
-         ? (fm.freshness as Record<string, unknown>)
-         : null;
-   const reviewAfter = fr && typeof fr.reviewAfter === 'string' ? fr.reviewAfter : null;
+   const reviewAfter = readReviewAfter(fm).horizon;
    // ISO dates sort lexically, so a string compare is a date compare.
    const expired = asOf !== undefined && reviewAfter !== null && reviewAfter < asOf;
    return { reviewAfter, expired };

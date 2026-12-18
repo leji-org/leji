@@ -1,0 +1,20 @@
+{
+  "description": "File names as bytes, since a name that is not valid UTF-8 cannot be committed. Each name: its bytes in hexadecimal; whether they are valid UTF-8; the carried form, one code point per entry in hexadecimal, where each byte outside a valid UTF-8 sequence is U+DC00 plus the byte; and the text every writer shows for it, one U+FFFD for each such byte. The second list holds strings that come from text, never from a listing: their code points, the bytes they encode to, whether a filesystem call refuses them, and the code points a writer shows.",
+  "names": [
+    { "hex": "619b", "utf8": false, "carried": ["61", "dc9b"], "shown": "a�" },
+    { "hex": "e282", "utf8": false, "carried": ["dce2", "dc82"], "shown": "��" },
+    { "hex": "edb29b", "utf8": false, "carried": ["dced", "dcb2", "dc9b"], "shown": "���" },
+    { "hex": "c080", "utf8": false, "carried": ["dcc0", "dc80"], "shown": "��" },
+    { "hex": "f4908080", "utf8": false, "carried": ["dcf4", "dc90", "dc80", "dc80"], "shown": "����" },
+    { "hex": "ff", "utf8": false, "carried": ["dcff"], "shown": "�" },
+    { "hex": "61c328", "utf8": false, "carried": ["61", "dcc3", "28"], "shown": "a�(" },
+    { "hex": "efbfbd", "utf8": true, "carried": ["fffd"], "shown": "�" },
+    { "hex": "c3a9", "utf8": true, "carried": ["e9"], "shown": "é" },
+    { "hex": "f09f9880", "utf8": true, "carried": ["1f600"], "shown": "😀" },
+    { "hex": "f09f929b", "utf8": true, "carried": ["1f49b"], "shown": "💛" }
+  ],
+  "notNames": [
+    { "codePoints": ["dcc3", "dca9"], "hex": "c3a9", "refused": true, "shownCodePoints": ["fffd", "fffd"] },
+    { "codePoints": ["d800"], "hex": "efbfbd", "refused": true, "shownCodePoints": ["d800"] }
+  ]
+}

@@ -9,8 +9,8 @@
 //   - an intentional separator is the ideographic space (U+3000), never touched;
 //   - a Latin letter, a digit (half or full width), or a code span on either side
 //     means the space is someone's spacing rather than Markdown's, and it stays;
-//   - a document carrying raw HTML, authored or a syntax-highlighted code block,
-//     is left exactly as authored, whole;
+//   - a document carrying authored raw HTML is left exactly as authored, whole; a
+//     syntax-highlighted code block is one closed block of its own and does not count;
 //   - a heading keeps its spaces: its id is minted from the text after this plugin
 //     runs, so a deletion there would move every fragment link to it.
 //
@@ -89,12 +89,17 @@ function openingEdge(node: GapNode | undefined): string {
    return first.type === 'text' ? firstChar(first.value ?? '') : openingEdge(first);
 }
 
-/** Whether the document holds raw HTML anywhere. Raw tags arrive as nodes beside the
- *  elements they wrap rather than around them, so a wrapper opened in one block and
- *  closed in another protects nothing structurally: the whole document is the only
- *  boundary that holds. */
-function hasRawHtml(node: GapNode): boolean {
-   return node.type === 'raw' || (node.children?.some(hasRawHtml) ?? false);
+/** Whether the document holds authored raw HTML anywhere. Raw tags arrive as nodes
+ *  beside the elements they wrap rather than around them, so a wrapper opened in one
+ *  block and closed in another protects nothing structurally: the whole document is
+ *  the only boundary that holds. A raw node that is one whole `<pre>` block, which is
+ *  how a highlighted code block arrives, wraps no sibling and protects nothing. */
+function hasAuthoredRaw(node: GapNode): boolean {
+   if (node.type === 'raw') {
+      const html = node.value?.trim() ?? '';
+      return !(html.startsWith('<pre') && html.endsWith('</pre>'));
+   }
+   return node.children?.some(hasAuthoredRaw) ?? false;
 }
 
 /** The language the document is written in, read from the file it came from, exactly
@@ -130,7 +135,7 @@ export function satteriCjkGap() {
             if (!above) break;
             root = above;
          }
-         rawDocument ??= hasRawHtml(root);
+         rawDocument ??= hasAuthoredRaw(root);
          if (rawDocument) return;
 
          const before = index > 0 ? parent.children[index - 1] : undefined;

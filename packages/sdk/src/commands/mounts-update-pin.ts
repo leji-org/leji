@@ -7,6 +7,7 @@ import {
    type MountDecl,
    type StatusResult,
    comparePins,
+   gitRepoArgs,
    normalizeSource,
    refreshWitness,
    resolveDefaultRef,
@@ -201,11 +202,15 @@ export function updatePinRun(root: string, manifest: Manifest, opts: UpdatePinOp
    const selection = selectComparison(root, mount, effectiveRef);
    if ('reason' in selection) return refuse(selection.reason, {}, degraded(selection.reason, effectiveRef));
    const { repo, comparisonRepository, witnessProvenance, tipOid } = selection;
+   const managedStore = comparisonRepository === 'managed-store';
 
    // (d) The target: an explicit `--to` must be held by the repository the
    // comparison ran in; otherwise the witness tip itself.
    const target = opts.to ?? tipOid;
-   if (opts.to !== undefined && !runGit(['-C', repo, 'cat-file', '-e', `${opts.to}^{commit}`]).ok) {
+   if (
+      opts.to !== undefined &&
+      !runGit([...gitRepoArgs(repo, managedStore), 'cat-file', '-e', `${opts.to}^{commit}`]).ok
+   ) {
       return refuse(
          'mount-target-unavailable',
          { to: opts.to },
@@ -214,7 +219,7 @@ export function updatePinRun(root: string, manifest: Manifest, opts: UpdatePinOp
    }
 
    // (e) The report, computed from the same snapshot `status` would report from.
-   const comparison = comparePins(repo, mount.pin, tipOid);
+   const comparison = comparePins(repo, mount.pin, tipOid, managedStore);
    const mountBlock = {
       name: mount.name,
       sourceIdentity: identity,
@@ -266,7 +271,7 @@ export function updatePinRun(root: string, manifest: Manifest, opts: UpdatePinOp
    // asking whether a commit is an ancestor of itself is not the question.
    if (target === mount.pin) return settled('unchanged', false, []);
    let override = false;
-   const ancestor = runGit(['-C', repo, 'merge-base', '--is-ancestor', mount.pin, target]);
+   const ancestor = runGit([...gitRepoArgs(repo, managedStore), 'merge-base', '--is-ancestor', mount.pin, target]);
    if (!ancestor.ok) {
       // Exit 1 is the answer "no"; anything else is the repository unable to answer.
       // A "no" from truncated history is not an answer either, so an incomplete
@@ -302,7 +307,7 @@ export function updatePinRun(root: string, manifest: Manifest, opts: UpdatePinOp
 
    // (h) The rewrite, through the verified read the trust boundary requires.
    const rootReal = guardRoot(root);
-   const manifestAbs = path.join(root, MANIFEST_FILENAME);
+   const manifestAbs = path.join(rootReal, MANIFEST_FILENAME);
    const read = verifiedTargetRead(rootReal, manifestAbs, null);
    if (read.status !== 'regular') {
       return {

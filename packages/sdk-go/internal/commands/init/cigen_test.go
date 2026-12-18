@@ -6,7 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/leji-org/leji/packages/sdk-go/internal/commands/badge"
 	"github.com/leji-org/leji/packages/sdk-go/internal/ecosystem"
+	"github.com/leji-org/leji/packages/sdk-go/internal/lejiignore"
+	"github.com/leji-org/leji/packages/sdk-go/internal/manifest"
 )
 
 func goldensDir(t *testing.T) string {
@@ -61,6 +64,41 @@ func TestHookGoldens(t *testing.T) {
 	}
 	if got := HuskyBlock([]string{"leji"}); got != golden(t, "husky-fallback.sh") {
 		t.Errorf("husky-fallback.sh differs:\n%s", got)
+	}
+}
+
+// Mirrors ci-generation.test.ts "ci goldens: no text leji generates for a comparison
+// holds a carriage return". A file is recognized with each CRLF read as LF, which keeps
+// every file recognized today recognized only while no text it is compared with holds
+// a CR of its own.
+func TestCiGoldensNoTextLejiGeneratesForAComparisonHoldsACarriageReturn(t *testing.T) {
+	type text struct{ what, body string }
+	var texts []text
+	for _, v := range CiVariants() {
+		texts = append(texts, text{v.Provider + "/" + v.Key, v.Bytes})
+	}
+	entries, err := os.ReadDir(goldensDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		texts = append(texts, text{e.Name(), golden(t, e.Name())})
+	}
+	for _, level := range manifest.ConformanceLevels {
+		texts = append(texts, text{"the " + level + " badge", badge.Render(level)})
+	}
+	texts = append(texts, text{".leji/.gitignore", lejiignore.Content})
+	// The archive's own lines, around a vendor file that holds no CR.
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "CLAUDE.md"), "first rule\nsecond rule\n")
+	if _, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true}); err != nil {
+		t.Fatalf("AdoptLayer: %v", err)
+	}
+	texts = append(texts, text{"the migration doc", readFile(t, filepath.Join(dir, "docs", "governance", "imported-claude.md"))})
+	for _, x := range texts {
+		if strings.Contains(x.body, "\r") {
+			t.Errorf("%s holds a carriage return", x.what)
+		}
 	}
 }
 
@@ -292,6 +330,66 @@ func TestCiOwnership(t *testing.T) {
 	}
 }
 
+// The line-ending spellings a file leji wrote can be handed back in. A checkout that
+// converts line endings gives every line CRLF; the others pin what is not a CRLF pair.
+func crlf(text string) string            { return strings.ReplaceAll(text, "\n", "\r\n") }
+func crlfOnFirstLine(text string) string { return strings.Replace(text, "\n", "\r\n", 1) }
+func crCrLf(text string) string          { return strings.ReplaceAll(text, "\n", "\r\r\n") }
+func crForLastLf(text string) string     { return text[:len(text)-1] + "\r" }
+func crInsideSecondLine(text string) string {
+	at := strings.Index(text, "\n") + 3
+	return text[:at] + "\r" + text[at:]
+}
+
+const addedLine = "      - run: echo mine\n"
+
+// Mirrors ci-generation.test.ts "ci ownership: a whole file that is generated text but
+// for CRLF line endings is recognized". Recognition reads each CRLF in the file as LF,
+// and only that: a lone CR, CR CR LF, an added line or a byte that is not UTF-8 is an
+// edit, and is left alone.
+func TestCiWholeFileThatIsGeneratedTextButForCRLFLineEndingsIsRecognized(t *testing.T) {
+	wholeFile := []string{"github", "circleci", "azure"}
+	for i, provider := range wholeFile {
+		current := golden(t, provider+"-pnpm-local.yml")
+		earlier13 := golden(t, "legacy-1.3-"+provider+"-local.yml")
+		earlier14 := golden(t, "legacy-1.4-"+provider+"-node-fallback.yml")
+		other := wholeFile[(i+1)%len(wholeFile)]
+		for _, row := range []struct{ name, before, action, reason string }{
+			{"current, CRLF on every line", crlf(current), "unchanged", ""},
+			{"current, CRLF on the first line only", crlfOnFirstLine(current), "unchanged", ""},
+			{"the 1.3 file, CRLF on every line", crlf(earlier13), "updated", ""},
+			{"the 1.4 file, CRLF on every line", crlf(earlier14), "updated", ""},
+			{"current, a CR inside the second line", crInsideSecondLine(current), "manual", "edited"},
+			{"current, a CR in place of the last LF", crForLastLf(current), "manual", "edited"},
+			{"current, CR CR LF on every line", crCrLf(current), "manual", "edited"},
+			{"current, CRLF on every line, one line added", crlf(current + addedLine), "manual", "edited"},
+			{"the 1.3 file, CRLF on every line, one line added", crlf(earlier13 + addedLine), "manual", "foreign"},
+			{"the " + other + " 1.3 file, CRLF on every line", crlf(golden(t, "legacy-1.3-"+other+"-local.yml")), "manual", "foreign"},
+			{"current, CRLF on every line, then a line that is not UTF-8", crlf(current) + "# \xff\r\n", "manual", "edited"},
+		} {
+			t.Run(provider+": "+row.name, func(t *testing.T) {
+				dir := plantRoot(t, map[string]string{"package.json": declaredPkg, "pnpm-lock.yaml": ""})
+				abs := filepath.Join(dir, ciRel[provider])
+				writeFile(t, abs, row.before)
+				r, err := EnsureCiWorkflow(dir, provider, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if r.Action != row.action || r.Reason != row.reason {
+					t.Fatalf("action %q reason %q, want %q %q", r.Action, r.Reason, row.action, row.reason)
+				}
+				want := row.before
+				if row.action == "updated" {
+					want = current
+				}
+				if got := readFile(t, abs); got != want {
+					t.Fatalf("bytes %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
 // The legacy registry is scoped to its own provider: the same bytes are leji's at
 // one path and somebody else's at another.
 func TestCiOwnershipIsProviderScoped(t *testing.T) {
@@ -345,6 +443,258 @@ func TestGitlabOwnsOnlyItsBlock(t *testing.T) {
 	}
 }
 
+const (
+	glStart = "# >>> leji ci (managed) >>>\n"
+	glEnd   = "# <<< leji ci (managed) <<<\n"
+	// glStale is a block an older run left: the markers around a job no longer current.
+	glStale = glStart + "leji-validate:\n  image: node:18\n" + glEnd
+)
+
+// gitlabRun merges into the planted .gitlab-ci.yml and fails on an error.
+func gitlabRun(t *testing.T, dir string, report *ecosystem.Report) string {
+	t.Helper()
+	r, err := EnsureCiWorkflow(dir, "gitlab", report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.Action
+}
+
+// Mirrors ci-generation.test.ts "ci ownership: GitLab keeps the lines after a start
+// marker that has no end marker".
+func TestGitlabKeepsLinesAfterAStrayStartMarker(t *testing.T) {
+	dir := plantRoot(t, map[string]string{"package.json": declaredPkg, "pnpm-lock.yaml": ""})
+	abs := filepath.Join(dir, GitlabCIPath)
+	block := golden(t, "gitlab-pnpm-local.yml")
+	team := "stages:\n  - test\n" + glStart + "lint:\n  script: make lint\n"
+	// (a) No block at all: the stray marker and the team's job are kept, the block appended.
+	writeFile(t, abs, team)
+	if a := gitlabRun(t, dir, nil); a != "updated" {
+		t.Fatalf("(a) first call %q, want updated", a)
+	}
+	if got := readFile(t, abs); got != team+"\n"+block {
+		t.Fatalf("(a) bytes:\n%s", got)
+	}
+	if a := gitlabRun(t, dir, nil); a != "unchanged" {
+		t.Fatalf("(a) second call %q, want unchanged", a)
+	}
+	// (b) A stale block after them: the block opens at its own start marker.
+	writeFile(t, abs, team+glStale)
+	if a := gitlabRun(t, dir, nil); a != "updated" {
+		t.Fatalf("(b) first call %q, want updated", a)
+	}
+	if got := readFile(t, abs); got != team+block {
+		t.Fatalf("(b) bytes:\n%s", got)
+	}
+	if a := gitlabRun(t, dir, nil); a != "unchanged" {
+		t.Fatalf("(b) second call %q, want unchanged", a)
+	}
+}
+
+// notUTF8 is a comment line whose bytes are not UTF-8.
+const notUTF8 = "# caf\xe9 \xff\n"
+
+// Mirrors ci-generation.test.ts "ci ownership: GitLab keeps the bytes of a file that
+// is not UTF-8".
+func TestGitlabKeepsTheBytesOfAFileThatIsNotUTF8(t *testing.T) {
+	dir := plantRoot(t, map[string]string{"package.json": declaredPkg, "pnpm-lock.yaml": ""})
+	abs := filepath.Join(dir, GitlabCIPath)
+	block := golden(t, "gitlab-pnpm-local.yml")
+	valid := "stages:\n  - test\n# café ✓\n"
+	for _, row := range []struct{ name, before, after string }{
+		{"no block, a trailing line feed", "stages:\n  - test\n" + notUTF8, "stages:\n  - test\n" + notUTF8 + "\n" + block},
+		{"no block, no trailing line feed, last byte 0xe9", "stages:\n  - test\n# caf\xe9", "stages:\n  - test\n# caf\xe9\n\n" + block},
+		{"a stale block between two such lines", "# one \xe9\n" + glStale + "# two \xff\n", "# one \xe9\n" + block + "# two \xff\n"},
+		{"a valid UTF-8 team line with non-ASCII characters", valid, valid + "\n" + block},
+		// The replaced block takes the file's only such byte with it.
+		{
+			"a stale block holding the only such byte",
+			"before: 1\n" + glStart + "leji-validate:\n  image: node:18 # \xe9\n" + glEnd + "after: 2\n",
+			"before: 1\n" + block + "after: 2\n",
+		},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			writeFile(t, abs, row.before)
+			if a := gitlabRun(t, dir, nil); a != "updated" {
+				t.Fatalf("first call %q, want updated", a)
+			}
+			if got := readFile(t, abs); got != row.after {
+				t.Fatalf("bytes %q, want %q", got, row.after)
+			}
+			if a := gitlabRun(t, dir, nil); a != "unchanged" {
+				t.Fatalf("second call %q, want unchanged", a)
+			}
+			if got := readFile(t, abs); got != row.after {
+				t.Fatalf("second call bytes %q, want %q", got, row.after)
+			}
+		})
+	}
+}
+
+// Mirrors ci-generation.test.ts "ci ownership: GitLab leaves a current block with CRLF
+// line endings as it is". The merge is judged on the file with each CRLF read as LF;
+// what it writes, when it writes, is still the merge of the bytes as read.
+func TestGitlabLeavesACurrentBlockWithCRLFLineEndingsAsItIs(t *testing.T) {
+	block := golden(t, "gitlab-pnpm-local.yml")
+	teamLines := "stages:\n  - test\n"
+	team := teamLines + "\n" + block
+	withLineInBlock := strings.Replace(team, glStart, glStart+"  # mine\n", 1)
+	for _, row := range []struct{ name, before, action, after string }{
+		{"the block, CRLF on every line", crlf(block), "unchanged", ""},
+		{"the block, CRLF on the first line only", crlfOnFirstLine(block), "unchanged", ""},
+		{"a team file, CRLF on every line", crlf(team), "unchanged", ""},
+		{"the team lines with CRLF, the block with LF", crlf(teamLines+"\n") + block, "unchanged", ""},
+		{"the block, a CR inside the second line", crInsideSecondLine(block), "updated", block},
+		{"the block, a CR in place of the last LF", crForLastLf(block), "updated", block},
+		{"the block, CR CR LF on every line", crCrLf(block), "updated", block},
+		{"a team file, CRLF on every line, one line added inside the block", crlf(withLineInBlock), "updated", crlf(teamLines+"\n") + block},
+		{"the team lines with CRLF and no block", crlf(teamLines), "updated", crlf(teamLines) + "\n" + block},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := plantRoot(t, map[string]string{"package.json": declaredPkg, "pnpm-lock.yaml": ""})
+			abs := filepath.Join(dir, GitlabCIPath)
+			writeFile(t, abs, row.before)
+			if a := gitlabRun(t, dir, nil); a != row.action {
+				t.Fatalf("action %q, want %q", a, row.action)
+			}
+			want := row.after
+			if want == "" {
+				want = row.before
+			}
+			if got := readFile(t, abs); got != want {
+				t.Fatalf("bytes %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// Mirrors ci-generation.test.ts "ci ownership: a whole file that is not UTF-8 is left
+// alone with its reason".
+func TestWholeFileThatIsNotUTF8IsLeftAloneWithItsReason(t *testing.T) {
+	for _, provider := range []string{"github", "circleci", "azure"} {
+		for _, c := range []struct{ text, reason string }{
+			{"name: someone-elses-pipeline\n" + notUTF8, "foreign"},
+			{golden(t, provider+"-pnpm-local.yml") + notUTF8, "edited"},
+		} {
+			t.Run(provider+", "+c.reason, func(t *testing.T) {
+				dir := plantRoot(t, map[string]string{"package.json": declaredPkg, "pnpm-lock.yaml": ""})
+				abs := filepath.Join(dir, ciRel[provider])
+				writeFile(t, abs, c.text)
+				r, err := EnsureCiWorkflow(dir, provider, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if r.Action != "manual" || r.Reason != c.reason || r.Snippet == "" {
+					t.Fatalf("action %q reason %q snippet %t, want manual %s with a snippet", r.Action, r.Reason, r.Snippet != "", c.reason)
+				}
+				if readFile(t, abs) != c.text {
+					t.Fatal("the file was touched")
+				}
+			})
+		}
+	}
+}
+
+// blocksOf is this test's own reading of the span rule over a layout of start-marker
+// (S), end-marker (E) and team (T) lines: the first start marker, the first end marker
+// after it, and back to the last start marker before that end.
+func blocksOf(layout string) [][2]int {
+	var found [][2]int
+	from := 0
+	for {
+		s := strings.IndexByte(layout[from:], 'S')
+		if s == -1 {
+			return found
+		}
+		s += from
+		e := strings.IndexByte(layout[s:], 'E')
+		if e == -1 {
+			return found
+		}
+		e += s
+		found = append(found, [2]int{strings.LastIndexByte(layout[:e], 'S'), e})
+		from = e + 1
+	}
+}
+
+// Mirrors ci-generation.test.ts "ci ownership: GitLab keeps every team line across
+// duplicate blocks".
+func TestGitlabKeepsEveryTeamLineAcrossDuplicateBlocks(t *testing.T) {
+	dir := plantRoot(t, map[string]string{"package.json": declaredPkg, "pnpm-lock.yaml": ""})
+	abs := filepath.Join(dir, GitlabCIPath)
+	block := golden(t, "gitlab-pnpm-local.yml")
+	// The pinned case: a start marker left between two blocks, and a team job after it.
+	writeFile(t, abs, "stages:\n  - test\n"+block+glStart+glStale+"lint:\n  script: make lint\n"+glEnd)
+	if a := gitlabRun(t, dir, nil); a != "updated" {
+		t.Fatalf("pinned first call %q, want updated", a)
+	}
+	if got := readFile(t, abs); got != "stages:\n  - test\n"+block+"lint:\n  script: make lint\n"+glEnd {
+		t.Fatalf("pinned bytes:\n%s", got)
+	}
+	if a := gitlabRun(t, dir, nil); a != "unchanged" {
+		t.Fatalf("pinned second call %q, want unchanged", a)
+	}
+
+	// Every layout of up to eight start-marker, end-marker and team lines that holds two
+	// or more blocks: every team line outside the input's blocks is kept, in order, and
+	// the second and third calls change nothing.
+	report := ecosystem.Detect(dir)
+	line := func(c byte, i int) string {
+		switch c {
+		case 'S':
+			return glStart
+		case 'E':
+			return glEnd
+		}
+		return "team" + string(rune('0'+i)) + ": x\n"
+	}
+	layouts := 0
+	var visit func(layout string)
+	visit = func(layout string) {
+		if blocks := blocksOf(layout); len(blocks) >= 2 {
+			layouts++
+			var input strings.Builder
+			var kept []string
+			for i := 0; i < len(layout); i++ {
+				input.WriteString(line(layout[i], i))
+				inside := false
+				for _, b := range blocks {
+					if i > b[0] && i < b[1] {
+						inside = true
+					}
+				}
+				if layout[i] == 'T' && !inside {
+					kept = append(kept, line('T', i))
+				}
+			}
+			writeFile(t, abs, input.String())
+			for call := 1; call <= 3; call++ {
+				if a := gitlabRun(t, dir, &report); call > 1 && a != "unchanged" {
+					t.Fatalf("%s: call %d is %q", layout, call, a)
+				}
+				now := readFile(t, abs)
+				at := 0
+				for _, k := range kept {
+					found := strings.Index(now[at:], k)
+					if found == -1 {
+						t.Fatalf("%s: %q lost after call %d", layout, strings.TrimSpace(k), call)
+					}
+					at += found + len(k)
+				}
+			}
+		}
+		if len(layout) < 8 {
+			for _, c := range "SET" {
+				visit(layout + string(c))
+			}
+		}
+	}
+	visit("")
+	if layouts != 2161 {
+		t.Fatalf("layouts %d, want 2161", layouts)
+	}
+}
+
 // The hook carries the repository's own runner, and a re-run is idempotent.
 func TestEnsureLocalHookUsesTheDetectedRunner(t *testing.T) {
 	dir := gitInitRepo(t)
@@ -362,5 +712,56 @@ func TestEnsureLocalHookUsesTheDetectedRunner(t *testing.T) {
 	}
 	if again, _ := EnsureLocalHook(dir, nil); again.Action != "unchanged" {
 		t.Errorf("re-run action %q, want unchanged", again.Action)
+	}
+}
+
+const (
+	hkStart = "# >>> leji hooks (managed) >>>\n"
+	hkEnd   = "# <<< leji hooks (managed) <<<\n"
+)
+
+// hookRun runs EnsureLocalHook with the plain `leji` runner and fails on an error.
+func hookRun(t *testing.T, dir string) HookResult {
+	t.Helper()
+	r, err := EnsureLocalHook(dir, []string{"leji"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// Mirrors ci-generation.test.ts "hook: a start marker with no end marker keeps the lines
+// after it".
+func TestEnsureLocalHookKeepsLinesAfterAStrayStartMarker(t *testing.T) {
+	dir := gitInitRepo(t)
+	setHooksPath(t, dir, "githooks")
+	hook := filepath.Join(dir, "githooks", "pre-commit")
+	writeFile(t, hook, "#!/bin/sh\n"+hkStart+"echo mine\n")
+	if r := hookRun(t, dir); r.Action != "updated" || r.Managed != "block" {
+		t.Fatalf("first run %q/%q, want updated/block", r.Action, r.Managed)
+	}
+	if got := readFile(t, hook); got != "#!/bin/sh\n"+golden(t, "husky-fallback.sh")+"\n"+hkStart+"echo mine\n" {
+		t.Fatalf("bytes:\n%s", got)
+	}
+	if r := hookRun(t, dir); r.Action != "unchanged" {
+		t.Fatalf("second run %q, want unchanged", r.Action)
+	}
+}
+
+// Mirrors ci-generation.test.ts "hook: duplicate blocks around a team line keep it".
+func TestEnsureLocalHookDuplicateBlocksKeepTheTeamLine(t *testing.T) {
+	dir := gitInitRepo(t)
+	setHooksPath(t, dir, "githooks")
+	hook := filepath.Join(dir, "githooks", "pre-commit")
+	block := golden(t, "husky-fallback.sh")
+	writeFile(t, hook, "#!/bin/sh\n"+block+hkStart+golden(t, "husky-pnpm.sh")+"echo mine\n"+hkEnd)
+	if r := hookRun(t, dir); r.Action != "updated" {
+		t.Fatalf("first run %q, want updated", r.Action)
+	}
+	if got := readFile(t, hook); got != "#!/bin/sh\n"+block+"echo mine\n"+hkEnd {
+		t.Fatalf("bytes:\n%s", got)
+	}
+	if r := hookRun(t, dir); r.Action != "unchanged" {
+		t.Fatalf("second run %q, want unchanged", r.Action)
 	}
 }

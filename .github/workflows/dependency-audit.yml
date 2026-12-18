@@ -34,12 +34,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       # The scanner is npm itself, so it is pinned to the same version the
       # release workflow publishes with, not to whatever the Node release bundles.
-      - run: npm install -g npm@12.1.0 && npm --version
+      - run: npm install -g npm@12.2.3 && npm --version
       - run: npm ci
       # Every workspace resolves through the root lockfile, so one audit covers
       # all of them. High or above fails the run.
@@ -59,7 +59,7 @@ jobs:
         python-version: ["3.10", "3.12", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       # The audit boundary is the SDK's resolved runtime closure, not the runner's
@@ -83,9 +83,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26.6"
+          go-version: "1.26.12"
           cache-dependency-path: packages/sdk-go/go.sum
       # The standard library govulncheck reports on is the toolchain's own, so a
       # scan on an unpinned Go audits a standard library the module never ships.
@@ -101,4 +101,4 @@ jobs:
       # a finding here is a call path, not an inventory entry.
       - name: govulncheck
         working-directory: packages/sdk-go
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

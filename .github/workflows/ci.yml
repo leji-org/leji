@@ -18,9 +18,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - run: npm ci
       - run: npm run assets:check
 
@@ -35,7 +35,7 @@ jobs:
       # (not a third-party Action), run over full history.
       - name: TruffleHog (verified secrets, full history)
         env:
-          TRUFFLEHOG_VERSION: "3.95.6"
+          TRUFFLEHOG_VERSION: "3.100.1"
         run: |
           asset="trufflehog_${TRUFFLEHOG_VERSION}_linux_amd64.tar.gz"
           base="https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}"
@@ -78,9 +78,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - run: npm ci
       - run: npm run lint
 
@@ -89,9 +89,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       # A stale version in prose is only noticed once it is already inside a
       # published tarball or on pkg.go.dev, where it cannot be corrected in place.
       - run: npm run version:check
@@ -115,9 +115,9 @@ jobs:
       version: ${{ steps.read.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       # The rehearsal below validates a version the way the release workflow
       # validates a tag. Off the release path there is no tag, so the version
       # comes from the manifest the whole repository is versioned against.
@@ -144,14 +144,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The declared engines floor and the version the rest of CI runs on: a
-        # test suite exercised only on the newest runtime does not test the floor.
-        node-version: [22, 24]
+        # The declared engines floor, the prior line, and the current line CI runs on:
+        # a test suite exercised only on the newest runtime does not test the floor.
+        node-version: [22, 24, 26]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
       - run: npm ci
@@ -168,11 +168,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - run: npm ci
       - run: npm run build -w packages/sdk
+      # The mounts tests make leji's refs under deep temporary roots, past this
+      # platform's path limit unless git is told to lift it.
+      - run: git config --global core.longpaths true
       # The tests for defects only this platform produces: forward-slashed route
       # keys, the docs root as disk spells it, and read-only verification against a
       # DENY ACE rather than a mode. Named one by one, because the point is these
@@ -184,7 +187,7 @@ jobs:
         working-directory: packages/sdk
         run: |
           named() {
-            local file="$1" expected="$2" pattern="$3" out status=0
+            local file="$1" expected="$2" pattern="$3" skips="${4:-}" reason="${5:-}" out status=0 n
             out=$(node --test --test-reporter=tap --test-name-pattern="$pattern" "$file" 2>&1) || status=$?
             printf '%s\n' "$out"
             if [ "$status" -ne 0 ]; then
@@ -201,6 +204,15 @@ jobs:
               echo "::error::$file: expected exactly $expected named tests to pass"
               return 1
             fi
+            # A skip the runner forces is pinned with its reason, so a skip for any other
+            # reason still fails here.
+            if [ -n "$skips" ]; then
+              n=$(grep -cE " # SKIP ${reason}\$" <<<"$out" || true)
+              if [ "$n" -ne "$skips" ]; then
+                echo "::error::$file: expected exactly $skips named tests to skip with: $reason, got $n"
+                return 1
+              fi
+            fi
           }
           named test/units.test.ts 2 '^(serveViewer routes a backslash-separated request to the content mount|adopt detects an existing docs root by its real name, whatever its case)( .+)?$'
           named test/mounts.test.ts 2 '^(mounts: --check-integrity verifies a write-denied host tree, twice, without touching it|mounts: an unusable temp directory makes verification unverifiable, never in-tree)( .+)?$'
@@ -208,7 +220,292 @@ jobs:
           # leaks into shipped output, so the golden trees and the strict gate are
           # asserted on this platform too.
           named test/renderlint.test.ts 3 '^fixture valid-render-.+$'
-          named test/export.test.ts 2 '^strict: .+$'
+          named test/export.test.ts 3 '^strict: .+$'
+          # The containment walk reads paths by this platform's own rules (junctions,
+          # volumes and prefixes, reserved device names, the directory listing), which
+          # only a run on NTFS exercises; the one POSIX-only walk test skips here.
+          named test/fsx.test.ts 20 '^containment walk: .+$'
+          # The guarded clear reads what stands below its target by the same rules
+          # (junctions, other reparse points, names Win32 rewrites); the two POSIX-only
+          # clear tests skip here, and so do the two that close a directory with a deny
+          # entry, since the runner's account lists it anyway.
+          named test/fsx.test.ts 10 '^guarded clear: .+$' 2 'this account lists a directory its deny entry closes'
+          # The entry point's end, on the platform whose pipe writes are synchronous: a pipe
+          # takes the whole output, and a reader that closes early leaves the exit status.
+          named test/proc/pipe.test.ts 3 '^(a pipe receives every byte a file receives|standard error reaches a pipe whole|a reader that closes the pipe early leaves the exit status as the command returned it)$'
+          # A reader that has gone while the command runs: a line standard error cannot take
+          # leaves the command's status, a run ends at a question it cannot show, and an
+          # answer waits until standard output has taken the question.
+          named test/proc/reader-gone.test.ts 3 '^(a command that does not wait keeps its status over the same notice|init ends at a question it cannot show|an answer is read only once standard output has taken the question)$'
+          # The mounts role's guard, where the hooks path, drive letters and case folding differ.
+          named test/mounts-tracked.test.ts 3 '^mounts tracked: (no hook runs in an untracked store|update-pin --fetch refuses a store the repository tracks|a tracked path that differs only by case is refused where the directory folds case)$'
+          # A plain file whose name this platform reads as a device leaves the route list, and
+          # the walk's text predicate reads this platform's separator.
+          named test/route-device-names.test.ts 2 '^route device names: (the predicate answers the shared table|Windows leaves such a file out of the route list and serve refuses it)$'
+          # The export's --out through the CLI, for the rooted and drive-relative spellings only this platform reads.
+          named test/out-command.test.ts 3 '^out command: (every spelling of a directory under the root reaches it|every spelling outside the root is refused as outside|a rooted spelling of the received root is the repository root)$'
+          # A junction in a cached projection is not followed by the integrity check, and only this platform makes one.
+          named test/mounts-walk.test.ts 1 '^mounts walk: a junction in a projection is not followed, on Windows$'
+          # Only this platform reads an environment name without regard to letter case: a
+          # ceiling inherited in another case reaches git as the same variable.
+          named test/mounts-git-env.test.ts 1 '^mounts git env: a ceiling inherited in another letter case still bounds the submodule test$'
+          # A mounted sibling's link to a drive-qualified target is refused before any link is made, in the three SDKs.
+          named test/mounts-projection-links.test.ts 1 '^mounts: a drive-qualified link target is refused before extraction$'
+      # The same walk in the Python SDK, with the drive-path tests that feed an authored
+      # drive into every caller that joins one: a drive is a Windows spelling, so only
+      # this platform reads it. The version is named, not taken from the runner.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Python drive paths and containment walk, by name
+        working-directory: packages/sdk-py
+        run: |
+          python --version
+          python -m pip install -e ".[dev]"
+          status=0
+          out=$(python -m pytest tests/test_drive_path.py tests/test_fsx.py tests/test_mounts_projection_links.py -k 'drive_path or containment_walk or drive_qualified_link_target' -q -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the drive-path and walk run exited $status"; exit 1; }
+          grep -qE '^37 passed, 1 skipped, 83 deselected in ' <<<"$out" || { echo "::error::expected exactly 37 tests to pass and 1 to skip"; exit 1; }
+          # The mounts role's guard, where the hooks path, drive letters and case folding differ.
+          status=0
+          out=$(python -m pytest tests/test_mounts_tracked.py -k 'untracked_store_hooks or update_pin_fetch_refuses or case_folded' -q -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the mounts tracked run exited $status"; exit 1; }
+          grep -qE '^3 passed, [0-9]+ deselected in ' <<<"$out" || { echo "::error::expected exactly 3 mounts tracked tests to pass"; exit 1; }
+          # A junction in a cached projection is not followed by the integrity check, and only this platform makes one.
+          status=0
+          out=$(python -m pytest tests/test_mounts_walk.py -k junction_on_windows -q -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the mounts walk junction run exited $status"; exit 1; }
+          grep -qE '^1 passed, [0-9]+ deselected in ' <<<"$out" || { echo "::error::expected exactly 1 mounts walk junction test to pass"; exit 1; }
+      # A ceiling inherited in another letter case, in the Python SDK: only this platform
+      # reads an environment name without regard to case, so the test skips anywhere else
+      # and is asserted by pass count here.
+      - name: Python ceiling in another letter case, by name
+        working-directory: packages/sdk-py
+        run: |
+          status=0
+          out=$(python -m pytest tests/test_mounts_git_env.py -k ceiling_in_another_case -q -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the ceiling run exited $status"; exit 1; }
+          grep -qE '^1 passed, [0-9]+ deselected in ' <<<"$out" || { echo "::error::expected exactly 1 ceiling test to pass"; exit 1; }
+      # The guarded clear in the Python SDK, asserted by pass count for the reason the
+      # named list above gives: a reparse point and a name Win32 rewrites exist only on
+      # this platform, and the two POSIX-only clear tests skip here. So do the two that
+      # close a directory with a deny entry, since the runner's account lists it anyway:
+      # they are pinned by that reason, so a skip for any other reason still fails.
+      - name: Python guarded clear, by name
+        working-directory: packages/sdk-py
+        run: |
+          status=0
+          out=$(python -m pytest tests/test_fsx.py -k 'guarded_clear' -q -rs -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the guarded-clear run exited $status"; exit 1; }
+          out=${out//$'\r'/}
+          grep -qE '^5 passed, 4 skipped, [0-9]+ deselected in ' <<<"$out" || { echo "::error::expected exactly 5 guarded-clear tests to pass and 4 to skip"; exit 1; }
+          n=$(grep -cE '^SKIPPED \[2\] tests[\\/]test_fsx\.py:[0-9]+: this account lists a directory its deny entry closes$' <<<"$out" || true)
+          [ "$n" -eq 1 ] || { echo "::error::expected the two deny-entry tests to skip with: this account lists a directory its deny entry closes"; exit 1; }
+      # A text-mode file on this platform writes each line feed as a carriage return
+      # and a line feed, so only a run here shows that the Python SDK's writers put on
+      # disk the bytes they are given. The whole file runs, asserted by pass count,
+      # for the reason the named list above gives.
+      - name: Python file writes keep their line endings
+        working-directory: packages/sdk-py
+        run: |
+          status=0
+          out=$(python -m pytest tests/test_line_endings.py -q -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the line-ending run exited $status"; exit 1; }
+          grep -qE '^61 passed in ' <<<"$out" || { echo "::error::expected exactly 61 tests to pass"; exit 1; }
+      # The commands' walk in the Python SDK, where two behaviours exist only on this
+      # platform: the route walk leaves out the file entries the walk refuses (a
+      # name-surrogate reparse point, a name Win32 reads as a device), and the export's
+      # chrome tree never descends a junction out of the repository. Both skip anywhere
+      # else, so they are asserted by pass count here, with the Python set up above.
+      - name: Python command walk, by name
+        working-directory: packages/sdk-py
+        run: |
+          status=0
+          out=$(python -m pytest tests/test_command_walk.py -k windows_ -q -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the command-walk run exited $status"; exit 1; }
+          grep -qE '^2 passed, [0-9]+ deselected in ' <<<"$out" || { echo "::error::expected exactly 2 command-walk tests to pass"; exit 1; }
+      # A descriptor opened on this platform without the binary flag is in text mode: a
+      # read drops the carriage return of each line ending and stops at the first 0x1a
+      # byte, and a write adds a carriage return before each line feed. Only a run here
+      # shows that the Python SDK's verified read and its export copy keep every byte,
+      # and that the platform still translates as those tests assume. The whole file
+      # runs, asserted by pass count, for the reason the named list above gives.
+      - name: Python descriptors keep every byte
+        working-directory: packages/sdk-py
+        run: |
+          status=0
+          out=$(python -m pytest tests/test_descriptor_bytes.py -q -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the descriptor run exited $status"; exit 1; }
+          grep -qE '^23 passed in ' <<<"$out" || { echo "::error::expected exactly 23 tests to pass"; exit 1; }
+      # The route walk's device-name tests in the Python SDK: the predicate's table read
+      # with this platform's separator, and a file whose name Win32 reads as a device left
+      # out of the route list and refused by serve. Each is asserted by name, and the
+      # closed-directory test, which skips here, by its reason.
+      - name: Python route device names, by name
+        working-directory: packages/sdk-py
+        run: |
+          status=0
+          out=$(python -m pytest tests/test_route_device_names.py -q -rA -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the route device-name run exited $status"; exit 1; }
+          # The patterns end at the line's end, which here may hold a carriage return, and
+          # the skip line spells its path with this platform's separator.
+          out=${out//$'\r'/}
+          grep -qE '^2 passed, 1 skipped in ' <<<"$out" || { echo "::error::expected exactly 2 tests to pass and 1 to skip"; exit 1; }
+          n=$(grep -cE '^PASSED tests/test_route_device_names\.py::(test_reserved_name_table|test_windows_route_device_names_left_out_and_refused)$' <<<"$out" || true)
+          [ "$n" -eq 2 ] || { echo "::error::expected the table and the Windows test to pass by name, got $n"; exit 1; }
+          n=$(grep -cE '^SKIPPED \[1\] tests[\\/]test_route_device_names\.py:[0-9]+: a closed directory by its POSIX mode$' <<<"$out" || true)
+          [ "$n" -eq 1 ] || { echo "::error::expected only the closed-directory test to skip, got $n"; exit 1; }
+      # The export's --out through the Python CLI, for the rooted and drive-relative
+      # spellings only this platform reads, named one by one and asserted by pass count.
+      - name: Python export output path, by name
+        working-directory: packages/sdk-py
+        run: |
+          status=0
+          out=$(python -m pytest tests/test_out_command.py::test_windows_out_command_reaches_the_directory_under_the_root tests/test_out_command.py::test_windows_out_command_refuses_a_spelling_outside_the_root tests/test_out_command.py::test_windows_out_command_reads_a_rooted_received_root_as_the_repository_root -q -rP -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the export output path run exited $status"; exit 1; }
+          grep -qE '^3 passed in ' <<<"$out" || { echo "::error::expected exactly 3 export output path tests to pass"; exit 1; }
+      # The Python CLI writes a finding line as UTF-8 whatever the encoding of standard
+      # output: in the ANSI code page a pipe defaults to here, some printable characters
+      # encode to bytes a terminal reads as controls. The first test sets that encoding
+      # itself, so what only a run on this platform adds to it is the pipe's line ending,
+      # a carriage return before each line feed, which a finding line must share with the
+      # lines around it. The second runs only here, with neither encoding variable set, so
+      # the pipe takes the code page; where that is already UTF-8 it skips and says so,
+      # and only that skip is accepted. Named by node id and asserted by pass count, for
+      # the reason the named list above gives.
+      - name: Python finding lines stay UTF-8 on a pipe in another encoding
+        working-directory: packages/sdk-py
+        run: |
+          status=0
+          out=$(python -m pytest tests/test_finding_lines.py::test_a_finding_line_is_utf8_on_a_standard_output_in_another_encoding tests/test_finding_lines.py::test_a_finding_line_is_utf8_on_a_pipe_in_the_default_code_page -q -rs -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the finding-line run exited $status"; exit 1; }
+          grep -qE '^(2 passed|1 passed, 1 skipped) in ' <<<"$out" || { echo "::error::expected exactly 2 finding-line tests to pass, or 1 to pass and 1 to skip"; exit 1; }
+          if grep -qE '^1 passed, 1 skipped in ' <<<"$out"; then
+            grep -qE '^SKIPPED \[1\] tests.test_finding_lines\.py:[0-9]+: standard output on a pipe is UTF-8 here: ' <<<"$out" || { echo "::error::a finding-line test skipped for a reason other than a UTF-8 pipe"; exit 1; }
+          fi
+          # The six other lines that print repository text take the same write; the test sets the encoding itself.
+          status=0
+          out=$(python -m pytest tests/test_repository_lines.py::test_the_lines_are_utf8_on_a_standard_output_in_another_encoding -q -rs -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the repository-line run exited $status"; exit 1; }
+          grep -qE '^1 passed in ' <<<"$out" || { echo "::error::expected exactly 1 repository-line test to pass"; exit 1; }
+      # The same walk in the Go SDK, asserted by pass count for the reason the named
+      # list above gives: a pattern that matches nothing also exits 0.
+      - name: Go containment walk, by name
+        working-directory: packages/sdk-go
+        run: |
+          go version
+          status=0
+          out=$(go test ./internal/fsx/ -run '^TestContainmentWalk' -count=1 -v 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the walk run exited $status"; exit 1; }
+          n=$(grep -cE '^--- PASS: TestContainmentWalk' <<<"$out" || true)
+          [ "$n" -eq 20 ] || { echo "::error::expected exactly 20 walk tests to pass, got $n"; exit 1; }
+          # The mounts role's guard, where the hooks path, drive letters and case folding differ.
+          status=0
+          out=$(go test ./internal/cli/ -run '^TestMountsTracked(UntrackedStoreHooks|UpdatePinFetchRefuses|CaseFolded)$' -count=1 -v 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the mounts tracked run exited $status"; exit 1; }
+          n=$(grep -cE '^--- PASS: TestMountsTracked' <<<"$out" || true)
+          [ "$n" -eq 3 ] || { echo "::error::expected exactly 3 mounts tracked tests to pass, got $n"; exit 1; }
+          # A junction in a cached projection is not followed by the integrity check, and only this platform makes one.
+          status=0
+          out=$(go test ./internal/mounts/ -run '^(TestMountsWalkJunctionOnWindows|TestMountsADriveQualifiedLinkTargetIsRefusedBeforeExtraction)$' -count=1 -v 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the mounts walk junction run exited $status"; exit 1; }
+          n=$(grep -cE '^--- PASS: TestMounts(WalkJunctionOnWindows|ADriveQualifiedLinkTargetIsRefusedBeforeExtraction) ' <<<"$out" || true)
+          [ "$n" -eq 2 ] || { echo "::error::expected the junction and the drive-qualified link target tests to pass, got $n"; exit 1; }
+      # The same ceiling in the Go SDK, asserted by pass count as the walk is: only this
+      # platform reads an environment name without regard to case, so the test skips
+      # anywhere else.
+      - name: Go ceiling in another letter case, by name
+        working-directory: packages/sdk-go
+        run: |
+          status=0
+          out=$(go test ./internal/mounts/ -run '^TestMountsGitEnvCeilingInAnotherCase$' -count=1 -v 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the ceiling run exited $status"; exit 1; }
+          n=$(grep -cE '^--- PASS: TestMountsGitEnvCeilingInAnotherCase' <<<"$out" || true)
+          [ "$n" -eq 1 ] || { echo "::error::expected exactly 1 ceiling test to pass, got $n"; exit 1; }
+      # The guarded clear in the Go SDK, asserted by pass count as the walk is. Its
+      # export test builds the command once, so this step runs longer than the walk's.
+      - name: Go guarded clear, by name
+        working-directory: packages/sdk-go
+        run: |
+          status=0
+          out=$(go test ./internal/fsx/ -run '^TestGuardedClear' -count=1 -v 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the guarded-clear run exited $status"; exit 1; }
+          n=$(grep -cE '^--- PASS: TestGuardedClear' <<<"$out" || true)
+          [ "$n" -eq 5 ] || { echo "::error::expected exactly 5 guarded-clear tests to pass, got $n"; exit 1; }
+          # The two that close a directory with a deny entry skip, since the runner's
+          # account lists it anyway; they are pinned by that reason.
+          n=$(grep -cE '^ +guarded_test\.go:[0-9]+: this account lists a directory its deny entry closes$' <<<"$out" || true)
+          [ "$n" -eq 2 ] || { echo "::error::expected exactly 2 guarded-clear tests to skip with: this account lists a directory its deny entry closes, got $n"; exit 1; }
+      # A reader that closes a pipe early, and a question that cannot be shown, on the
+      # platform with no SIGPIPE: a failed write there is an error the CLI must handle
+      # itself, so only a run here shows that a report keeps the command's exit status and
+      # that a run ends at its first unshown question with status 2. Some tests skip here,
+      # so the counts name the skips too: in both SDKs the test whose stub agent hosts are
+      # shell scripts, and in Python two that need a pseudo-terminal, one that pins the
+      # interpreter's own message at exit where it was measured, and four that need a Unix
+      # stream socket.
+      - name: Python closed pipes and unshown questions
+        working-directory: packages/sdk-py
+        run: |
+          status=0
+          out=$(python -m pytest tests/test_pipe.py -q -p no:cacheprovider 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the pipe run exited $status"; exit 1; }
+          grep -qE '^28 passed, 8 skipped in ' <<<"$out" || { echo "::error::expected exactly 28 tests to pass and 8 to skip"; exit 1; }
+      - name: Go closed pipes and unshown questions, by name
+        working-directory: packages/sdk-go
+        run: |
+          status=0
+          out=$(go test ./internal/cli/ -run '^(TestPipeChild|TestAReaderThatClosesThePipeEarlyLeavesTheExitStatusAsTheCommandReturnedIt|TestAReportUnderThePipesBufferEndsTheSameWay|TestAReaderThatReadsToTheEndGetsEveryByteAFileGets|TestStandardErrorClosedEarlyLeavesTheExitStatus|TestARefusalBeforeAnyQuestionKeepsItsStatus|TestInitTakesNoAnswerToAQuestionItCouldNotShow|TestInitTakesNoAnswerToASecondQuestionItCouldNotShow|TestInitTakesNoAnswerToAYesNoQuestionItCouldNotShow|TestAdoptTakesNoAnswerToAQuestionItCouldNotShow|TestStartTakesNoAnswerToAQuestionItCouldNotShow|TestAQuestionThatCannotBeWrittenTakesNoAnswer)$' -count=1 -v 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the pipe run exited $status"; exit 1; }
+          n=$(grep -cE '^--- PASS: ' <<<"$out" || true)
+          s=$(grep -cE '^--- SKIP: ' <<<"$out" || true)
+          [ "$n" -eq 11 ] || { echo "::error::expected exactly 11 pipe tests to pass, got $n"; exit 1; }
+          [ "$s" -eq 1 ] || { echo "::error::expected exactly 1 pipe test to skip, got $s"; exit 1; }
+      # The route walk's device-name tests in the Go SDK, asserted by pass count for the
+      # reason the named list above gives: the predicate's table read with this platform's
+      # separator, and a file whose name Win32 reads as a device left out of the route
+      # list and refused by serve. It also runs the route walk's Windows junction test: a
+      # page under a junction is in the live route list.
+      - name: Go route device names, by name
+        working-directory: packages/sdk-go
+        run: |
+          status=0
+          out=$(go test ./internal/fsx/ ./internal/commands/viewer/ -run '^(TestReservedNameTable|TestRouteDeviceNamesWindows|TestRoutesAPageUnderAJunctionIsInTheLiveList)$' -count=1 -v 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the route device-name run exited $status"; exit 1; }
+          n=$(grep -cE '^--- PASS: Test(ReservedNameTable|RouteDeviceNamesWindows|RoutesAPageUnderAJunctionIsInTheLiveList) ' <<<"$out" || true)
+          [ "$n" -eq 3 ] || { echo "::error::expected exactly 3 route device-name tests to pass, got $n"; exit 1; }
+      # The Go CLI's reading of a rooted or drive-relative --out, which only this platform
+      # gives, by its table and through the CLI; the subtests are indented, so not counted.
+      - name: Go export output path, by name
+        working-directory: packages/sdk-go
+        run: |
+          go version
+          status=0
+          out=$(go test ./internal/commands/export/ ./internal/cli/ -run '^(TestWindowsOutReadingGivesTheReferencePath|TestWindowsOutCommandGivesTheReferenceOutcome)$' -count=1 -v 2>&1) || status=$?
+          printf '%s\n' "$out"
+          [ "$status" -eq 0 ] || { echo "::error::the export output path run exited $status"; exit 1; }
+          n=$(grep -cE '^--- PASS: Test(WindowsOutReadingGivesTheReferencePath|WindowsOutCommandGivesTheReferenceOutcome) ' <<<"$out" || true)
+          [ "$n" -eq 2 ] || { echo "::error::expected exactly 2 export output path tests to pass, got $n"; exit 1; }
 
   mcp:
     name: MCP server (build + test, Node ${{ matrix.node-version }})
@@ -216,15 +513,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The server publishes engines.node >=22, so the floor is exercised here
-        # for the same reason it is on the SDK job above: a suite that only ever
+        # The server publishes engines.node >=22, so the floor, the prior line, and the
+        # current line are all exercised, as on the SDK job above: a suite that only ever
         # runs on the newest runtime tests everything except what it claims.
-        node-version: [22, 24]
+        node-version: [22, 24, 26]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
       - run: npm ci
@@ -247,12 +544,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
         working-directory: packages/sdk-py
-        run: python -m pip install pip==26.2.1 && pip install -e ".[dev]"
+        run: python -m pip install pip==26.3.1 && pip install -e ".[dev]"
       - name: Ruff
         working-directory: packages/sdk-py
         run: ruff check . && ruff format --check .
@@ -277,9 +574,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26.6"
+          go-version: "1.26.12"
           cache-dependency-path: packages/sdk-go/go.sum
       # The toolchain the module declares is the toolchain this job runs. A
       # setup-go that resolved to anything else is a failure, not a footnote.
@@ -299,13 +596,13 @@ jobs:
         run: go vet ./...
       - name: go test
         working-directory: packages/sdk-go
-        run: go test ./...
+        run: go test -timeout 20m ./...
       # Catch a broken .goreleaser.yaml on PR, not at the release tag.
       - name: goreleaser check
-        uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           # The same goreleaser the release job installs (scripts/release-pins.env).
-          version: "v2.18.2"
+          version: "v2.20.6"
           workdir: packages/sdk-go
           args: check
 
@@ -316,14 +613,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+          node-version: 26
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26.6"
+          go-version: "1.26.12"
           cache-dependency-path: packages/sdk-go/go.sum
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       # Parity compares three CLIs; the Go one must be built by the pinned toolchain.
@@ -346,14 +643,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+          node-version: 26
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26.6"
+          go-version: "1.26.12"
           cache-dependency-path: packages/sdk-go/go.sum
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       # The binary compiled below is the one the offline leg runs, so the
@@ -370,7 +667,7 @@ jobs:
       - run: npm run build -w packages/sdk
       - name: Install the Python SDK
         working-directory: packages/sdk-py
-        run: python -m pip install pip==26.2.1 && pip install -e ".[dev]"
+        run: python -m pip install pip==26.3.1 && pip install -e ".[dev]"
       # Compiled here, where the network still exists, so nothing inside the
       # namespace needs to reach a module proxy to build what it runs.
       - name: Compile the Go fixture tests
@@ -411,9 +708,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - run: npm ci
       - run: npm run build -w leji-site
 
@@ -422,9 +719,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - run: npm ci
       # Both builds are inputs to the suite: it runs the CLI out of packages/sdk/dist
       # and previews the site out of packages/site/dist.
@@ -438,7 +735,7 @@ jobs:
       # inspectable without a rerun and a green one uploads nothing.
       - name: Playwright report and traces
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui-smoke-report
           path: |
@@ -450,9 +747,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - run: npm ci
       - run: npm run build -w packages/sdk
       # Run the reference CLI against this repo's own context layer.

@@ -1,0 +1,17 @@
+{
+  "validate": {
+    "exit": 1,
+    "findings": [
+      {
+        "rule": "artifact-parse",
+        "severity": "error",
+        "path": "docs/context-index.json/",
+        "message": "artifact docs/context-index.json/ resolves outside the layer root"
+      }
+    ]
+  },
+  "indexCheck": {
+    "exit": 1,
+    "stale": true
+  }
+}

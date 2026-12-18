@@ -1,0 +1,320 @@
+{
+  "cases": [
+    {
+      "name": "same-directory",
+      "note": "A link to a projected file in its own directory.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "a.md" }],
+      "refusal": null
+    },
+    {
+      "name": "leading-dotdot",
+      "note": "A link to a projected file through a leading `..`.",
+      "selected": ["docs"],
+      "files": ["docs/a.md", "docs/sub/b.md"],
+      "links": [{ "path": "docs/sub/l.md", "target": "../a.md" }],
+      "refusal": null
+    },
+    {
+      "name": "directory-link-trailing-slash",
+      "note": "A directory link written with a trailing slash.",
+      "selected": ["docs"],
+      "files": ["docs/sub/page.md"],
+      "links": [{ "path": "docs/link", "target": "sub/" }],
+      "refusal": null
+    },
+    {
+      "name": "chain",
+      "note": "A chain of three links ending at a projected file.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [
+        { "path": "docs/l1", "target": "l2" },
+        { "path": "docs/l2", "target": "l3" },
+        { "path": "docs/l3", "target": "a.md" }
+      ],
+      "refusal": null
+    },
+    {
+      "name": "through-directory-link",
+      "note": "A link that reaches a projected file through a directory link.",
+      "selected": ["docs"],
+      "files": ["docs/sub/page.md"],
+      "links": [
+        { "path": "docs/dl", "target": "sub" },
+        { "path": "docs/x.md", "target": "dl/page.md" }
+      ],
+      "refusal": null
+    },
+    {
+      "name": "dotdot-after-directory-link",
+      "note": "A `..` after a directory link steps out of the directory the link leads to.",
+      "selected": ["docs"],
+      "files": ["docs/file.md", "docs/sub/page.md"],
+      "links": [
+        { "path": "docs/dirlink", "target": "sub" },
+        { "path": "docs/l.md", "target": "dirlink/../file.md" }
+      ],
+      "refusal": null
+    },
+    {
+      "name": "projected-file-outside-selection",
+      "note": "A link to a projected file that lies outside the selected directories.",
+      "selected": ["docs"],
+      "files": ["docs/a.md", "meta/boot.md"],
+      "links": [{ "path": "docs/l.md", "target": "../meta/boot.md" }],
+      "refusal": null
+    },
+    {
+      "name": "dangling-under-selection",
+      "note": "A dangling link whose path lies under a selected directory.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "sub/missing.md" }],
+      "refusal": null
+    },
+    {
+      "name": "own-directory",
+      "note": "A link to its own directory below the top directory.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/self", "target": "." }],
+      "refusal": null
+    },
+    {
+      "name": "colon-after-second-code-point",
+      "note": "A colon anywhere but the second code point is an ordinary name.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "notes:draft.md" }],
+      "refusal": null
+    },
+    {
+      "name": "whole-tree-selection",
+      "note": "Links in a projection that selects the whole tree.",
+      "selected": ["."],
+      "files": ["a.md", "sub/b.md"],
+      "links": [
+        { "path": "l.md", "target": "sub/b.md" },
+        { "path": "sub/up.md", "target": "../a.md" }
+      ],
+      "refusal": null
+    },
+    {
+      "name": "file-beneath-link-same-name",
+      "note": "A projected file beneath a projected link of exactly the same name.",
+      "selected": ["docs"],
+      "files": ["docs/sub/b.md"],
+      "links": [{ "path": "docs/sub", "target": "other" }],
+      "refusal": "unsafe path in the pinned tree: docs/sub/b.md"
+    },
+    {
+      "name": "link-beneath-link-letter-case",
+      "note": "A projected link beneath another spelling, in ASCII letter case, of a projected link.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [
+        { "path": "docs/Sub", "target": "a.md" },
+        { "path": "docs/sub/inner", "target": "../a.md" }
+      ],
+      "refusal": "unsafe path in the pinned tree: docs/sub/inner"
+    },
+    {
+      "name": "escape-through-link",
+      "note": "The text stays inside; followed through a second link, it steps above the top directory.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [
+        { "path": "docs/esc.md", "target": "sub/up/../../outside.md" },
+        { "path": "docs/sub/up", "target": ".." }
+      ],
+      "refusal": "symlink docs/esc.md escapes the projection"
+    },
+    {
+      "name": "ends-at-top",
+      "note": "Followed through a second link, the target ends at the top directory itself.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [
+        { "path": "docs/sub/up", "target": ".." },
+        { "path": "docs/top", "target": "sub/up/.." }
+      ],
+      "refusal": "symlink docs/top escapes the projection"
+    },
+    {
+      "name": "ends-outside-selection",
+      "note": "Followed through a second link, the target ends at a path neither projected nor selected.",
+      "selected": ["docs"],
+      "files": ["docs/a.md", "meta/boot.md"],
+      "links": [
+        { "path": "docs/sub/up", "target": ".." },
+        { "path": "docs/x.md", "target": "sub/up/../meta/missing.md" }
+      ],
+      "refusal": "symlink docs/x.md escapes the projection"
+    },
+    {
+      "name": "link-named-in-other-case",
+      "note": "The target names a projected link in another ASCII letter case.",
+      "selected": ["docs"],
+      "files": ["docs/sub/page.md"],
+      "links": [
+        { "path": "docs/Dir", "target": "sub" },
+        { "path": "docs/x.md", "target": "dir/page.md" }
+      ],
+      "refusal": "symlink docs/x.md escapes the projection"
+    },
+    {
+      "name": "loop",
+      "note": "Two links that lead to each other.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [
+        { "path": "docs/a", "target": "b" },
+        { "path": "docs/b", "target": "a" }
+      ],
+      "refusal": "symlink docs/a escapes the projection"
+    },
+    {
+      "name": "dotdot-out-of-missing-name",
+      "note": "A `..` after a name the projection does not hold.",
+      "selected": ["docs"],
+      "files": ["docs/file.md"],
+      "links": [{ "path": "docs/l.md", "target": "missing/../file.md" }],
+      "refusal": "symlink docs/l.md escapes the projection"
+    },
+    {
+      "name": "dotdot-out-of-file",
+      "note": "A `..` after the name of a projected file.",
+      "selected": ["docs"],
+      "files": ["docs/file.md", "docs/other.md"],
+      "links": [{ "path": "docs/l.md", "target": "file.md/../other.md" }],
+      "refusal": "symlink docs/l.md escapes the projection"
+    },
+    {
+      "name": "dotdot-out-of-other-case-directory",
+      "note": "A `..` after another ASCII letter case of a projected directory.",
+      "selected": ["docs"],
+      "files": ["docs/file.md", "docs/sub/page.md"],
+      "links": [{ "path": "docs/l.md", "target": "Sub/../file.md" }],
+      "refusal": "symlink docs/l.md escapes the projection"
+    },
+    {
+      "name": "dotdot-out-of-name-folded-beyond-ascii",
+      "note": "A `..` after `k` beside a link named U+212A, which some filesystems treat as the same name.",
+      "selected": ["docs"],
+      "files": ["docs/file.md", "docs/sub/page.md"],
+      "links": [
+        { "path": "docs/l.md", "target": "k/../file.md" },
+        { "path": "docs/\u212a", "target": "sub" }
+      ],
+      "refusal": "symlink docs/l.md escapes the projection"
+    },
+    {
+      "name": "drive-slash",
+      "note": "A drive-qualified target with a forward slash.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "C:/x" }],
+      "refusal": "unsafe symlink target in docs/l.md"
+    },
+    {
+      "name": "drive-relative",
+      "note": "A drive-qualified target with no separator after the colon.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "C:x" }],
+      "refusal": "unsafe symlink target in docs/l.md"
+    },
+    {
+      "name": "drive-only-lower-case",
+      "note": "A lower-case drive and nothing after it.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "c:" }],
+      "refusal": "unsafe symlink target in docs/l.md"
+    },
+    {
+      "name": "drive-non-ascii",
+      "note": "A non-ASCII first character before the colon.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "\u00e9:x" }],
+      "refusal": "unsafe symlink target in docs/l.md"
+    },
+    {
+      "name": "drive-astral",
+      "note": "A first character outside the Basic Multilingual Plane before the colon, read as one code point.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "\ud83d\ude00:x" }],
+      "refusal": "unsafe symlink target in docs/l.md"
+    },
+    {
+      "name": "absolute",
+      "note": "An absolute target.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "/etc/hosts" }],
+      "refusal": "unsafe symlink target in docs/l.md"
+    },
+    {
+      "name": "backslash",
+      "note": "A target holding a backslash.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "sub\\a.md" }],
+      "refusal": "unsafe symlink target in docs/l.md"
+    },
+    {
+      "name": "text-outside",
+      "note": "A target whose text, cleaned, lies outside the projection.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l.md", "target": "../../outside.md" }],
+      "refusal": "symlink docs/l.md escapes the projection"
+    },
+    {
+      "name": "text-top",
+      "note": "A target whose text, cleaned, is the top directory.",
+      "selected": ["docs"],
+      "files": ["docs/a.md"],
+      "links": [{ "path": "docs/l", "target": ".." }],
+      "refusal": "symlink docs/l escapes the projection"
+    },
+    {
+      "name": "order-text-before-resolution",
+      "note": "A later link's absolute target is reported before an earlier link's resolution.",
+      "selected": ["docs"],
+      "files": ["docs/b.md"],
+      "links": [
+        { "path": "docs/a.md", "target": "missing/../b.md" },
+        { "path": "docs/z.md", "target": "/etc/hosts" }
+      ],
+      "refusal": "unsafe symlink target in docs/z.md"
+    },
+    {
+      "name": "order-text-before-drive",
+      "note": "A later link's escaping text is reported before an earlier link's drive.",
+      "selected": ["docs"],
+      "files": ["docs/b.md"],
+      "links": [
+        { "path": "docs/a.md", "target": "C:/x" },
+        { "path": "docs/z.md", "target": "../../outside.md" }
+      ],
+      "refusal": "symlink docs/z.md escapes the projection"
+    },
+    {
+      "name": "refusal-names-judged-link",
+      "note": "The first link leads through the second, whose own ending is outside the selection; the message names the first.",
+      "selected": ["docs"],
+      "files": ["docs/a.md", "meta/boot.md"],
+      "links": [
+        { "path": "docs/a", "target": "b/boot.md" },
+        { "path": "docs/b", "target": "sub/up/../meta" },
+        { "path": "docs/sub/up", "target": ".." }
+      ],
+      "refusal": "symlink docs/a escapes the projection"
+    }
+  ]
+}

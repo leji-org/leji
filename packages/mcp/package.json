@@ -1,6 +1,6 @@
 {
   "name": "@leji-org/mcp",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "description": "Local stdio MCP server for Leji: retrieve the spec and schemas, and run validation and conformance against a context layer, natively from an AI agent.",
   "keywords": [
     "leji",
@@ -49,12 +49,12 @@
     "coverage": "npm run build && c8 --reporter=text --include='dist/**/*.js' --all node --test"
   },
   "dependencies": {
-    "@leji-org/leji": "^1.5.2",
-    "@modelcontextprotocol/sdk": "1.30.0"
+    "@leji-org/leji": "^1.5.3",
+    "@modelcontextprotocol/sdk": "1.32.2"
   },
   "devDependencies": {
-    "@types/node": "26.0.1",
-    "c8": "11.0.0",
+    "@types/node": "26.6.11",
+    "c8": "12.0.0",
     "typescript": "6.0.3"
   }
 }

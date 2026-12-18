@@ -1,6 +1,6 @@
 module github.com/leji-org/leji/packages/sdk-go
 
-go 1.26.6
+go 1.26.12
 
 require (
 	github.com/dlclark/regexp2 v1.11.0

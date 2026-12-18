@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
+from .diskname import name_key
 from .findings import Finding
 from .frontmatter import parse_frontmatter
-from .fsx import is_contained, resolved_within_root, under_path, walk_md
+from .fsx import is_contained, resolved_within_root, rooted, under_path, walk_md
 from .indexfile import DOC_KINDS, parse_index_file
 from .manifest import (
     CATEGORY_IDS,
@@ -29,14 +31,17 @@ class ScannedDoc:
     # The document's resolved kind (winning selector, then frontmatter
     # override; decision-category documents are inherently records).
     kind: str
-    frontmatter: Optional[dict[str, Any]]
+    frontmatter: dict[str, Any] | None
     body: str
+    # The reader's error when the document opens a frontmatter block it refused;
+    # `frontmatter` is None beside it. Validation reports it; nothing else reads it.
+    frontmatter_error: str | None = None
 
 
 @dataclass
 class ScannedProfile:
     rel_path: str
-    frontmatter: Optional[dict[str, Any]]
+    frontmatter: dict[str, Any] | None
     # Document body after the frontmatter block; inheritance composes it.
     body: str = ""
     findings: list[Finding] = field(default_factory=list)
@@ -58,14 +63,46 @@ def excluded_from_categories(manifest: Manifest) -> Callable[[str], bool]:
     def excluded(rel_path: str) -> bool:
         if rel_path == manifest["bootProfilePath"]:
             return True
-        if under_path(rel_path, profiles_dir):
-            return True
-        return False
+        return bool(under_path(rel_path, profiles_dir))
 
     return excluded
 
 
-def _read_text_within(root: str, abs_path: Path) -> Optional[str]:
+# How a governed document's text is decoded. Bytes that are not UTF-8 are read as U+FFFD,
+# one for each maximal invalid sequence, which is what the reference SDK's `utf8` read
+# yields: the three SDKs then derive the same text from the same bytes, and a document
+# with a stray byte is read, where the strict handler would end the command. A file that
+# is valid UTF-8 reads exactly as it does under the strict handler. Nothing read this way is
+# written back, and a content hash is taken over the bytes, never this text. The scan
+# here, and the validator's and the viewer's reads of a governed document, read with it.
+GOVERNED_TEXT_ERRORS = "replace"
+
+_CRLF_NOT_AFTER_CR = re.compile(r"(?<!\r)\r\n")
+
+
+def governed_newlines(text: str) -> str:
+    """A governed document's text, decoded with nothing translated, as its readers take
+    it: each CRLF read as LF, except a pair directly after a carriage return, and a
+    carriage return with no line feed after it kept. The Node and Go reads hand their
+    frontmatter readers the bytes' own text, in which a line ending in a carriage return
+    alone ends no fence; this keeps that decision, and a document with no such carriage
+    return reads as text mode reads it. A text with no carriage return, and one where no
+    CRLF follows a carriage return, are the same rule where it has nothing else to do."""
+    if "\r" not in text:
+        return text
+    if "\r\r\n" not in text:
+        return text.replace("\r\n", "\n")
+    return _CRLF_NOT_AFTER_CR.sub("\n", text)
+
+
+def read_governed_text(abs_path: Path) -> str:
+    """A governed document's text, decoded as :data:`GOVERNED_TEXT_ERRORS` says, with its
+    line endings read as :func:`governed_newlines` reads them."""
+    with abs_path.open(encoding="utf-8", errors=GOVERNED_TEXT_ERRORS, newline="") as f:
+        return governed_newlines(f.read())
+
+
+def _read_text_within(root: str, abs_path: Path, *, keep_line_endings: bool = False) -> str | None:
     """Read a file only when it resolves (following symlinks) within the layer
     root; mirrors Node's readTextWithin (returns None on escape or missing).
 
@@ -75,13 +112,22 @@ def _read_text_within(root: str, abs_path: Path) -> Optional[str]:
 
     Read-side, so it takes the lenient containment form: see
     :func:`~leji.fsx.is_contained` for why this port cannot use the fail-closed one
-    here without refusing layers the reference SDK reads."""
+    here without refusing layers the reference SDK reads.
+
+    The default read is Python's text mode, which turns CRLF and a carriage return
+    on its own into a line feed before a caller sees the text. The ``leji-index``
+    grammar splits lines on LF alone, so its reader asks for the endings kept: once
+    translated, a carriage return inside an entry would end the entry here and in no
+    other SDK."""
     if not is_contained(root, abs_path):
         return None
     if not abs_path.is_file():
         return None
     try:
-        return abs_path.read_text(encoding="utf-8")
+        if keep_line_endings:
+            with abs_path.open(encoding="utf-8", errors=GOVERNED_TEXT_ERRORS, newline="") as f:
+                return f.read()
+        return abs_path.read_text(encoding="utf-8", errors=GOVERNED_TEXT_ERRORS)
     except OSError:
         return None
 
@@ -117,14 +163,68 @@ def _rank(s: _Selector) -> int:
     return _FILE_SELECTOR_RANK if s.is_file_selector else s.depth
 
 
+def _normalize_entry_path(p: str) -> str:
+    """An entry path with ``./`` segments and doubled or trailing slashes folded, so
+    two spellings of one path compare equal; case is left as authored. The parser
+    has already refused a leading ``/``, a ``..`` segment and a backslash."""
+    return posixpath.normpath(p)
+
+
+def entry_standing(root: str, entry_path: str) -> str:
+    """The standing of one authored entry, an index entry or a profile's ``requiredRead``
+    entry alike: ``escapes``, ``missing``, ``file``, ``directory`` or ``other``. Every
+    entry a layer authors is judged in this one order, so the order cannot drift between
+    the rules that read them."""
+    abs_path = rooted(root, entry_path)
+    # Judged once, before any existence or kind test, by both forms of the containment
+    # walk: the strict one fails closed on every walk it cannot settle, the lenient one
+    # also accepts a walk that stopped inside the root where the existence test below
+    # stops at the same place (a loop, a name under a regular file, a name too long). An
+    # entry is the escape only when neither form places it inside the root, and a link
+    # out of the root fails both.
+    try:
+        contained = resolved_within_root(root, abs_path) or is_contained(root, abs_path)
+    except ValueError:
+        # A spelling the runtime cannot hand to the operating system (a NUL) fails
+        # closed, as the other two SDKs' resolvers do.
+        return "escapes"
+    if not contained:
+        return "escapes"
+    try:
+        if not abs_path.exists():
+            return "missing"
+        if abs_path.is_file():
+            return "file"
+        if abs_path.is_dir():
+            return "directory"
+    except OSError:
+        # An existence test the filesystem cannot answer (a name too long, a directory
+        # the run cannot search) reads as absent, as Python 3.14's pathlib already reads
+        # it, so every supported version gives one answer and none ends the command.
+        # Containment has already placed the entry inside the root.
+        return "missing"
+    return "other"
+
+
 def _expand_entry(
     root: str, index_rel: str, entry_path: str, findings: list[Finding]
-) -> Optional[tuple[list[str], bool, list[str]]]:
+) -> tuple[list[str], bool, list[str]] | None:
     """Expand one parsed entry to its markdown paths, with per-entry diagnostics
-    (a typo, a non-markdown file, and an empty directory each get a distinct
-    finding instead of collapsing to one warning)."""
-    abs_path = Path(root) / entry_path
-    if not abs_path.exists():
+    (a typo and a non-markdown file each get a distinct finding instead of
+    collapsing to one warning). Whether a directory that yields no markdown is
+    empty is the caller's decision: it depends on the rest of the index."""
+    standing = entry_standing(root, entry_path)
+    if standing == "escapes":
+        findings.append(
+            Finding(
+                "index-entry-missing",
+                "error",
+                f'entry "{entry_path}" escapes the layer root',
+                index_rel,
+            )
+        )
+        return None
+    if standing == "missing":
         findings.append(
             Finding(
                 "index-entry-missing",
@@ -134,7 +234,7 @@ def _expand_entry(
             )
         )
         return None
-    if abs_path.is_file():
+    if standing == "file":
         if not entry_path.endswith(".md"):
             findings.append(
                 Finding(
@@ -157,22 +257,14 @@ def _expand_entry(
             )
             return None
         return md, True, []
-    if abs_path.is_dir():
+    if standing == "directory":
         # Directory expansion skips READMEs (repo furniture by default); an
         # explicit file selector includes one deliberately. The skips are reported
-        # so the carve-out is never silent (leji status surfaces them).
+        # so the carve-out is never silent (leji status surfaces them). An empty
+        # result is not judged here: _collect_selectors decides it against the index.
         all_md = walk_md(root, entry_path)
         md = [p for p in all_md if posixpath.basename(p).lower() != "readme.md"]
         skipped_readmes = [p for p in all_md if posixpath.basename(p).lower() == "readme.md"]
-        if not md:
-            findings.append(
-                Finding(
-                    "index-entry-empty",
-                    "warning",
-                    f'directory entry "{entry_path}" contains no markdown',
-                    index_rel,
-                )
-            )
         return md, False, skipped_readmes
     findings.append(
         Finding(
@@ -199,7 +291,7 @@ def _collect_selectors(
         if not mapping:
             continue
         for index_rel in mapping["indexes"]:
-            text = _read_text_within(root, Path(root) / index_rel)
+            text = _read_text_within(root, rooted(root, index_rel), keep_line_endings=True)
             if text is None:
                 findings.append(
                     Finding(
@@ -213,6 +305,25 @@ def _collect_selectors(
             parsed = parse_index_file(text)
             for err in parsed.errors:
                 findings.append(Finding("index-file-parse", "error", err, index_rel))
+            # README files this index lists, spelled canonically. A README-only directory
+            # entry is empty unless the index names a README file under it: the README's
+            # own file selector governs it, so the decision reads the index's entries,
+            # never the walk, which skips READMEs and symlinks. A listed path counts only
+            # when its own file entry accepts it. The authored spelling must pass that
+            # entry's case-sensitive `.md` test, before folding, so a `README.MD` or a
+            # `README.md/.` entry, which errors as not markdown, governs nothing; then
+            # containment and the stat keep the rule to files inside the root: a link
+            # out of the tree, a directory named README.md, a dangling link or a missing
+            # path governs nothing either.
+            listed_readmes = [
+                p
+                for p in (
+                    _normalize_entry_path(e.path) for e in parsed.entries if e.path.endswith(".md")
+                )
+                if posixpath.basename(p).lower() == "readme.md"
+                and resolved_within_root(root, rooted(root, p))
+                and rooted(root, p).is_file()
+            ]
             # The entry's own index carries its authored position, so an entry that
             # fails to expand still spends its place and the others keep theirs.
             # Positions enumerate PARSED entries: a malformed, invalid or duplicate
@@ -222,6 +333,18 @@ def _collect_selectors(
                 if expanded is None:
                     continue
                 covered, is_file_selector, skipped = expanded
+                if not is_file_selector and not covered:
+                    directory = _normalize_entry_path(entry.path)
+                    under = "" if directory == "." else directory + "/"
+                    if not any(p.startswith(under) for p in listed_readmes):
+                        findings.append(
+                            Finding(
+                                "index-entry-empty",
+                                "warning",
+                                f'directory entry "{entry.path}" contains no markdown',
+                                index_rel,
+                            )
+                        )
                 selectors.append(
                     _Selector(
                         path=entry.path,
@@ -294,7 +417,7 @@ def resolve_category_assignments_with_skips(
 
     assignments: dict[str, Assignment] = {}
     winners: set[_Selector] = set()
-    for rel_path in sorted(by_doc):
+    for rel_path in sorted(by_doc, key=name_key):
         cands = by_doc[rel_path]
         top = max(_rank(s) for s in cands)
         best = [s for s in cands if _rank(s) == top]
@@ -335,11 +458,14 @@ def resolve_category_assignments_with_skips(
             shadowed.append((s.index_rel, s.path))
 
     # A README skipped by directory expansion is only reportable while it stays
-    # ungoverned: an explicit file selector elsewhere resolves the carve-out.
+    # ungoverned: an explicit file selector elsewhere resolves the carve-out, under
+    # whatever spelling its entry authored (the keys fold as the emptiness decision
+    # folds; case does not).
+    governed = {_normalize_entry_path(k) for k in assignments}
     seen_skip: set[tuple[str, str]] = set()
     skipped_readmes: list[tuple[str, str]] = []
     for index_rel, rel in raw_skips:
-        if rel in assignments:
+        if rel in governed:
             continue
         key = (index_rel, rel)
         if key in seen_skip:
@@ -384,9 +510,9 @@ def scan_categories(root: str, manifest: Manifest) -> CategoryScan:
     (decision-category documents are inherently records)."""
     assignments, findings, _shadowed = resolve_category_assignments(root, manifest)
     docs: list[ScannedDoc] = []
-    for rel_path in sorted(assignments):
+    for rel_path in sorted(assignments, key=name_key):
         a = assignments[rel_path]
-        text = (Path(root) / rel_path).read_text(encoding="utf-8")
+        text = read_governed_text(rooted(root, rel_path))
         fm = parse_frontmatter(text)
         # Decision-category documents are inherently records; their (closed)
         # schema rejects an explicit `kind`, so no override applies.
@@ -413,6 +539,7 @@ def scan_categories(root: str, manifest: Manifest) -> CategoryScan:
                 kind=kind,
                 frontmatter=fm.data,
                 body=fm.body,
+                frontmatter_error=fm.error,
             )
         )
     return CategoryScan(docs=docs, findings=findings)
@@ -445,7 +572,7 @@ def _scan_frontmatter_artifact(
 #: not be read from. A refused artifact is dropped from the scan, exactly as the
 #: whitelist filter it replaces dropped it, so validation (which passes no reader)
 #: is unaffected.
-ArtifactReader = Callable[[str], Optional[str]]
+ArtifactReader = Callable[[str], str | None]
 
 
 def _scan_frontmatter_artifacts(
@@ -453,15 +580,13 @@ def _scan_frontmatter_artifacts(
     directory: str,
     schema_name: str,
     rule: str,
-    read: Optional[ArtifactReader] = None,
+    read: ArtifactReader | None = None,
 ) -> list[ScannedProfile]:
     out: list[ScannedProfile] = []
     for rel_path in walk_md(root, directory):
         if posixpath.basename(rel_path).lower() == "readme.md":
             continue
-        text = (
-            (Path(root) / rel_path).read_text(encoding="utf-8") if read is None else read(rel_path)
-        )
+        text = read_governed_text(rooted(root, rel_path)) if read is None else read(rel_path)
         if text is None:
             continue
         out.append(_scan_frontmatter_artifact(text, rel_path, schema_name, rule))
@@ -469,7 +594,7 @@ def _scan_frontmatter_artifacts(
 
 
 def scan_agent_profiles(
-    root: str, manifest: Manifest, read: Optional[ArtifactReader] = None
+    root: str, manifest: Manifest, read: ArtifactReader | None = None
 ) -> list[ScannedProfile]:
     directory = effective_agent_profiles_path(manifest)
     return _scan_frontmatter_artifacts(
@@ -495,7 +620,7 @@ def scan_profile_set(root: str, manifest: Manifest) -> list[ScannedProfile]:
 
 
 def scan_profile_set_with(
-    root: str, manifest: Manifest, read: Optional[ArtifactReader] = None
+    root: str, manifest: Manifest, read: ArtifactReader | None = None
 ) -> list[ScannedProfile]:
     """The same scan through a caller's reader: the seam a viewer or export needs
     and nobody else does. A None reader is :func:`scan_profile_set`'s own
@@ -506,7 +631,11 @@ def scan_profile_set_with(
     for rel in (manifest.get("agents") or {}).values():
         if rel in seen or under_path(rel, directory):
             continue
-        text = _read_text_within(root, Path(root) / rel) if read is None else read(rel)
+        if read is None:
+            text = _read_text_within(root, rooted(root, rel), keep_line_endings=True)
+            text = None if text is None else governed_newlines(text)
+        else:
+            text = read(rel)
         if text is None:
             continue  # missing or escaping: the agents-map check owns that
         seen.add(rel)
@@ -515,7 +644,7 @@ def scan_profile_set_with(
         )
     # Encoding to UTF-8 makes the sort key the one byte order every ordered
     # canonical surface uses across the three SDKs.
-    return sorted(profiles, key=lambda p: p.rel_path.encode("utf-8"))
+    return sorted(profiles, key=lambda p: name_key(p.rel_path, strict=True))
 
 
 # Frontmatter arrays that compose across an inheritance edge. Every other field is
@@ -529,8 +658,8 @@ class ResolvedProfile:
     resolution error ``frontmatter`` and ``body`` are None: there is no partial
     effective profile to apply, only findings."""
 
-    frontmatter: Optional[dict[str, Any]]
-    body: Optional[str]
+    frontmatter: dict[str, Any] | None
+    body: str | None
     # ``[base_id, derived_id]`` when inheritance resolved, ``[id]`` when the
     # profile stands alone, empty on a resolution error.
     source_ids: list[str]
@@ -614,7 +743,7 @@ def resolve_agent_profile(
     def refuse(findings: list[Finding]) -> ResolvedProfile:
         return ResolvedProfile(frontmatter=None, body=None, source_ids=[], findings=findings)
 
-    def unresolved(rule: str, message: str, at: Optional[str] = None) -> ResolvedProfile:
+    def unresolved(rule: str, message: str, at: str | None = None) -> ResolvedProfile:
         return refuse([Finding(rule, "error", message, at or derived.rel_path)])
 
     # A source the scan already found invalid is not resolvable material: its
@@ -745,10 +874,10 @@ def scan_decision_records(root: str, manifest: Manifest) -> list[ScannedProfile]
     for rel in resolve_category_paths(root, manifest, "decisions")[0]:
         rel_paths.add(rel)
     out: list[ScannedProfile] = []
-    for rel_path in sorted(rel_paths):
+    for rel_path in sorted(rel_paths, key=name_key):
         if posixpath.basename(rel_path).lower() == "readme.md":
             continue
-        text = (Path(root) / rel_path).read_text(encoding="utf-8")
+        text = read_governed_text(rooted(root, rel_path))
         fm = parse_frontmatter(text)
         findings: list[Finding] = []
         if fm.error:
@@ -788,10 +917,10 @@ def duplicate_id_findings(items: list[tuple[Any, str]], scope: str) -> list[Find
     return findings
 
 
-def read_json_artifact(root: str, rel_path: str) -> tuple[Optional[object], Optional[Finding]]:
-    abs_path = Path(root) / rel_path
-    if not abs_path.is_file():
-        return None, None
+def read_json_artifact(root: str, rel_path: str) -> tuple[object | None, Finding | None]:
+    abs_path = rooted(root, rel_path)
+    # Containment first: an artifact linked out of the tree is the escape even when
+    # its target is missing, never an absent artifact.
     if not resolved_within_root(root, abs_path):
         return None, Finding(
             "artifact-parse",
@@ -799,6 +928,8 @@ def read_json_artifact(root: str, rel_path: str) -> tuple[Optional[object], Opti
             f"artifact {rel_path} resolves outside the layer root",
             rel_path,
         )
+    if not abs_path.is_file():
+        return None, None
     try:
         return json.loads(abs_path.read_text(encoding="utf-8")), None
     except json.JSONDecodeError as e:

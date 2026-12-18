@@ -6,6 +6,22 @@ source: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 Placeholder body for the conformance document, in a locale that has only two of them.
 
-## Requirements
+## Placeholder heading 1
 
-A heading every document repeats.
+Placeholder text under it.
+
+## Placeholder heading 2
+
+Placeholder text under it.
+
+## Placeholder heading 3
+
+Placeholder text under it.
+
+## Placeholder heading 4
+
+Placeholder text under it.
+
+## Placeholder heading 5
+
+Placeholder text under it.

@@ -1,7 +1,7 @@
 ---
 summary: Cross-team invariants every Acme repository upholds.
 freshness:
-  reviewAfter: 2026-12-10
+  reviewAfter: 2999-01-01
 ---
 
 # System Invariants

@@ -3,7 +3,7 @@ import { type SpawnSyncReturns, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { displayVersion } from '../../dist/lib/schemas.js';
 import { copyTree } from '../helpers/copytree.ts';
@@ -21,9 +21,17 @@ const repoRoot = path.resolve(pkgRoot, '..', '..');
 const cli = path.join(pkgRoot, 'dist', 'cli.js');
 const fixturesDir = path.join(repoRoot, 'fixtures', 'handoff');
 
+const temps: string[] = [];
+
 function tmpdir(prefix = 'leji-handoff-proc-'): string {
-   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   temps.push(dir);
+   return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** The installed CLI these runs must reach: it prints its own argv JSON-encoded, so
  * argument boundaries are proved rather than inferred, and exits 3, a status no leji

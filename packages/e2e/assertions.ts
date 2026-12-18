@@ -3,6 +3,9 @@
 // literally one set of assertions: two files that started identical drift, and a
 // suite that has drifted still reports green.
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, type Locator, type Page } from '@playwright/test';
 
 // Fixed ports in a high range, so the base URLs are stable enough for a spec, a
@@ -34,6 +37,16 @@ export const DARK_VIEWER_URL = 'http://127.0.0.1:23927';
  * it is judging instead of repeating a hex. */
 export const DEFAULT_ACCENT = '#009F71';
 export const CUSTOM_ACCENT = '#2244AA';
+
+/** The text tone the generator derives from `CUSTOM_ACCENT` for each scheme. In
+ * light the accent already reads at 4.5:1 on its own tint, on white and on the
+ * striped row, so it is used unshaded; in dark it is tinted toward white until it
+ * reads on both dark grounds the tone lands on. */
+export const CUSTOM_ACCENT_TONES = { light: '#2244AA', dark: '#7287C9' } as const;
+
+/** The powered-by link, Leji's own green in each scheme whatever the context layer's tones:
+ * it has a token of its own so that a derived link tone never reaches it. */
+export const MARK_TONES = { light: '#007D59', dark: '#70D8C2' } as const;
 
 /** The fixture layer's name, as `leji.json` declares it. */
 const LAYER_NAME = 'fixture';
@@ -98,9 +111,11 @@ const RESOURCE_404 = 'Failed to load resource: the server responded with a statu
 
 /**
  * A 404 on exactly this resource, reported on a page served by exactly this
- * origin. The two tests that assert a 404 are the only callers: each has already
- * counted and identified its own on the response side, and this keeps the console
- * check from being the one place that would also swallow somebody else's.
+ * origin. Each caller names the one resource it expects to answer 404: the test
+ * that asserts a 404 has counted and identified its own on the response side, and
+ * the cached-navigation journey allows the search plugin's request for the
+ * document deleted under it. This keeps the console check from being the one
+ * place that would also swallow somebody else's.
  */
 export function resourceNotFoundAllowance(resourceUrl: string, pageOrigin: string): ConsoleAllowance {
    return (entry) =>
@@ -165,29 +180,189 @@ export async function assertImageAtDepth(page: Page, base: string): Promise<void
 }
 
 /**
- * An unknown route renders the in-app not-found page and asks for exactly one
- * thing it cannot have: the missing document. `notFoundPage: false` is what keeps
- * the runtime from issuing a second, always-failing fetch for a `_404.md` no
- * layer ships, so the absence of that request is asserted as directly as the
- * presence of the message.
+ * An unknown route renders the generated not-found page inside the viewer chrome,
+ * and the browser never asks for the missing document: the route list is read
+ * before the document fetch, and a route it does not name is answered with
+ * `_404.md`, so no response in the navigation is a 404. The page carries no
+ * category chip, and its start link routes home in-app. The search plugin's own
+ * document fetches are expected and not asserted. `entry` is the page the route is
+ * opened through: the directory URL by default, or an explicit page such as
+ * `index.html`, which the router addresses differently.
  */
-export async function assertUnknownRouteInApp(page: Page, base: string): Promise<void> {
+export async function assertUnknownRouteInApp(page: Page, base: string, entry = ''): Promise<void> {
    const notFound: string[] = [];
    const requested: string[] = [];
    page.on('request', (request) => requested.push(request.url()));
    page.on('response', (response) => {
       if (response.status() === 404) notFound.push(response.url());
    });
+   await page.goto(`${base}/${entry}#/does-not-exist`);
+   await expect(page.locator('.markdown-section h1').first()).toHaveText('Not found');
+   await expect(page.locator('.lj-cat')).toHaveCount(0);
+   expect(notFound).toEqual([]);
+   expect(requested.filter((url) => url.endsWith('does-not-exist.md'))).toEqual([]);
+   expect(requested).toContain(`${base}/content/_routes.json`);
+   expect(requested).toContain(`${base}/content/_404.md`);
+   await page.getByRole('link', { name: 'Back to the start page' }).click();
+   await expect(page).toHaveURL(`${base}/${entry}#/`);
+   await expect(page.locator('.markdown-section h1').first()).toHaveText(LAYER_NAME);
+}
+
+/** The heading `#/render/lists` renders, read from a fresh load. */
+async function listsHeading(page: Page, base: string): Promise<string> {
+   await page.goto(`${base}/#/render/lists`);
+   const heading = page.locator('.markdown-section h1').first();
+   await expect(heading).toBeVisible();
+   const text = (await heading.textContent()) ?? '';
+   expect(text).not.toBe('Not found');
+   await page.goto('about:blank');
+   return text;
+}
+
+/**
+ * A page reached through a link inside the content root: the runner's default copy
+ * holds `render/linked-lists.md` as a link to `lists.md`. The local server serves it
+ * and lists it, so live it renders the target's own heading and the not-found page is
+ * never asked for. An export does not carry a link, so there the route renders the
+ * not-found page without a request for the document. Either way the route list is
+ * read and no response in the navigation is a 404.
+ */
+export async function assertLinkedRoute(page: Page, base: string, expected: 'page' | 'not-found'): Promise<void> {
+   const target = await listsHeading(page, base);
+   const notFound: string[] = [];
+   const requested: string[] = [];
+   page.on('request', (request) => requested.push(request.url()));
+   page.on('response', (response) => {
+      if (response.status() === 404) notFound.push(response.url());
+   });
+   await page.goto(`${base}/#/render/linked-lists`);
+   const heading = page.locator('.markdown-section h1').first();
+   if (expected === 'page') {
+      await expect(heading).toHaveText(target);
+      expect(requested.filter((url) => url.endsWith('/_404.md'))).toEqual([]);
+   } else {
+      await expect(heading).toHaveText('Not found');
+      await expect(page.locator('.lj-cat')).toHaveCount(0);
+      expect(requested.filter((url) => url.endsWith('linked-lists.md'))).toEqual([]);
+   }
+   expect(notFound).toEqual([]);
+   expect(requested).toContain(`${base}/content/_routes.json`);
+}
+
+/**
+ * A route list the server cannot give (a 503) turns the check off for the
+ * navigation: the linked page renders as the server serves it and the not-found page
+ * is not asked for, and a missing document costs its one 404 before Docsify's own
+ * not-found fallback renders the branded page.
+ */
+export async function assertRouteListUnavailable(page: Page, base: string): Promise<void> {
+   await page.route(`${base}/content/_routes.json`, (route) => route.fulfill({ status: 503, body: 'unavailable' }));
+   const target = await listsHeading(page, base);
+   const notFound: string[] = [];
+   const requested: string[] = [];
+   page.on('request', (request) => requested.push(request.url()));
+   page.on('response', (response) => {
+      if (response.status() === 404) notFound.push(response.url());
+   });
+   await page.goto(`${base}/#/render/linked-lists`);
+   await expect(page.locator('.markdown-section h1').first()).toHaveText(target);
+   expect(requested.filter((url) => url.endsWith('/_404.md'))).toEqual([]);
+   expect(notFound).toEqual([]);
+   await page.goto('about:blank');
    await page.goto(`${base}/#/does-not-exist`);
-   await expect(page.locator('.markdown-section h1').first()).toHaveText('404 - Not found');
+   await expect(page.locator('.markdown-section h1').first()).toHaveText('Not found');
    expect(notFound).toEqual([`${base}/content/does-not-exist.md`]);
-   expect(requested.filter((url) => url.includes('_404'))).toEqual([]);
+}
+
+/** The live viewer's layer on disk: the runner's copy of the fixture, which
+ * `run.mjs` prepares and `leji viewer serve` serves. Never the fixture itself. */
+const SERVED_LAYER = path.join(path.dirname(fileURLToPath(import.meta.url)), '.work', 'fixture');
+
+/**
+ * The search plugin's index never takes in the not-found page, even on a cached
+ * navigation, where Docsify renders, loads the sidebar, and runs `doneEach` (and
+ * so the search index rebuild) before its document fetch returns. A document is
+ * deleted from the served layer while the page still holds the sidebar that names
+ * it, the stored index is expired, and a valid, cached page is opened again: the
+ * page keeps its category chip, nothing asks for `_404.md`, the rebuilt index holds
+ * no not-found text, and the route list the server answers no longer names the
+ * deleted document. Returns the deleted document's URL, whose own 404 the search
+ * plugin may report when it asks for the file.
+ */
+export async function assertSearchIsolatedOnCachedNavigation(page: Page, base: string): Promise<string> {
+   const gone = path.join(SERVED_LAYER, 'docs', 'render', 'lists.md');
+   const goneUrl = `${base}/content/render/lists.md`;
+   await page.goto(`${base}/#/render/lists`);
+   await expect(page.locator('.markdown-section h1').first()).toBeVisible();
+   await page.goto(`${base}/#/render/tables`);
+   await expect(page.locator('.markdown-section h1').first()).toHaveText('Tables');
+   await expect(page.locator('.lj-cat')).toHaveCount(1);
+   // The search plugin's keys are namespaced by its configuration; read them from
+   // what the page stored rather than spelling the namespace here.
+   await expect
+      .poll(() => page.evaluate(() => Object.keys(localStorage)))
+      .toContainEqual(expect.stringMatching(/^docsify\.search\.index\//));
+   // Leave the page, so that opening it again is a navigation Docsify answers from
+   // the document it already holds.
+   await page.goto(`${base}/#/`);
+   await expect(page.locator('.markdown-section h1').first()).toHaveText(LAYER_NAME);
+   const bytes = fs.readFileSync(gone);
+   fs.rmSync(gone);
+   try {
+      const requested: string[] = [];
+      page.on('request', (request) => requested.push(request.url()));
+      await page.evaluate(() => {
+         for (const key of Object.keys(localStorage)) {
+            if (key.startsWith('docsify.search.expires/')) localStorage.setItem(key, '0');
+         }
+      });
+      await page.goto(`${base}/#/render/tables`);
+      await expect(page.locator('.markdown-section h1').first()).toHaveText('Tables');
+      await expect(page.locator('.lj-cat')).toHaveCount(1);
+      // The index rebuild runs in `doneEach`; give it the time it takes to store.
+      await page.waitForTimeout(1000);
+      expect(requested.filter((url) => url.endsWith('/_404.md'))).toEqual([]);
+      const indexes = await page.evaluate(() =>
+         Object.keys(localStorage)
+            .filter((key) => key.startsWith('docsify.search.index/'))
+            .map((key) => localStorage.getItem(key) ?? ''),
+      );
+      expect(indexes.length).toBeGreaterThan(0);
+      expect(indexes.filter((text) => text.includes('no page at this address'))).toEqual([]);
+      const listed = (await (await page.request.get(`${base}/content/_routes.json`)).json()) as { routes: string[] };
+      expect(listed.routes).not.toContain('render/lists.md');
+   } finally {
+      fs.writeFileSync(gone, bytes);
+   }
+   return goneUrl;
 }
 
 /** A `#RRGGBB` color as the string `getComputedStyle` reports for it. */
 export function rgb(hex: string): string {
    const [r, g, b] = [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16));
    return `rgb(${r}, ${g}, ${b})`;
+}
+
+/** The channels and alpha of a color as `getComputedStyle` reports it. */
+function parseComputed(color: string): { channels: number[]; alpha: number } {
+   const match = /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/.exec(color);
+   if (match === null) throw new Error(`not a computed color: ${color}`);
+   return { channels: match.slice(1, 4).map(Number), alpha: match[4] === undefined ? 1 : Number(match[4]) };
+}
+
+/** WCAG relative luminance of an opaque computed color. */
+function luminance(color: string): number {
+   const [r, g, b] = parseComputed(color).channels.map((c) => {
+      const s = c / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+   });
+   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** WCAG contrast ratio between two opaque computed colors. */
+export function contrastRatio(a: string, b: string): number {
+   const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+   return (light + 0.05) / (dark + 0.05);
 }
 
 /** The color the browser actually paints an element, which is the only form of this
@@ -208,30 +383,88 @@ export async function backgroundOf(locator: Locator): Promise<string> {
 /**
  * The tone contract, judged as pixels rather than as CSS text.
  *
- * Body links and inline code take the fixed accessible green whatever the layer's
- * accent is: that is the whole point of the fixed token, and it is why this runs
- * against a layer with a custom accent as well as one without. The chrome does take
- * the accent, so the active sidebar item is asserted to be exactly it: without that
- * half, a viewer that ignored `viewer.theme.primary` entirely would also pass.
- * Headings and copy are the brand's own typography tones, which no accent touches.
+ * Body links, inline code and headings take the fixed Leji tones on a context layer with no
+ * `viewer.theme.primary`, and the tone the generator derives from the primary on a
+ * layer that sets one, which is why this runs against both context layers with the tones
+ * each one has to show. The chrome takes the accent, so the active sidebar item is
+ * asserted to be exactly it: without that half, a viewer that ignored
+ * `viewer.theme.primary` entirely would pass on the default layer. Running copy is
+ * the brand's own typography tone, which no accent touches.
  */
-export async function assertTones(page: Page, base: string, { accent }: { accent: string }): Promise<void> {
+export async function assertTones(
+   page: Page,
+   base: string,
+   { accent, link: linkTone, heading }: { accent: string; link: string; heading: string },
+): Promise<void> {
    await page.goto(`${base}/#/render/commonmark-core`);
    const content = page.locator('.markdown-section');
 
    // Never `.markdown-section a` unqualified: docsify wraps every heading in an
    // anchor, so the first link on the page is chrome, not body text.
    const link = content.getByRole('link', { name: 'link to another page' });
-   expect(await colorOf(link)).toBe(rgb('#007D59'));
-   expect(await colorOf(content.locator('p code').first())).toBe(rgb('#007D59'));
+   expect(await colorOf(link)).toBe(rgb(linkTone));
+   expect(await colorOf(content.locator('p code').first())).toBe(rgb(linkTone));
 
-   expect(await colorOf(content.locator('h1').first())).toBe(rgb('#183B32'));
+   expect(await colorOf(content.locator('h1').first())).toBe(rgb(heading));
    expect(await colorOf(content.locator('p').first())).toBe(rgb('#4D5B56'));
 
    // The document's own sidebar entry, which docsify marks active on arrival. The
    // outer entry comes first in document order; the in-page heading list nested
    // under it takes the accent from the same rule.
    expect(await colorOf(page.locator('.sidebar-nav li.active > a').first())).toBe(rgb(accent));
+}
+
+/**
+ * The text tones `CUSTOM_ACCENT` derives, in the scheme the page renders in.
+ *
+ * Body links, inline code and the heading text take the derived tone, and two things
+ * that must not follow it are asserted beside them: emphasis keeps the scheme's text
+ * tone, and the powered-by link keeps Leji's own green. The heading is read on the
+ * `span` docsify wraps inside its anchor, because that is the element whose color the
+ * reader sees; the heading container can carry the right color while its text does
+ * not.
+ */
+export async function assertDerivedTones(page: Page, base: string, scheme: 'light' | 'dark'): Promise<void> {
+   const tone = CUSTOM_ACCENT_TONES[scheme];
+   await page.goto(`${base}/#/render/commonmark-core`);
+   const content = page.locator('.markdown-section');
+
+   expect(await colorOf(content.getByRole('link', { name: 'link to another page' }))).toBe(rgb(tone));
+   expect(await colorOf(content.locator('p code').first())).toBe(rgb(tone));
+   expect(await colorOf(content.locator('h1 .anchor span').first())).toBe(rgb(tone));
+
+   const text = scheme === 'dark' ? DARK_TONES.text : LIGHT_TONES.text;
+   expect(await colorOf(content.locator('p strong').first())).toBe(rgb(text));
+   expect(await colorOf(page.locator('.leji-powered a'))).toBe(rgb(MARK_TONES[scheme]));
+}
+
+/**
+ * Every edge label of the rendered flowchart reads at 4.5:1 or better on its own
+ * ground, in the scheme the page renders in.
+ *
+ * Mermaid colors edge-label text with the node text color, and the boot script gives
+ * the label a ground that color reads on. The fixture's edges carry no label text,
+ * but mermaid writes a label element for every edge regardless, styled exactly as a
+ * labelled one would be, so the color and ground are read off that element. It is
+ * empty and has no size, which is why it is not asserted visible. The ground has to
+ * be opaque for the ratio to describe what a label would sit on.
+ */
+export async function assertEdgeLabelsReadable(page: Page, base: string): Promise<void> {
+   await page.goto(`${base}/#/render/mermaid`);
+   const flowchart = page.locator('.mermaid[data-processed] svg[aria-roledescription^="flowchart"]').first();
+   await expect(flowchart.getByText('Boot profile')).toBeVisible();
+
+   const labels = await flowchart.locator('g.edgeLabel span.edgeLabel').evaluateAll((nodes) =>
+      nodes.map((node) => {
+         const style = getComputedStyle(node);
+         return { color: style.color, ground: style.backgroundColor };
+      }),
+   );
+   expect(labels.length, 'the flowchart has edge labels').toBeGreaterThan(0);
+   for (const { color, ground } of labels) {
+      expect(parseComputed(ground).alpha, `edge-label ground ${ground} is opaque`).toBe(1);
+      expect(contrastRatio(color, ground), `edge-label text ${color} on ${ground}`).toBeGreaterThanOrEqual(4.5);
+   }
 }
 
 /**

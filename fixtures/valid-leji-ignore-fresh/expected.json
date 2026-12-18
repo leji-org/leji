@@ -34,7 +34,7 @@
           "targetKind": "dir"
         },
         "args": ["viewer", "build"],
-        "exit": 1,
+        "exit": 2,
         "ignoreFile": "absent",
         "bytes": null,
         "notices": 0

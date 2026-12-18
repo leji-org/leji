@@ -2,13 +2,19 @@ import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { type DependencyOffer, dependencyAddFailed, detectEcosystem, offerDependency } from '../dist/index.js';
 import { ECOSYSTEM_TEXT } from '../dist/lib/ecosystem.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const casesDir = path.join(repoRoot, 'fixtures', 'ecosystem');
+
+const temps: string[] = [];
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 type SpawnResult = { error?: Error; status?: number | null; signal?: NodeJS.Signals | null };
 
@@ -106,7 +112,7 @@ test('offerDependency: what the run will do is disclosed BEFORE the prompt', asy
    }
 });
 
-test('offerDependency: the prompt is the one the plan names, and Enter accepts', async () => {
+test('offerDependency: the prompt is the one the plan names, and Enter declines', async () => {
    const root = path.join(casesDir, 'node-pnpm-lock');
    const f = fakeIo('');
    const log = console.log;
@@ -118,7 +124,7 @@ test('offerDependency: the prompt is the one the plan names, and Enter accepts',
    }
    assert.deepEqual(f.questions, [ECOSYSTEM_TEXT.consent.prompt], 'one prompt, unchanged in wording');
    assert.equal(ECOSYSTEM_TEXT.consent.prompt, 'Run it now?');
-   assert.equal(f.runs.length, 1, 'Enter is yes');
+   assert.equal(f.runs.length, 0, 'Enter is no');
 });
 
 test('offerDependency: declining runs nothing and leaves the exit alone', async () => {
@@ -276,6 +282,7 @@ test('offerDependency: every consent path is reachable only through the injected
 
 test('offerDependency: the temp-root case, where the offer is the whole output', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-dep-'));
+   temps.push(dir);
    fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"demo"}\n');
    fs.writeFileSync(path.join(dir, 'yarn.lock'), '');
    const f = fakeIo('yes');

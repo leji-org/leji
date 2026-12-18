@@ -1,8 +1,7 @@
 ---
 // Brazilian Portuguese translation of src/pages/manifest.astro. The English page is
 // the page of record; `source` is its git blob sha at the revision this translation
-// follows. The layout is `Doc.astro`'s, written out here because that layout takes
-// no `lang` and a translated page has to declare its own.
+// follows.
 //
 // The field rows and the lede come from the JSON Schema. The schema file itself is a
 // machine surface and is never translated; what this page shows of it is read through the
@@ -11,11 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Code } from 'astro:components';
-import Base from '../../layouts/Base.astro';
-import SiteHeader from '../../components/SiteHeader.astro';
-import SiteFooter from '../../components/SiteFooter.astro';
-import SectionNav from '../../components/SectionNav.astro';
-import PageHeader from '../../components/PageHeader.astro';
+import Doc from '../../layouts/Doc.astro';
 import SchemaFields from '../../components/SchemaFields.astro';
 import TranslationNote from '../../components/TranslationNote.astro';
 import { translationStrings } from '../../data/i18n';
@@ -23,7 +18,7 @@ import { localizeSchema, readSchemaSources, schemaMap, schemaMapInputs } from '.
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 import { REPO_ROOT, SITE_ROOT } from '../../repo-root';
 
-const source = 'dc0b2b42f02a4c67591d53e8e36818f46b5028a3';
+const source = '5ac934cb64f9cc601f7a79eb781d1d04f0cf1ea0';
 const strings = translationStrings('pt-br');
 
 // Field rows are generated from the schema, so this page can't drift from it.
@@ -34,72 +29,63 @@ const schema = localizeSchema(JSON.parse(schemaRaw), schemaMapPtBr['context-mani
 const exampleRaw = fs.readFileSync(path.join(SITE_ROOT, 'src', 'data', 'manifest-complete.json'), 'utf-8');
 ---
 
-<Base
+<Doc
    lang="pt-br"
+   kind="reference"
    title="O manifesto (leji.json) · Leji"
    description="O manifesto leji.json: o ponto de entrada de máquina de uma camada de contexto Leji, que declara a raiz do contexto, o perfil de boot, os arquivos de índice de categoria e a declaração de conformidade."
 >
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current="/manifest/" />
-         <main id="content" class="prose">
-            <PageHeader kind="reference" />
-            <h1>O manifesto: <code>leji.json</code></h1>
-            <TranslationNote strings={strings.note} href="/manifest/" />
-            <p class="sp-lede">{schema.description}</p>
+   <h1>O manifesto: <code>leji.json</code></h1>
+   <TranslationNote strings={strings.note} href="/manifest/" />
+   <p class="sp-lede">{schema.description}</p>
 
-            <p>
-               O manifesto é o único nome de arquivo fixo do Leji, portanto é o único arquivo que as ferramentas sempre
-               podem esperar encontrar na raiz do repositório.
-            </p>
-            <p>
-               As linhas dos campos são geradas a partir{' '}
-               <a href="/pt-br/schemas/context-manifest/">do schema</a>, portanto o conteúdo daqui não diverge do
-               contrato. Esta página apresenta os campos de nível superior e alguns campos aninhados; para estruturas
-               mais profundas, como os papéis e comandos de um ator, leia o próprio schema. Os campos obrigatórios estão
-               marcados.
-            </p>
+   <p>
+      O manifesto é o único nome de arquivo fixo do Leji, portanto é o único arquivo que as ferramentas sempre podem
+      esperar encontrar na raiz do repositório.
+   </p>
+   <p>
+      As linhas dos campos são geradas a partir{' '}
+      <a href="/pt-br/schemas/context-manifest/">do schema</a>, portanto o conteúdo daqui não diverge do contrato. Esta
+      página apresenta os campos de nível superior e alguns campos aninhados; para estruturas mais profundas, como os
+      papéis e comandos de um ator, leia o próprio schema. Os campos obrigatórios estão marcados.
+   </p>
 
-            <h2>Campos</h2>
-            <SchemaFields schema={schema} />
+   <h2>Campos</h2>
+   <SchemaFields schema={schema} />
 
-            <h2>Um exemplo completo</h2>
-            <p>
-               Este é o exemplo de uma camada de contexto federada, com alcance organizacional, que monta uma irmã e usa
-               muito mais campos do manifesto do que uma camada real precisa. A maioria das camadas de contexto declara
-               apenas o subconjunto que usa: <code>leji init</code> gera um punhado desses campos, e um manifesto <code
-                  >core</code
-               > é bem mais curto.
-            </p>
-            <p>
-               Há dois detalhes do formato que podem gerar confusão: cada categoria aponta para <strong
-                  >arquivos de índice</strong
-               > escritos à mão, não para diretórios de conteúdo; e <code>agents</code> associa identificadores de papel a
-               documentos de perfil. Trata-se de um diretório de papéis, não de uma ordem de carregamento, portanto criar
-               uma associação nunca faz com que o perfil seja lido.
-            </p>
-            <p>
-               Dois campos são condicionais, não declarativos: <code>viewer.theme.primary</code> só se aplica quando é uma
-               cor em hexadecimal, e qualquer outro valor, inclusive uma string vazia, gera um aviso, enquanto o verde Leji
-               é mantido; <code>viewer.theme.link</code> colore os links do corpo e o código em linha somente quando alcança
-               4,5:1 contra o fundo do código em linha do visualizador, e um valor que fica abaixo desse limite gera um aviso,
-               enquanto o tom acessível padrão é mantido.
-            </p>
-            <div class="manifest-example">
-               <Code code={exampleRaw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
-            </div>
-
-            <p>
-               Veja <a href="/pt-br/spec/machine-readable-surface/">a superfície legível por máquina</a> para saber como o
-               manifesto se relaciona com o índice, o changelog e os perfis, e{' '}
-               <a href="/pt-br/spec/versioning/">versionamento</a> para a chave <code>leji</code> da linha da especificação.
-            </p>
-         </main>
-      </div>
+   <h2>Um exemplo completo</h2>
+   <p>
+      Este é o exemplo de uma camada de contexto federada, com alcance organizacional, que monta uma irmã e usa muito
+      mais campos do manifesto do que uma camada real precisa. A maioria das camadas de contexto declara apenas o
+      subconjunto que usa: <code>leji init</code> gera um punhado desses campos, e um manifesto <code>core</code> é bem mais
+      curto.
+   </p>
+   <p>
+      Há dois detalhes do formato que podem gerar confusão: cada categoria aponta para <strong
+         >arquivos de índice</strong
+      > escritos à mão, não para diretórios de conteúdo; e <code>agents</code> associa identificadores de papel a documentos
+      de perfil. Trata-se de um diretório de papéis, não de uma ordem de carregamento, portanto criar uma associação nunca
+      faz com que o perfil seja lido.
+   </p>
+   <p>
+      Dois campos só têm efeito quando uma condição é atendida. <code>viewer.theme.primary</code> só se aplica quando é uma
+      cor em hexadecimal. Qualquer outro valor, inclusive uma string vazia, gera um aviso, e o visualizador mantém o verde
+      Leji. <code>viewer.theme.link</code> colore os links do corpo e o código em linha somente no esquema claro. Ele só se
+      aplica quando a sua razão de contraste é de pelo menos 4,5:1 sobre cada fundo claro em que eles aparecem: a página,
+      uma linha alternada de tabela e o fundo do código em linha. Um valor abaixo dessa razão gera um aviso, e o visualizador
+      mantém o tom que deriva de <code>viewer.theme.primary</code>, ou um tom acessível fixo quando nenhum primary é
+      definido. O esquema escuro nunca usa uma cor de link configurada.
+   </p>
+   <div class="manifest-example">
+      <Code code={exampleRaw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
    </div>
-   <SiteFooter />
-</Base>
+
+   <p>
+      Veja <a href="/pt-br/spec/machine-readable-surface/">a superfície legível por máquina</a> para saber como o manifesto
+      se relaciona com o índice, o changelog e os perfis, e{' '}
+      <a href="/pt-br/spec/versioning/">versionamento</a> para a chave <code>leji</code> da linha da especificação.
+   </p>
+</Doc>
 
 <style>
    .manifest-example :global(.astro-code) {

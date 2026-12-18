@@ -1,6 +1,6 @@
 {
   "name": "@leji-org/monorepo",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "private": true,
   "description": "Leji: an open specification for the shared context layer of AI-native teams. Workspace root for the spec, schemas, site, and SDKs.",
   "workspaces": [
@@ -43,7 +43,7 @@
   },
   "devDependencies": {
     "husky": "9.1.7",
-    "prettier": "3.8.4",
+    "prettier": "3.8.5",
     "prettier-plugin-astro": "0.14.1"
   },
   "allowScripts": {

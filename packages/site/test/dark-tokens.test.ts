@@ -442,3 +442,113 @@ test('no page-following text tone lands on a ground that holds its value', () =>
    assert.ok(scanned >= 50, `the scan read the rules painted on a fixed ground: ${scanned} found`);
    assert.deepEqual(found, [], 'a text tone is painting on a fixed ground, where it needs an ink token instead');
 });
+
+// --- inline code on the deep bands ----------------------------------------------
+//
+// The global chip is a light ground in the light scheme, so a `<code>` that takes it
+// on a deep band renders the band's light lettering on light paper. A deep band
+// gives its code a chip of its own instead, and each such chip is judged here on
+// every deep ground its band paints, in both schemes. The band's glows are alpha
+// tints over those grounds and are left out.
+//
+// What this cannot catch is a new deep band whose `<code>` has no rule at all: the
+// stylesheets do not say which elements a band holds, so that case is left to the
+// end-to-end run's look at each scheme.
+
+/** The grounds that stay deep whatever the scheme is. */
+const DEEP_GROUNDS = ['--leji-deep', '--leji-deepest'];
+
+/** The selectors of a rule that names several. */
+function selectors(rule: Rule): string[] {
+   return rule.selector.split(/\s*,\s*/);
+}
+
+/** The deep grounds a rule's background spends. */
+function deepGrounds(rule: Rule): string[] {
+   const backgrounds = rule.declarations.filter(
+      ([property]) => property === 'background' || property === 'background-color',
+   );
+   return DEEP_GROUNDS.filter((token) => backgrounds.some(([, value]) => spends(value, token)));
+}
+
+/**
+ * Where a chip falls below AA: its text over its own ground, with that ground
+ * composited over each of the band's deep grounds, in both schemes. A chip that
+ * paints no text or no ground of its own takes the global chip's, which is the
+ * failure this guards, so it is reported as one.
+ */
+function chipShortfalls(rule: Rule, grounds: string[]): string[] {
+   const name = `${rule.sheet}: ${rule.selector}`;
+   const declared = (property: string) => rule.declarations.find(([name]) => name === property)?.[1];
+   const [color, background] = [declared('color'), declared('background') ?? declared('background-color')];
+   if (color === undefined || background === undefined) return [`${name} paints no color or no background of its own`];
+   const shortfalls: string[] = [];
+   for (const [scheme, value] of [
+      ['light', inLight],
+      ['dark', inDark],
+   ] as const) {
+      const paint = (declaration: string) => {
+         const token = /^var\((--[\w-]+)\)$/.exec(declaration)?.[1];
+         return token === undefined ? declaration : value(token);
+      };
+      for (const band of grounds) {
+         const ground = value(band);
+         const chip = over(paint(background), ground);
+         const text = over(paint(color), chip);
+         const ratio = contrast(text, chip);
+         if (ratio < AA_NORMAL) {
+            shortfalls.push(
+               `${scheme}: ${name} { color: ${color} } is ${ratio.toFixed(2)}:1 on its chip (${chip}) over ${band} (${ground}), below AA`,
+            );
+         }
+      }
+   }
+   return shortfalls;
+}
+
+test('the homepage code chips read on the hero and on the thesis band, in both schemes', () => {
+   const rules = authoredRules();
+   const shortfalls: string[] = [];
+   for (const locale of ['', 'es', 'ja', 'pt-br', 'vi', 'zh-hans']) {
+      const sheet = path.join('pages', locale, 'index.astro');
+      const own = rules.filter((rule) => rule.sheet === sheet);
+      for (const [band, chip] of [
+         ['.monument', '.lede code'],
+         ['.why-band', '.why-band code'],
+      ]) {
+         const grounds = own.filter((rule) => rule.selector === band).flatMap(deepGrounds);
+         assert.ok(grounds.length > 0, `${sheet}: ${band} paints no deep ground to judge its code on`);
+         const rule = own.find((candidate) => selectors(candidate).includes(chip));
+         assert.ok(rule, `${sheet}: no ${chip} rule, so the code on ${band} takes the global chip`);
+         shortfalls.push(...chipShortfalls(rule, grounds));
+      }
+   }
+   assert.deepEqual(shortfalls, [], 'a code chip on a homepage deep band is below AA');
+});
+
+test('every code chip written for a deep band reads on it, in both schemes', () => {
+   const rules = authoredRules();
+   const shortfalls: string[] = [];
+   let judged = 0;
+   for (const rule of rules) {
+      for (const selector of selectors(rule)) {
+         if (!selector.endsWith(' code')) continue;
+         // The chip sits under a band when its selector descends from one that the
+         // same sheet paints on a deep ground.
+         const scope = selector.slice(0, -' code'.length);
+         const grounds = rules
+            .filter(
+               (band) =>
+                  band.sheet === rule.sheet &&
+                  selectors(band).some((name) => scope === name || scope.startsWith(`${name} `)),
+            )
+            .flatMap(deepGrounds);
+         if (grounds.length === 0) continue;
+         judged += 1;
+         shortfalls.push(...chipShortfalls(rule, [...new Set(grounds)]));
+      }
+   }
+   // The six thesis bands are the floor: a scan that judged fewer has lost them.
+   assert.ok(judged >= 6, `the scan judged the code chips on the deep bands: ${judged} found`);
+   assert.deepEqual(shortfalls, [], 'a code chip on a deep band is below AA');
+});

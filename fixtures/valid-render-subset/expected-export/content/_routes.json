@@ -1,0 +1,21 @@
+{
+  "routes": [
+    "_404.md",
+    "_decisions.md",
+    "_manifest.md",
+    "_sidebar.md",
+    "boot-profile.md",
+    "context/decisions.md",
+    "context/domain.md",
+    "decisions/0001-adopt-leji.md",
+    "domain/overview.md",
+    "overview.md",
+    "render/code-blocks.md",
+    "render/commonmark-core.md",
+    "render/frontmatter-and-comments.md",
+    "render/index-fence.md",
+    "render/lists.md",
+    "render/mermaid.md",
+    "render/tables.md"
+  ]
+}

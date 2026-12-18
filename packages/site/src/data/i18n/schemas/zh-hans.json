@@ -92,19 +92,19 @@
       "/properties/entries/items/properties/freshness/description": "本文档的复核期限。",
       "/properties/entries/items/properties/freshness/properties/reviewAfter/description": "ISO 8601 日期，在此之后应当复核本文档是否过期。",
       "/properties/entries/items/properties/links/description": "本文档可选的外向引用。",
-      "/properties/mounts/description": "联邦同级上下文层的路由记录，由清单的 federation.mounts 推导而来（规范：distribution.md、machine-readable-surface.md）。仅为路由元数据：工具不得把某个同级层的索引条目或散文复制到这里。挂载记录绝不披露宿主层受众不该看到的内容。",
+      "/properties/mounts/description": "联邦同级上下文层的路由记录，由清单的 federation.mounts 推导而来（规范：distribution.md、machine-readable-surface.md）。仅为路由元数据：工具不得把某个同级层的索引条目或正文复制到这里。挂载记录绝不披露宿主层受众不该看到的内容。",
       "/properties/mounts/items/properties/name/description": "同级层的名称；与该同级层自身清单中的 name 一致。",
       "/properties/mounts/items/properties/source/description": "同级层的归一化仓库定位符。",
       "/properties/mounts/items/properties/pin/description": "宿主层所读取的同级层修订版的完整不可变提交 id（SHA-1 或 SHA-256）。",
-      "/properties/mounts/items/properties/trackingRef/description": "声明时，可达性与过期状态都相对这个全限定见证 ref 来比较。",
+      "/properties/mounts/items/properties/trackingRef/description": "声明时，可达性与过期状态都相对这个全限定参照 ref 来比较。",
       "/properties/mounts/items/properties/owner/description": "同级层的负责人。",
-      "/properties/mounts/items/properties/role/description": "用散文描述这个同级层承载什么。",
+      "/properties/mounts/items/properties/role/description": "用文字说明这个同级层承载什么。",
       "/properties/mounts/items/properties/categories/description": "这个同级层可以应答的内容类别范围。",
       "/properties/mounts/items/properties/topics/description": "用于相关性路由的简短主题标签。",
       "/properties/mounts/items/properties/requiredWhen/description": "在这些任务条件下，读取者必须解析这个挂载；否则必须停止并报告上下文不完整（失败即关闭）。"
     },
     "example": {
-      "source": "1fccbf70bba6d629e338183ef7f1ddae193eb5f8",
+      "source": "83a6b6af79705bc23987d8a2b9a1bd3aeba902ce",
       "strings": {
         "/entries/0/title": "接入 Leji 上下文层",
         "/entries/1/title": "术语表",
@@ -115,7 +115,7 @@
     }
   },
   "context-manifest": {
-    "source": "dbf1d5fc26c5c68854e503831edc76143697ab43",
+    "source": "099fda48ac13af8ed19bb8f2bb4e78889da8778a",
     "strings": {
       "/title": "Leji 上下文清单（leji.json）",
       "/description": "Leji 上下文层的机器入口。以 leji.json 的形式位于仓库根目录。",
@@ -151,9 +151,9 @@
       "/properties/federation/properties/mounts/items/properties/name/description": "同级层的名称；必须与该同级层自身清单中的 `name` 一致。",
       "/properties/federation/properties/mounts/items/properties/source/description": "同级层的归一化仓库定位符：一个 https://、ssh:// 或 SCP 风格的远程 URL。它既是解析的根，也是固定版本的命名空间。本地文件系统路径只在机器本地的提示中有效，绝不出现在这里。",
       "/properties/federation/properties/mounts/items/properties/pin/description": "本宿主层所读取的同级层修订版的完整不可变提交 id（SHA-1 或 SHA-256）。它是保存在清单中的目标状态：固定版本的更新是有意为之、经过评审的编排。",
-      "/properties/federation/properties/mounts/items/properties/trackingRef/description": "可选的、位于 source 上的全限定见证 ref（refs/heads/* 或 refs/tags/*），过期固定版本的报告与联邦可达性都相对它来比较。未声明时，使用 source 所公布的默认分支，并写入命令输出。",
+      "/properties/federation/properties/mounts/items/properties/trackingRef/description": "可选的、位于 source 上的全限定参照 ref（refs/heads/* 或 refs/tags/*），过期固定版本的报告与联邦可达性都相对它来比较。未声明时，使用 source 所公布的默认分支，并写入命令输出。",
       "/properties/federation/properties/mounts/items/properties/owner/description": "同级层的负责人。归属留在同级层所属的团队；宿主层绝不吸收它的内容。",
-      "/properties/federation/properties/mounts/items/properties/role/description": "用散文说明这个同级层承载什么，例如 \"product-side context\"。它是给人读的；路由使用下面那些结构化字段。",
+      "/properties/federation/properties/mounts/items/properties/role/description": "用文字说明这个同级层承载什么，例如 \"product-side context\"。它是给人读的；路由使用下面那些结构化字段。",
       "/properties/federation/properties/mounts/items/properties/categories/description": "这个同级层可以应答的内容类别范围。仅为路由元数据；同级层的内容仍留在同级层。federated 级一致性要求声明它。",
       "/properties/federation/properties/mounts/items/properties/topics/description": "简短的、宿主层可见的主题标签，用于把一项任务路由到这个同级层，例如 \"billing\"、\"checkout\"。仅为路由元数据。",
       "/properties/federation/properties/mounts/items/properties/requiredWhen/description": "在这些任务条件下，读取者必须解析这个挂载，无法解析时则停下并报告上下文不完整（失败即关闭）。它对宿主层可见；不得披露任何宿主层受众不该看到的内容。",
@@ -168,10 +168,10 @@
       "/properties/viewer/properties/pins/description": "固定在侧边栏顶部的页面：相对仓库根目录的 markdown 路径，或者用 {path, label} 指定一个自行编排的标签。固定引导配置会替换它默认的那一行。",
       "/properties/viewer/properties/groupOrder/description": "自行编排的侧边栏分组顺序，按分组标签精确匹配（即索引文件的 H1）。列出的分组按此顺序排在前面；未列出的分组按推导顺序排在后面。",
       "/properties/viewer/properties/theme/description": "查看器主题的覆盖设置。",
-      "/properties/viewer/properties/theme/properties/primary/description": "主色/强调色，用十六进制 CSS 颜色表示（例如 \"#009F71\"）。它决定查看器外框、激活状态和图表强调色；正文链接与行内代码使用那个固定的无障碍色调，除非 viewer.theme.link 提供了一个能通过对比度检查的颜色。",
-      "/properties/viewer/properties/theme/properties/link/description": "链接颜色，用十六进制 CSS 颜色表示（例如 \"#5A50F9\"）。只有当它相对行内代码背景（正文链接与行内代码所落在的两种背景中较窄的那一个）达到 4.5:1 时，才会应用到正文链接与行内代码；否则仍保留那个固定的无障碍色调，并由 `leji view` / `leji export` 发出告警。",
+      "/properties/viewer/properties/theme/properties/primary/description": "主色/强调色，用十六进制 CSS 颜色表示（例如 \"#009F71\"）。它决定查看器外框、激活状态和图表强调色。设置后，它还会以同一色相的色调为正文链接、行内代码和标题着色：在浅色方案中，这个色调会被加深，直到在它所落在的每一种浅色背景上都达到 4.5:1（行内代码位于同一色相的浅色调背景上）；在深色方案中，则相对深色背景调亮。未设置时，查看器保留 Leji 的固定色调。",
+      "/properties/viewer/properties/theme/properties/link/description": "链接颜色，用十六进制 CSS 颜色表示（例如 \"#5A50F9\"）。它只在浅色方案中应用到正文链接与行内代码，且前提是它在二者所落在的每一种浅色背景上都达到 4.5:1；否则仍保留由 viewer.theme.primary 推导出的色调（未设置 primary 时，即那个固定的无障碍色调），并由 `leji view` / `leji export` 发出告警。深色方案从不采用自行设置的链接颜色。",
       "/properties/viewer/properties/theme/properties/appearance/description": "查看器以哪种配色方案渲染：`system`（默认值）跟随读者的操作系统；`light` 和 `dark` 在任何系统上都按该方案渲染。没有供读者使用的切换开关；配色方案由层决定。",
-      "/properties/viewer/properties/mermaid/description": "在查看器中把 ```mermaid 围栏代码块渲染为图表。默认为 true。",
+      "/properties/viewer/properties/mermaid/description": "在查看器中把 mermaid 围栏代码块渲染为图表。默认为 true。",
       "/properties/viewer/properties/poweredBy/description": "在查看器角落显示那个小小的 \"Powered by Leji\" 标记。默认为 true；设为 false 即可移除。",
       "/properties/viewer/properties/categoryEmojis/description": "覆盖生成的层地图中每个类别旁默认显示的 emoji。（侧边栏分组的标签取自各索引文件自己的 H1。）"
     },
@@ -186,7 +186,7 @@
     "source": "9b31f508bd89be01f86088922ef0a30ebccf9408",
     "strings": {
       "/title": "Leji 决策记录 frontmatter",
-      "/description": "校验一份决策记录的 YAML frontmatter。markdown 正文以散文承载背景、决策和后果。",
+      "/description": "校验一份决策记录的 YAML frontmatter。markdown 正文以文字承载背景、决策和后果。",
       "/properties/id/description": "本决策的稳定标识符，例如 \"adopt-leji\"。",
       "/properties/title/description": "决策的简短标题。",
       "/properties/status/description": "决策的生命周期状态。",

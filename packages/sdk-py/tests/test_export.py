@@ -14,13 +14,19 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import http.client
 import json
+import os
 import re
 import shutil
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from helpers.copytree import copy_tree
-from leji import generate_viewer, load_manifest, render_overview
+
+from leji import generate_viewer, load_manifest, render_overview, serve_viewer
 from leji.cli import main
 from leji.export_cmd import STRICT_LINT_RULES
 from leji.schemas import load_cli_spec
@@ -71,14 +77,25 @@ def _snapshot(directory: Path) -> list[tuple[str, str]]:
 # same decision, made again.
 EXPORT_IMPORTS = {
     "__future__",
+    # The standard library's abstract base classes (Callable, Iterable, Iterator) for
+    # annotations; the module behind the name is _collections_abc, which imports abc
+    # and sys and nothing else.
+    "collections.abc",
     "dataclasses",
     "datetime",
+    # The standard library's numeric modules, decimal here and math below, which the
+    # frontmatter reader's finite-number rule uses; neither opens a socket.
+    "decimal",
     "errno",
     "functools",
     "hashlib",
     "importlib.metadata",
     "importlib.resources",
+    # The standard library's in-memory streams, which decode bytes already read; the
+    # module opens no socket.
+    "io",
     "json",
+    "math",
     "os",
     "pathlib",
     "posixpath",
@@ -408,6 +425,45 @@ def test_strict_gate_is_driven_by_a_real_lint_finding(tmp_path: Path, capsys) ->
     assert _snapshot(dist_dir) == before, "and still byte-untouched"
 
 
+# --- the line that closes a refused export ------------------------------------
+
+
+def test_strict_refusal_says_the_export_is_not_written_under_both_names(
+    tmp_path: Path, capsys
+) -> None:
+    # The fixture's documents carry lint findings, so `--strict` refuses. By then the run
+    # has regenerated the chrome and seeded the overview page, so the line names what it
+    # did not write: the export.
+    directory = _copy(FIXTURES / "valid-render-lint-strict", tmp_path / "layer")
+    assert main(["export", "--root", str(directory), "--strict"]) == 1
+    refused = capsys.readouterr().out
+    assert refused.endswith(
+        "\nfailed (0 errors, 20 warnings; strict, the export is not written)\n"
+    ), f"the closing line: {refused}"
+    assert (directory / ".leji" / "viewer" / "index.html").exists(), "the chrome was regenerated"
+    assert (directory / "docs" / "overview.md").exists(), "the overview page was seeded"
+    assert not (directory / ".leji" / "dist").exists(), "the export is not written"
+
+    # One operation, two names: the same bytes under `viewer build`.
+    twin = _copy(FIXTURES / "valid-render-lint-strict", tmp_path / "twin")
+    assert main(["viewer", "build", "--root", str(twin), "--strict"]) == 1
+    other = capsys.readouterr().out
+    assert other == refused, "byte-identical under both names"
+
+    # The note is `--strict`'s: without the flag a refused export closes on the counts.
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "leji.json").write_text("{ this is not a manifest\n", encoding="utf-8")
+    assert main(["export", "--root", str(broken)]) == 1
+    plain = capsys.readouterr().out
+    assert plain.endswith("\nfailed (1 error, 0 warnings)\n"), f"no note: {plain}"
+    assert main(["export", "--root", str(broken), "--strict"]) == 1
+    strict = capsys.readouterr().out
+    assert strict.endswith("\nfailed (1 error, 0 warnings; strict, the export is not written)\n"), (
+        f"the closing line: {strict}"
+    )
+
+
 # --- the export flavor's subpath proxy gate ------------------------------------
 
 
@@ -545,3 +601,496 @@ def test_export_carries_no_decisions_page_without_the_category(tmp_path: Path) -
     assert result.wrote
     assert not (layer / ".leji" / "viewer" / "_decisions.md").exists()
     assert not (layer / result.out / "content" / "_decisions.md").exists()
+
+
+def test_route_list_and_not_found_page_read_identically_served_and_exported(
+    tmp_path: Path,
+) -> None:
+    """The two generated files route-equivalence covers in the reference suite, read
+    from the local server and from the export: the crawl of every other route stays
+    with the reference, whose result the byte-identical tree carries."""
+    import http.client
+    import threading
+
+    from leji import serve_viewer
+    from leji.export_cmd import build_viewer
+
+    layer = _copy(EXAMPLE, tmp_path / "layer")
+    manifest = load_manifest(str(layer)).manifest
+    assert manifest is not None
+    result = build_viewer(str(layer), manifest)
+    assert result.wrote
+    server = serve_viewer(str(layer), 0, manifest["rootPath"])
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for rel in ("_routes.json", "_404.md"):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
+            try:
+                conn.request("GET", f"/content/{rel}")
+                resp = conn.getresponse()
+                served = resp.read()
+            finally:
+                conn.close()
+            assert resp.status == 200, rel
+            assert served == (layer / result.out / "content" / rel).read_bytes(), rel
+    finally:
+        server.shutdown()
+
+
+# --- a carried file of a profile that inherits is exported as the server answers it --
+
+WINDOWS = os.name == "nt"
+
+#: The marker a resolved profile page keeps where its base's body begins.
+INHERITED = "<!-- inherited from: core -->"
+
+REVIEWER = (
+    "---\n"
+    "id: reviewer\n"
+    "name: Reviewer\n"
+    "role: reviewer\n"
+    "purpose: Reviews a change before it lands.\n"
+    "inherits: core\n"
+    "requiredRead:\n"
+    "  - docs/boot-profile.md\n"
+    "mustAskWhen:\n"
+    "  - the change deletes customer data\n"
+    "---\n"
+    "\n"
+    "# Reviewer\n"
+    "\n"
+    "Reads the diff.\n"
+)
+
+
+def _profile_text(profile_id: str) -> str:
+    """The reviewer profile under another id."""
+    return REVIEWER.replace("id: reviewer\n", f"id: {profile_id}\n")
+
+
+def _write_under(layer: Path, rel: str, text: str) -> None:
+    target = layer.joinpath(*rel.split("/"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(text.encode("utf-8"))
+
+
+def _link(layer: Path, rel: str, target: str) -> None:
+    """Plant a symlink at ``rel`` under ``layer`` whose target is ``target``, a relative
+    path written with ``/``, or an absolute one."""
+    at = layer.joinpath(*rel.split("/"))
+    at.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(target if os.path.isabs(target) else os.path.join(*target.split("/")), at)
+
+
+def _bind_agent(layer: Path, name: str, rel: str) -> None:
+    data = json.loads((layer / "leji.json").read_text(encoding="utf-8"))
+    data["agents"] = {**(data.get("agents") or {}), name: rel}
+    (layer / "leji.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _example(tmp_path: Path, name: str) -> Path:
+    """A copy of the example layer at its real path (on macOS the temp dir is a symlink,
+    which the export resolves)."""
+    return _copy(EXAMPLE, Path(os.path.realpath(tmp_path)) / name)
+
+
+#: Each opening of a profile's frontmatter, by the id of the file that carries it.
+OPENINGS: list[tuple[str, Callable[[str], str]]] = [
+    ("o1", lambda text: text),
+    ("o2", lambda text: text.replace("\n", "\r\n")),
+    ("o3", lambda text: text.replace("\n", "\r")),
+    ("o4", lambda text: "﻿" + text),
+    ("o5", lambda text: " " + text),
+    ("o6", lambda text: "\n" + text),
+    ("o7", lambda text: "-" + text),
+]
+
+
+def _profile_layer(tmp_path: Path, name: str) -> Path:
+    """The profile layer: the example layer with inheriting profiles reached under every
+    spelling the export carries or leaves out. Bound profiles inside and outside the
+    content root and under names that are not markdown; links to them by file, by
+    directory, in a chain, through an ancestor and from a directory's ``index.html``;
+    files a binding or a link under the profiles directory reaches that the profile scan
+    does not read; a profile whose fence ends in a lone CR; the openings of a frontmatter
+    block under a name that is not markdown; a file that is not markdown and opens a
+    block that declares nothing, executable where the platform has the bits; and links
+    that leave the content root, enter a private role, leave the repository or dangle."""
+    layer = _example(tmp_path, name)
+    files = [
+        (
+            "docs/agents/broken.md",
+            _profile_text("broken").replace("inherits: core\n", "inherits: ghost\n"),
+        ),
+        ("docs/library/reviewer.md", REVIEWER),
+        ("shared/outer.md", _profile_text("outer")),
+        ("shared/far.md", _profile_text("far")),
+        ("shared/farx.md", _profile_text("farx")),
+        ("shared/outmd.md", _profile_text("outmd")),
+        ("docs/library/stray.md", _profile_text("stray")),
+        ("docs/drafts/draft.md", _profile_text("draft")),
+        ("docs/extra/deep.md", _profile_text("deep")),
+        ("docs/notes/loose.md", _profile_text("loose")),
+        ("docs/roles/notes.txt", _profile_text("notes")),
+        ("docs/agents/cr.md", _profile_text("cr").replace("\n", "\r")),
+        (".leji/work/role.md", _profile_text("role")),
+        ("docs/library/plain.txt", _profile_text("plain")),
+        ("docs/library/inward.md", _profile_text("inward")),
+        ("docs/notes/run.txt", "---\nkind: note\n---\nbody\n"),
+    ]
+    files.extend((f"docs/agents/{oid}.txt", opened(_profile_text(oid))) for oid, opened in OPENINGS)
+    for rel, text in files:
+        _write_under(layer, rel, text)
+    (layer / "docs" / "notes" / "run.txt").chmod(0o755)
+    for agent, rel in [
+        ("reviewer", "docs/roles/reviewer.md"),
+        ("outer", "shared/outer.md"),
+        ("far", "docs/roles/far.md"),
+        ("lib", "docs/agents/lib.md"),
+        ("notes", "docs/roles/notes.txt"),
+        ("farx", "docs/roles/far.txt"),
+        ("outmd", "docs/roles/OUT.MD"),
+        ("plain", "docs/roles/plain.md"),
+        ("inward", "shared/inward.md"),
+    ]:
+        _bind_agent(layer, agent, rel)
+    for rel, target in [
+        ("docs/roles/reviewer.md", "../library/reviewer.md"),
+        ("docs/roles/far.md", "../../shared/far.md"),
+        ("docs/roles/far.txt", "../../shared/farx.md"),
+        ("docs/roles/OUT.MD", "../../shared/outmd.md"),
+        ("docs/roles/plain.md", "../library/plain.txt"),
+        ("shared/inward.md", "../docs/library/inward.md"),
+        ("docs/partner.md", "agents/thought-partner.md"),
+        ("docs/team", "agents"),
+        ("docs/agents/alias.md", "thought-partner.md"),
+        ("docs/hop.md", "partner.md"),
+        ("docs/chain.md", "hop.md"),
+        ("docs/P.MD", "agents/thought-partner.md"),
+        ("docs/lost.md", "agents/broken.md"),
+        ("docs/base.md", "agents/core.md"),
+        ("docs/outer.md", "../shared/outer.md"),
+        ("docs/private.md", "../.leji/work/role.md"),
+        ("docs/gone.md", "agents/missing.md"),
+        ("docs/notes.txt", "agents/thought-partner.md"),
+        ("docs/domain/loop", ".."),
+        ("docs/agents/lib.md", "../library/stray.md"),
+        ("docs/stray.md", "library/stray.md"),
+        ("docs/agents/ext.md", "../drafts/draft.md"),
+        ("docs/agents/more", "../extra"),
+        ("docs/notes-alias.md", "roles/notes.txt"),
+        ("docs/cr.md", "agents/cr.md"),
+        ("docs/page.md/index.html", "../agents/thought-partner.md"),
+    ]:
+        _link(layer, rel, target)
+    away = layer.parent / f"{name}-away"
+    away.mkdir()
+    (away / "away.md").write_bytes(_profile_text("away").encode("utf-8"))
+    _link(layer, "docs/away.md", str(away / "away.md"))
+    return layer
+
+
+Get = Callable[[str], tuple[int, bytes]]
+
+
+@contextmanager
+def _exported_and_served(layer: Path, capsys) -> Iterator[tuple[Path, Get]]:
+    """Export ``layer`` with the command, then hand back the exported content directory
+    and a GET of the same layer's local server."""
+    assert main(["export", "--root", str(layer), "--json"]) == 0
+    capsys.readouterr()
+    manifest = load_manifest(str(layer)).manifest
+    assert manifest is not None
+    server = serve_viewer(str(layer), 0, manifest["rootPath"])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+
+    def get(rel: str) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", port)
+        try:
+            conn.request("GET", f"/content/{rel}")
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    try:
+        yield layer / ".leji" / "dist" / "content", get
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def _exported_problem(
+    layer: Path, out_content: Path, get: Get, rel: str, expected: str, same_as: str | None
+) -> str | None:
+    """Why the exported ``rel`` is not what ``expected`` and the server's answer say, with
+    ``same_as`` another exported path whose bytes it must equal; None when it is.
+    ``expected`` is a profile's page (``page``), the findings page for a file the profile
+    scan did not reach, naming its repository path (``unreached``), a profile's findings
+    page (``unresolved``), the source file's bytes (``file``), or the server's answer
+    alone (``served``); ``absent``: the export carries nothing at the path."""
+    at = out_content.joinpath(*rel.split("/"))
+    if expected == "absent":
+        return None if not os.path.lexists(at) else "is exported"
+    if not at.exists():
+        return "is not exported"
+    data = at.read_bytes()
+    text = data.decode("utf-8", errors="replace")
+    status, served = get(rel)
+    if status != 200:
+        return f"the server answers {status}"
+    if data != served:
+        return "is not the server's answer"
+    if same_as is not None and data != out_content.joinpath(*same_as.split("/")).read_bytes():
+        return f"is not the exported {same_as}"
+    repo_rel = f"docs/{rel}"
+    if expected == "page":
+        if INHERITED not in text:
+            return f"does not hold {INHERITED}"
+        return "opens with ---" if text.startswith("---") else None
+    if expected == "unreached":
+        for words in ("unresolved profile", "the profile scan did not reach this file", repo_rel):
+            if words not in text:
+                return f"does not hold {words}"
+        if text.startswith("---"):
+            return "opens with ---"
+        return "is the file" if data == layer.joinpath(*repo_rel.split("/")).read_bytes() else None
+    if expected == "unresolved":
+        if "unresolved profile" not in text:
+            return "does not hold unresolved profile"
+        return "opens with ---" if text.startswith("---") else None
+    if expected == "file":
+        return (
+            None if data == layer.joinpath(*repo_rel.split("/")).read_bytes() else "is not the file"
+        )
+    return None
+
+
+#: Every path the profile layer's export is pinned at, under ``content/``: what the
+#: exported bytes are, and another exported path they equal.
+EXPORTED_ROWS: list[tuple[list[str], str, str | None]] = [
+    (["library/reviewer.md"], "page", "roles/reviewer.md"),
+    (["library/stray.md"], "unreached", None),
+    (["drafts/draft.md"], "unreached", None),
+    (["extra/deep.md"], "unreached", None),
+    (["agents/thought-partner.md"], "page", None),
+    (["roles/reviewer.md"], "page", None),
+    (["agents/broken.md"], "unresolved", None),
+    (["agents/core.md"], "file", None),
+    (["domain/glossary.md"], "file", None),
+    (["notes/loose.md"], "file", None),
+    (["roles/notes.txt"], "page", None),
+    (["roles/far.md", "roles/far.txt", "roles/OUT.MD"], "page", None),
+    (["agents/cr.md"], "served", None),
+    (["library/plain.txt"], "page", "roles/plain.md"),
+    (["library/inward.md"], "page", None),
+    (["notes/run.txt"], "file", None),
+    (
+        [
+            "partner.md",
+            "team",
+            "agents/alias.md",
+            "hop.md",
+            "chain.md",
+            "P.MD",
+            "lost.md",
+            "base.md",
+            "outer.md",
+            "private.md",
+            "gone.md",
+            "away.md",
+            "notes.txt",
+            "domain/loop",
+            "agents/lib.md",
+            "stray.md",
+            "agents/ext.md",
+            "agents/more",
+            "notes-alias.md",
+            "cr.md",
+            "page.md/index.html",
+        ],
+        "absent",
+        None,
+    ),
+]
+
+#: The openings of a frontmatter block under a name that is not markdown.
+OPENING_ROWS: list[tuple[list[str], str, str | None]] = [
+    (["agents/o1.txt", "agents/o2.txt"], "unreached", None),
+    (["agents/o3.txt"], "served", None),
+    (["agents/o4.txt", "agents/o5.txt", "agents/o6.txt", "agents/o7.txt"], "file", None),
+]
+
+
+def _exported_problems(
+    layer: Path, rows: list[tuple[list[str], str, str | None]], capsys
+) -> list[str]:
+    """The problems of every path of ``rows`` in the export of ``layer``."""
+    problems: list[str] = []
+    with _exported_and_served(layer, capsys) as (out_content, get):
+        for rels, expected, same_as in rows:
+            for rel in rels:
+                problem = _exported_problem(layer, out_content, get, rel, expected, same_as)
+                if problem is not None:
+                    problems.append(f"{rel}: {problem}")
+    return problems
+
+
+def test_an_export_writes_every_carried_file_as_the_local_server_answers_it(
+    tmp_path: Path, capsys
+) -> None:
+    layer = _profile_layer(tmp_path, "profiles")
+    assert _exported_problems(layer, EXPORTED_ROWS, capsys) == []
+
+
+def test_a_file_under_a_name_that_is_not_markdown_is_judged_by_its_bytes(
+    tmp_path: Path, capsys
+) -> None:
+    layer = _profile_layer(tmp_path, "openings")
+    assert _exported_problems(layer, OPENING_ROWS, capsys) == []
+    if not WINDOWS:
+        exported = layer / ".leji" / "dist" / "content" / "notes" / "run.txt"
+        assert exported.stat().st_mode & 0o777 == 0o755, "the executable bits are kept"
+
+
+def _bound_behind_a_link(layer: Path) -> None:
+    _write_under(layer, "docs/overview.md", _profile_text("home"))
+    _bind_agent(layer, "home", "docs/roles/home.md")
+    _link(layer, "docs/roles/home.md", "../overview.md")
+
+
+def _bound_through_an_unread_link(layer: Path) -> None:
+    _write_under(layer, "docs/overview.md", _profile_text("home"))
+    _bind_agent(layer, "home", "docs/agents/home.md")
+    _link(layer, "docs/agents/home.md", "../overview.md")
+
+
+def _bound_at_its_own_path(layer: Path) -> None:
+    _write_under(layer, "docs/overview.md", _profile_text("home"))
+    _bind_agent(layer, "home", "docs/overview.md")
+
+
+def _no_profile(layer: Path) -> None:
+    _write_under(
+        layer,
+        "docs/overview.md",
+        "---\ninherits: core\n---\n# Home\n\n"
+        "<!-- leji:generated-map:start -->\n<!-- leji:generated-map:end -->\n",
+    )
+
+
+#: Each start page: how ``docs/overview.md`` is planted on a copy of the example layer,
+#: and what its export must be. ``map``: it opens with ``---`` and carries the rendered
+#: map between its markers.
+START_PAGES: list[tuple[str, Callable[[Path], None], str, str | None]] = [
+    ("the file behind a bound link", _bound_behind_a_link, "page", "roles/home.md"),
+    (
+        "a file a bound link the profile scan does not read names",
+        _bound_through_an_unread_link,
+        "unreached",
+        None,
+    ),
+    ("a bound profile at its own path", _bound_at_its_own_path, "page", None),
+    ("a page that declares inherits and is no profile", _no_profile, "map", None),
+]
+
+
+def test_a_start_page_that_inherits_is_written_as_the_page_the_local_server_answers(
+    tmp_path: Path, capsys
+) -> None:
+    problems: list[str] = []
+    for index, (name, plant, expected, same_as) in enumerate(START_PAGES):
+        layer = _example(tmp_path, f"start-{index}")
+        (layer / "docs" / "overview.md").unlink()
+        plant(layer)
+        with _exported_and_served(layer, capsys) as (out_content, get):
+            if expected != "map":
+                problem = _exported_problem(
+                    layer, out_content, get, "overview.md", expected, same_as
+                )
+                if problem is not None:
+                    problems.append(f"{name}: {problem}")
+                continue
+            exported = (out_content / "overview.md").read_bytes()
+            status, served = get("overview.md")
+            if status != 200 or exported != served:
+                problems.append(f"{name}: not the server's answer")
+            manifest = load_manifest(str(layer)).manifest
+            entries = generate_viewer(str(layer), manifest).index_entries
+            block = "```mermaid\n" + build_layer_map(manifest, entries) + "\n```"
+            text = exported.decode("utf-8")
+            if not text.startswith("---\ninherits: core\n---\n"):
+                problems.append(f"{name}: does not open with its block")
+            markers = f"<!-- leji:generated-map:start -->\n{block}\n<!-- leji:generated-map:end -->"
+            if markers not in text:
+                problems.append(f"{name}: does not carry the map between its markers")
+    assert problems == []
+
+
+def test_an_export_that_writes_a_findings_page_reports_nothing_more(tmp_path: Path, capsys) -> None:
+    layer = _profile_layer(tmp_path, "quiet")
+    assert main(["export", "--root", str(layer), "--json"]) == 0
+    out = capsys.readouterr().out
+    doc = json.loads(out)
+    assert doc["ok"] is True
+    for words in ("unresolved profile", "the profile scan did not reach this file"):
+        assert words not in out, f"the output holds {words}"
+        assert words not in json.dumps(doc["findings"]), f"the findings hold {words}"
+    exported = (layer / ".leji" / "dist" / "content" / "_routes.json").read_bytes()
+    assert exported == (layer / ".leji" / "viewer" / "_routes.json").read_bytes()
+    routes = json.loads(exported)["routes"]
+    for rel in ("library/reviewer.md", "library/stray.md"):
+        assert rel in routes, f"{rel} is listed"
+
+
+#: A frontmatter block that declares no ``inherits``, read without error, for which the
+#: TypeScript reader reports a YAML warning: an unknown tag, read as text.
+WARNED = "---\ntitle: !custom Tagged\n---\nbody\n"
+
+#: What an export of each warning layer writes to standard error.
+LAYER_STDERR = {"plain": "", "scanned": ""}
+
+
+def _warned_layer(tmp_path: Path, name: str, scanned: bool) -> Path:
+    """The example layer plus a markdown file and a file that is not markdown, each
+    opening with the block that draws a warning; with ``scanned``, also a profile whose
+    block draws the same warning and a profile behind a bound link, so the file behind
+    the link is judged with the profile set read."""
+    layer = _example(tmp_path, name)
+    _write_under(layer, "docs/notes/warn.md", WARNED)
+    _write_under(layer, "docs/notes/warn.txt", WARNED)
+    (layer / "docs" / "notes" / "warn.txt").chmod(0o600)
+    if scanned:
+        _write_under(
+            layer,
+            "docs/agents/noisy.md",
+            _profile_text("noisy").replace("inherits: core\n", "title: !custom Tagged\n"),
+        )
+        _write_under(layer, "docs/library/reviewer.md", REVIEWER)
+        _bind_agent(layer, "reviewer", "docs/roles/reviewer.md")
+        _link(layer, "docs/roles/reviewer.md", "../library/reviewer.md")
+    return layer
+
+
+def test_an_export_prints_nothing_more_for_a_file_whose_frontmatter_draws_a_warning(
+    tmp_path: Path, capsys
+) -> None:
+    plain = _warned_layer(tmp_path, "warned", False)
+    assert main(["export", "--root", str(plain), "--json"]) == 0
+    assert capsys.readouterr().err == LAYER_STDERR["plain"], "the standard error is the same"
+    content = plain / ".leji" / "dist" / "content" / "notes"
+    for name in ("warn.md", "warn.txt"):
+        assert (content / name).read_bytes() == WARNED.encode("utf-8"), f"{name} is the file"
+    if not WINDOWS:
+        assert (content / "warn.txt").stat().st_mode & 0o777 == 0o600, "with its mode"
+
+    scanned = _warned_layer(tmp_path, "warned-scan", True)
+    assert main(["export", "--root", str(scanned), "--json"]) == 0
+    assert capsys.readouterr().err == LAYER_STDERR["scanned"], "the standard error is the same"
+    exported = scanned / ".leji" / "dist" / "content"
+    page = (exported / "library" / "reviewer.md").read_bytes()
+    assert INHERITED.encode("utf-8") in page, "the file behind the bound link is a page"
+    assert page == (exported / "roles" / "reviewer.md").read_bytes(), "and its member's page"

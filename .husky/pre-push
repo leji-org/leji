@@ -61,7 +61,7 @@ if command -v node >/dev/null 2>&1; then
       exit 1
    fi
 else
-   echo "⚠ node not found — skipping local version check (CI still checks)."
+   echo "⚠ node not found. Skipping local version check (CI still checks)."
 fi
 
 _status=0
@@ -92,7 +92,7 @@ EOF
       _status=1
    fi
 else
-   echo "⚠ trufflehog not installed — skipping local pre-push secret scan (CI still scans)."
+   echo "⚠ trufflehog not installed. Skipping local pre-push secret scan (CI still scans)."
 fi
 
 # (4) Release-path pins: every install the release path performs names an exact

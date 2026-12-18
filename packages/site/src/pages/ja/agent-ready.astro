@@ -19,7 +19,7 @@ import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 // It is a captured artifact, so its English label stays as captured.
 import badgeSvg from '../../../../../fixtures/badge/governed.svg?raw';
 
-const source = '5c8c494965adf111b26a09a4971295b119166e0a';
+const source = '21c72ef17a7325687499be3caccfef2a7d2eeb9c';
 const strings = translationStrings('ja');
 
 // The badge markdown exactly as `leji badge` prints it, for one level, so the
@@ -83,8 +83,10 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
                   </li>
                   <li>
                      起動前に、<code>leji start</code> はこのクローン用の Setup ブロックを表示しました。ここでは、リポジトリが宣言する
-                     Leji CLI を、レイヤーの仕様系列が求めるバージョンで解決できるか、選択したホスト用の MCP サーバーが登録されているか、共有の
-                     <code>.mcp.json</code> がコミットされているか、pre-commit フックが導入されているかを確認します。不足している項目は、それを補うコマンドとともに個別に報告されますが、いずれも起動を妨げません。
+                     Leji CLI を、レイヤーの仕様系列が求めるバージョンで解決できるか、選択したホスト用の MCP サーバーが登録されているか、共有の{
+                        ' '
+                     }
+                     <code>.mcp.json</code> がファイルとしてリポジトリのルートにあるか、pre-commit フックが導入されているかを確認します。不足している項目は、それを補うコマンドとともに個別に報告されますが、いずれも起動を妨げません。
                   </li>
                   <li>
                      レイヤー自体の点検は別です。スキーマとリントルールには <code>leji validate</code>、<a
@@ -94,7 +96,7 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
                   <li>
                      ツールが自発的に接続を開くことはなく、背後にアカウント、レジストリ、ホスト型サービスもありません。ネットワークへアクセスするのは、自分で明示的に呼び出した処理だけです。フェデレーションの取得は指定したリポジトリにのみ接続し、<code
                         >leji init</code
-                     > と <code>leji adopt</code>
+                     > と <code>leji adopt</code>{' '}
                      の依存関係に関する処理では、明示的に同意した場合に限り、手元のパッケージマネージャーが実行されます。leji
                      が起動するのは、すでに利用しているエージェントです。ネットワーク上の振る舞いは、そのエージェント自体に依存します。
                   </li>
@@ -104,7 +106,7 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
             <section class="badge" id="badge">
                <h2>バッジが申告していること</h2>
                <p>
-                  バッジはローカルで生成されます。<code>leji badge</code> は <code>leji conformance</code>
+                  バッジはローカルで生成されます。<code>leji badge</code> は <code>leji conformance</code>{' '}
                   でリポジトリを判定し、オフライン実行で検証されたレベルの SVG を書き出して、それを埋め込む markdown を 1
                   行表示します。
                </p>
@@ -120,14 +122,14 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
                <p class="caption">README に埋め込むための markdown の行です。</p>
                <div class="badge-md"><Code code={badgeLine} lang="markdown" theme={lejiSyntaxTheme} wrap /></div>
                <p>
-                  レベルは <code>core</code>、<code>indexed</code>、<code>governed</code>、<code>federated</code>
+                  レベルは <code>core</code>、<code>indexed</code>、<code>governed</code>、<code>federated</code>{' '}
                   で、それぞれが前のレベルを含みます。<a href="/ja/spec/conformance/">適合性のチェックリスト</a
                   >には、各レベルでチームに求められる要件が示されています。どのレベルにも、公開された仕様とリファレンスのツールだけで到達できます。
                </p>
                <p>
                   したがって、確認すべきなのはバッジの画像ではなくチェック結果です。同じリポジトリで <code
                      >leji conformance</code
-                  >
+                  >{' '}
                   を実行し、報告内容を確認してください。<a href="/ja/trust/">信頼</a>のページでは、Leji
                   を誰が保守しているのか、1.0
                   系列で何が保証されるのか、スチュワード（仕様の管理主体）が不在になった場合にどうなるのかを説明しています。

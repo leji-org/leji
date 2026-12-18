@@ -13,7 +13,13 @@
 // The declared nondeterministic fields (context-index.json `generatedAt`, the
 // resolver sidecar's `hydratedAt`, and `mounts status`' `observedAt`) are
 // normalized field-aware; everything else is compared exactly.
-import { execFileSync } from 'node:child_process';
+// Today's UTC date is an input the harness does not set: the CLIs write it into what
+// they scaffold and index, and count review horizons against it. A scenario whose
+// captures span two UTC dates is captured and compared again, once. A difference
+// between its first captures fails unless it is one of the two dates or an index's
+// content hash, and a date that changes again during the second comparison fails.
+import { isUtf8 } from 'node:buffer';
+import { execFileSync, spawnSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -22,12 +28,34 @@ import { fileURLToPath } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nodeCli = path.join(repoRoot, 'packages', 'sdk', 'dist', 'cli.js');
-const goBin = path.join(os.tmpdir(), `leji-parity-go-${process.pid}`);
+// One private directory per run holds everything this script creates, and the process
+// removes it on the way out. mkdtemp picks a name no other process can predict and
+// makes it enterable by this user alone, so nothing below it can be created first,
+// replaced or read by another account on a shared temp directory, and two runs on one
+// machine never share a path.
+const runRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-parity-'));
+// An exit listener, not a `finally` around main(): directories are made while this
+// module loads, before main() runs, and a failure there is outside any `finally` around
+// it. Node runs the listener on every exit that is not a signal: when the process ends
+// on its own after main() returns, on an uncaught error anywhere, and on process.exit().
+// It runs once the exit code is settled and does not change it. A removal that fails
+// says so on stderr and does nothing else: it must never become the reason a run exits
+// non-zero, or replace the error that ended it. No signal handler is installed: the run
+// is synchronous, so Node would run one only after the work it was meant to stop, and a
+// run ended by a signal leaves this one directory behind.
+process.on('exit', () => {
+   try {
+      fs.rmSync(runRoot, { recursive: true, force: true });
+   } catch (e) {
+      console.error(`parity: could not remove ${runRoot}: ${(e as Error).message}`);
+   }
+});
+const goBin = path.join(runRoot, 'leji-parity-go');
 const pyVenv = path.join(repoRoot, 'packages', 'sdk-py', '.venv');
 const pyCli = path.join(pyVenv, 'bin', 'leji');
 
 function mkAbs(prefix: string): string {
-   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   return fs.mkdtempSync(path.join(runRoot, prefix));
 }
 
 // --- neutralized env: no PATH, fresh HOME ---
@@ -80,33 +108,81 @@ interface RunResult {
    stderr: string;
 }
 
-function run(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): RunResult {
+/** The mark that opens the byte form, which no output a CLI writes begins with. */
+const NOT_UTF8_MARK = '\u0000bytes that are not UTF-8\u0000';
+
+/** Bytes as text to compare: output that is valid UTF-8 as itself, and any other in a
+ * marked byte form, every byte from 0x80 up as `\xNN` and a backslash as `\\`, so a raw
+ * byte never reads as the U+FFFD a decoder would put in its place. */
+function textOrBytes(bytes: Buffer): string {
+   if (isUtf8(bytes)) return bytes.toString('utf8');
+   let out = NOT_UTF8_MARK;
+   for (const c of bytes) {
+      out += c === 0x5c ? '\\\\' : c >= 0x80 ? `\\x${c.toString(16).padStart(2, '0')}` : String.fromCharCode(c);
+   }
+   return out;
+}
+
+function run(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, input?: string): RunResult {
    try {
-      const stdout = execFileSync(bin, args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-      return { exit: 0, stdout, stderr: '' };
+      // execFileSync hands back standard output alone when the command exits 0, so a
+      // warning written while succeeding would go unseen. spawnSync, which it is built on,
+      // keeps standard error on every run, and its status and output are what
+      // execFileSync reports when it throws. Both streams are taken as bytes.
+      const r = spawnSync(bin, args, {
+         cwd,
+         env,
+         input,
+         stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+      });
+      return {
+         exit: r.status ?? 1,
+         stdout: textOrBytes(r.stdout ?? Buffer.alloc(0)),
+         stderr: textOrBytes(r.stderr ?? Buffer.alloc(0)),
+      };
    } catch (e) {
-      const err = e as { status?: number; stdout?: string; stderr?: string };
-      return { exit: err.status ?? 1, stdout: err.stdout ?? '', stderr: err.stderr ?? '' };
+      const err = e as { status?: number; stdout?: Buffer; stderr?: Buffer };
+      return {
+         exit: err.status ?? 1,
+         stdout: textOrBytes(err.stdout ?? Buffer.alloc(0)),
+         stderr: textOrBytes(err.stderr ?? Buffer.alloc(0)),
+      };
    }
 }
 
-type Runner = (args: string[], cwd: string, env: NodeJS.ProcessEnv) => RunResult;
+type Runner = (args: string[], cwd: string, env: NodeJS.ProcessEnv, input?: string) => RunResult;
 const runners: Record<string, Runner> = {
-   node: (args, cwd, env) => run(process.execPath, [nodeCli, ...args], cwd, env),
-   go: (args, cwd, env) => run(goBin, args, cwd, env),
-   py: (args, cwd, env) => run(pyCli, args, cwd, env),
+   node: (args, cwd, env, input) => run(process.execPath, [nodeCli, ...args], cwd, env, input),
+   go: (args, cwd, env, input) => run(goBin, args, cwd, env, input),
+   py: (args, cwd, env, input) => run(pyCli, args, cwd, env, input),
 };
+
+/** A name or a link target as a snapshot shows it: as itself when it is valid UTF-8,
+ * otherwise every byte outside printable ASCII as `\xNN` and a backslash as `\\`, with a
+ * mark, so a name that is not UTF-8 never reads as the name holding U+FFFD in its place. */
+function shownBytes(name: Buffer): string {
+   if (isUtf8(name)) return name.toString('utf8');
+   let out = '';
+   for (const c of name) {
+      out +=
+         c === 0x5c ? '\\\\' : c < 0x20 || c >= 0x7f ? `\\x${c.toString(16).padStart(2, '0')}` : String.fromCharCode(c);
+   }
+   return `${out} (not UTF-8)`;
+}
 
 /** Field-aware key for one file: symlinks by target, the index by its content
  * with the volatile `generatedAt` nulled, everything else by exact bytes (text
- * verbatim for a readable diff; binary by hash). Executable bit is recorded. */
-function fileKey(abs: string, rel: string): string {
+ * verbatim for a readable diff; binary, or bytes that are not UTF-8, by hash).
+ * Executable bit is recorded. */
+function fileKey(abs: string | Buffer, rel: string): string {
    const lst = fs.lstatSync(abs);
-   if (lst.isSymbolicLink()) return `symlink -> ${fs.readlinkSync(abs)}`;
+   if (lst.isSymbolicLink()) return `symlink -> ${shownBytes(fs.readlinkSync(abs, { encoding: 'buffer' }))}`;
    const buf = fs.readFileSync(abs);
    const execBit = lst.mode & 0o111 ? 'x' : '-';
    let body: string;
-   if (rel.endsWith('context-index.json')) {
+   if (!isUtf8(buf)) {
+      body = `binary sha256:${crypto.createHash('sha256').update(buf).digest('hex')}`;
+   } else if (rel.endsWith('context-index.json')) {
       try {
          const obj = JSON.parse(buf.toString('utf8'));
          if (obj && typeof obj === 'object') obj.generatedAt = '<GENERATED_AT>';
@@ -132,29 +208,32 @@ function fileKey(abs: string, rel: string): string {
    return `[${execBit}]\n${body}`;
 }
 
-/** Snapshot a tree: files (with field-aware key), symlinks, and empty dirs. */
+/** Snapshot a tree: files (with field-aware key), symlinks, and empty dirs. Names are
+ * listed as their bytes, so a name that is not UTF-8 is read, and shown, as itself. */
 function snapshot(dir: string): string {
    const entries: string[] = [];
-   const walk = (d: string): void => {
-      const items = fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-      if (items.length === 0 && d !== dir) {
-         entries.push(`=== ${path.relative(dir, d).split(path.sep).join('/')}/ (empty dir) ===`);
-      }
+   const walk = (d: Buffer, relBytes: Buffer): void => {
+      const items = fs
+         .readdirSync(d, { withFileTypes: true, encoding: 'buffer' })
+         .sort((a, b) => Buffer.compare(a.name, b.name));
+      if (items.length === 0 && relBytes.length > 0) entries.push(`=== ${shownBytes(relBytes)}/ (empty dir) ===`);
       for (const it of items) {
          // .git is input scaffolding (created per-dir, never written by Leji); its
          // object hashes differ by construction, so it is not part of parity.
-         if (it.name === '.git') continue;
-         const abs = path.join(d, it.name);
-         const rel = path.relative(dir, abs).split(path.sep).join('/');
+         if (it.name.toString('latin1') === '.git') continue;
+         const abs = Buffer.concat([d, Buffer.from(path.sep), it.name]);
+         const relOf = relBytes.length === 0 ? it.name : Buffer.concat([relBytes, Buffer.from('/'), it.name]);
+         const rel = shownBytes(relOf);
          // The resolver's bare object store is git plumbing (same exclusion as
          // .git); the lockfile is transient concurrency state.
          if (rel === '.leji/mounts/store') continue;
-         if (it.isSymbolicLink()) entries.push(`=== ${rel} ===\nsymlink -> ${fs.readlinkSync(abs)}`);
-         else if (it.isDirectory()) walk(abs);
+         if (it.isSymbolicLink()) {
+            entries.push(`=== ${rel} ===\nsymlink -> ${shownBytes(fs.readlinkSync(abs, { encoding: 'buffer' }))}`);
+         } else if (it.isDirectory()) walk(abs, relOf);
          else entries.push(`=== ${rel} ===\n${fileKey(abs, rel)}`);
       }
    };
-   walk(dir);
+   walk(Buffer.from(dir), Buffer.alloc(0));
    entries.sort();
    return entries.join('\n');
 }
@@ -166,6 +245,10 @@ interface Scenario {
    args: string[];
    /** Extra env vars merged into the run (e.g. test-only fault injection). */
    env?: Record<string, string>;
+   /** Text piped to the command's standard input. Without it standard input is the
+    * null device, as for every other scenario. `init` asks for its context root and
+    * takes it from no flag, so a scenario about that root answers the prompts. */
+   stdin?: string;
    /** The same, computed from the prepared run directory: for fault injection that
     * names a commit the setup itself made. Merged over `env`, and subject to the
     * same rule `extraArgs` is: every setup that uses one pins its commit dates and
@@ -180,6 +263,10 @@ interface Scenario {
     * uses one pins its commit dates and identity, so all three captures compute
     * the same tokens. */
    extraArgs?: (dir: string) => string[];
+   /** Null when the platform can run the scenario, otherwise the reason it cannot, found
+    * by trying what the scenario needs under the directory it is given. A scenario that
+    * cannot run prints `SKIP`, its name and the reason, and on Linux fails the run. */
+   requires?: (dir: string) => string | null;
    /** State to compare that lies OUTSIDE the captured repository, appended to the
     * tree. `snapshot` walks the run directory and nothing above it, which is right
     * for every scenario whose whole subject is inside the repository, but a
@@ -203,6 +290,49 @@ function seedWithAgent(dir: string): void {
    seedLayer(dir);
    nodeRun(['agent', '--host', 'codex', '--name', 'reviewer'], dir);
 }
+/** A seeded layer whose boot profile and profiles directory are moved to the given
+ * paths, the manifest declaring both (`machine` placed before `owners`). */
+function layerWithMovedProfiles(dir: string, bootRel: string, profilesDir: string): void {
+   seedLayer(dir);
+   fs.renameSync(path.join(dir, 'docs', 'boot-profile.md'), path.join(dir, bootRel));
+   fs.renameSync(path.join(dir, 'docs', 'agents'), path.join(dir, ...profilesDir.split('/').filter(Boolean)));
+   const mp = path.join(dir, 'leji.json');
+   const m = JSON.parse(fs.readFileSync(mp, 'utf8')) as Record<string, unknown>;
+   m.bootProfilePath = bootRel;
+   const out: Record<string, unknown> = {};
+   for (const [key, value] of Object.entries(m)) {
+      if (key === 'owners') out.machine = { agentProfilesPath: profilesDir };
+      out[key] = value;
+   }
+   fs.writeFileSync(mp, JSON.stringify(out, null, 2) + '\n');
+}
+/** A team's own boot document and agents directory at the default names, so `adopt`
+ * scaffolds the boot profile and the profiles under the alternate names. */
+function takenScaffoldNames(dir: string): void {
+   fs.mkdirSync(path.join(dir, 'docs', 'agents'), { recursive: true });
+   fs.writeFileSync(path.join(dir, 'docs', 'boot-profile.md'), '# An older boot document\n');
+   fs.writeFileSync(path.join(dir, 'docs', 'agents', 'notes.md'), '# Notes\n');
+}
+/** Every default scaffold name taken, the context directory, index and changelog too. */
+function everyScaffoldNameTaken(dir: string): void {
+   takenScaffoldNames(dir);
+   fs.mkdirSync(path.join(dir, 'docs', 'context'));
+   fs.writeFileSync(path.join(dir, 'docs', 'context', 'notes.md'), '# Context notes\n');
+   fs.writeFileSync(path.join(dir, 'docs', 'context-index.json'), '{}\n');
+   fs.writeFileSync(path.join(dir, 'docs', 'context-changelog.json'), '{}\n');
+}
+/** The default boot-profile name taken, beside a `CLAUDE.md` that is exactly Leji's
+ * redirect to `target`, spelled out so a change to the redirect text shows here. */
+function vendorRedirectTo(target: string): (dir: string) => void {
+   return (dir) => {
+      fs.mkdirSync(path.join(dir, 'docs'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'docs', 'boot-profile.md'), '# An older boot document\n');
+      fs.writeFileSync(
+         path.join(dir, 'CLAUDE.md'),
+         `Read ./${target} first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\n`,
+      );
+   };
+}
 /** An adopted repository still carrying its original, unwired vendor entrypoint:
  * the state `adopt --wire-adapters` finishes. `adopt` archives the entrypoint's
  * content under governance/ but never rewrites the file itself, so a second run is
@@ -211,6 +341,29 @@ function seedWithAgent(dir: string): void {
 function adoptedWithUnwiredEntrypoint(dir: string): void {
    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'Always run tests.\n');
    nodeRun(['adopt', '--yes'], dir);
+}
+/** A repository adopted before its entrypoint existed: the first step archived nothing
+ * and mapped no governance category, then `CLAUDE.md` was written. The wiring run
+ * archives it, maps the category and lists the entrypoint in leji.json, as the
+ * one-step adoption does. */
+function adoptedBeforeEntrypointExisted(dir: string): void {
+   nodeRun(['adopt', '--yes'], dir);
+   fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'Always run tests.\n');
+}
+/** A repository adopted with a boot profile that carries the resuming section, then
+ * `CLAUDE.md` written as Leji's one-sentence redirect to that boot profile. The wiring
+ * run reads the boot profile it does not write and rewrites the redirect to the full
+ * one, with nothing to archive. */
+function adoptedThenOneSentenceRedirect(dir: string): void {
+   nodeRun(['adopt', '--yes'], dir);
+   const bootRel: string = JSON.parse(fs.readFileSync(path.join(dir, 'leji.json'), 'utf8')).bootProfilePath;
+   if (!/^## Resuming from a summary$/m.test(fs.readFileSync(path.join(dir, bootRel), 'utf8'))) {
+      throw new Error(`setup: ${bootRel} carries no resuming section`);
+   }
+   fs.writeFileSync(
+      path.join(dir, 'CLAUDE.md'),
+      `Read ./${bootRel} first. It is the canonical context entrypoint for this repository.\n`,
+   );
 }
 /** The same repository with the wiring already applied, for the post-wiring
  * `validate` and the idempotent re-run. */
@@ -225,6 +378,19 @@ function adoptedAndWired(dir: string): void {
 function adoptedWiredThenEntrypointRestored(dir: string): void {
    adoptedAndWired(dir);
    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'Always run tests.\n');
+}
+/** The same, from an entrypoint of two lines, then both the entrypoint and its archive
+ * with CRLF on every line. The regenerated migration doc carries the entrypoint's
+ * inner CRLF while its own lines are LF, so the archive is compared on both sides with
+ * each CRLF read as LF, and it is skipped. */
+function adoptedWiredThenEntrypointRestoredWithCrlf(dir: string): void {
+   const entrypoint = 'Always run tests.\nNever deploy on Fridays.\n';
+   fs.writeFileSync(path.join(dir, 'CLAUDE.md'), entrypoint);
+   nodeRun(['adopt', '--yes'], dir);
+   nodeRun(['adopt', '--yes', '--wire-adapters'], dir);
+   fs.writeFileSync(path.join(dir, 'CLAUDE.md'), entrypoint);
+   withCrlf(dir, 'CLAUDE.md');
+   withCrlf(dir, 'docs/governance/imported-claude.md');
 }
 /** A layer that claims indexed but has no changelog yet (the upgrade case): core
  * init, then bump claimedLevel to indexed. `leji index` must seed the changelog. */
@@ -260,6 +426,61 @@ function seedLayerNonAsciiIndexWhitespace(dir: string): void {
       path.join(dir, 'docs', 'context', 'domain.md'),
       '\ufeff# Domain\n\n```leji-index\n- path: docs/domain/\u00a0# a note\n```\n',
    );
+}
+/**
+ * A seeded context layer with one document per character, each holding an HTML block whose
+ * next line is that character alone. The block ends there when the line is blank, and
+ * the inline tag on the line after is then a finding of its own. The render lint takes
+ * a line as blank when the reference's `trim` leaves nothing of it, and the three CLIs
+ * must read each character by that rule alike; the last two are blank in the three.
+ * Each character is built from its code point, so the fixture is
+ * legible in a diff.
+ */
+function seedLayerBlankLineCharacters(dir: string): void {
+   seedLayer(dir);
+   for (const cp of [0x85, 0xfeff, 0x1c, 0x1d, 0x1e, 0x1f, 0xa0, 0x2028]) {
+      fs.writeFileSync(
+         path.join(dir, 'docs', 'domain', `blank-line-u${cp.toString(16).padStart(4, '0')}.md`),
+         `# Blank line\n\n<div>\ninside\n${String.fromCodePoint(cp)}\nafter <span>x</span>.\n`,
+      );
+   }
+}
+/**
+ * A seeded context layer whose one document holds a raw-text tag spelled with U+017F in
+ * place of `s`, once opening a line and once closing a block a plain `<script>` opens.
+ * Case-insensitive matching by Unicode rules would take that letter for `s`; the three
+ * CLIs match a raw-text tag name in ASCII letters only, so all three must read both
+ * lines as text. Written as an escape, so the fixture is legible
+ * in a diff.
+ */
+function seedLayerNonAsciiRawTextTag(dir: string): void {
+   seedLayer(dir);
+   fs.writeFileSync(
+      path.join(dir, 'docs', 'domain', 'raw-text-tag-name.md'),
+      '# Raw text\n\n<\u017fcript>\ninside [^a]\n\n<script>\ninside [^b]\n</\u017fcript>\nafter [^c]\n',
+   );
+}
+
+/**
+ * A seeded context layer whose domain index names a directory whose name holds `ch`,
+ * with one document in it. The `leji-index` grammar splits lines on LF alone, so a
+ * carriage return that no line feed follows, U+2028 and U+2029 are part of the path
+ * they stand in, and the three CLIs must read each as part of the path. The
+ * directory is made here, at run time: a committed name holding a carriage return
+ * cannot be checked out on every platform. Written as escapes at the call sites, so
+ * the scenario is legible in a diff.
+ */
+function seedLayerIndexEntryHolding(ch: string): (dir: string) => void {
+   return (dir) => {
+      seedLayer(dir);
+      const rel = `docs/domain/k${ch}x`;
+      fs.mkdirSync(path.join(dir, rel), { recursive: true });
+      fs.writeFileSync(path.join(dir, rel, 'note.md'), '---\nsummary: A note.\n---\n\n# Note\n\nA note.\n');
+      fs.writeFileSync(
+         path.join(dir, 'docs', 'context', 'domain.md'),
+         `# Domain\n\n\`\`\`leji-index\n- path: ${rel}/\n\`\`\`\n`,
+      );
+   };
 }
 
 /**
@@ -315,6 +536,9 @@ function seedLayerWithArtifact(dir: string, rel: string, body: string): void {
    fs.writeFileSync(abs, body);
 }
 
+// The two example layers each declare one review horizon, 2999-01-01. freshness and
+// conformance read today's date and take no fixed one, so their output on these layers is
+// the same for any current date to late 2998; every scenario that routes on them fixes --as-of.
 const exampleDir = path.join(repoRoot, 'examples', 'monorepo');
 function copyExample(dir: string): void {
    // Skip the gitignored `.leji` viewer dir (build output): copying a local one
@@ -646,6 +870,20 @@ function loneSurrogateManifest(dir: string): void {
    m.federation.mounts[0].name = 'mount-\ud800';
    fs.writeFileSync(mp, JSON.stringify(m, null, 2) + '\n');
 }
+/** A manifest that names `categories` twice, the last member mapping domain alone. It is
+ * written as text, because a parsed object cannot hold one name twice; every CLI reads
+ * the last member, which is not enough to claim any conformance level. */
+function repeatedCategoriesManifest(dir: string): void {
+   seedLayer(dir);
+   const mp = path.join(dir, 'leji.json');
+   const before = fs.readFileSync(mp, 'utf8');
+   const after = before.replace(
+      '  "owners"',
+      '  "categories": {\n    "domain": {\n      "indexes": [\n        "docs/context/domain.md"\n      ]\n    }\n  },\n  "owners"',
+   );
+   if (after === before) throw new Error('repeatedCategoriesManifest: the seeded manifest has no owners member');
+   fs.writeFileSync(mp, after);
+}
 /** The same defect in a mount's declared `topics`, which routing compares against
  * the task's. Driven through file content, never argv: invalid UTF-8 in a command
  * line is not carried identically by the three runtimes (a known, logged
@@ -692,6 +930,34 @@ const surfacingFenceTokens = bootProfileEdit((t) => t.replace('```leji-mounts', 
 function surfacingPaddedName(dir: string): void {
    copyFederatedHost(dir);
    renameMounts(dir, ['acme-product-context ']);
+}
+/** Findings that carry control characters from the layer: a governed document whose
+ * double-quoted key, U+001B written as its author would (a backslash and `e`), is given
+ * twice, and a mount name holding U+001B, a tab, a line feed, U+007F and U+009B, one of
+ * each kind text output writes. Text output prints each as an escape, the same bytes in
+ * every SDK; `--json` keeps the exact string. No file name holds one. */
+function controlCharactersInFindings(dir: string): void {
+   copyFederatedHost(dir);
+   fs.writeFileSync(
+      path.join(dir, 'docs', 'domain', 'duplicate-key.md'),
+      '---\n"k\\e[2J": 1\n"k\\e[2J": 2\n---\n\n# Duplicate key\n',
+   );
+   renameMounts(dir, ['acme\u001b[2J\tname\nline\u007f\u009bcontext']);
+}
+/** Lines outside the findings that carry control characters from the context layer: the
+ * mount row, for a mount name holding one of each kind text output writes, and the
+ * checklist, the explanation and the dangling line, for an index entry holding U+001B that
+ * names no file. The index file is written whole, so a checkout that changed its line
+ * endings cannot turn the edit into a no-op, and after `renameMounts`, whose `leji index`
+ * would fail on the entry. Text output prints each as an escape, the same bytes in every
+ * SDK; `--json` keeps the exact string. No file name holds one. */
+function controlCharactersOnRepositoryLines(dir: string): void {
+   copyFederatedHost(dir);
+   renameMounts(dir, ['acme\u001b[2J\tname\nline\u007f\u009bcontext']);
+   fs.writeFileSync(
+      path.join(dir, 'docs', 'context', 'domain.md'),
+      '# Domain context\n\n```leji-index\n- path: docs/domain/\n- path: docs/domain/mis\u001b[31msing.md\n```\n',
+   );
 }
 /** The block is there and the manifest declares no mounts at all: surfacing what
  * the layer does not mount is its own error, and conformance reads not-applicable. */
@@ -743,8 +1009,24 @@ function closureSibling(manifest: Record<string, unknown>): Record<string, strin
       'meta/boot-profile.md': '# Sibling boot profile\n',
       'meta/domain.md': '# Domain\n\n```leji-index\n- path: docs/domain/glossary.md\n```\n',
       'meta/context-index.json':
-         JSON.stringify({ entries: [{ path: 'docs/domain/glossary.md' }, { path: 'outside/extra.md' }] }, null, 2) +
-         '\n',
+         JSON.stringify(
+            {
+               schemaVersion: '1.0',
+               generatedAt: '2026-01-01T00:00:00Z',
+               rootPath: 'docs/',
+               entries: [
+                  { id: 'glossary', path: 'docs/domain/glossary.md', title: 'Glossary', category: 'domain' },
+                  {
+                     id: 'extra',
+                     path: 'outside/extra.md',
+                     title: 'Governed, and outside rootPath',
+                     category: 'domain',
+                  },
+               ],
+            },
+            null,
+            2,
+         ) + '\n',
       'profiles/core.md': '---\nid: core\nname: Core\nrole: core\n---\n\n# Core\n',
       'docs/domain/glossary.md': '# Glossary\n',
       'outside/extra.md': '# Governed, and outside rootPath\n',
@@ -764,6 +1046,44 @@ function closureManifest(overrides: Record<string, unknown> = {}): Record<string
       agents: { core: 'profiles/core.md' },
       owners: { primary: { name: 'Rin Mehta' } },
       ...overrides,
+   };
+}
+
+/** A sibling for the projected-link scenarios: `closureManifest`'s closure without a
+ * pinned index, two pages under `docs/`, any extra `files`, and then `links` (path to raw
+ * target) staged straight into the index and committed on top. No link has to exist in a
+ * working tree, so names that differ only in letter case run the same on a filesystem
+ * that folds case. The re-pin and the host index follow `siblingHost`. */
+function linkSibling(
+   links: Record<string, string>,
+   overrides: Record<string, unknown> = {},
+   files: Record<string, string> = {},
+): (dir: string) => void {
+   return (dir) => {
+      siblingHost({
+         'leji.json': JSON.stringify(closureManifest(overrides), null, 2) + '\n',
+         'meta/boot-profile.md': '# Sibling boot profile\n',
+         'meta/domain.md': '# Domain\n',
+         'profiles/core.md': '---\nid: core\nname: Core\nrole: core\n---\n\n# Core\n',
+         'docs/file.md': '# File\n',
+         'docs/sub/page.md': '# Page\n',
+         ...files,
+      })(dir);
+      if (Object.keys(links).length === 0) return;
+      const sib = path.join(dir, 'sibling');
+      const seeded = git(sib, 'rev-parse', 'HEAD');
+      for (const [rel, target] of Object.entries(links)) {
+         const oid = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+            cwd: sib,
+            env: parityGitEnv,
+            input: target,
+            encoding: 'utf8',
+         }).trim();
+         git(sib, 'update-index', '--add', '--cacheinfo', `120000,${oid},${rel}`);
+      }
+      git(sib, '-c', 'user.name=Parity Tester', '-c', 'user.email=parity@example.com', 'commit', '-q', '-m', 'links');
+      repin(dir, seeded, git(sib, 'rev-parse', 'HEAD'));
+      execFileSync(process.execPath, [nodeCli, 'index', '--root', dir], { env: realEnv, stdio: 'ignore' });
    };
 }
 
@@ -886,11 +1206,95 @@ function symlinkOver(rel: string): (dir: string) => void {
       fs.symlinkSync(ESCAPE_TARGET, p);
    };
 }
+/** Replace a declared file in the example layer with a dangling link whose relative
+ * target cleans back to the link itself through a missing component, which every
+ * resolver must refuse as unresolvable rather than follow until its stack runs out. */
+function selfLinkOver(rel: string): (dir: string) => void {
+   return (dir) => {
+      copyExample(dir);
+      const p = path.join(dir, rel);
+      fs.rmSync(p, { force: true });
+      fs.symlinkSync(`missing/../${path.basename(rel)}`, p);
+   };
+}
+/** `selfLinkOver`, with the self-linked path also taken out of every agent profile's
+ * `requiredRead`. A self-link named in `requiredRead` is reported with a known per-SDK
+ * wording difference (one SDK says it does not exist where the others say it escapes the
+ * layer root), so without this edit the scenario would compare that wording instead of
+ * what it is for: that each SDK refuses the self-link itself. A profile left with no
+ * entry loses the key, which only a profile that inherits may omit. */
+function selfLinkOverUnread(rel: string): (dir: string) => void {
+   return (dir) => {
+      selfLinkOver(rel)(dir);
+      const m = JSON.parse(fs.readFileSync(path.join(dir, 'leji.json'), 'utf8'));
+      const profilesDir: string = m.machine?.agentProfilesPath ?? 'docs/agents/';
+      const profiles = new Set<string>(Object.values(m.agents ?? {}) as string[]);
+      for (const name of fs.readdirSync(path.join(dir, profilesDir))) {
+         if (name.endsWith('.md')) profiles.add(path.posix.join(profilesDir, name));
+      }
+      const entry = new RegExp(
+         `^(requiredRead:\\n(?: {2}- .*\\n)*?) {2}- ${rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`,
+         'm',
+      );
+      for (const profile of profiles) {
+         const at = path.join(dir, profile);
+         const text = fs.readFileSync(at, 'utf8');
+         const edited = text.replace(entry, '$1').replace(/^requiredRead:\n(?! {2}- )/m, '');
+         if (edited !== text) fs.writeFileSync(at, edited);
+      }
+   };
+}
 /** The example layer plus a symlink in the content tree that escapes the root, for
  * the viewer-export symlink-skip contract. */
 function symlinkInContent(dir: string): void {
    copyExample(dir);
    fs.symlinkSync(ESCAPE_TARGET, path.join(dir, 'docs', 'evil-link.md'));
+}
+/** The example layer plus links inside the content root: a file link, a directory
+ * alias, a cycle, and a link out of the content root. The generated route list and the
+ * export leave every link out in all three SDKs. */
+function linksInContent(dir: string): void {
+   copyExample(dir);
+   fs.symlinkSync('glossary.md', path.join(dir, 'docs', 'domain', 'linked-glossary.md'));
+   fs.symlinkSync('domain', path.join(dir, 'docs', 'team'));
+   fs.symlinkSync('..', path.join(dir, 'docs', 'domain', 'loop'));
+   fs.symlinkSync(path.join('..', 'leji.json'), path.join(dir, 'docs', 'escape.md'));
+}
+/** The example layer plus inheriting profiles whose files the export carries under a
+ * spelling that is not a profile's own: the file behind a bound link, files the profiles
+ * folder reaches through links that the profile scan does not read, a start page behind
+ * a bound link, and a file that declares `inherits` where no profile stands. Each SDK
+ * writes the same tree for them. */
+function carriedInheritingProfiles(dir: string): void {
+   copyExample(dir);
+   const profile = (id: string): string =>
+      `---\nid: ${id}\nname: Reviewer\nrole: reviewer\npurpose: Reviews a change before it lands.\ninherits: core\nrequiredRead:\n  - docs/boot-profile.md\nmustAskWhen:\n  - the change deletes customer data\n---\n\n# Reviewer\n\nReads the diff.\n`;
+   for (const [rel, id] of [
+      ['library/reviewer.md', 'reviewer'],
+      ['library/stray.md', 'stray'],
+      ['drafts/draft.md', 'draft'],
+      ['extra/deep.md', 'deep'],
+      ['notes/loose.md', 'loose'],
+      ['overview.md', 'home'],
+   ]) {
+      fs.mkdirSync(path.join(dir, 'docs', path.dirname(rel)), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'docs', rel), profile(id));
+   }
+   const mp = path.join(dir, 'leji.json');
+   const m = JSON.parse(fs.readFileSync(mp, 'utf8'));
+   m.agents = {
+      ...m.agents,
+      reviewer: 'docs/roles/reviewer.md',
+      lib: 'docs/agents/lib.md',
+      home: 'docs/roles/home.md',
+   };
+   fs.writeFileSync(mp, JSON.stringify(m, null, 2) + '\n');
+   fs.mkdirSync(path.join(dir, 'docs', 'roles'));
+   fs.symlinkSync(path.join('..', 'library', 'reviewer.md'), path.join(dir, 'docs', 'roles', 'reviewer.md'));
+   fs.symlinkSync(path.join('..', 'library', 'stray.md'), path.join(dir, 'docs', 'agents', 'lib.md'));
+   fs.symlinkSync(path.join('..', 'drafts', 'draft.md'), path.join(dir, 'docs', 'agents', 'ext.md'));
+   fs.symlinkSync(path.join('..', 'extra'), path.join(dir, 'docs', 'agents', 'more'));
+   fs.symlinkSync(path.join('..', 'overview.md'), path.join(dir, 'docs', 'roles', 'home.md'));
 }
 /** The example layer plus a real markdown file and an IN-REPO symlink to it inside a
  * category directory. The directory walk must skip the symlink in all three SDKs, or
@@ -911,6 +1315,239 @@ function vanishedId(dir: string): void {
    const content = fs.readFileSync(old, 'utf8') + '\n- an added term that changes the content hash\n';
    fs.rmSync(old);
    fs.writeFileSync(path.join(dir, 'docs', 'domain', 'renamed-glossary.md'), content);
+}
+/** The example context layer as a checkout that converts line endings hands it back:
+ * every governed document with CRLF, the stored index still the one written from LF. */
+function governedDocsWithCrlf(dir: string): void {
+   copyExample(dir);
+   const index = JSON.parse(fs.readFileSync(path.join(dir, 'docs', 'context-index.json'), 'utf8'));
+   for (const entry of index.entries) {
+      const abs = path.join(dir, entry.path);
+      fs.writeFileSync(abs, fs.readFileSync(abs, 'latin1').replaceAll('\n', '\r\n'), 'latin1');
+   }
+}
+/** Each file's lines, by its path under `docs/`; each is valid when its frontmatter is read. */
+const CARRIAGE_RETURN_LINES: Record<string, string[]> = {
+   'domain/carriage.md': ['---', 'id: declared', 'title: Declared title', '---', '# Heading', 'Text.'],
+   'decisions/0002-carriage.md': [
+      '---',
+      'id: carriage',
+      'title: Carriage record',
+      'status: accepted',
+      'date: 2026-06-10',
+      '---',
+      '# Carriage record',
+      'Text.',
+   ],
+   'agents/carriage.md': [
+      '---',
+      'id: carriage',
+      'name: Carriage',
+      'role: carriage',
+      'purpose: Reads a change.',
+      'requiredRead:',
+      '  - docs/boot-profile.md',
+      'mustAskWhen:',
+      '  - always',
+      '---',
+      '# Carriage',
+   ],
+};
+/** The example context layer plus a governed document, a decision record and an agent
+ * profile whose every line ends in a carriage return with no line feed after it. No such
+ * line ends a frontmatter fence, so each SDK reads the three files as having no frontmatter. */
+function exampleWithCarriageReturnLines(dir: string): void {
+   copyExample(dir);
+   for (const [rel, lines] of Object.entries(CARRIAGE_RETURN_LINES)) {
+      fs.writeFileSync(path.join(dir, 'docs', ...rel.split('/')), lines.map((line) => `${line}\r`).join(''));
+   }
+}
+const NOT_UTF8_DOCUMENT = Buffer.from(
+   '---\nsummary: Caf\xe9 terms\ntags: [bil\xffling, ok]\n---\n\n# Stray \xe2\x80 bytes\n\nBody \xff\xfe and an emoji cut short \xf0\x9f\x98\n',
+   'latin1',
+);
+/** The example context layer plus one governed document holding bytes that are not UTF-8, in
+ * an LF and a CRLF copy. Each SDK reads each invalid sequence as one U+FFFD, so the three
+ * write the same entries, and none rewrites either file, which the two hashes pin. */
+function exampleWithNotUtf8Documents(dir: string): void {
+   copyExample(dir);
+   const crlf = NOT_UTF8_DOCUMENT.toString('latin1').replaceAll('\n', '\r\n');
+   fs.writeFileSync(path.join(dir, 'docs', 'domain', 'stray-lf.md'), NOT_UTF8_DOCUMENT);
+   fs.writeFileSync(path.join(dir, 'docs', 'domain', 'stray-crlf.md'), crlf, 'latin1');
+}
+
+// File names holding a byte that is not UTF-8. No such name can be committed or spelled as a
+// string, so each is written through a path given as bytes. Linux accepts them; a platform
+// that refuses them skips these scenarios with its reason.
+
+/** Text and bytes joined into one name. */
+function nameOf(...parts: (string | number[])[]): Buffer {
+   return Buffer.concat(parts.map((p) => Buffer.from(p)));
+}
+/** `rel`, a POSIX path that may hold bytes, under `dir`. */
+function underBytes(dir: string, rel: Buffer): Buffer {
+   return Buffer.concat([Buffer.from(dir), Buffer.from('/'), rel]);
+}
+/** Null where the platform accepts a name holding the byte 0x9B under `dir`, otherwise
+ * the reason it gives. */
+function acceptsNameBytes(dir: string): string | null {
+   try {
+      fs.writeFileSync(underBytes(dir, nameOf('a', [0x9b])), '');
+      return null;
+   } catch (e) {
+      return `the platform refuses a file name that is not valid UTF-8 (${(e as NodeJS.ErrnoException).code ?? String(e)})`;
+   }
+}
+const BYTE_NAME = nameOf('docs/domain/a', [0x9b], '[2J.md');
+const BYTE_TWIN = nameOf('docs/domain/a', [0xef, 0xbf, 0xbd], '[2J.md');
+const namedDoc = (title: string): string => `---\nsummary: ${title}.\n---\n\n# ${title}\n\nA document.\n`;
+const KIND_BOGUS = '---\nkind: bogus\n---\n\n# A\n';
+/** The real env's PATH with the directory holding `xargs`, where git's does not hold it:
+ * the Node CLI hands git a name's bytes through `xargs -0`. */
+const namesEnv: Record<string, string> = (() => {
+   try {
+      const at = path.dirname(execFileSync('bash', ['-lc', 'command -v xargs'], { encoding: 'utf8' }).trim());
+      return realEnv.PATH.split(':').includes(at) ? {} : { PATH: `${realEnv.PATH}:${at}` };
+   } catch {
+      return {};
+   }
+})();
+
+/** The example layer with `files` written under their names as bytes. */
+function exampleWithNames(dir: string, files: [Buffer, string][]): void {
+   copyExample(dir);
+   for (const [rel, text] of files) {
+      const at = underBytes(dir, rel);
+      fs.mkdirSync(at.subarray(0, at.lastIndexOf(0x2f)), { recursive: true });
+      fs.writeFileSync(at, text);
+   }
+}
+/** Every file under `dir` committed on `date`, with the parity identity. */
+function commitAll(dir: string, date: string, message: string): void {
+   const env = { ...parityGitEnv, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date };
+   const id = ['-c', 'user.name=Parity Tester', '-c', 'user.email=parity@example.com'];
+   execFileSync('git', ['add', '-A'], { cwd: dir, env });
+   execFileSync('git', [...id, 'commit', '-q', '-m', message], { cwd: dir, env });
+}
+/** The Go CLI, the reference, writing what a scenario starts from. */
+function goSetup(dir: string, args: string[]): void {
+   run(goBin, args, dir, { ...realEnv, ...namesEnv });
+}
+
+/** A document whose frontmatter kind is invalid, named `docs/domain/a\x9b[2J.md`. */
+function bogusByteName(dir: string): void {
+   exampleWithNames(dir, [[BYTE_NAME, KIND_BOGUS]]);
+}
+/** Six documents with an invalid kind whose names differ only after `o`: ASCII, a byte
+ * that is not UTF-8, U+00E9, a sequence cut short, U+FFFD itself and an emoji. The findings
+ * follow the order of the names' bytes. */
+function sixByteNames(dir: string): void {
+   exampleWithNames(dir, [
+      [nameOf('docs/domain/o', [0x9b], '.md'), KIND_BOGUS],
+      [nameOf('docs/domain/o', [0xc3, 0xa9], '.md'), KIND_BOGUS],
+      [nameOf('docs/domain/o', [0xef, 0xbf, 0xbd], '.md'), KIND_BOGUS],
+      [nameOf('docs/domain/oz.md'), KIND_BOGUS],
+      [nameOf('docs/domain/o', [0xf0, 0x9f, 0x98, 0x80], '.md'), KIND_BOGUS],
+      [nameOf('docs/domain/o', [0xe2, 0x82], '.md'), KIND_BOGUS],
+   ]);
+}
+/** A valid document named `docs/domain/a\x9b[2J.md`, uncommitted. */
+function byteNameDoc(dir: string): void {
+   exampleWithNames(dir, [[BYTE_NAME, namedDoc('A')]]);
+}
+/** The same, committed on a pinned date, so an index entry carries that date. */
+function committedByteName(dir: string): void {
+   byteNameDoc(dir);
+   git(dir, 'init', '-q', '-b', 'main');
+   commitAll(dir, '2021-03-04T05:06:07 +0000', 'the layer');
+}
+/** The committed layer with the index the Go CLI writes. */
+function committedByteNameIndexed(dir: string): void {
+   committedByteName(dir);
+   goSetup(dir, ['index']);
+}
+/** The indexed layer exported once by the Go CLI, so the export clears its own earlier
+ * output, which holds the copy under its name on disk. */
+function committedByteNameExported(dir: string): void {
+   committedByteNameIndexed(dir);
+   goSetup(dir, ['export']);
+}
+/** Two valid documents whose names differ in one byte that is not UTF-8 and U+FFFD
+ * itself: two documents, which every output names with one string. */
+function byteNameTwins(dir: string): void {
+   exampleWithNames(dir, [
+      [BYTE_NAME, namedDoc('Byte')],
+      [BYTE_TWIN, namedDoc('Replacement')],
+   ]);
+}
+/** Names in one order by their bytes and in another as shown (`a\x80.md` before
+ * `a\xc3\xa9.md`), beside the twins, with the index the Go CLI writes. */
+function byteNamesInTwoOrdersIndexed(dir: string): void {
+   exampleWithNames(dir, [
+      [nameOf('docs/domain/a', [0x80], '.md'), namedDoc('Byte')],
+      [nameOf('docs/domain/a', [0xc3, 0xa9], '.md'), namedDoc('Accent')],
+      [BYTE_NAME, namedDoc('Twin byte')],
+      [BYTE_TWIN, namedDoc('Twin replacement')],
+   ]);
+   goSetup(dir, ['index']);
+}
+/**
+ * A layer below the worktree root (`sub/`), each document named with the byte 0x9B and
+ * dated by git for that name as its bytes: `b\x9b\n.md` holds a line feed; `c\x9b*.md`
+ * holds a pattern character, beside `c\x9bz.md`, which the pattern matches and a later
+ * commit renames away; `a\x9b[2].md` is changed on a branch merged later; `e\x9b.md` is
+ * changed in the working tree. The CLIs ask git as the Go CLI does, the name as one
+ * argument, so its own pattern characters read as git reads them.
+ */
+function byteNameHistory(dir: string): void {
+   fs.mkdirSync(path.join(dir, 'sub'));
+   const docs = path.join('sub', 'docs', 'domain');
+   const names = {
+      lf: nameOf(docs, '/b', [0x9b], '\n.md'),
+      star: nameOf(docs, '/c', [0x9b], '*.md'),
+      neighbour: nameOf(docs, '/c', [0x9b], 'z.md'),
+      bracket: nameOf(docs, '/a', [0x9b], '[2].md'),
+      dirty: nameOf(docs, '/e', [0x9b], '.md'),
+   };
+   copyExample(path.join(dir, 'sub'));
+   for (const [key, rel] of Object.entries(names)) fs.writeFileSync(underBytes(dir, rel), namedDoc(key));
+   git(dir, 'init', '-q', '-b', 'main');
+   commitAll(dir, '2020-01-02T00:00:00 +0000', 'one');
+   git(dir, 'checkout', '-q', '-b', 'side');
+   fs.appendFileSync(underBytes(dir, names.bracket), 'Side.\n');
+   commitAll(dir, '2020-06-01T00:00:00 +0000', 'side');
+   git(dir, 'checkout', '-q', 'main');
+   fs.appendFileSync(underBytes(dir, names.lf), 'Main.\n');
+   commitAll(dir, '2020-07-01T00:00:00 +0000', 'main');
+   const merged = { ...parityGitEnv, GIT_AUTHOR_DATE: '2020-08-01T00:00:00 +0000' };
+   const id = ['-c', 'user.name=Parity Tester', '-c', 'user.email=parity@example.com'];
+   execFileSync('git', [...id, 'merge', '-q', '--no-ff', '-m', 'merge', 'side'], {
+      cwd: dir,
+      env: { ...merged, GIT_COMMITTER_DATE: '2020-08-01T00:00:00 +0000' },
+   });
+   fs.renameSync(underBytes(dir, names.neighbour), path.join(dir, docs, 'moved.md'));
+   commitAll(dir, '2021-03-04T00:00:00 +0000', 'rename');
+   fs.appendFileSync(underBytes(dir, names.dirty), 'Changed.\n');
+}
+/** A link in the content root named with the byte 0x9B and a line feed, into the private
+ * work role: the export names it once on standard error, as an escape. */
+function privateLinkByteName(dir: string): void {
+   copyExample(dir);
+   fs.mkdirSync(path.join(dir, '.leji', 'work'), { recursive: true });
+   fs.writeFileSync(path.join(dir, '.leji', 'work', 'notes.md'), '# Notes\n');
+   fs.symlinkSync(path.join('..', '.leji', 'work', 'notes.md'), underBytes(dir, nameOf('docs/l', [0x9b], '\n.md')));
+}
+/** A README in a directory named with the byte 0x9B under an expanded category, which
+ * the expansion skips and `status` names. */
+function readmeUnderByteDir(dir: string): void {
+   exampleWithNames(dir, [[nameOf('docs/domain/d', [0x9b], '/README.md'), namedDoc('Readme')]]);
+}
+/** A committed document whose name holds a sequence cut short, `e2 82`: the projection
+ * `status` judges at HEAD names it with one U+FFFD for each byte. */
+function committedCutShortName(dir: string): void {
+   exampleWithNames(dir, [[nameOf('docs/domain/o', [0xe2, 0x82], '.md'), namedDoc('Cut')]]);
+   git(dir, 'init', '-q', '-b', 'main');
+   commitAll(dir, '2021-03-04T05:06:07 +0000', 'the layer');
 }
 /** The example layer plus two markdown files under the governed root that no
  * category index lists, so the `index` generate run ends with its unindexed
@@ -939,6 +1576,11 @@ function seedLayerWithGitlabNoNl(dir: string): void {
 function seedLayerWithGitlabManaged(dir: string): void {
    seedLayer(dir);
    nodeRun(['ci', '--provider', 'gitlab'], dir);
+}
+/** The same managed block with CRLF on every line: still current, so left as it is. */
+function seedLayerWithGitlabManagedCrlf(dir: string): void {
+   seedLayerWithGitlabManaged(dir);
+   withCrlf(dir, '.gitlab-ci.yml');
 }
 /** Seeded layer with a pre-existing .circleci/config.yml (manual-snippet case). */
 function seedLayerWithCircle(dir: string): void {
@@ -975,10 +1617,60 @@ function seedLayerWithGitlabDuplicate(dir: string): void {
       'before:\n  keep: 1\n\n# >>> leji ci (managed) >>>\nleji-validate:\n  image: node:18\n# <<< leji ci (managed) <<<\n\nmiddle:\n  keep: 2\n\n# >>> leji ci (managed) >>>\nleji-validate:\n  image: node:20\n# <<< leji ci (managed) <<<\n\nafter:\n  keep: 3\n',
    );
 }
+/** Seeded layer whose .gitlab-ci.yml has a start marker left between two stale blocks, and a
+ * team job after it closed by a later end marker: one block, and the team job is kept. */
+function seedLayerWithGitlabStrayStart(dir: string): void {
+   seedLayer(dir);
+   const start = '# >>> leji ci (managed) >>>\n';
+   const end = '# <<< leji ci (managed) <<<\n';
+   fs.writeFileSync(
+      path.join(dir, '.gitlab-ci.yml'),
+      `stages:\n  - test\n${start}leji-validate:\n  image: node:18\n${end}${start}${start}leji-validate:\n  image: node:20\n${end}lint:\n  script: make lint\n${end}`,
+   );
+}
 /** Seeded layer that already carries the GitHub workflow (the already-present case). */
 function seedLayerWithGithub(dir: string): void {
    seedLayer(dir);
    nodeRun(['ci', '--provider', 'github'], dir);
+}
+/** Seeded layer whose generated GitHub workflow was edited since (left alone, reason edited). */
+function seedLayerWithGithubEdited(dir: string): void {
+   seedLayerWithGithub(dir);
+   fs.appendFileSync(path.join(dir, '.github', 'workflows', 'leji.yml'), '      - run: echo mine\n');
+}
+/** Seeded layer with a hand-written file at the GitHub workflow path (left alone, reason foreign). */
+function seedLayerWithGithubForeign(dir: string): void {
+   seedLayer(dir);
+   writeAt(dir, '.github/workflows/leji.yml', 'name: someone-elses-pipeline\n');
+}
+/** The generated GitHub workflow with CRLF on every line: still current, so left as it is. */
+function seedLayerWithGithubCrlf(dir: string): void {
+   seedLayerWithGithub(dir);
+   withCrlf(dir, '.github/workflows/leji.yml');
+}
+/** A GitHub workflow with CRLF on every line, as earlier releases could leave it: leji's
+ * by its registered digest, so the three CLIs replace it with the current LF workflow. */
+function seedLayerWithLegacyGithubCrlf(dir: string): void {
+   seedLayer(dir);
+   writeAt(dir, '.github/workflows/leji.yml', goldenBytes('legacy-1.3-github-fallback.yml'));
+   withCrlf(dir, '.github/workflows/leji.yml');
+}
+/** A comment line whose bytes are not UTF-8. */
+const NOT_UTF8_LINE = Buffer.from('# caf\xe9 \xff\xfe\x80\n', 'latin1');
+/** Seeded layer with a hand-written GitHub workflow ending in a line that is not UTF-8 (left alone, foreign). */
+function seedLayerWithGithubForeignNotUtf8(dir: string): void {
+   seedLayerWithGithubForeign(dir);
+   fs.appendFileSync(path.join(dir, '.github', 'workflows', 'leji.yml'), NOT_UTF8_LINE);
+}
+/** Seeded layer whose generated GitHub workflow has a line that is not UTF-8 appended (left alone, edited). */
+function seedLayerWithGithubEditedNotUtf8(dir: string): void {
+   seedLayerWithGithub(dir);
+   fs.appendFileSync(path.join(dir, '.github', 'workflows', 'leji.yml'), NOT_UTF8_LINE);
+}
+/** Seeded layer whose .gitlab-ci.yml ends in a line that is not UTF-8 (the merge keeps it). */
+function seedLayerWithGitlabNotUtf8(dir: string): void {
+   seedLayerWithGitlab(dir);
+   fs.appendFileSync(path.join(dir, '.gitlab-ci.yml'), NOT_UTF8_LINE);
 }
 /** Seeded layer whose .github/workflows is a symlink escaping the root (refusal). */
 function seedLayerGithubParentSymlink(dir: string): void {
@@ -1037,8 +1729,8 @@ function seedLayerAzureTargetSymlink(dir: string): void {
    fs.mkdirSync(path.join(dir, '.azure-pipelines'), { recursive: true });
    fs.symlinkSync(ESCAPE_TARGET, path.join(dir, '.azure-pipelines', 'leji.yml'));
 }
-/** Seed a layer, then plant `<rel>.leji-tmp` (the atomic-write sibling) as a symlink
- * escaping the root: the write must refuse it rather than follow it through. */
+/** Seed a layer, then plant `<rel>.leji-tmp` as a symlink that escapes the root: the
+ * write leaves it as it is and writes the file. */
 function seedLayerTempSymlink(rel: string): (dir: string) => void {
    return (dir) => {
       seedLayer(dir);
@@ -1116,6 +1808,34 @@ function hooksCustom(dir: string): void {
    gitInitSeeded(dir);
    setHooksPathAt(dir, 'githooks');
 }
+/** An absolute `core.hooksPath` spelled through a link to the run directory, with the
+ * run handed that unresolved spelling as its root: the link is relative and stands beside
+ * the run directory, so every platform reaches the root through it, not only one whose
+ * temporary directory is itself reached through a link. */
+function hooksThroughUnresolvedRoot(dir: string): void {
+   gitInitSeeded(dir);
+   fs.symlinkSync(path.basename(dir), path.join(path.dirname(dir), 'via'));
+   setHooksPathAt(dir, path.join(path.dirname(dir), 'via', 'githooks'));
+}
+/** The run directory and `other/repo` beside it, each a copy of the badge fixture, with the
+ * link `x -> other/deep` beside them: `../x/../repo` names the run directory when its `..`
+ * is cleaned first and `other/repo` when the link is followed first. Only `repository` is a
+ * git repository, committed at the pinned identity and dates. */
+function rootThroughLinkBeside(repository: 'run' | 'other'): (dir: string) => void {
+   return (dir) => {
+      const other = path.join(path.dirname(dir), 'other', 'repo');
+      fs.mkdirSync(other, { recursive: true });
+      fs.mkdirSync(path.join(path.dirname(dir), 'other', 'deep'));
+      for (const d of [dir, other]) {
+         fs.cpSync(path.join(repoRoot, 'fixtures', 'valid-badge-indexed'), d, { recursive: true });
+      }
+      fs.symlinkSync(path.join('other', 'deep'), path.join(path.dirname(dir), 'x'));
+      const repo = repository === 'run' ? dir : other;
+      git(repo, 'init', '-q', '-b', 'main');
+      git(repo, 'add', '-A');
+      git(repo, '-c', 'user.name=Parity Tester', '-c', 'user.email=parity@example.com', 'commit', '-q', '-m', 'seed');
+   };
+}
 function hooksHuskyV9(dir: string): void {
    gitInitSeeded(dir);
    setHooksPathAt(dir, '.husky/_');
@@ -1124,18 +1844,100 @@ function hooksHuskyV8(dir: string): void {
    gitInitSeeded(dir);
    setHooksPathAt(dir, '.husky');
 }
-/** Custom in-repo hooks dir already holding a foreign (unmanaged) pre-commit. */
+/** Custom in-repo hooks dir already holding a pre-commit of its own, with no leji block:
+ * the block is inserted after its #! line. */
 function hooksForeign(dir: string): void {
    gitInitSeeded(dir);
    setHooksPathAt(dir, 'githooks');
    fs.mkdirSync(path.join(dir, 'githooks'), { recursive: true });
    fs.writeFileSync(path.join(dir, 'githooks', 'pre-commit'), '#!/bin/sh\necho mine\n', { mode: 0o755 });
 }
-/** A global-style absolute hooksPath pointing outside the repo (fixed path so the
- * reported target is byte-identical across captures); nothing is written there. */
+const HOOK_START = '# >>> leji hooks (managed) >>>\n';
+const HOOK_END = '# <<< leji hooks (managed) <<<\n';
+/** A custom in-repo hooks dir whose pre-commit holds exactly these bytes, at this mode. The
+ * blocks come from the committed goldens, copied in as text, never from running a CLI. */
+function hooksOwn(body: () => string | Buffer, mode = 0o755): (dir: string) => void {
+   return (dir) => {
+      gitInitSeeded(dir);
+      setHooksPathAt(dir, 'githooks');
+      const abs = path.join(dir, 'githooks', 'pre-commit');
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, body());
+      fs.chmodSync(abs, mode);
+   };
+}
+const hooksOwnCurrent = hooksOwn(() => `#!/bin/sh\n${goldenBytes('husky-fallback.sh')}\necho mine\n`);
+const hooksOwnStale = hooksOwn(() => `echo before\n${goldenBytes('husky-pnpm.sh')}echo after\n`);
+const hooksOwnBlockAtEnd = hooksOwn(() => `#!/bin/sh\necho mine\n\n${goldenBytes('husky-fallback.sh')}`);
+const hooksOwnNoFinalNewline = hooksOwn(() => '#!/bin/sh\necho mine');
+const hooksOwnNoShebang = hooksOwn(() => 'echo mine\n');
+const hooksOwnGates = hooksOwn(() => "#!/bin/sh\n'leji' validate || exit 1\n'leji' index --check || exit 1\n");
+const hooksOwn0700 = hooksOwn(() => '#!/bin/sh\necho mine\n', 0o700);
+const hooksOwnCurrentNonExec = hooksOwn(() => `#!/bin/sh\n${goldenBytes('husky-fallback.sh')}\necho mine\n`, 0o644);
+const hooksOwnMarkerOffLine2 = hooksOwn(() => '#!/bin/sh\necho mine\n# leji pre-commit (managed)\necho more\n');
+const hooksOwnStrayStart = hooksOwn(() => `#!/bin/sh\n${HOOK_START}echo mine\n\n${goldenBytes('husky-fallback.sh')}`);
+const hooksOwnDuplicates = hooksOwn(
+   () =>
+      `#!/bin/sh\n${goldenBytes('husky-fallback.sh')}${HOOK_START}${goldenBytes('husky-pnpm.sh')}echo mine\n${HOOK_END}`,
+);
+const hooksNonShell = hooksOwn(() => '#!/usr/bin/env python3\nprint("mine")\n');
+const hooksNonShellBlock = hooksOwn(() => `#!/usr/bin/env python3\n${goldenBytes('husky-fallback.sh')}print("mine")\n`);
+const hooksEnvOption = hooksOwn(() => '#!/usr/bin/env -S bash -e\necho mine\n');
+const hooksBinary = hooksOwn(() => Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0, 0, 0, 0]));
+const hooksNonUtf8 = hooksOwn(() => Buffer.from('#!/bin/sh\necho caf\xe9\n', 'latin1'));
+/** The default `.git/hooks`, holding a pre-commit of the clone's own. */
+function hooksPlainGitOwn(dir: string): void {
+   gitInitSeeded(dir);
+   const abs = path.join(dir, '.git', 'hooks', 'pre-commit');
+   fs.mkdirSync(path.dirname(abs), { recursive: true });
+   fs.writeFileSync(abs, '#!/bin/sh\necho mine\n');
+   fs.chmodSync(abs, 0o755);
+}
+/** A committed hooks dir whose pre-commit is a symlink to a shell script inside the repository. */
+function hooksSymlinkInRoot(dir: string): void {
+   gitInitSeeded(dir);
+   setHooksPathAt(dir, 'githooks');
+   fs.mkdirSync(path.join(dir, 'githooks'), { recursive: true });
+   fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+   fs.writeFileSync(path.join(dir, 'scripts', 'pre-commit.sh'), '#!/bin/sh\necho mine\n', { mode: 0o755 });
+   fs.symlinkSync('../scripts/pre-commit.sh', path.join(dir, 'githooks', 'pre-commit'));
+}
+/** The permission bits of one file (the tree records only whether one execute bit is set). */
+function permissionBits(rel: string): (dir: string) => string {
+   return (dir) => `=== ${rel} (permission bits) ===\n${(fs.statSync(path.join(dir, rel)).mode & 0o777).toString(8)}`;
+}
+/** A hook under `.git`, which the tree skips: its bytes and permission bits. */
+function snapshotPlainGitHook(dir: string): string {
+   const rel = '.git/hooks/pre-commit';
+   return `${permissionBits(rel)(dir)}\n=== ${rel} ===\n${fs.readFileSync(path.join(dir, rel), 'utf8')}`;
+}
+/** The hook's exact bytes, by hash: the tree decodes text as UTF-8, which a byte that is not would not survive. */
+function snapshotHookSha256(dir: string): string {
+   const bytes = fs.readFileSync(path.join(dir, 'githooks', 'pre-commit'));
+   return `=== githooks/pre-commit (sha256) ===\n${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+}
+/** One file's exact bytes, by hash, for the same reason. */
+function snapshotFileSha256(rel: string): (dir: string) => string {
+   return (dir) => {
+      const bytes = fs.readFileSync(path.join(dir, rel));
+      return `=== ${rel} (sha256) ===\n${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+   };
+}
+/** The written index's exact bytes, one character per byte, with its one volatile value
+ * replaced as text. The tree reads an index as parsed JSON, which holds its keys, their
+ * order and its values, and not its indentation, its escapes or its final newline. */
+function snapshotIndexBytes(rel: string): (dir: string) => string {
+   return (dir) => {
+      const text = fs.readFileSync(path.join(dir, rel)).toString('latin1');
+      return `=== ${rel} (bytes) ===\n${text.replace(/"generatedAt": "[^"]*"/, '"generatedAt": "<GENERATED_AT>"')}`;
+   };
+}
+/** A global-style absolute hooksPath pointing outside the repo: one path for the whole
+ * run, so the reported target is byte-identical across captures, and inside the run's
+ * private directory, so no other process can create it; nothing is written there. */
 function hooksOutOfRoot(dir: string): void {
    gitInitSeeded(dir);
-   setHooksPathAt(dir, '/tmp/leji-parity-oob-hooks');
+   setHooksPathAt(dir, path.join(runRoot, 'leji-parity-oob-hooks'));
 }
 /** A husky v9 repo whose managed `.husky/pre-commit` was already written (idempotency). */
 function hooksIdempotentV9(dir: string): void {
@@ -1209,6 +2011,19 @@ function badgeStale(dir: string): void {
    gitFixture('valid-badge-governed-regen')(dir);
    fs.copyFileSync(path.join(repoRoot, 'fixtures', 'badge', 'indexed.svg'), path.join(dir, 'leji-badge.svg'));
 }
+/** The same committed context layer whose `leji-badge.svg` is the canonical badge of the level
+ * it verifies at, governed, with CRLF on every line: recognized, and left as it is. */
+function badgeCanonicalCrlf(dir: string): void {
+   gitFixture('valid-badge-governed-regen')(dir);
+   fs.copyFileSync(path.join(repoRoot, 'fixtures', 'badge', 'governed.svg'), path.join(dir, 'leji-badge.svg'));
+   withCrlf(dir, 'leji-badge.svg');
+}
+/** The previous level's canonical badge with CRLF on every line: recognized, and
+ * overwritten with the current level's LF badge. */
+function badgeStaleCrlf(dir: string): void {
+   badgeStale(dir);
+   withCrlf(dir, 'leji-badge.svg');
+}
 /** A committed layer carrying a file at the badge path that is not a badge: the
  * refusal, which must leave those bytes exactly as they are in all three. */
 function badgeForeignFile(dir: string): void {
@@ -1246,6 +2061,18 @@ const BADGE_SCENARIOS: Scenario[] = [
       args: ['badge'],
    },
    { name: 'badge regenerates a stale badge', mode: 'real', setup: badgeStale, args: ['badge'] },
+   {
+      name: 'badge leaves a canonical badge with CRLF line endings as it is',
+      mode: 'real',
+      setup: badgeCanonicalCrlf,
+      args: ['badge'],
+   },
+   {
+      name: "badge replaces another level's badge with CRLF line endings",
+      mode: 'real',
+      setup: badgeStaleCrlf,
+      args: ['badge'],
+   },
    { name: 'badge refuses a foreign file', mode: 'real', setup: badgeForeignFile, args: ['badge'] },
    // A standing entry that is not a regular file inside the repository is refused as
    // the ordinary badge document at exit 2, and nothing is created through the link.
@@ -1326,11 +2153,49 @@ function outMarkerSymlinked(dir: string): void {
    fs.mkdirSync(out, { recursive: true });
    fs.symlinkSync(ESCAPE_TARGET, path.join(out, 'index.html'));
 }
+/** The example layer with a previous export at `published` that also holds a stale file,
+ * no generated chrome, and `.leji/dist` as a relative link that climbs out of the
+ * repository, enters the outside directory, steps back and names `published` again,
+ * with the sentinel outside. The export judges its output path before it generates
+ * anything, so a CLI that generated first would leave `.leji/viewer` in its tree. */
+function distOutAndBack(dir: string): void {
+   copyExample(dir);
+   nodeRun(['export', '--out', 'published'], dir);
+   fs.rmSync(path.join(dir, '.leji', 'viewer'), { recursive: true, force: true });
+   fs.writeFileSync(path.join(dir, 'published', 'stale.txt'), 'from a previous export\n');
+   fs.symlinkSync(`../../outside/../${path.basename(dir)}/published`, path.join(dir, '.leji', 'dist'));
+   plantOutsideSentinel(dir);
+}
+/** The example layer, with no generated chrome, an empty `landing`, and `via-out` linked
+ * out of the repository and back to it, with the sentinel outside. */
+function outParentOutAndBack(dir: string): void {
+   copyExample(dir);
+   if (fs.existsSync(path.join(dir, '.leji', 'viewer'))) throw new Error('the example layer carries generated chrome');
+   fs.mkdirSync(path.join(dir, 'landing'));
+   fs.symlinkSync(`../outside/../${path.basename(dir)}/landing`, path.join(dir, 'via-out'));
+   plantOutsideSentinel(dir);
+}
 /** An empty repository whose `.gitignore` is a symlink escaping the root: the ignore
  * line init merges goes through the chokepoint, so the write is refused and no layer
  * is scaffolded. */
 function gitignoreSymlinkedOutside(dir: string): void {
    fs.symlinkSync(ESCAPE_TARGET, path.join(dir, '.gitignore'));
+}
+/** An empty repository whose `.gitignore` ends in a line that is not UTF-8: init appends
+ * its line and keeps every other byte. */
+function gitignoreNotUtf8(dir: string): void {
+   fs.writeFileSync(path.join(dir, '.gitignore'), Buffer.concat([Buffer.from('node_modules/\n'), NOT_UTF8_LINE]));
+}
+/** Rewrite one file as a checkout that converts line endings hands it back: every LF
+ * as CR LF, one character per byte so no other byte changes. */
+function withCrlf(dir: string, rel: string): void {
+   const abs = path.join(dir, rel);
+   fs.writeFileSync(abs, fs.readFileSync(abs, 'latin1').replaceAll('\n', '\r\n'), 'latin1');
+}
+/** An empty directory whose `.gitignore` already holds the `.leji/` line, with CRLF:
+ * the line is recognized, so no second one is appended. */
+function gitignoreLejiLineCrlf(dir: string): void {
+   fs.writeFileSync(path.join(dir, '.gitignore'), 'node_modules/\r\n.leji/\r\n');
 }
 /** An empty repository whose leji.json name is a dangling symlink: the exclusive
  * create judges the standing entry, so this is the already-exists refusal and the
@@ -1478,11 +2343,12 @@ function managedShallowBehind(dir: string): void {
 }
 
 /** The declared source is a locator no test may reach, so `--fetch` scenarios route
- * it at git's own level. The mirror lives at a FIXED path outside the run directory
- * (the scenario env has to name it as a constant, and the tree snapshot covers the
- * run directory alone), and every capture rebuilds it from its own sibling, whose
- * commit ids the pinned dates make identical anyway. */
-const UPDATE_PIN_SOURCE = path.join(os.tmpdir(), 'leji-parity-update-pin-source');
+ * it at git's own level. The mirror lives at one path for the whole run, in the run's
+ * private directory and outside every capture's run directory: the scenario env is
+ * built once, as the module loads, so it can name only a path every capture shares,
+ * and the tree snapshot covers the run directory alone. Every capture rebuilds it from
+ * its own sibling, whose commit ids the pinned dates make identical anyway. */
+const UPDATE_PIN_SOURCE = path.join(runRoot, 'leji-parity-update-pin-source');
 function publishUpdatePinSource(dir: string): void {
    fs.rmSync(UPDATE_PIN_SOURCE, { recursive: true, force: true });
    git(dir, 'clone', '-q', '--bare', path.join(dir, 'sibling'), UPDATE_PIN_SOURCE);
@@ -1587,6 +2453,100 @@ function fetchWithoutTrackingRef(dir: string): void {
    storeWithoutWitness(dir);
    publishUpdatePinSource(dir);
    patchMountField(dir, 'trackingRef', 'refs/heads/release');
+}
+/** `fetchableHintOnly` with the run directory a git repository of its own, the usual
+ * layout for a context layer: the managed store's directory then sits inside that
+ * repository's work tree. One commit, with the pinned identity and dates. */
+function fetchableInsideRepository(dir: string): void {
+   fetchableHintOnly(dir);
+   fs.writeFileSync(path.join(dir, '.gitignore'), '.leji/\nsibling/\n');
+   git(dir, 'init', '-q', '-b', 'main');
+   git(dir, 'config', 'maintenance.auto', 'false');
+   git(dir, 'add', '-A');
+   git(dir, '-c', 'user.name=Parity Tester', '-c', 'user.email=parity@example.com', 'commit', '-q', '-m', 'host');
+}
+/** `fetchableInsideRepository`, and beside the run directory, outside the captured tree,
+ * a global git configuration holding the harness's identity and
+ * `safe.bareRepository=explicit`, under which git refuses a bare repository it finds by
+ * searching. The scenario's `envFor` names the file; the setup's own git does not read it. */
+function fetchableInsideRepositoryBareExplicit(dir: string): void {
+   fetchableInsideRepository(dir);
+   fs.writeFileSync(
+      path.join(path.dirname(dir), 'bare-repository-explicit.gitconfig'),
+      `${fs.readFileSync(realEnv.GIT_CONFIG_GLOBAL, 'utf8')}[safe]\n  bareRepository = explicit\n`,
+   );
+}
+/** `fetchableHintOnly`, and inside the run directory a repository of its own, `elsewhere`,
+ * with one commit made with the pinned identity and dates: the repository the scenario's
+ * inherited variables name. */
+function fetchableBesideElsewhere(dir: string): void {
+   fetchableHintOnly(dir);
+   const elsewhere = path.join(dir, 'elsewhere');
+   fs.mkdirSync(elsewhere);
+   git(elsewhere, 'init', '-q', '-b', 'main');
+   git(elsewhere, 'config', 'maintenance.auto', 'false');
+   commitIn(elsewhere, 'elsewhere.md');
+}
+/** What the tree skips on both sides of the store's boundary: the host's refs and the
+ * count of files under its `.git/objects`, then whether git, run in the store, takes it
+ * for a repository of its own, and that repository's refs. Every value is the same in
+ * the three captures, because the setup pins every commit. */
+function snapshotHostAndStore(dir: string): string {
+   const refs = (repo: string): string => git(repo, 'for-each-ref', '--format=%(refname)');
+   let objects = 0;
+   const count = (d: string): void => {
+      for (const it of fs.readdirSync(d, { withFileTypes: true })) {
+         if (it.isDirectory()) count(path.join(d, it.name));
+         else objects++;
+      }
+   };
+   count(path.join(dir, '.git', 'objects'));
+   const store = path.join(dir, '.leji', 'mounts', 'store', sha256hex(ACME_SOURCE));
+   const answer = spawnSync('git', ['rev-parse', '--git-dir'], { cwd: store, env: parityGitEnv, encoding: 'utf8' });
+   const own = answer.status === 0 && answer.stdout === '.\n';
+   return [
+      `=== the host's refs ===\n${refs(dir)}`,
+      `=== files under the host's .git/objects ===\n${objects}`,
+      `=== the store is a repository of its own ===\n${own}`,
+      `=== the store's refs ===\n${own ? refs(store) : '(none)'}`,
+   ].join('\n');
+}
+/** What the tree skips for `elsewhere` and the store: its refs, the count of files under
+ * its `.git/objects` and its `core.bare`, then whether git, run in the store, takes it for
+ * a repository of its own, that repository's refs, and whether the declared pin's commit
+ * is in it. Every value is the same in the three captures, because the setup pins every
+ * commit. */
+function snapshotElsewhereAndStore(dir: string): string {
+   const elsewhere = path.join(dir, 'elsewhere');
+   const refs = (repo: string): string => git(repo, 'for-each-ref', '--format=%(refname)');
+   let objects = 0;
+   const count = (d: string): void => {
+      for (const it of fs.readdirSync(d, { withFileTypes: true })) {
+         if (it.isDirectory()) count(path.join(d, it.name));
+         else objects++;
+      }
+   };
+   count(path.join(elsewhere, '.git', 'objects'));
+   const bare = spawnSync('git', ['config', '--get', 'core.bare'], {
+      cwd: elsewhere,
+      env: parityGitEnv,
+      encoding: 'utf8',
+   });
+   const store = path.join(dir, '.leji', 'mounts', 'store', sha256hex(ACME_SOURCE));
+   const answer = spawnSync('git', ['rev-parse', '--git-dir'], { cwd: store, env: parityGitEnv, encoding: 'utf8' });
+   const own = answer.status === 0 && answer.stdout === '.\n';
+   const pin =
+      own &&
+      spawnSync('git', ['cat-file', '-e', `${declaredPin(dir)}^{commit}`], { cwd: store, env: parityGitEnv }).status ===
+         0;
+   return [
+      `=== elsewhere's refs ===\n${refs(elsewhere)}`,
+      `=== files under elsewhere's .git/objects ===\n${objects}`,
+      `=== elsewhere's core.bare ===\n${bare.stdout.trim()}`,
+      `=== the store is a repository of its own ===\n${own}`,
+      `=== the store's refs ===\n${own ? refs(store) : '(none)'}`,
+      `=== the declared pin's commit is in the store ===\n${pin}`,
+   ].join('\n');
 }
 const UPDATE_PIN_FETCH_ENV = {
    GIT_CONFIG_COUNT: '1',
@@ -1715,6 +2675,16 @@ const UPDATE_PIN_SCENARIOS: Scenario[] = [
       env: UPDATE_PIN_FETCH_ENV,
    },
    {
+      name: 'mounts update-pin --json (--fetch, an entry standing at leji.json.leji-tmp is left alone)',
+      mode: 'real',
+      setup: (dir) => {
+         fetchableHintOnly(dir);
+         fs.symlinkSync('leji.json', path.join(dir, 'leji.json.leji-tmp'));
+      },
+      args: [...UP, '--fetch', '--json'],
+      env: UPDATE_PIN_FETCH_ENV,
+   },
+   {
       name: 'mounts update-pin --json (--fetch --dry-run: the store acts happen, the rewrite does not)',
       mode: 'real',
       setup: fetchableHintOnly,
@@ -1782,6 +2752,46 @@ const UPDATE_PIN_SCENARIOS: Scenario[] = [
       setup: fetchWithoutTrackingRef,
       args: [...UP, '--fetch', '--json'],
       env: UPDATE_PIN_FETCH_ENV,
+   },
+   {
+      // The store's directory inside the repository that holds the layer: the fetch lands
+      // in a bare store at its own path, and the host keeps its one branch.
+      name: "mounts update-pin --fetch --json (a layer inside a git repository: the host's .git and the store's shape)",
+      mode: 'real',
+      setup: fetchableInsideRepository,
+      args: [...UP, '--fetch', '--json'],
+      env: UPDATE_PIN_FETCH_ENV,
+      alsoSnapshot: snapshotHostAndStore,
+   },
+   {
+      // The same layout with git's safe.bareRepository=explicit in the global
+      // configuration: the store is filled and read, and the host keeps its one branch.
+      name: "mounts update-pin --fetch --json (git's safe.bareRepository=explicit: the store is filled and read)",
+      mode: 'real',
+      setup: fetchableInsideRepositoryBareExplicit,
+      args: [...UP, '--fetch', '--json'],
+      env: UPDATE_PIN_FETCH_ENV,
+      envFor: (dir) => ({ GIT_CONFIG_GLOBAL: path.join(path.dirname(dir), 'bare-repository-explicit.gitconfig') }),
+      alsoSnapshot: snapshotHostAndStore,
+   },
+   {
+      // Variables a parent can hand the run name another repository: the fetch fills the
+      // store, and that repository keeps its one commit, its objects and its configuration.
+      name: "mounts update-pin --fetch --json (inherited GIT_DIR, GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY and GIT_ALTERNATE_OBJECT_DIRECTORIES naming another repository: that repository and the store's shape)",
+      mode: 'real',
+      setup: fetchableBesideElsewhere,
+      args: [...UP, '--fetch', '--json'],
+      env: UPDATE_PIN_FETCH_ENV,
+      envFor: (dir) => {
+         const gitDir = path.join(dir, 'elsewhere', '.git');
+         return {
+            GIT_DIR: gitDir,
+            GIT_COMMON_DIR: gitDir,
+            GIT_OBJECT_DIRECTORY: path.join(gitDir, 'objects'),
+            GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(gitDir, 'objects'),
+         };
+      },
+      alsoSnapshot: snapshotElsewhereAndStore,
    },
    {
       // The best-effort command over the same source: the finding names the act, the
@@ -2174,6 +3184,17 @@ function startStubs(spec: Record<string, string>): string {
 
 const VERSION_STUB = 'echo 1.4.0';
 const OLD_VERSION_STUB = 'echo 0.9.3';
+/** A shim that prints its version and exits while a process it started still holds its
+ * stdout. That process writes a newline a second to it, so its first write after the
+ * CLI has let go of the pipe ends it (by SIGPIPE, or by the failed write where the
+ * signal is ignored); nothing ends it by process id. Its 30 turns outlast the probe's
+ * 10 s deadline. `/bin/sleep` is named by its path because the probe's PATH holds only
+ * the Node directory. */
+const HOLDER_VERSION_STUB =
+   'echo 1.4.0\n( i=0; while [ $i -lt 30 ] && /bin/sleep 1; do echo || exit 0; i=$((i+1)); done ) &\nexit 0';
+/** The same shim, exiting 3. */
+const HOLDER_FAILING_STUB =
+   'echo 1.4.0\n( i=0; while [ $i -lt 30 ] && /bin/sleep 1; do echo || exit 0; i=$((i+1)); done ) &\nexit 3';
 
 /** The bin shim a Node package manager's install puts in the tree. The `cli` probe
  * executes this file directly and never asks a package manager to run a script for it,
@@ -2193,8 +3214,12 @@ const STUBS_RESOLVABLE = startStubs({ leji: VERSION_STUB, claude: 'exit 1' });
 const STUBS_UNRESOLVABLE = startStubs({ claude: 'exit 1' });
 /** A resolvable CLI older than the minimum for the layer's spec line. */
 const STUBS_OLD = startStubs({ leji: OLD_VERSION_STUB, claude: 'exit 1' });
-/** Two launchable hosts and no `--agent`: the unresolved MCP row. */
+/** Two launchable hosts, neither reporting the server registered, and no `--agent`: the
+ * unresolved MCP row, unless the tree commits a registration. */
 const STUBS_TWO_HOSTS = startStubs({ leji: VERSION_STUB, claude: 'exit 1', codex: 'exit 1' });
+/** Two launchable hosts and no `--agent`, with the registrations the rows infer from. */
+const STUBS_TWO_ONE_REGISTERED = startStubs({ leji: VERSION_STUB, claude: 'exit 0', codex: 'exit 1' });
+const STUBS_TWO_BOTH_REGISTERED = startStubs({ leji: VERSION_STUB, claude: 'exit 0', codex: 'exit 0' });
 /** The state after the personal fixes: the host reports the server registered. */
 const STUBS_REGISTERED = startStubs({ leji: VERSION_STUB, claude: 'exit 0' });
 /** The Python and Go variants, where the runner is the manager's own. */
@@ -2244,6 +3269,20 @@ function installedHook(dir: string): void {
    fs.chmodSync(target, 0o755);
 }
 
+/** `core.hooksPath githooks`, its committed pre-commit replaced by these bytes. */
+function committedHookAt(body: () => string): (dir: string) => void {
+   return (dir) => {
+      hooksPathAt('githooks')(dir);
+      writeAt(dir, 'githooks/pre-commit', body());
+   };
+}
+
+/** A pre-commit of the clone's own in `.git/hooks`, which leji did not write. */
+function cloneHookOfItsOwn(dir: string): void {
+   writeAt(dir, '.git/hooks/pre-commit', '#!/bin/sh\necho mine\n');
+   fs.chmodSync(path.join(dir, '.git', 'hooks', 'pre-commit'), 0o755);
+}
+
 /** Enabled with the Go and Python ports: the definitions were the contract, and all
  * three implementations now satisfy it. */
 const START_PREFLIGHT_SCENARIOS_ENABLED = true;
@@ -2273,11 +3312,58 @@ const START_PREFLIGHT_STATES: [string, (dir: string) => void, string][] = [
    // Installed, but the shim itself fails: the same fail-closed row, one step later.
    ['declared, unresolvable', preflightFixture('node-declared', undefined, 'exit 1'), STUBS_UNRESOLVABLE],
    ['declared, below the spec line minimum', preflightFixture('node-declared', undefined, OLD_VERSION_STUB), STUBS_OLD],
+   // The shim answers and exits while a process it started still holds its output: the
+   // row is the shim's own exit, in both directions.
+   [
+      'declared, a process left holding the output',
+      preflightFixture('node-declared', undefined, HOLDER_VERSION_STUB),
+      STUBS_UNRESOLVABLE,
+   ],
+   [
+      'declared, a process left holding the output, exit 3',
+      preflightFixture('node-declared', undefined, HOLDER_FAILING_STUB),
+      STUBS_UNRESOLVABLE,
+   ],
    ['undeclared', preflightFixture('node-undeclared'), STUBS_RESOLVABLE],
-   ['several hosts, no --agent', preflightFixture('node-declared'), STUBS_TWO_HOSTS],
+   ['several hosts, none registered', preflightFixture('node-declared'), STUBS_TWO_HOSTS],
+   ['several hosts, Claude Code registered', preflightFixture('node-declared'), STUBS_TWO_ONE_REGISTERED],
+   ['several hosts, both registered', preflightFixture('node-declared'), STUBS_TWO_BOTH_REGISTERED],
+   // The committed `.mcp.json` names the server, so it registers Claude Code although
+   // its query fails: the MCP row is `ok` here and in the next state, deliberately.
+   ['several hosts, .mcp.json committed', preflightFixture('node-mcp-json'), STUBS_TWO_HOSTS],
    ['.mcp.json present', preflightFixture('node-mcp-json'), STUBS_RESOLVABLE],
    ['hook shared via husky', preflightFixture('husky', hooksPathAt('.husky/_')), STUBS_RESOLVABLE],
    ['hooksPath inside the worktree', preflightFixture('githooks', hooksPathAt('githooks')), STUBS_RESOLVABLE],
+   // The committed hook's bytes are written by the state itself, after the commit: the
+   // block copied from its golden, the gates written out by hand, a Python hook.
+   [
+      'hooksPath inside the worktree, the block merged',
+      preflightFixture(
+         'githooks',
+         committedHookAt(() => `#!/bin/sh\n${goldenBytes('husky-npm.sh')}\necho mine\n`),
+      ),
+      STUBS_RESOLVABLE,
+   ],
+   [
+      'hooksPath inside the worktree, the gates without the block',
+      preflightFixture(
+         'githooks',
+         committedHookAt(
+            () =>
+               "#!/bin/sh\n'npx' '--no-install' '@leji-org/leji' validate || exit 1\n'npx' '--no-install' '@leji-org/leji' index --check || exit 1\n",
+         ),
+      ),
+      STUBS_RESOLVABLE,
+   ],
+   [
+      'hooksPath inside the worktree, a Python hook carrying the block',
+      preflightFixture(
+         'githooks',
+         committedHookAt(() => `#!/usr/bin/env python3\n${goldenBytes('husky-npm.sh')}print("mine")\n`),
+      ),
+      STUBS_RESOLVABLE,
+   ],
+   ['a clone hook of its own', preflightFixture('node-declared', cloneHookOfItsOwn), STUBS_RESOLVABLE],
    ['after the fixes', preflightFixture('node-mcp-json', installedHook), STUBS_REGISTERED],
    ['uv', preflightFixture('python-uv'), STUBS_UV],
    ['go tool', preflightFixture('go-tool'), STUBS_GO],
@@ -2303,7 +3389,83 @@ const START_PREFLIGHT_SCENARIOS: Scenario[] = [
       args: ['start', '--agent', 'bogus', '--json'],
       env: { PATH: STUBS_RESOLVABLE },
    },
+   // A root named with a space, inspected from the directory above it: each fix names
+   // that root single-quoted, so it runs as printed.
+   {
+      name: 'doctor --root (a root named with a space, several hosts, none registered)',
+      mode: 'real',
+      setup: (dir) => {
+         fs.mkdirSync(path.join(dir, 'a b'));
+         preflightFixture('node-declared')(path.join(dir, 'a b'));
+      },
+      args: ['doctor', '--root', 'a b'],
+      env: { PATH: STUBS_TWO_HOSTS },
+   },
+   // A hooks path holding a character outside ASCII: each document writes it as itself,
+   // in UTF-8.
+   ...(['start', 'doctor'] as const).map(
+      (command): Scenario => ({
+         name: `${command} --json (a hooks path holding a character outside ASCII)`,
+         mode: 'real',
+         setup: preflightFixture('node-declared', hooksPathAt('gitöhooks')),
+         args: [command, '--json'],
+         env: { PATH: STUBS_RESOLVABLE },
+      }),
+   ),
 ];
+
+// --- control characters, and names a shell would read, in `leji start` and `leji doctor`
+// The boot profile's name and git's report of the hooks path reach the terminal with
+// every control character written as an escape, and each printed command passes each
+// word as one argument. Each scenario pins whichever form the host's platform prints,
+// the same in the three CLIs.
+
+/** Enabled with the Go and Python ports: the definitions were the contract, and all
+ * three implementations now satisfy it. The scenarios run with the start preflight ones. */
+const CONTROL_TEXT_START_SCENARIOS_ENABLED = true;
+
+/** The manifest's bootProfilePath set to `name` after the fixture's commit; `present`
+ * renames the boot profile to it. */
+function bootProfileAt(name: string, present: boolean): (dir: string) => void {
+   return (dir) => {
+      const at = path.join(dir, 'leji.json');
+      const manifest = JSON.parse(fs.readFileSync(at, 'utf8')) as Record<string, unknown>;
+      manifest.bootProfilePath = name;
+      fs.writeFileSync(at, JSON.stringify(manifest, null, 2) + '\n');
+      if (present) fs.renameSync(path.join(dir, 'docs', 'boot-profile.md'), path.join(dir, name));
+   };
+}
+
+const CONTROL_BOOT_MISSING = 'a boot profile path holding control characters, naming no file';
+const controlBootMissing = preflightFixture(
+   'node-declared',
+   bootProfileAt('docs/boot\u001b[2J\t\u007f\u009bprofile.md', false),
+);
+
+const CONTROL_HOOKS_AND_NAME = 'control characters in the hooks path, and a boot profile name the shell would read';
+/** The hooks path holds control characters, and the boot profile is named with control
+ * characters and a `$`, so the escape and the single-quoted prompt are pinned together. */
+const controlHooksAndName = preflightFixture('node-declared', (dir) => {
+   hooksPathAt('git\u001b[31mhooks\u007f\u009b')(dir);
+   bootProfileAt('docs/boot\u007f\u009b$x-profile.md', true)(dir);
+});
+
+const CONTROL_TEXT_START_SCENARIOS: Scenario[] = [
+   ...startCases(CONTROL_BOOT_MISSING, controlBootMissing, STUBS_RESOLVABLE),
+   ...doctorCases(CONTROL_BOOT_MISSING, controlBootMissing, STUBS_RESOLVABLE),
+   ...startCases(CONTROL_HOOKS_AND_NAME, controlHooksAndName, STUBS_RESOLVABLE),
+   ...doctorCases(CONTROL_HOOKS_AND_NAME, controlHooksAndName, STUBS_RESOLVABLE),
+   // The arguments after `--` take the same quoting as the prompt: a trailing backslash,
+   // and a single quote, a double quote, a `;` and a command substitution.
+   {
+      name: `start -- host arguments a shell would read (${CONTROL_HOOKS_AND_NAME})`,
+      mode: 'real',
+      setup: controlHooksAndName,
+      args: ['start', '--', '--model', 'opus', 'x\\', 'a\'b"c; $(touch marker)'],
+      env: { PATH: STUBS_RESOLVABLE },
+   },
+];
+if (CONTROL_TEXT_START_SCENARIOS_ENABLED) START_PREFLIGHT_SCENARIOS.push(...CONTROL_TEXT_START_SCENARIOS);
 
 // --- hand-off to a repository's own CLI (fixtures/handoff) --------------------
 // What the three CLIs can be compared on here is the NON-delegating outcome only: a
@@ -2364,6 +3526,84 @@ const HANDOFF_SCENARIOS: Scenario[] = [
    },
 ];
 
+// --- a repository where git gives no answer ------------------------------------
+// Where a `.git` entry stands and git is missing or fails, the outputs that say whether
+// the root is in a repository say that git gave no answer, and `conformance` reports its
+// `git` item `unknown`. A directory with no `.git` reads as not a repository, as the
+// neutral scenarios on an uncommitted layer show, and so does one whose `.git` is a file
+// naming a directory that is not there.
+
+/** A stub directory as `startStubs` writes it, whose `git` is this script in place of the
+ * link to the real one, or is not there at all. */
+function stubsWithGit(spec: Record<string, string>, git: string | null): string {
+   const dir = startStubs(spec);
+   fs.rmSync(path.join(dir, 'git'));
+   if (git !== null) fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh\n${git}\n`, { mode: 0o755 });
+   return dir;
+}
+/** The host stubs of the `declared, resolvable` state, with no git among them. */
+const STUBS_RESOLVABLE_NO_GIT = stubsWithGit({ leji: VERSION_STUB, claude: 'exit 1' }, null);
+/** Nothing but a `git` that exits 1 and prints nothing. */
+const STUBS_GIT_FAILS = stubsWithGit({}, 'exit 1');
+
+/** The example layer as a copied linked worktree whose repository did not come along: its
+ * `.git` is a file naming a directory that is not there. */
+function gitfileToNowhere(dir: string): void {
+   copyExample(dir);
+   fs.writeFileSync(path.join(dir, '.git'), 'gitdir: ../main/.git/worktrees/repo\n');
+}
+
+const GIT_NO_ANSWER_SCENARIOS: Scenario[] = [
+   // A committed layer, in the default environment, whose PATH holds no git.
+   { name: 'validate --json (a repository, no git on the path)', setup: gitLayer, args: ['validate', '--json'] },
+   { name: 'validate (a repository, no git on the path)', setup: gitLayer, args: ['validate'] },
+   { name: 'conformance --json (a repository, no git on the path)', setup: gitLayer, args: ['conformance', '--json'] },
+   {
+      name: 'conformance --explain (a repository, no git on the path)',
+      setup: gitLayer,
+      args: ['conformance', '--explain'],
+   },
+   { name: 'changelog check (a repository, no git on the path)', setup: gitLayer, args: ['changelog', 'check'] },
+   { name: 'ci --hooks (a repository, no git on the path)', setup: gitLayer, args: ['ci', '--hooks'] },
+   { name: 'badge --json (a repository, no git on the path)', setup: gitLayer, args: ['badge', '--json'] },
+   // The `declared, resolvable` start state with its own host stubs and no git: only the
+   // Git hook row reads differently from `doctor --json (declared, resolvable)`.
+   {
+      name: 'doctor --json (a repository, no git on the path)',
+      mode: 'real',
+      setup: preflightFixture('node-declared'),
+      args: ['doctor', '--json'],
+      env: { PATH: STUBS_RESOLVABLE_NO_GIT },
+   },
+   // The same committed layer, with a PATH that holds only a `git` that exits 1.
+   {
+      name: 'validate --json (a repository, git fails)',
+      setup: gitLayer,
+      args: ['validate', '--json'],
+      env: { PATH: STUBS_GIT_FAILS },
+   },
+   {
+      name: 'conformance --json (a repository, git fails)',
+      setup: gitLayer,
+      args: ['conformance', '--json'],
+      env: { PATH: STUBS_GIT_FAILS },
+   },
+   // Not a repository, in the real environment: the `git` item fails as it does for a
+   // directory with no `.git`.
+   {
+      name: 'validate --json (a .git file that names a missing directory)',
+      mode: 'real',
+      setup: gitfileToNowhere,
+      args: ['validate', '--json'],
+   },
+   {
+      name: 'conformance --json (a .git file that names a missing directory)',
+      mode: 'real',
+      setup: gitfileToNowhere,
+      args: ['conformance', '--json'],
+   },
+];
+
 /** A fixture working copy with every seed its `expected.json` declares materialized,
  * for the self-managed `.leji/.gitignore` family. The three per-SDK harnesses each
  * answer the fixture's declared questions against their own constants; what only a
@@ -2403,10 +3643,59 @@ function lejiOutsideDir(dir: string): string {
  * vacuously. With it, every capture carries one known entry, so the comparison is
  * demonstrably live, and an SDK that wrote through the refused link adds a second. */
 function plantLejiOutside(dir: string): void {
+   plantOutsideSentinel(dir);
+   fs.symlinkSync('../outside', path.join(dir, '.leji'));
+}
+/** The tool's own `.leji/.gitignore`, `*` with CRLF: recognized, so no notice. */
+function plantLejiIgnoreCrlf(dir: string): void {
+   fs.mkdirSync(path.join(dir, '.leji'), { recursive: true });
+   fs.writeFileSync(path.join(dir, '.leji', '.gitignore'), '*\r\n');
+}
+
+/** The outside directory beside the run directory, holding the one known entry. */
+function plantOutsideSentinel(dir: string): void {
    const outside = lejiOutsideDir(dir);
    fs.mkdirSync(outside, { recursive: true });
    fs.writeFileSync(path.join(outside, 'sentinel.txt'), 'outside the repository\n');
-   fs.symlinkSync('../outside', path.join(dir, '.leji'));
+}
+
+/** The example layer with one `machine` path spelled with a trailing slash, and the file
+ * it named replaced by a committed relative link to `target`, which does not exist. */
+function slashedMachinePath(field: 'indexPath' | 'changelogPath', target: string): (dir: string) => void {
+   return (dir) => {
+      copyExample(dir);
+      const mp = path.join(dir, 'leji.json');
+      const m = JSON.parse(fs.readFileSync(mp, 'utf8'));
+      const rel: string = m.machine[field];
+      m.machine[field] = `${rel}/`;
+      fs.writeFileSync(mp, JSON.stringify(m, null, 2) + '\n');
+      const abs = path.join(dir, ...rel.split('/'));
+      fs.rmSync(abs);
+      fs.symlinkSync(target, abs);
+   };
+}
+
+/** The slashed index path over a link to a missing file beside the repository, with the
+ * sentinel there, so a write through the link shows in the outside snapshot. */
+function slashedIndexPathOut(dir: string): void {
+   slashedMachinePath('indexPath', '../../outside/planted.json')(dir);
+   plantOutsideSentinel(dir);
+}
+
+/** The example layer with the file at its index path replaced by a relative link that
+ * climbs out of the repository, enters the outside directory, steps back and names a
+ * file in the repository again, with the sentinel outside: the link leads back inside
+ * only by passing outside, so a write through it must be refused. */
+function indexPathOutAndBack(dir: string): void {
+   copyExample(dir);
+   const m = JSON.parse(fs.readFileSync(path.join(dir, 'leji.json'), 'utf8'));
+   const rel: string = m.machine.indexPath;
+   const parent = path.posix.dirname(rel);
+   const climb = '../'.repeat(rel.split('/').length);
+   const abs = path.join(dir, ...rel.split('/'));
+   fs.rmSync(abs);
+   fs.symlinkSync(`${climb}outside/../${path.basename(dir)}/${parent}/index-elsewhere.json`, abs);
+   plantOutsideSentinel(dir);
 }
 
 /** Scenario (E)'s evidence, which `snapshot(dir)` cannot reach: what the refused target
@@ -2425,6 +3714,358 @@ function plantIgnoreSymlink(dir: string): void {
    fs.writeFileSync(path.join(dir, 'decoy.txt'), 'not the ignore file\n');
    fs.mkdirSync(path.join(dir, '.leji'), { recursive: true });
    fs.symlinkSync('../decoy.txt', path.join(dir, '.leji', '.gitignore'));
+}
+
+// --- hand-written frontmatter, read alike by the three readers ---
+
+/** A document at `rel` whose frontmatter holds `lines`, under one heading. */
+function writeFrontmatter(dir: string, rel: string, lines: string[]): void {
+   const heading = path.posix.basename(rel, '.md');
+   fs.writeFileSync(path.join(dir, ...rel.split('/')), ['---', ...lines, '---', '', `# ${heading}`, ''].join('\n'));
+}
+
+/** Explicit `!!timestamp`, `!!binary` and `!!set` tags, as values and as keys. The three
+ * readers read a tagged scalar as its text and a tagged mapping as that mapping, so each
+ * finding quotes the same key or value, in any time zone, and also under a `%YAML 1.1`
+ * directive, whose schema has tags of its own by these names. */
+function explicitTags(dir: string): void {
+   copyExample(dir);
+   const profile = (n: number) => [`id: tag-${n}`, `name: Tag ${n}`, 'role: reviewer', 'inherits: core'];
+   writeFrontmatter(dir, 'docs/agents/tag-1.md', [...profile(1), 'purpose: !!timestamp 2001-01-01']);
+   writeFrontmatter(dir, 'docs/agents/tag-2.md', [...profile(2), 'purpose: !!binary aGk=']);
+   writeFrontmatter(dir, 'docs/agents/tag-3.md', [
+      ...profile(3),
+      'purpose: Tagged keys.',
+      '? !!timestamp 2001-01-01',
+      ': a',
+      '? !!timestamp 2001-12-14t21:59:43.10-05:00',
+      ': b',
+      '? !!timestamp 2001-12-14 21:59:43',
+      ': c',
+      '? !!binary aGk=',
+      ': d',
+      '? !!timestamp x',
+      ': e',
+   ]);
+   writeFrontmatter(dir, 'docs/agents/tag-4.md', [...profile(4), 'purpose: A set as a key.', '? !!set {a, b}', ': a']);
+   writeFrontmatter(dir, 'docs/agents/tag-5.md', [
+      ...profile(5),
+      'purpose: One key twice.',
+      '? !!timestamp 2001-01-01',
+      ': a',
+      '2001-01-01: b',
+   ]);
+   // Words the core schema types when no tag is written: under these tags each is its text.
+   writeFrontmatter(dir, 'docs/agents/tag-6.md', [
+      'id: tag-6',
+      'name: !!binary 1234',
+      'role: reviewer',
+      'inherits: core',
+      'purpose: !!timestamp true',
+   ]);
+   writeFrontmatter(dir, 'docs/agents/tag-7.md', [
+      ...profile(7),
+      'purpose: Typed words as keys.',
+      '? !!binary 0x1f',
+      ': a',
+      '? !!timestamp 1e3',
+      ': b',
+      '? !!binary TRUE',
+      ': c',
+      '? !!timestamp null',
+      ': d',
+      '? !!binary ~',
+      ': e',
+   ]);
+   [
+      '!!timestamp 2001-01-01',
+      '!!timestamp 2001-12-14t21:59:43.10-05:00',
+      '!!timestamp 2001-12-14 21:59:43',
+      '!!timestamp x',
+      '!!binary aGk=',
+      '!!set {a, b}',
+      '!!set {a: 1}',
+      '!!timestamp true',
+      '!!binary 1234',
+      '!!binary',
+      '!!timestamp "0x1f"',
+   ].forEach((kind, i) => writeFrontmatter(dir, `docs/domain/tag-kind-${i + 1}.md`, [`kind: ${kind}`]));
+   // A directive document opens with `--- !!map`, since a bare `---` line would end the
+   // frontmatter.
+   const yaml11 = ['%YAML 1.1', '--- !!map'];
+   writeFrontmatter(dir, 'docs/agents/tag-8.md', [
+      ...yaml11,
+      ...profile(8),
+      'purpose: !!binary aGk=',
+      '? !!binary aGk=',
+      ': a',
+      '? !!timestamp 2001-01-01',
+      ': b',
+   ]);
+   ['!!binary aGk=', '!!set {a: 1}', '!!set {a, b}'].forEach((kind, i) =>
+      writeFrontmatter(dir, `docs/domain/tag-kind-${i + 12}.md`, [...yaml11, `kind: ${kind}`]),
+   );
+}
+
+/** Plain words whose type the three readers must agree on, then three leading-zero
+ * runs and a long one. The SDKs' frontmatter suites check the same profile. */
+const PLAIN_WORDS = [
+   ...['08', '09', '0o17', '0o0', '0b11', '0b0', '-0b11', '+0b11', '-0x1f', '+0x1f'],
+   ...['1_000', '1__', '0_7', '0_', '-1_0', '0x1_f', '0b1_1'],
+   ...['-.5', '+.5', '1e3', '1E3', '1e+3', '1e-3', '1.5e3', '1.e3', '.5e3', '1e999'],
+   ...['1_0.5', '1_.', '1._', '1.5_', '.5_', '1_000.5e+3'],
+   ...['.inf', '.Inf', '.INF', '-.inf', '+.inf', '-.Inf', '+.INF', '.nan', '.NaN', '.NAN'],
+   ...['1:30', '12:30:45', '1:5', '1:59', '-1:30', '+1:30', '1_0:30', '1:30.5', '1:30.', '0:30.5', '0:30.'],
+   ...['1:2:3.4', '10:10', '100:00', '<<', '=', '0e0'],
+   ...['0123', '017', '-017', `${'0'.repeat(4400)}17`],
+];
+
+/** The words as a profile's owners, and eleven of them as governed documents' kind. */
+function plainWords(dir: string): void {
+   copyExample(dir);
+   writeFrontmatter(dir, 'docs/agents/plain-words.md', [
+      'id: plain-words',
+      'name: Plain words',
+      'role: reviewer',
+      'inherits: core',
+      'owners:',
+      ...PLAIN_WORDS.map((word) => `  - ${word}`),
+   ]);
+   const kinds = ['017', '0o17', '08', '1e3', '-.5', '0b11', '1_000', '1:30', '.inf', '1e999', '<<'];
+   kinds.forEach((kind, i) => {
+      writeFrontmatter(dir, `docs/domain/kind-${String(i + 1).padStart(2, '0')}.md`, [`kind: ${kind}`]);
+   });
+}
+
+/** A governed document whose summary and owners hold words no reader types. */
+function plainSummary(dir: string): void {
+   copyExample(dir);
+   writeFrontmatter(dir, 'docs/domain/plain-summary.md', ['summary: 0b_', 'owners:', '  - 0x_', '  - 1:30']);
+}
+
+/** A profile extending the example's core whose name holds U+0001. */
+function controlCharacter(dir: string): void {
+   copyExample(dir);
+   writeFrontmatter(dir, 'docs/agents/control-character.md', [
+      'id: control-character',
+      'name: Con\u0001trol',
+      'role: reviewer',
+      'inherits: core',
+   ]);
+}
+
+/** Nine profiles, each extending the example's core with keys the three readers must
+ * spell and compare alike. */
+function mappingKeys(dir: string): void {
+   copyExample(dir);
+   const extra = [
+      ['false: a', '0e0: b'],
+      ['0: a', '"0": b'],
+      ['null: a', '"": b'],
+      ['true: a', '"true": b'],
+      ['1e3: a', '"1000": b'],
+      ['-0.0: a', '0: b'],
+      ['017: a', '15: b'],
+      ['[a, b]: a'],
+      ['true: a', '1e6: b', 'null: c'],
+   ];
+   extra.forEach((lines, i) => {
+      const n = i + 1;
+      writeFrontmatter(dir, `docs/agents/key-${n}.md`, [
+         `id: key-${n}`,
+         `name: Key ${n}`,
+         'role: reviewer',
+         'purpose: Mapping keys.',
+         'inherits: core',
+         ...lines,
+      ]);
+   });
+}
+
+/** A cycle in a profile and in a governed document, anchors ten to a level to level 6,
+ * an alias to a scalar, a sequence nested 100 deep (101 levels with the frontmatter's
+ * own mapping), and an alias chain of 1,200 entries as a governed document's kind. */
+function aliasesAndDepth(dir: string): void {
+   copyExample(dir);
+   const profile = (n: number) => [`id: alias-${n}`, `name: Alias ${n}`, 'role: reviewer', 'inherits: core'];
+   const copies = (count: number, item: string) => `[${Array<string>(count).fill(item).join(', ')}]`;
+   const laughs = [`l0: &l0 ${copies(10, 'x')}`];
+   for (let i = 1; i <= 6; i++) laughs.push(`l${i}: &l${i} ${copies(10, `*l${i - 1}`)}`);
+   const chain = ['a0: &a0 x'];
+   for (let i = 1; i <= 1200; i++) chain.push(`a${i}: &a${i} [*a${i - 1}]`);
+   writeFrontmatter(dir, 'docs/agents/alias-1.md', [...profile(1), 'owners: &a [*a]']);
+   writeFrontmatter(dir, 'docs/domain/alias-2.md', ['kind: &a [*a]']);
+   writeFrontmatter(dir, 'docs/agents/alias-3.md', [...profile(3), ...laughs]);
+   writeFrontmatter(dir, 'docs/agents/alias-4.md', [...profile(4), 'owners: [&o Jo, *o]']);
+   writeFrontmatter(dir, 'docs/agents/alias-5.md', [...profile(5), `purpose: ${'['.repeat(100)}x${']'.repeat(100)}`]);
+   writeFrontmatter(dir, 'docs/domain/alias-6.md', [...chain, 'kind: *a1200']);
+}
+
+/** Three profiles nested deeper than a YAML library composes: 10,001 block sequences,
+ * past every library; 3,000, past the TypeScript and Python ones; and 800 flow
+ * sequences, past the Python one and, by what the process has read, the TypeScript one. */
+function nestedPastLibraries(dir: string): void {
+   copyExample(dir);
+   const profile = (n: number) => [`id: nested-${n}`, `name: Nested ${n}`, 'role: reviewer', 'inherits: core'];
+   writeFrontmatter(dir, 'docs/agents/nested-1.md', [...profile(1), 'purpose:', `${'- '.repeat(10001)}x`]);
+   writeFrontmatter(dir, 'docs/agents/nested-2.md', [...profile(2), 'purpose:', `${'- '.repeat(3000)}x`]);
+   writeFrontmatter(dir, 'docs/agents/nested-3.md', [...profile(3), `purpose: ${'['.repeat(800)}x${']'.repeat(800)}`]);
+}
+
+/** Five governed documents: three whose frontmatter block the readers refuse in the
+ * same words (no closing fence, a sequence, a cycle), one whose block parses, and one
+ * with no block. */
+function documentFrontmatter(dir: string): void {
+   copyExample(dir);
+   const domain = path.join(dir, 'docs', 'domain');
+   fs.writeFileSync(path.join(domain, 'frontmatter-open.md'), '---\nid: frontmatter-open\nsummary: Open.\n\n# Open\n');
+   writeFrontmatter(dir, 'docs/domain/frontmatter-list.md', ['- one', '- two']);
+   writeFrontmatter(dir, 'docs/domain/frontmatter-cycle.md', ['kind: &a [*a]']);
+   writeFrontmatter(dir, 'docs/domain/frontmatter-valid.md', [
+      'id: frontmatter-valid',
+      'summary: A block that parses.',
+   ]);
+   fs.writeFileSync(path.join(domain, 'frontmatter-none.md'), '# None\n\nNo block.\n');
+}
+
+// Escapes, so no editor or tool can normalize the two spellings into one string.
+const HORIZON_NFC = 'p-caf\u{e9}.md';
+const HORIZON_NFD = 'p-cafe\u{301}.md';
+
+interface HorizonFileSystem {
+   caseFolds: boolean;
+   nfdOpensNfc: boolean;
+   symlinks: boolean;
+   hardLinks: boolean;
+}
+let horizonFileSystemMemo: HorizonFileSystem | undefined;
+/** What this machine's file system does with a spelling, measured once per run on files
+ * written for the purpose, so the three captures build one context layer. */
+function horizonFileSystem(): HorizonFileSystem {
+   if (horizonFileSystemMemo) return horizonFileSystemMemo;
+   const dir = mkAbs('leji-parity-horizon-fs-');
+   const sameFile = (a: string, b: string): boolean => {
+      const x = fs.statSync(path.join(dir, a), { bigint: true, throwIfNoEntry: false });
+      const y = fs.statSync(path.join(dir, b), { bigint: true, throwIfNoEntry: false });
+      return x !== undefined && y !== undefined && x.dev === y.dev && x.ino === y.ino;
+   };
+   const can = (act: () => void): boolean => {
+      try {
+         act();
+         return true;
+      } catch {
+         return false;
+      }
+   };
+   fs.writeFileSync(path.join(dir, 'case.md'), 'a');
+   fs.writeFileSync(path.join(dir, HORIZON_NFC), 'a');
+   horizonFileSystemMemo = {
+      caseFolds: sameFile('case.md', 'CASE.md'),
+      nfdOpensNfc: sameFile(HORIZON_NFC, HORIZON_NFD),
+      symlinks: can(() => fs.symlinkSync('case.md', path.join(dir, 'link.md'))),
+      hardLinks: can(() => fs.linkSync(path.join(dir, 'case.md'), path.join(dir, 'hard.md'))),
+   };
+   return horizonFileSystemMemo;
+}
+/** A seeded context layer for the one review horizon rule: on intent documents, every
+ * value the rule decides; a record and a profile whose horizons keep their own checks;
+ * and one profile file reaching the category scan under each other spelling the file
+ * system here allows (a spelling it does not allow is left out, never written as a
+ * missing file). The only horizons are 2020-01-01, 2026-02-30 and 2999-01-01, so the
+ * output is the same for any current date from 2026-03-01 to late 2998. */
+function horizonLayer(dir: string): void {
+   seedLayer(dir);
+   const can = horizonFileSystem();
+   const write = (rel: string, text: string): void => {
+      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(dir, rel), text);
+   };
+   const link = (target: string, rel: string): void => {
+      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      fs.symlinkSync(target, path.join(dir, rel));
+   };
+   const horizon = (value: string): string => `freshness:\n  reviewAfter:${value === '' ? '' : ` ${value}`}\n`;
+   const doc = (title: string, value: string): string => `---\ntitle: ${title}\n${horizon(value)}---\n\n# ${title}\n`;
+   const profile = (id: string): string =>
+      `---\nid: ${id}\nname: ${id}\nrole: ${id}\nrequiredRead:\n  - docs/boot-profile.md\nmustAskWhen:\n  - never\n${horizon('"2020"')}---\n\n# ${id}\n`;
+   const values: [string, string][] = [
+      ['year', '"2020"'],
+      ['year-month', '2026-06'],
+      ['year-month-ahead', '2027-06'],
+      ['unpadded', '"2020-1-5"'],
+      ['month-13', '"2020-13-45"'],
+      ['february-30', '"2026-02-30"'],
+      ['date-time', '"2020-01-01T00:00:00Z"'],
+      ['empty', '""'],
+      ['text', '"x"'],
+      ['number', '2020'],
+      ['past', '2020-01-01'],
+      ['future', '2999-01-01'],
+      ['no-value', ''],
+      ['final-newline', '"2020-01-01\\n"'],
+      ['non-ascii-year', '"\u{662}\u{660}\u{662}\u{660}-01-01"'],
+   ];
+   for (const [name, value] of values) write(`docs/domain/${name}.md`, doc(name, value));
+   write(
+      'docs/domain/year-record.md',
+      `---\nkind: record\ndate: 2026-07-01\n${horizon('"2020"')}---\n\n# Year record\n`,
+   );
+   write('docs/agents/year-profile.md', profile('year-profile'));
+   // The profiles directory declared with an inner `./`, and a category entry over a
+   // directory below it; the other profiles there stay outside the categories.
+   write('docs/agents/cat/p-x.md', profile('p-x'));
+   const agents: Record<string, string> = {
+      'r-dot': 'docs/domain/./p-dot.md',
+      'r-slash': 'docs/domain//p-slash.md',
+      'r-fe': 'docs/extra/p-fe.md',
+      'r-lead': 'docs/extra/p-lead.md',
+   };
+   const entries = ['docs/agents/cat/', 'docs/extra/./p-fe.md', './docs/extra/p-lead.md', 'docs/agents//p-in.md'];
+   write('docs/domain/p-dot.md', profile('p-dot'));
+   write('docs/domain/p-slash.md', profile('p-slash'));
+   write('docs/extra/p-fe.md', profile('p-fe'));
+   write('docs/extra/p-lead.md', profile('p-lead'));
+   write('docs/agents/p-in.md', profile('p-in'));
+   if (can.caseFolds) {
+      agents['r-case'] = 'docs/domain/P-Case.md';
+      write('docs/domain/p-case.md', profile('p-case'));
+      entries.push('docs/Agents/p-in-case.md');
+      write('docs/agents/p-in-case.md', profile('p-in-case'));
+   }
+   if (can.nfdOpensNfc) {
+      agents['r-nfd'] = `docs/domain/${HORIZON_NFD}`;
+      write(`docs/domain/${HORIZON_NFC}`, profile('p-cafe'));
+   }
+   if (can.symlinks) {
+      agents['r-link'] = 'docs/shelf/p-link.md';
+      write('docs/domain/p-linked.md', profile('p-linked'));
+      link('../domain/p-linked.md', 'docs/shelf/p-link.md');
+      agents['r-rtarget'] = 'docs/shelf/p-rtarget.md';
+      write('docs/shelf/p-rtarget.md', profile('p-rtarget'));
+      link('../shelf/p-rtarget.md', 'docs/links/p-rlink.md');
+      entries.push('docs/links/p-rlink.md');
+      // Not a profile: a link to an intent document outside the categories.
+      write('docs/outside/n-target.md', doc('n-target', '"2020"'));
+      link('../outside/n-target.md', 'docs/links/n-link.md');
+      entries.push('docs/links/n-link.md');
+   }
+   if (can.hardLinks) {
+      agents['r-hard'] = 'docs/shelf/p-hard-src.md';
+      write('docs/shelf/p-hard-src.md', profile('p-hard'));
+      fs.linkSync(path.join(dir, 'docs/shelf/p-hard-src.md'), path.join(dir, 'docs/domain/p-hard.md'));
+   }
+   const mp = path.join(dir, 'leji.json');
+   const m = JSON.parse(fs.readFileSync(mp, 'utf8')) as {
+      machine?: Record<string, string>;
+      agents?: Record<string, string>;
+      categories: { domain: { indexes: string[] } };
+   };
+   m.machine = { ...(m.machine ?? {}), agentProfilesPath: 'docs/./agents/' };
+   m.agents = { ...(m.agents ?? {}), ...agents };
+   fs.writeFileSync(mp, `${JSON.stringify(m, null, 2)}\n`);
+   const ip = path.join(dir, m.categories.domain.indexes[0]);
+   const block = entries.map((e) => `- path: ${e}`).join('\n');
+   fs.writeFileSync(ip, `${fs.readFileSync(ip, 'utf8')}\n\`\`\`leji-index\n${block}\n\`\`\`\n`);
 }
 
 const SCENARIOS: Scenario[] = [
@@ -2462,6 +4103,155 @@ const SCENARIOS: Scenario[] = [
       setup: seedLayer,
       args: ['agent', '--name', 'default', '--json'],
    },
+   // The core profile's first requiredRead entry and the boot profile's profiles directory.
+   {
+      name: 'adopt --yes (boot-profile and agents names taken: the core profile lists the chosen boot profile)',
+      setup: takenScaffoldNames,
+      args: ['adopt', '--yes'],
+   },
+   // The new profile's two requiredRead entries on an adopted layer with moved names.
+   {
+      name: "agent (after an adopt over taken names: the manifest's boot profile and the core profile's path)",
+      setup: (d) => {
+         takenScaffoldNames(d);
+         nodeRun(['adopt', '--yes'], d);
+      },
+      args: ['agent', '--name', 'porter'],
+   },
+   // The entries read from the manifest's own boot path and from a profile bound outside the directory.
+   {
+      name: 'agent (boot profile moved by hand, core profile bound only through agents)',
+      setup: (d) => {
+         seedLayer(d);
+         fs.renameSync(path.join(d, 'docs', 'boot-profile.md'), path.join(d, 'docs', 'boot.md'));
+         fs.mkdirSync(path.join(d, 'docs', 'roles'));
+         fs.renameSync(path.join(d, 'docs', 'agents', 'core.md'), path.join(d, 'docs', 'roles', 'base.md'));
+         const mp = path.join(d, 'leji.json');
+         const m = JSON.parse(fs.readFileSync(mp, 'utf8')) as Record<string, unknown>;
+         m.bootProfilePath = 'docs/boot.md';
+         const out: Record<string, unknown> = {};
+         for (const [key, value] of Object.entries(m)) {
+            if (key === 'owners') out.agents = { base: 'docs/roles/base.md' };
+            out[key] = value;
+         }
+         fs.writeFileSync(mp, JSON.stringify(out, null, 2) + '\n');
+      },
+      args: ['agent', '--name', 'porter'],
+   },
+   // The second entry when two profiles declare `id: core`: the default.
+   {
+      name: 'agent (two profiles with id core: the second entry stays the default)',
+      setup: (d) => {
+         seedLayer(d);
+         fs.copyFileSync(path.join(d, 'docs', 'agents', 'core.md'), path.join(d, 'docs', 'agents', 'twin.md'));
+      },
+      args: ['agent', '--name', 'porter'],
+   },
+   // The second entry when the only core profile is not valid UTF-8: the strict decode passes it over.
+   {
+      name: 'agent (a core profile that is not valid UTF-8 is passed over)',
+      setup: (d) => {
+         seedLayer(d);
+         const base = path.join(d, 'docs', 'agents', 'base.md');
+         fs.renameSync(path.join(d, 'docs', 'agents', 'core.md'), base);
+         fs.appendFileSync(base, Buffer.from([0xff, 0xfe, 0x0a]));
+      },
+      args: ['agent', '--name', 'porter'],
+   },
+   // The boot profile's profiles-directory and index names, as the manifest declares them.
+   {
+      name: 'adopt --yes (every scaffold name taken: the boot profile names the profiles directory and index the manifest declares)',
+      setup: everyScaffoldNameTaken,
+      args: ['adopt', '--yes'],
+   },
+   // The archive, the rewired entrypoint and the manifest's vendorAdapters.
+   {
+      name: 'adopt --yes --wire-adapters (a CLAUDE.md that redirects to the older boot file is migrated and rewired to the chosen one)',
+      setup: vendorRedirectTo('docs/boot-profile.md'),
+      args: ['adopt', '--yes', '--wire-adapters'],
+   },
+   // The archive and the adoption-draft notice.
+   {
+      name: 'adopt --yes (a CLAUDE.md that redirects to the older boot file makes an adoption draft)',
+      setup: vendorRedirectTo('docs/boot-profile.md'),
+      args: ['adopt', '--yes'],
+   },
+   // No archive, no decision record and no draft notice.
+   {
+      name: 'adopt --yes (a CLAUDE.md already the redirect to the chosen boot file is left alone)',
+      setup: vendorRedirectTo('docs/leji-boot-profile.md'),
+      args: ['adopt', '--yes'],
+   },
+   // No archive, and the one-sentence redirect rewritten to the full one.
+   {
+      name: 'adopt --wire-adapters against an existing layer whose boot profile has the resuming section (a one-sentence CLAUDE.md redirect is rewritten to the full one, with no archive)',
+      setup: adoptedThenOneSentenceRedirect,
+      args: ['adopt', '--yes', '--wire-adapters'],
+   },
+   // The context root is asked for, never passed, so the answers are piped. "&ctx"
+   // reads back as an anchor if written plain, so the profiles' requiredRead entries
+   // are double-quoted; the category index line keeps the index grammar's plain form.
+   {
+      name: 'init with piped answers (a root that needs quoting: the profiles quote their entries)',
+      setup: () => {},
+      args: ['init'],
+      stdin:
+         ['demo-context', 'A demo layer.', '&ctx', 'Demo Owner', 'owner@example.invalid', 'y', 'y', 'y', 'y', 'y'].join(
+            '\n',
+         ) + '\n',
+   },
+   // The index grammar has no quoted form and reads a "#" after a space as the start of
+   // a comment, so no category index could name a directory under "ctx #1". init stops
+   // after the prompts: the same message and exit in the three, and an empty tree.
+   {
+      name: 'init with piped answers (a context root no index entry can name is refused before anything is written)',
+      setup: () => {},
+      args: ['init'],
+      stdin:
+         [
+            'demo-context',
+            'A demo layer.',
+            'ctx #1',
+            'Demo Owner',
+            'owner@example.invalid',
+            'y',
+            'y',
+            'y',
+            'y',
+            'y',
+         ].join('\n') + '\n',
+   },
+   // The new profile's entries double-quoted, one with an escaped quote, and its manifest line escaped as JSON.
+   {
+      name: "agent (paths that need quoting: the profile's entries are double-quoted and the manifest line is escaped)",
+      setup: (d) => layerWithMovedProfiles(d, 'docs/boot #1.md', 'docs/my "roles" #2/'),
+      args: ['agent', '--name', 'porter'],
+   },
+   // Paths near the rule's edges that read back plain: the new profile's entries are written plain.
+   {
+      name: 'agent (unusual paths that read back plain are written plain)',
+      setup: (d) => layerWithMovedProfiles(d, "docs/it's boot.md", 'docs/my roles & co/'),
+      args: ['agent', '--name', 'porter'],
+   },
+   // The owner's name is asked for, never passed, so the answers are piped. "@jane"
+   // cannot start a plain YAML scalar, so the first decision record lists it
+   // double-quoted; leji.json and the prose keep the name as given.
+   {
+      name: 'init with piped answers (an owner name that needs quoting: the decision record quotes it)',
+      setup: () => {},
+      args: ['init'],
+      stdin:
+         ['demo-context', 'A demo layer.', 'docs', '@jane', 'jane@example.invalid', 'y', 'y', 'n', 'n', 'n'].join(
+            '\n',
+         ) + '\n',
+   },
+   // The agent-token rule admits "123" and "true", which YAML resolves to a number and
+   // a boolean: the profile's id, name and role are double-quoted so they stay strings.
+   {
+      name: 'agent --name 123 --role true (a name and a role YAML resolves are written quoted)',
+      setup: seedLayer,
+      args: ['agent', '--name', '123', '--role', 'true'],
+   },
    {
       name: 'init --dry-run with existing vendor file',
       setup: (d) => fs.writeFileSync(path.join(d, 'CLAUDE.md'), 'pre-existing config\n'),
@@ -2476,6 +4266,32 @@ const SCENARIOS: Scenario[] = [
       name: 'init --agent cursor (directory-style)',
       setup: () => {},
       args: ['init', '--yes', '--name', 'demo', '--agent', 'cursor'],
+   },
+   // The context root is asked for, never passed, so the answers are piped. "." is the
+   // repository root, which the manifest schema admits as `rootPath`: the layer is
+   // scaffolded at the top of the repository with no prefix on any path, `context/`
+   // and never `.context/`. Every category and the indexed level are chosen, so each
+   // file init writes under the root in team mode, the mode a piped run takes, is in
+   // the compared tree.
+   {
+      name: 'init with piped answers (the context root "." scaffolds at the repository root)',
+      setup: () => {},
+      args: ['init'],
+      stdin:
+         ['demo-context', 'A demo layer.', '.', 'Demo Owner', 'owner@example.invalid', 'y', 'y', 'y', 'y', 'y'].join(
+            '\n',
+         ) + '\n',
+   },
+   // `--level indexed` is the level question's default answer, so an empty tenth line
+   // claims the indexed level and the machine changelog is written.
+   {
+      name: 'init --level indexed with piped answers (an empty answer to the level question claims indexed)',
+      setup: () => {},
+      args: ['init', '--level', 'indexed'],
+      stdin:
+         ['demo-context', 'A demo layer.', 'docs', 'Demo Owner', 'owner@example.invalid', 'y', 'y', 'y', 'y', ''].join(
+            '\n',
+         ) + '\n',
    },
    {
       name: 'adopt draft (existing docs + mixed vendor file)',
@@ -2520,6 +4336,16 @@ const SCENARIOS: Scenario[] = [
       args: ['adopt', '--yes', '--wire-adapters'],
    },
    {
+      name: 'adopt --wire-adapters skips an existing archive with CRLF line endings',
+      setup: adoptedWiredThenEntrypointRestoredWithCrlf,
+      args: ['adopt', '--yes', '--wire-adapters'],
+   },
+   {
+      name: 'adopt --wire-adapters against a layer adopted before the entrypoint existed (governance mapped, the entrypoint listed)',
+      setup: adoptedBeforeEntrypointExisted,
+      args: ['adopt', '--yes', '--wire-adapters'],
+   },
+   {
       name: 'adopt --dry-run',
       setup: (d) => fs.writeFileSync(path.join(d, 'CLAUDE.md'), 'x\n'),
       args: ['adopt', '--yes', '--dry-run'],
@@ -2535,6 +4361,19 @@ const SCENARIOS: Scenario[] = [
          fs.writeFileSync(path.join(d, 'docs', 'context-index.json'), '{}\n');
       },
       args: ['adopt', '--yes', '--dry-run'],
+   },
+   // Both boot-profile names already on disk. `adopt` takes the next free name with its
+   // counter before the extension, so the manifest declares `docs/boot-profile-2.md`,
+   // a path the manifest schema accepts. This pins that name, and the tree written
+   // around it, across the three SDKs.
+   {
+      name: 'adopt --yes (both boot-profile names taken: the third is numbered before its extension)',
+      setup: (d) => {
+         fs.mkdirSync(path.join(d, 'docs'), { recursive: true });
+         fs.writeFileSync(path.join(d, 'docs', 'boot-profile.md'), '# An older boot document\n');
+         fs.writeFileSync(path.join(d, 'docs', 'leji-boot-profile.md'), '# Another older boot document\n');
+      },
+      args: ['adopt', '--yes'],
    },
    // `init` does not rename: it points at the declared index path, so an existing
    // file there is regenerated. The plan must say `overwrite`, because the default
@@ -2589,6 +4428,11 @@ const SCENARIOS: Scenario[] = [
    // The generated CI job and hook: bytes, action, and the ownership decision.
    ...CI_SCENARIOS,
    ...CI_OWNERSHIP_SCENARIOS,
+   {
+      name: "ci --provider github (an earlier release's workflow with CRLF line endings is updated)",
+      setup: seedLayerWithLegacyGithubCrlf,
+      args: ['ci', '--provider', 'github'],
+   },
    ...CI_HOOK_SCENARIOS,
    { name: 'start with no manifest', setup: () => {}, args: ['start'] },
    // --- working mode (solo / team) ---
@@ -2641,6 +4485,9 @@ const SCENARIOS: Scenario[] = [
    },
    // --- read commands on the indexed example (neutralized) ---
    { name: 'validate --content', setup: seedLayer, args: ['validate', '--content'] },
+   // A layer exactly as init scaffolds it, placeholders and fallback owner included, is
+   // leji's own output: the three CLIs give one answer and one exported tree for it.
+   { name: 'export --strict on a freshly scaffolded layer', setup: seedLayer, args: ['export', '--strict', '--json'] },
    {
       name: 'validate --content with unconfirmed inferences',
       setup: (d) => {
@@ -2677,6 +4524,76 @@ const SCENARIOS: Scenario[] = [
       name: 'validate --json (legacy docs/.leji)',
       setup: lejiIgnoreFixture('valid-leji-ignore-legacy'),
       args: ['validate', '--json'],
+   },
+   {
+      // The committed link dangles outside the root: containment is judged before
+      // existence, so all three SDKs report the escape, never a missing file.
+      name: 'validate --json (a boot profile symlinked to a missing file outside the root)',
+      setup: lejiIgnoreFixture('invalid-boot-profile-escapes-root'),
+      args: ['validate', '--json'],
+   },
+   {
+      // A README-only directory entry is clean when the index lists its README and
+      // warns when it does not: the warning's bytes, and its absence, in all three SDKs.
+      name: 'validate --json (a governed README counts for an empty directory entry)',
+      setup: lejiIgnoreFixture('valid-directory-entry-readme-governed'),
+      args: ['validate', '--json'],
+   },
+   {
+      // A file entry spelled with a trailing slash fails the markdown test, never the existence one, in all three SDKs.
+      name: 'validate --json (a file entry spelled with a trailing slash is not markdown)',
+      setup: lejiIgnoreFixture('invalid-file-entry-trailing-slash'),
+      args: ['validate', '--json'],
+   },
+   {
+      // The dangling target is read from the outside directory the alias really names, so all three report the escape.
+      name: 'validate --json (a dangling link reached through a link to an outside directory is the escape)',
+      setup: lejiIgnoreFixture('invalid-link-alias-dangling-outside'),
+      args: ['validate', '--json'],
+   },
+   {
+      // The link is judged by its target text, so all three report the escape whatever stands outside.
+      name: 'validate (a link that leaves the layer root and comes back is the escape)',
+      setup: lejiIgnoreFixture('invalid-link-outside-and-back'),
+      args: ['validate'],
+   },
+   {
+      // The same two findings as --json: each field and their order the same bytes in all three SDKs.
+      name: 'validate --json (a link that leaves the layer root and comes back is the escape)',
+      setup: lejiIgnoreFixture('invalid-link-outside-and-back'),
+      args: ['validate', '--json'],
+   },
+   {
+      // Four profile-read-missing warnings, the text lines the same bytes in all three SDKs.
+      name: 'validate (a requiredRead entry that names nothing in the layer)',
+      setup: lejiIgnoreFixture('warn-profile-read-missing'),
+      args: ['validate'],
+   },
+   {
+      // The same four warnings as --json: each finding's fields and their order the same bytes in all three SDKs.
+      name: 'validate --json (a requiredRead entry that names nothing in the layer)',
+      setup: lejiIgnoreFixture('warn-profile-read-missing'),
+      args: ['validate', '--json'],
+   },
+   {
+      // A trailing slash never hides the dangling link: all three refuse, and nothing joins the sentinel outside.
+      name: 'index (a trailing separator on the index path does not hide a dangling link out of the repository)',
+      setup: slashedIndexPathOut,
+      args: ['index'],
+      alsoSnapshot: snapshotLejiOutside,
+   },
+   {
+      // A slashed changelog path over a standing link is an existing changelog: no seed is written through it.
+      name: 'index (a trailing separator on the changelog path does not let the seed write through a standing link)',
+      setup: slashedMachinePath('changelogPath', 'seeded-elsewhere.json'),
+      args: ['index'],
+   },
+   {
+      // The index path's link passes outside before it names the repository again: all three refuse, and nothing is written.
+      name: 'index (an index path linked out of the repository and back is refused, and nothing is written through it)',
+      setup: indexPathOutAndBack,
+      args: ['index'],
+      alsoSnapshot: snapshotLejiOutside,
    },
    // Agent-profile inheritance: single level, to exactly one `role: core` base that
    // declares none itself, resolved against the whole roster (bound out-of-directory
@@ -2769,6 +4686,67 @@ const SCENARIOS: Scenario[] = [
       args: ['conformance', '--json'],
    },
    {
+      name: 'validate (control characters in a finding are printed as escapes)',
+      setup: controlCharactersInFindings,
+      args: ['validate'],
+   },
+   {
+      name: 'validate --json (control characters in a finding are unchanged in JSON)',
+      setup: controlCharactersInFindings,
+      args: ['validate', '--json'],
+   },
+   {
+      name: 'conformance --explain (control characters on the checklist and in the explanation are printed as escapes)',
+      setup: controlCharactersOnRepositoryLines,
+      args: ['conformance', '--explain'],
+   },
+   {
+      name: 'status (a control character in a dangling index entry is printed as an escape)',
+      setup: controlCharactersOnRepositoryLines,
+      args: ['status'],
+   },
+   {
+      name: 'mounts status (control characters in a mount name are printed as escapes)',
+      setup: controlCharactersOnRepositoryLines,
+      args: ['mounts', 'status'],
+   },
+   {
+      name: 'conformance --json (control characters on the checklist are unchanged in JSON)',
+      setup: controlCharactersOnRepositoryLines,
+      args: ['conformance', '--json'],
+   },
+   {
+      name: 'status --json (a control character in a dangling index entry is unchanged in JSON)',
+      setup: controlCharactersOnRepositoryLines,
+      args: ['status', '--json'],
+   },
+   {
+      name: 'mounts status --json (control characters in a mount name are unchanged in JSON)',
+      setup: controlCharactersOnRepositoryLines,
+      args: ['mounts', 'status', '--json'],
+   },
+   // A context root init refuses is echoed in JSON's form, which leaves U+007F and U+0080 to
+   // U+009F as they are, so they take the escapes text output writes. U+202E is not a
+   // control character and is echoed as it is. init stops after the prompts, and writes nothing.
+   {
+      name: 'init with piped answers (control characters in a context root that is refused are printed as escapes)',
+      setup: () => {},
+      args: ['init'],
+      stdin:
+         [
+            'demo-context',
+            'A demo context layer.',
+            'ctx\u007f\u009b\u202e #1',
+            'Demo Owner',
+            'owner@example.invalid',
+            'y',
+            'y',
+            'y',
+            'y',
+            'y',
+         ].join('\n') + '\n',
+   },
+   {
       name: 'validate --json (mount surfacing: a block with no mounts declared)',
       setup: surfacingBlockWithoutMounts,
       args: ['validate', '--json'],
@@ -2833,6 +4811,118 @@ const SCENARIOS: Scenario[] = [
       mode: 'real',
       setup: siblingHost(
          closureSibling(closureManifest({ machine: { indexPath: 7, agentProfilesPath: 'profiles/' } })),
+      ),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   // Projected links: each link is judged by where it resolves, following every
+   // projected link on the way, and the cache entry's own files are never written
+   // through a link. Every link here leads to a place inside the run directory.
+   {
+      // The tree compare is the assertion: the published links are the pinned targets.
+      name: 'mounts hydrate --json (projected links that resolve inside)',
+      mode: 'real',
+      setup: linkSibling({ 'docs/back.md': 'dl/../file.md', 'docs/dl': 'sub/', 'docs/via-dl.md': 'dl/page.md' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: 'mounts hydrate --json (a link at a cache file name -> error)',
+      mode: 'real',
+      setup: linkSibling({ complete: 'docs/file.md' }, { rootPath: '.' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: 'mounts hydrate --json (a path beneath a link in another letter case -> error)',
+      mode: 'real',
+      setup: linkSibling({ 'docs/Dl': 'sub', 'docs/dl/inner.md': '../file.md' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: 'mounts hydrate --json (a link that steps above the top through another link -> error)',
+      mode: 'real',
+      setup: linkSibling({ 'docs/esc.md': 'sub/up/../../outside.md', 'docs/sub/up': '..' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: 'mounts hydrate --json (a link that ends at the top through another link -> error)',
+      mode: 'real',
+      setup: linkSibling({ 'docs/sub/up': '..', 'docs/top': 'sub/up/..' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: 'mounts hydrate --json (a link named in another letter case -> error)',
+      mode: 'real',
+      setup: linkSibling({ 'docs/Dir': 'sub', 'docs/x.md': 'dir/page.md' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: 'mounts hydrate --json (two links that lead to each other -> error)',
+      mode: 'real',
+      setup: linkSibling({ 'docs/a': 'b', 'docs/b': 'a' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: 'mounts hydrate --json (a directory at a cache file name -> error)',
+      mode: 'real',
+      setup: linkSibling({}, { rootPath: '.' }, { 'complete/held.md': '# Held\n' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: 'mounts hydrate --json (a drive-qualified link target -> error)',
+      mode: 'real',
+      setup: linkSibling({ 'docs/l.md': 'C:/x' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: 'mounts hydrate --json (a link that steps out of a missing name -> error)',
+      mode: 'real',
+      setup: linkSibling({ 'docs/l.md': 'missing/../file.md' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      // Safety before availability: the link at the cache file name decides the outcome
+      // even though the closure also misses a bound profile.
+      name: 'mounts hydrate --json (a link at a cache file name in an incomplete closure -> error)',
+      mode: 'real',
+      setup: linkSibling(
+         { complete: 'docs/file.md' },
+         { rootPath: '.', agents: { core: 'profiles/core.md', reviewer: 'profiles/missing.md' } },
+      ),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   // A regular file at a cache file name in the projection's top directory is refused;
+   // the same names below the top are ordinary files.
+   {
+      name: "mounts hydrate --json (a file at metadata.json in the projection's top directory -> error)",
+      mode: 'real',
+      setup: linkSibling({}, { rootPath: '.' }, { 'metadata.json': '{ "own": true }\n' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: "mounts hydrate --json (a file at complete in the projection's top directory -> error)",
+      mode: 'real',
+      setup: linkSibling({}, { rootPath: '.' }, { complete: 'own\n' }),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      // The tree compare is the assertion: the files below the top keep their bytes, and
+      // the top-level file in no selection is not projected.
+      name: 'mounts hydrate --json (files at the cache file names below the top -> hydrated)',
+      mode: 'real',
+      setup: linkSibling(
+         {},
+         {},
+         { 'docs/metadata.json': '{ "own": true }\n', 'docs/complete': 'own\n', 'metadata.json': '{ "top": true }\n' },
+      ),
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      // Safety before availability, as for a link at the name.
+      name: 'mounts hydrate --json (a file at complete in an incomplete closure -> error)',
+      mode: 'real',
+      setup: linkSibling(
+         {},
+         { rootPath: '.', agents: { core: 'profiles/core.md', reviewer: 'profiles/missing.md' } },
+         { complete: 'own\n' },
       ),
       args: ['mounts', 'hydrate', '--json'],
    },
@@ -2958,6 +5048,11 @@ const SCENARIOS: Scenario[] = [
       args: ['validate', '--json'],
    },
    {
+      name: 'validate (a manifest that repeats the categories key reads the last member)',
+      setup: repeatedCategoriesManifest,
+      args: ['validate'],
+   },
+   {
       name: 'validate --federation=available (unhydrated)',
       mode: 'real',
       setup: mountedFederatedHost,
@@ -2979,8 +5074,8 @@ const SCENARIOS: Scenario[] = [
       args: ['validate', '--federation=available', '--json'],
    },
    // The `leji-index` grammar's whitespace alphabet: ASCII space and tab, with a
-   // leading BOM stripped before parsing. Both inputs used to answer differently in
-   // each SDK, on files no fixture covered.
+   // leading BOM stripped before parsing. The three CLIs must give one answer for both
+   // inputs.
    {
       name: 'validate --json (BOM and U+00A0 in an index file: one grammar, one answer)',
       setup: seedLayerNonAsciiIndexWhitespace,
@@ -2990,6 +5085,40 @@ const SCENARIOS: Scenario[] = [
       name: 'index --check --json (BOM and U+00A0 in an index file)',
       setup: seedLayerNonAsciiIndexWhitespace,
       args: ['index', '--check', '--json'],
+   },
+   // The `leji-index` grammar's line rule: lines split on LF alone, so a carriage return
+   // that no line feed follows, U+2028 or U+2029 inside an entry is part of its path.
+   // `validate` and `index` read such an entry whole, and index its document, in each
+   // SDK.
+   {
+      name: 'validate --json (an index entry holding a carriage return alone: the path is read whole)',
+      setup: seedLayerIndexEntryHolding('\r'),
+      args: ['validate', '--json'],
+   },
+   {
+      name: 'index (an index entry holding a carriage return alone: its document is indexed)',
+      setup: seedLayerIndexEntryHolding('\r'),
+      args: ['index'],
+   },
+   {
+      name: 'validate --json (an index entry holding U+2028: the path is read whole)',
+      setup: seedLayerIndexEntryHolding('\u2028'),
+      args: ['validate', '--json'],
+   },
+   {
+      name: 'index (an index entry holding U+2028: its document is indexed)',
+      setup: seedLayerIndexEntryHolding('\u2028'),
+      args: ['index'],
+   },
+   {
+      name: 'validate --json (an index entry holding U+2029: the path is read whole)',
+      setup: seedLayerIndexEntryHolding('\u2029'),
+      args: ['validate', '--json'],
+   },
+   {
+      name: 'index (an index entry holding U+2029: its document is indexed)',
+      setup: seedLayerIndexEntryHolding('\u2029'),
+      args: ['index'],
    },
    // Task-path normalization (Requirement 6). `./x` and `x/` used to route nothing
    // and signal no category, which is how `--federation=required` passed open.
@@ -3184,11 +5313,48 @@ const SCENARIOS: Scenario[] = [
    // at the `ok (...)` summary and no SDK may add a line; the pair below carries
    // the nonzero count, whose line is compared byte for byte like any other stdout.
    { name: 'index generate', setup: copyExample, args: ['index'] },
+   {
+      name: 'index (documents that are not valid UTF-8, LF and CRLF copies)',
+      setup: exampleWithNotUtf8Documents,
+      args: ['index'],
+      alsoSnapshot: (dir) =>
+         ['stray-lf.md', 'stray-crlf.md'].map((name) => snapshotFileSha256(`docs/domain/${name}`)(dir)).join('\n'),
+   },
+   // The one scenario in which a port writes the index of a context layer with mounts:
+   // every other federated setup takes the committed index or has the reference CLI
+   // write it. The mount records are its subject, so the index's bytes are compared too.
+   {
+      name: 'index generate federated host (mount records, the written bytes)',
+      setup: copyFederatedHost,
+      args: ['index'],
+      alsoSnapshot: snapshotIndexBytes('docs/context-index.json'),
+   },
    { name: 'index generate (unindexed count reported)', setup: unindexedUnderRoot, args: ['index'] },
    { name: 'index --json (unindexed count, no trailing line)', setup: unindexedUnderRoot, args: ['index', '--json'] },
    { name: 'index generate (in-repo symlinked md skipped)', setup: symlinkedMdInCategory, args: ['index'] },
    { name: 'index generate (id vanished warning)', setup: vanishedId, args: ['index'] },
    { name: 'index --check', setup: copyExample, args: ['index', '--check'] },
+   {
+      name: 'index --check (governed documents with CRLF line endings, an index written from LF)',
+      setup: governedDocsWithCrlf,
+      args: ['index', '--check'],
+   },
+   {
+      name: 'validate --json (governed documents with CRLF line endings, an index written from LF)',
+      setup: governedDocsWithCrlf,
+      args: ['validate', '--json'],
+   },
+   {
+      name: 'validate --json (documents whose lines end in a carriage return alone: no frontmatter is read)',
+      setup: exampleWithCarriageReturnLines,
+      args: ['validate', '--json'],
+   },
+   {
+      name: 'index (documents whose lines end in a carriage return alone: indexed without frontmatter)',
+      setup: exampleWithCarriageReturnLines,
+      args: ['index'],
+      alsoSnapshot: snapshotIndexBytes('docs/context-index.json'),
+   },
    {
       name: 'index --check (stale)',
       setup: (d) => fs.cpSync(path.join(repoRoot, 'fixtures', 'invalid-stale-index'), d, { recursive: true }),
@@ -3205,7 +5371,7 @@ const SCENARIOS: Scenario[] = [
    {
       name: 'route --paths (expired horizon)',
       setup: copyExample,
-      args: ['route', '--paths', 'docs/system/invariants.md', '--as-of', '2027-01-01', '--json'],
+      args: ['route', '--paths', 'docs/system/invariants.md', '--as-of', '2999-01-02', '--json'],
    },
    {
       name: 'route --categories (human)',
@@ -3217,6 +5383,34 @@ const SCENARIOS: Scenario[] = [
       name: 'route federated host (mounts) --json',
       setup: copyFederatedHost,
       args: ['route', '--categories', 'domain', '--as-of', '2026-06-27', '--json'],
+   },
+   // One review horizon rule over route, freshness, the index and validate, on a
+   // context layer holding every value the rule decides and each spelling by which one
+   // profile file also reaches the category scan.
+   {
+      name: 'route --json reads a review horizon by one rule',
+      setup: horizonLayer,
+      args: ['route', '--categories', 'domain', '--as-of', '2026-06-27', '--json'],
+   },
+   {
+      name: 'route (human) reads a review horizon by one rule',
+      setup: horizonLayer,
+      args: ['route', '--categories', 'domain', '--as-of', '2026-06-27'],
+   },
+   { name: 'freshness --json reads a review horizon by one rule', setup: horizonLayer, args: ['freshness', '--json'] },
+   { name: 'index reads a review horizon by one rule', setup: horizonLayer, args: ['index'] },
+   {
+      name: 'validate --json reports a value that is not a review horizon',
+      setup: horizonLayer,
+      args: ['validate', '--json'],
+   },
+   {
+      name: 'validate --json reports a value that is not a review horizon after index',
+      setup: (d) => {
+         horizonLayer(d);
+         nodeRun(['index', '--root', d], d);
+      },
+      args: ['validate', '--json'],
    },
    // The routing semantics settled for 1.3: a path selects the entries it reaches and
    // SIGNALS their category without expanding it; only a named category expands one.
@@ -3342,9 +5536,58 @@ const SCENARIOS: Scenario[] = [
    { name: 'ci --provider github (create, --json)', setup: seedLayer, args: ['ci', '--provider', 'github', '--json'] },
    { name: 'ci --provider github (already present)', setup: seedLayerWithGithub, args: ['ci', '--provider', 'github'] },
    {
+      name: 'ci --provider github (a generated workflow with CRLF line endings is unchanged)',
+      setup: seedLayerWithGithubCrlf,
+      args: ['ci', '--provider', 'github'],
+   },
+   {
       name: 'ci --provider github (already present, --json)',
       setup: seedLayerWithGithub,
       args: ['ci', '--provider', 'github', '--json'],
+   },
+   {
+      name: 'ci --provider github (edited generated workflow)',
+      setup: seedLayerWithGithubEdited,
+      args: ['ci', '--provider', 'github'],
+   },
+   {
+      name: 'ci --provider github (edited generated workflow, --json)',
+      setup: seedLayerWithGithubEdited,
+      args: ['ci', '--provider', 'github', '--json'],
+   },
+   {
+      name: 'ci --provider github (foreign workflow)',
+      setup: seedLayerWithGithubForeign,
+      args: ['ci', '--provider', 'github'],
+   },
+   {
+      name: 'ci --provider github (foreign workflow, --json)',
+      setup: seedLayerWithGithubForeign,
+      args: ['ci', '--provider', 'github', '--json'],
+   },
+   {
+      name: 'ci --provider github (a foreign workflow that is not UTF-8 is left alone)',
+      setup: seedLayerWithGithubForeignNotUtf8,
+      args: ['ci', '--provider', 'github'],
+      alsoSnapshot: snapshotFileSha256('.github/workflows/leji.yml'),
+   },
+   {
+      name: 'ci --provider github (a foreign workflow that is not UTF-8 is left alone, --json)',
+      setup: seedLayerWithGithubForeignNotUtf8,
+      args: ['ci', '--provider', 'github', '--json'],
+      alsoSnapshot: snapshotFileSha256('.github/workflows/leji.yml'),
+   },
+   {
+      name: 'ci --provider github (an edited generated workflow that is not UTF-8 is left alone)',
+      setup: seedLayerWithGithubEditedNotUtf8,
+      args: ['ci', '--provider', 'github'],
+      alsoSnapshot: snapshotFileSha256('.github/workflows/leji.yml'),
+   },
+   {
+      name: 'ci --provider github (an edited generated workflow that is not UTF-8 is left alone, --json)',
+      setup: seedLayerWithGithubEditedNotUtf8,
+      args: ['ci', '--provider', 'github', '--json'],
+      alsoSnapshot: snapshotFileSha256('.github/workflows/leji.yml'),
    },
    { name: 'ci --provider gitlab (create)', setup: seedLayer, args: ['ci', '--provider', 'gitlab'] },
    { name: 'ci --provider gitlab (create, --json)', setup: seedLayer, args: ['ci', '--provider', 'gitlab', '--json'] },
@@ -3389,6 +5632,11 @@ const SCENARIOS: Scenario[] = [
       args: ['ci', '--provider', 'gitlab'],
    },
    {
+      name: 'ci --provider gitlab (a start marker between two blocks -> one block, team job kept)',
+      setup: seedLayerWithGitlabStrayStart,
+      args: ['ci', '--provider', 'gitlab'],
+   },
+   {
       name: 'ci --provider gitlab (collapse duplicate managed blocks, --json)',
       setup: seedLayerWithGitlabDuplicate,
       args: ['ci', '--provider', 'gitlab', '--json'],
@@ -3402,6 +5650,23 @@ const SCENARIOS: Scenario[] = [
       name: 'ci --provider gitlab (idempotent on managed block)',
       setup: seedLayerWithGitlabManaged,
       args: ['ci', '--provider', 'gitlab'],
+   },
+   {
+      name: 'ci --provider gitlab (a managed block with CRLF line endings is unchanged)',
+      setup: seedLayerWithGitlabManagedCrlf,
+      args: ['ci', '--provider', 'gitlab'],
+   },
+   {
+      name: 'ci --provider gitlab (bytes that are not UTF-8 are kept)',
+      setup: seedLayerWithGitlabNotUtf8,
+      args: ['ci', '--provider', 'gitlab'],
+      alsoSnapshot: snapshotFileSha256('.gitlab-ci.yml'),
+   },
+   {
+      name: 'ci --provider gitlab (bytes that are not UTF-8 are kept, --json)',
+      setup: seedLayerWithGitlabNotUtf8,
+      args: ['ci', '--provider', 'gitlab', '--json'],
+      alsoSnapshot: snapshotFileSha256('.gitlab-ci.yml'),
    },
    {
       name: 'ci --provider gitlab (symlinked target refused)',
@@ -3485,22 +5750,22 @@ const SCENARIOS: Scenario[] = [
       args: ['ci', '--provider', 'azure'],
    },
    {
-      name: 'ci --provider github (escaping temp symlink refused)',
+      name: 'ci --provider github (a link at <destination>.leji-tmp is left alone)',
       setup: seedLayerTempSymlink('.github/workflows/leji.yml'),
       args: ['ci', '--provider', 'github'],
    },
    {
-      name: 'ci --provider gitlab (escaping temp symlink refused)',
+      name: 'ci --provider gitlab (a link at <destination>.leji-tmp is left alone)',
       setup: seedLayerTempSymlink('.gitlab-ci.yml'),
       args: ['ci', '--provider', 'gitlab'],
    },
    {
-      name: 'ci --provider circleci (escaping temp symlink refused)',
+      name: 'ci --provider circleci (a link at <destination>.leji-tmp is left alone)',
       setup: seedLayerTempSymlink('.circleci/config.yml'),
       args: ['ci', '--provider', 'circleci'],
    },
    {
-      name: 'ci --provider azure (escaping temp symlink refused)',
+      name: 'ci --provider azure (a link at <destination>.leji-tmp is left alone)',
       setup: seedLayerTempSymlink('.azure-pipelines/leji.yml'),
       args: ['ci', '--provider', 'azure'],
    },
@@ -3554,6 +5819,14 @@ const SCENARIOS: Scenario[] = [
    { name: 'ci --hooks (default .git/hooks)', mode: 'real', setup: gitInitSeeded, args: ['ci', '--hooks'] },
    { name: 'ci --hooks (default, --json)', mode: 'real', setup: gitInitSeeded, args: ['ci', '--hooks', '--json'] },
    { name: 'ci --hooks (custom in-repo hooksPath)', mode: 'real', setup: hooksCustom, args: ['ci', '--hooks'] },
+   {
+      // Handed the unresolved spelling, every SDK writes the hook in the run directory and reports it root-relative.
+      name: 'ci --hooks (an absolute hooksPath spelled through an unresolved root)',
+      mode: 'real',
+      setup: hooksThroughUnresolvedRoot,
+      args: ['ci', '--hooks'],
+      extraArgs: (dir) => ['--root', path.join(path.dirname(dir), 'via')],
+   },
    { name: 'ci --hooks (husky .husky/_)', mode: 'real', setup: hooksHuskyV9, args: ['ci', '--hooks'] },
    {
       name: 'ci --hooks (husky .husky/_, --json)',
@@ -3568,12 +5841,131 @@ const SCENARIOS: Scenario[] = [
       setup: hooksV8NonExec,
       args: ['ci', '--hooks'],
    },
-   { name: 'ci --hooks (existing foreign hook -> manual)', mode: 'real', setup: hooksForeign, args: ['ci', '--hooks'] },
    {
-      name: 'ci --hooks (existing foreign hook -> manual, --json)',
+      name: 'ci --hooks (existing hook without the block -> merged)',
+      mode: 'real',
+      setup: hooksForeign,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (existing hook without the block -> merged, --json)',
       mode: 'real',
       setup: hooksForeign,
       args: ['ci', '--hooks', '--json'],
+   },
+   {
+      name: 'ci --hooks (existing hook, block current -> unchanged)',
+      mode: 'real',
+      setup: hooksOwnCurrent,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (existing hook, stale block -> replaced in place)',
+      mode: 'real',
+      setup: hooksOwnStale,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (existing hook, block at the end -> unchanged)',
+      mode: 'real',
+      setup: hooksOwnBlockAtEnd,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (existing hook, no final newline)',
+      mode: 'real',
+      setup: hooksOwnNoFinalNewline,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (existing hook without a #! line)',
+      mode: 'real',
+      setup: hooksOwnNoShebang,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (gates without the block -> merged)',
+      mode: 'real',
+      setup: hooksOwnGates,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (existing hook at 0700 -> merged, mode kept)',
+      mode: 'real',
+      setup: hooksOwn0700,
+      args: ['ci', '--hooks'],
+      alsoSnapshot: permissionBits('githooks/pre-commit'),
+   },
+   {
+      name: 'ci --hooks (merged hook lost its exec bit -> mode correction)',
+      mode: 'real',
+      setup: hooksOwnCurrentNonExec,
+      args: ['ci', '--hooks'],
+      alsoSnapshot: permissionBits('githooks/pre-commit'),
+   },
+   {
+      name: 'ci --hooks (standalone marker off the second line -> merged)',
+      mode: 'real',
+      setup: hooksOwnMarkerOffLine2,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (start marker without an end marker before the block -> unchanged)',
+      mode: 'real',
+      setup: hooksOwnStrayStart,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (duplicate blocks around a team line -> one block)',
+      mode: 'real',
+      setup: hooksOwnDuplicates,
+      args: ['ci', '--hooks'],
+   },
+   { name: 'ci --hooks (non-shell hook -> manual)', mode: 'real', setup: hooksNonShell, args: ['ci', '--hooks'] },
+   {
+      name: 'ci --hooks (non-shell hook -> manual, --json)',
+      mode: 'real',
+      setup: hooksNonShell,
+      args: ['ci', '--hooks', '--json'],
+   },
+   {
+      name: 'ci --hooks (non-shell hook carrying the block -> manual)',
+      mode: 'real',
+      setup: hooksNonShellBlock,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (env option before the shell -> manual)',
+      mode: 'real',
+      setup: hooksEnvOption,
+      args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (env option before the shell -> manual, --json)',
+      mode: 'real',
+      setup: hooksEnvOption,
+      args: ['ci', '--hooks', '--json'],
+   },
+   { name: 'ci --hooks (binary hook -> manual)', mode: 'real', setup: hooksBinary, args: ['ci', '--hooks'] },
+   {
+      name: 'ci --hooks (plain .git/hooks hook without the block -> merged)',
+      mode: 'real',
+      setup: hooksPlainGitOwn,
+      args: ['ci', '--hooks'],
+      alsoSnapshot: snapshotPlainGitHook,
+   },
+   {
+      name: 'ci --hooks (hook bytes that are not UTF-8 are kept)',
+      mode: 'real',
+      setup: hooksNonUtf8,
+      args: ['ci', '--hooks'],
+      alsoSnapshot: snapshotHookSha256,
+   },
+   {
+      name: 'ci --hooks (symlinked hook inside the repository -> merged into its target)',
+      mode: 'real',
+      setup: hooksSymlinkInRoot,
+      args: ['ci', '--hooks'],
    },
    {
       name: 'ci --hooks (out-of-root hooksPath -> manual)',
@@ -3610,7 +6002,9 @@ const SCENARIOS: Scenario[] = [
       mode: 'real',
       setup: hooksTilde,
       args: ['ci', '--hooks'],
-      env: { HOME: '/tmp/leji-parity-tilde-home' },
+      // A HOME inside the run's private directory, which nothing creates, so the
+      // expanded hooks path stays out of the repository and absent.
+      env: { HOME: path.join(runRoot, 'leji-parity-tilde-home') },
    },
    {
       name: 'ci --hooks (linked worktree resolves shared hooks dir)',
@@ -3622,6 +6016,7 @@ const SCENARIOS: Scenario[] = [
    { name: 'index auto-seeds the changelog (indexed claim, none yet)', setup: indexedNoChangelog, args: ['index'] },
    { name: 'changelog check on a core layer (default path)', setup: seedLayer, args: ['changelog', 'check'] },
    { name: 'viewer', setup: copyExample, args: ['viewer'] },
+   { name: 'viewer with links inside the content root', setup: linksInContent, args: ['viewer'] },
    {
       name: 'viewer (empty theme primary warns, default accent)',
       setup: (d) =>
@@ -3662,9 +6057,16 @@ const SCENARIOS: Scenario[] = [
    {
       name: 'export --out absolute (reject)',
       setup: copyExample,
-      args: ['export', '--out', '/tmp/leji-parity-out-abs'],
+      // Inside the run's private directory, so the refused target cannot exist.
+      args: ['export', '--out', path.join(runRoot, 'leji-parity-out-abs')],
    },
    { name: 'export skips a symlinked content file', setup: symlinkInContent, args: ['export'] },
+   { name: 'export with links inside the content root', setup: linksInContent, args: ['export'] },
+   {
+      name: 'export (a carried file of a profile that inherits is written as its page)',
+      setup: carriedInheritingProfiles,
+      args: ['export'],
+   },
    { name: 'export aborts on an escaping viewer dir', setup: symlinkedViewerDir, args: ['export'] },
    // The two names are one operation: each SDK's `viewer build` run must match
    // its own `export` run byte for byte, and all three must agree with each other.
@@ -3673,6 +6075,16 @@ const SCENARIOS: Scenario[] = [
       setup: copyExample,
       args: ['export'],
       alias: ['viewer', 'build'],
+   },
+   // A refused strict export, as a person reads it: the findings lines and the line that
+   // closes them are the same bytes in the three CLIs, the exit is 1, and the tree holds
+   // the regenerated chrome and the seeded overview and no export. Each CLI's `viewer
+   // build --strict` must match its own `export --strict`.
+   {
+      name: 'export --strict (a refusal says the export is not written, human)',
+      setup: (d) => fs.cpSync(path.join(repoRoot, 'fixtures', 'valid-render-lint-strict'), d, { recursive: true }),
+      args: ['export', '--strict'],
+      alias: ['viewer', 'build', '--strict'],
    },
    // --- the trust boundary, command by command ---
    {
@@ -3709,6 +6121,29 @@ const SCENARIOS: Scenario[] = [
       name: 'export --out site (an escaping index.html is not a previous export)',
       setup: outMarkerSymlinked,
       args: ['export', '--out', 'site'],
+   },
+   {
+      name: 'export --strict --json (an HTML block ends at a line the reference trims to nothing, and at no other)',
+      setup: seedLayerBlankLineCharacters,
+      args: ['export', '--strict', '--json'],
+   },
+   {
+      name: 'export --strict --json (a raw-text tag name matches in ASCII letters only)',
+      setup: seedLayerNonAsciiRawTextTag,
+      args: ['export', '--strict', '--json'],
+   },
+   {
+      // Refused before generation: the previous export keeps its stale file, and no CLI writes .leji/viewer.
+      name: 'export (the default output directory linked out of the repository and back is refused, and nothing is cleared or written)',
+      setup: distOutAndBack,
+      args: ['export'],
+      alsoSnapshot: snapshotLejiOutside,
+   },
+   {
+      name: 'export --out (a parent directory linked out of the repository and back is refused)',
+      setup: outParentOutAndBack,
+      args: ['export', '--out', 'via-out/site'],
+      alsoSnapshot: snapshotLejiOutside,
    },
    // --- the layer map is rendered, not written ---
    // The committed overview.md is never written after its seed, and the map lives in
@@ -3758,6 +6193,17 @@ const SCENARIOS: Scenario[] = [
    {
       name: 'init (.gitignore symlinked out of the repository)',
       setup: gitignoreSymlinkedOutside,
+      args: ['init', '--yes', '--name', 'demo-context'],
+   },
+   {
+      name: 'init (.gitignore bytes that are not UTF-8 are kept)',
+      setup: gitignoreNotUtf8,
+      args: ['init', '--yes', '--name', 'demo-context'],
+      alsoSnapshot: snapshotFileSha256('.gitignore'),
+   },
+   {
+      name: 'init (a .gitignore whose .leji/ line ends in CRLF gets no second line)',
+      setup: gitignoreLejiLineCrlf,
       args: ['init', '--yes', '--name', 'demo-context'],
    },
    {
@@ -3839,6 +6285,11 @@ const SCENARIOS: Scenario[] = [
    {
       name: 'symlinked agent profile (validate)',
       setup: symlinkOver('docs/agents/thought-partner.md'),
+      args: ['validate'],
+   },
+   {
+      name: 'boot profile linked back to itself (validate)',
+      setup: selfLinkOverUnread('docs/boot-profile.md'),
       args: ['validate'],
    },
    // --- meta ---
@@ -3999,12 +6450,18 @@ const SCENARIOS: Scenario[] = [
    ...(UPDATE_PIN_SCENARIOS_ENABLED ? UPDATE_PIN_SCENARIOS : []),
    ...(START_PREFLIGHT_SCENARIOS_ENABLED ? START_PREFLIGHT_SCENARIOS : []),
    ...HANDOFF_SCENARIOS,
+   ...GIT_NO_ANSWER_SCENARIOS,
    // The self-managed `.leji/.gitignore`, scenario (D) of `fixtures/README.md`: somebody
    // else's file is left byte-identical, the frozen line is said once on stderr, and the
    // `--json` document on stdout never carries it. One invocation, two roles established.
    {
       name: 'leji-ignore: an existing .leji/.gitignore is preserved and noticed once',
       setup: lejiIgnoreFixture('valid-leji-ignore-existing'),
+      args: ['export', '--json'],
+   },
+   {
+      name: "leji-ignore: a .leji/.gitignore holding * with CRLF is leji's own, with no notice",
+      setup: lejiIgnoreFixture('valid-leji-ignore-fresh', plantLejiIgnoreCrlf),
       args: ['export', '--json'],
    },
    // Scenario (E): the refusal is the one it has always been, and no file is written
@@ -4022,7 +6479,451 @@ const SCENARIOS: Scenario[] = [
       setup: lejiIgnoreFixture('valid-leji-ignore-fresh', plantIgnoreSymlink),
       args: ['viewer', 'build'],
    },
+   // Hand-written frontmatter the three readers must read one way. A plain word is
+   // typed by the YAML 1.2 core schema in all three, so a string field fails or passes
+   // alike and a governed document's kind is quoted as one value.
+   {
+      name: 'validate --json (plain words in hand-written frontmatter are typed alike)',
+      setup: plainWords,
+      args: ['validate', '--json'],
+   },
+   // A word no reader types is indexed as the text it is, in all three.
+   {
+      name: 'index (a hand-written value no reader types is indexed as written)',
+      setup: plainSummary,
+      args: ['index'],
+   },
+   {
+      name: 'validate --json (a character YAML does not allow in hand-written frontmatter)',
+      setup: controlCharacter,
+      args: ['validate', '--json'],
+   },
+   // Every key is a string spelled one way, and two keys with one spelling are a
+   // duplicate in all three.
+   {
+      name: 'validate --json (mapping keys in hand-written frontmatter are one set of keys)',
+      setup: mappingKeys,
+      args: ['validate', '--json'],
+   },
+   // The cycle, the expansion and the depth are one frontmatter error in all three, and
+   // no command stops.
+   {
+      name: 'validate --json (an alias that would make a value contain itself, aliases past the bound, and a block nested past the depth bound)',
+      setup: aliasesAndDepth,
+      args: ['validate', '--json'],
+   },
+   // A repository that commits its managed store: `update-pin --fetch` gives hydrate's
+   // refusal, and the store's hook never runs, so no `hook-ran` appears in the tree.
+   {
+      name: 'mounts update-pin --fetch (a store the repository tracks is refused)',
+      mode: 'real',
+      setup: trackedManagedStore,
+      args: ['mounts', 'update-pin', 'acme-product-context', '--fetch'],
+      env: UPDATE_PIN_FETCH_ENV,
+   },
+   // The same repository, which git will not list for a user it takes for another
+   // owner: the refusal of its own, with git's exit status as the cause.
+   {
+      name: 'mounts update-pin --fetch (a repository git will not list is refused)',
+      mode: 'real',
+      setup: trackedManagedStore,
+      args: ['mounts', 'update-pin', 'acme-product-context', '--fetch'],
+      env: { ...UPDATE_PIN_FETCH_ENV, GIT_TEST_ASSUME_DIFFERENT_OWNER: '1' },
+   },
+   // Each YAML library gives up at a depth of its own; past it, the block is the depth
+   // error in all three, as it is from 101 levels.
+   {
+      name: 'validate --json (a block nested deeper than a YAML library composes)',
+      setup: nestedPastLibraries,
+      args: ['validate', '--json'],
+   },
+   // A block the reader refuses is one error at the document: the rule, severity, path
+   // and message the same bytes in all three SDKs, and none on the two it reads.
+   {
+      name: 'validate --json (a governed document whose frontmatter does not parse)',
+      setup: documentFrontmatter,
+      args: ['validate', '--json'],
+   },
+   // The same layer indexes: each refused document under its file name's id.
+   {
+      name: "index (a governed document whose frontmatter does not parse is indexed under its file name's id)",
+      setup: documentFrontmatter,
+      args: ['index'],
+   },
+   // The harness passes its CLIs no time zone, so each zone a reader could consult is named.
+   {
+      name: 'validate --json (explicit !!timestamp, !!binary and !!set tags read alike, in New York)',
+      setup: explicitTags,
+      args: ['validate', '--json'],
+      env: { TZ: 'America/New_York' },
+   },
+   {
+      name: 'validate --json (explicit !!timestamp, !!binary and !!set tags read alike, in Tokyo)',
+      setup: explicitTags,
+      args: ['validate', '--json'],
+      env: { TZ: 'Asia/Tokyo' },
+   },
+   // A root spelled with a `..` after a link beside the run directory gives what the plain
+   // root gives, in every SDK, with each candidate in turn the only repository. The ceiling
+   // keeps git's search inside the run's own parent, and the snapshot shows a write in
+   // `other/repo`.
+   {
+      name: 'validate --json (a root spelled ../x/../repo, x a link; only the run directory is a repository)',
+      mode: 'real',
+      setup: rootThroughLinkBeside('run'),
+      args: ['validate', '--json', '--root', '../x/../repo'],
+      alias: ['validate', '--json', '--root', '.'],
+      envFor: (dir) => ({ GIT_CEILING_DIRECTORIES: path.dirname(dir) }),
+      alsoSnapshot: (dir) => `=== other/repo ===\n${snapshot(path.join(path.dirname(dir), 'other', 'repo'))}`,
+   },
+   {
+      name: 'validate --json (a root spelled ../x/../repo, x a link; only other/repo is a repository)',
+      mode: 'real',
+      setup: rootThroughLinkBeside('other'),
+      args: ['validate', '--json', '--root', '../x/../repo'],
+      alias: ['validate', '--json', '--root', '.'],
+      envFor: (dir) => ({ GIT_CEILING_DIRECTORIES: path.dirname(dir) }),
+      alsoSnapshot: (dir) => `=== other/repo ===\n${snapshot(path.join(path.dirname(dir), 'other', 'repo'))}`,
+   },
+   {
+      name: 'conformance --json (a root spelled ../x/../repo, x a link; only the run directory is a repository)',
+      mode: 'real',
+      setup: rootThroughLinkBeside('run'),
+      args: ['conformance', '--json', '--root', '../x/../repo'],
+      alias: ['conformance', '--json', '--root', '.'],
+      envFor: (dir) => ({ GIT_CEILING_DIRECTORIES: path.dirname(dir) }),
+      alsoSnapshot: (dir) => `=== other/repo ===\n${snapshot(path.join(path.dirname(dir), 'other', 'repo'))}`,
+   },
+   {
+      name: 'conformance --json (a root spelled ../x/../repo, x a link; only other/repo is a repository)',
+      mode: 'real',
+      setup: rootThroughLinkBeside('other'),
+      args: ['conformance', '--json', '--root', '../x/../repo'],
+      alias: ['conformance', '--json', '--root', '.'],
+      envFor: (dir) => ({ GIT_CEILING_DIRECTORIES: path.dirname(dir) }),
+      alsoSnapshot: (dir) => `=== other/repo ===\n${snapshot(path.join(path.dirname(dir), 'other', 'repo'))}`,
+   },
+   // The mounts directory passes outside before it names the repository again, so the cache
+   // through it is not there: all three report the mount not hydrated, and nothing joins the
+   // sentinel outside.
+   {
+      name: 'validate --federation=available (the mounts directory linked out of the repository and back reads as not hydrated)',
+      mode: 'real',
+      setup: mountsOutAndBack,
+      args: ['validate', '--federation=available', '--json'],
+      alsoSnapshot: snapshotLejiOutside,
+   },
+   // A file name holding a byte that is not UTF-8. Every command reads the file under its
+   // name on disk, every line and `--json` document names it with one U+FFFD for each such
+   // byte, and no command exits 2 for it. Each skips, with its reason, where the platform
+   // refuses the name, and fails the run on Linux if it does.
+   {
+      name: 'validate (a document named with a byte that is not UTF-8)',
+      requires: acceptsNameBytes,
+      setup: bogusByteName,
+      args: ['validate'],
+   },
+   {
+      name: 'validate --json (a document named with a byte that is not UTF-8)',
+      requires: acceptsNameBytes,
+      setup: bogusByteName,
+      args: ['validate', '--json'],
+   },
+   {
+      name: 'validate (a document named with a byte that is not UTF-8, under PYTHONIOENCODING=ascii)',
+      requires: acceptsNameBytes,
+      setup: bogusByteName,
+      args: ['validate'],
+      env: { PYTHONIOENCODING: 'ascii' },
+   },
+   {
+      name: 'validate (six names that differ in bytes that are not UTF-8 are six findings, in the order of their bytes)',
+      requires: acceptsNameBytes,
+      setup: sixByteNames,
+      args: ['validate'],
+   },
+   {
+      name: 'index (a committed document named with a byte that is not UTF-8: its entry, its id and its commit date)',
+      mode: 'real',
+      requires: acceptsNameBytes,
+      setup: committedByteName,
+      args: ['index'],
+      env: namesEnv,
+   },
+   ...[['index', '--check'], ['validate'], ['conformance'], ['status'], ['status', '--json'], ['freshness']].map(
+      (args): Scenario => ({
+         name: `${args.join(' ')} (a document named with a byte that is not UTF-8, after the index is written)`,
+         mode: 'real',
+         requires: acceptsNameBytes,
+         setup: committedByteNameIndexed,
+         args,
+         env: namesEnv,
+      }),
+   ),
+   {
+      name: 'index (twins: a name with a byte that is not UTF-8 beside the name with U+FFFD itself)',
+      requires: acceptsNameBytes,
+      setup: byteNameTwins,
+      args: ['index'],
+   },
+   {
+      name: 'validate (twins: a name with a byte that is not UTF-8 beside the name with U+FFFD itself)',
+      requires: acceptsNameBytes,
+      setup: byteNameTwins,
+      args: ['validate'],
+   },
+   {
+      name: 'index --check (names in one order by their bytes and in another as shown, twins among them, after the index is written)',
+      requires: acceptsNameBytes,
+      setup: byteNamesInTwoOrdersIndexed,
+      args: ['index', '--check'],
+   },
+   {
+      name: 'export (a document named with a byte that is not UTF-8: the copy under its name on disk)',
+      mode: 'real',
+      requires: acceptsNameBytes,
+      setup: committedByteNameIndexed,
+      args: ['export'],
+      env: namesEnv,
+   },
+   {
+      name: 'export over an earlier export (a document named with a byte that is not UTF-8)',
+      mode: 'real',
+      requires: acceptsNameBytes,
+      setup: committedByteNameExported,
+      args: ['export'],
+      env: namesEnv,
+   },
+   {
+      name: 'index (git dates for names that are not UTF-8: a line feed, a pattern beside a renamed neighbour, a bracket across a merge, a dirty file, below the worktree root)',
+      mode: 'real',
+      requires: acceptsNameBytes,
+      setup: byteNameHistory,
+      args: ['index', '--root', 'sub'],
+      env: namesEnv,
+   },
+   ...[{}, { PYTHONIOENCODING: 'ascii' }].flatMap((encoding): Scenario[] => {
+      const under = 'PYTHONIOENCODING' in encoding ? ', under PYTHONIOENCODING=ascii' : '';
+      return [
+         {
+            name: `export (a link named with a byte that is not UTF-8 and a line feed, into a private role${under})`,
+            requires: acceptsNameBytes,
+            setup: privateLinkByteName,
+            args: ['export'],
+            env: encoding,
+         },
+         {
+            name: `route --categories domain (a document named with a byte that is not UTF-8${under})`,
+            requires: acceptsNameBytes,
+            setup: byteNameDoc,
+            args: ['route', '--categories', 'domain', '--as-of', '2026-06-27'],
+            env: encoding,
+         },
+         {
+            name: `status (a README under a directory named with a byte that is not UTF-8${under})`,
+            requires: acceptsNameBytes,
+            setup: readmeUnderByteDir,
+            args: ['status'],
+            env: encoding,
+         },
+         {
+            name: `status (the projection names a committed path cut short, e2 82${under})`,
+            mode: 'real',
+            requires: acceptsNameBytes,
+            setup: committedCutShortName,
+            args: ['status'],
+            env: { ...namesEnv, ...encoding },
+         },
+      ];
+   }),
 ];
+
+// --- control characters on the other lines of text output that carry repository text
+// A stored index entry, a decision's id, a mount name, the index path, the profiles path
+// and a link's target reach the terminal with every control character written as an
+// escape, the same bytes in the three CLIs, on standard output and on the error line
+// alike; `--json` keeps the exact string.
+
+/** Whether the scenarios below run: true adds them to SCENARIOS; false leaves them
+ * defined and not run. */
+const CONTROL_TEXT_LINES_SCENARIOS_ENABLED = false;
+
+/** A mount name holding one control character of each kind text output writes. */
+const CONTROL_MOUNT_NAME = 'acme\u001b[2J\tname\nline\u007f\u009bcontext';
+
+/** The example with one of its manifest's `machine` paths set to `value`. */
+function exampleWithMachinePath(key: string, value: string): (dir: string) => void {
+   return (dir) => {
+      copyExample(dir);
+      const at = path.join(dir, 'leji.json');
+      const m = JSON.parse(fs.readFileSync(at, 'utf8')) as { machine: Record<string, string> };
+      m.machine[key] = value;
+      fs.writeFileSync(at, JSON.stringify(m, null, 2) + '\n');
+   };
+}
+
+/** The example with one more entry in its stored index, whose path holds U+001B, `[2J`,
+ * U+007F and U+009B and names no file, so `status` lists it as stale. */
+function staleEntryWithControlCharacters(dir: string): void {
+   copyExample(dir);
+   const at = path.join(dir, 'docs', 'context-index.json');
+   const index = JSON.parse(fs.readFileSync(at, 'utf8'));
+   index.entries.push({
+      id: 'gone',
+      path: 'docs/domain/go\u001b[2J\u007f\u009bne.md',
+      title: 'Gone',
+      category: 'domain',
+      kind: 'intent',
+      lastModified: '2026-06-17',
+      contentHash: 'sha256:0000000000000000',
+   });
+   fs.writeFileSync(at, JSON.stringify(index, null, 2) + '\n');
+}
+
+/** The federated host with its mount named with control characters. */
+function mountNamedWithControlCharacters(dir: string): void {
+   copyFederatedHost(dir);
+   renameMounts(dir, [CONTROL_MOUNT_NAME]);
+}
+
+/** The same host, its decision record's `id` holding U+001B, `[2J`, U+007F and U+009B. */
+function decisionIdWithControlCharacters(dir: string): void {
+   mountNamedWithControlCharacters(dir);
+   const at = path.join(dir, 'docs', 'decisions', '0001-adopt-leji.md');
+   fs.writeFileSync(at, fs.readFileSync(at, 'utf8').replace(/^id: .*$/m, 'id: "adopt\\u001b[2J\\u007f\\u009bleji"'));
+}
+
+/** The example's `.leji/dist` a link to a directory at the root whose name holds U+007F
+ * and U+009B and which holds a file, so the export refuses it by that name. */
+function distLinkedToOccupiedTarget(dir: string): void {
+   copyExample(dir);
+   const target = 'out\u007f\u009bdir';
+   fs.mkdirSync(path.join(dir, target));
+   fs.writeFileSync(path.join(dir, target, 'kept.txt'), 'kept\n');
+   fs.mkdirSync(path.join(dir, '.leji'));
+   fs.symlinkSync(path.join('..', target), path.join(dir, '.leji', 'dist'));
+}
+
+const indexPathWithControlCharacters = exampleWithMachinePath('indexPath', 'docs/x\u007f\u009bcontext-index.json');
+const profilesPathWithControlCharacters = exampleWithMachinePath('agentProfilesPath', 'docs/ag\u007f\u009bents/');
+
+const CONTROL_TEXT_LINES_SCENARIOS: Scenario[] = [
+   {
+      name: 'status (control characters in a stale index entry are printed as escapes)',
+      setup: staleEntryWithControlCharacters,
+      args: ['status'],
+   },
+   {
+      name: 'status --json (control characters in a stale index entry are unchanged in JSON)',
+      setup: staleEntryWithControlCharacters,
+      args: ['status', '--json'],
+   },
+   {
+      name: "route (control characters in a decision's id and a mount name are printed as escapes)",
+      setup: decisionIdWithControlCharacters,
+      args: ['route', '--categories', 'domain,governance', '--as-of', '2026-07-01'],
+   },
+   {
+      name: "route --json (control characters in a decision's id and a mount name are unchanged in JSON)",
+      setup: decisionIdWithControlCharacters,
+      args: ['route', '--categories', 'domain,governance', '--as-of', '2026-07-01', '--json'],
+   },
+   {
+      name: 'mounts hydrate (control characters in a mount name are printed as escapes on its row)',
+      setup: mountNamedWithControlCharacters,
+      args: ['mounts', 'hydrate'],
+   },
+   {
+      name: 'mounts hydrate --json (control characters in a mount name are unchanged in JSON)',
+      setup: mountNamedWithControlCharacters,
+      args: ['mounts', 'hydrate', '--json'],
+   },
+   {
+      name: 'mounts locate (control characters in a mount name are printed as escapes)',
+      setup: mountNamedWithControlCharacters,
+      args: ['mounts', 'locate', CONTROL_MOUNT_NAME],
+   },
+   {
+      name: 'mounts locate --json (control characters in a mount name are unchanged in JSON)',
+      setup: mountNamedWithControlCharacters,
+      args: ['mounts', 'locate', CONTROL_MOUNT_NAME, '--json'],
+   },
+   {
+      name: 'index (control characters in the index path are printed as escapes on the summary line)',
+      setup: indexPathWithControlCharacters,
+      args: ['index'],
+   },
+   {
+      name: 'index --json (control characters in the index path are unchanged in JSON)',
+      setup: indexPathWithControlCharacters,
+      args: ['index', '--json'],
+   },
+   {
+      name: 'agent (control characters in the profiles path are printed as escapes)',
+      setup: profilesPathWithControlCharacters,
+      args: ['agent', '--name', 'reviewer'],
+   },
+   {
+      name: 'agent --json (control characters in the profiles path are unchanged in JSON)',
+      setup: profilesPathWithControlCharacters,
+      args: ['agent', '--name', 'reviewer', '--json'],
+   },
+   {
+      name: "export (control characters in a refused target's name are printed as escapes on the error line)",
+      setup: distLinkedToOccupiedTarget,
+      args: ['export'],
+   },
+   {
+      name: 'export --json (the same refusal prints the same error line and no document)',
+      setup: distLinkedToOccupiedTarget,
+      args: ['export', '--json'],
+   },
+];
+if (CONTROL_TEXT_LINES_SCENARIOS_ENABLED) SCENARIOS.push(...CONTROL_TEXT_LINES_SCENARIOS);
+
+/**
+ * The mounted host with its managed store committed, and a `reference-transaction`
+ * hook in the store. The hook would leave `hook-ran` in the run directory, through a
+ * path relative to the store (a bare repository's hooks run in it), so no absolute path
+ * enters the tree. The store's source is published so a fetch could reach it.
+ */
+function trackedManagedStore(dir: string): void {
+   mountedFederatedHost(dir);
+   managedStore(dir, git(path.join(dir, 'sibling'), 'rev-parse', 'HEAD'), 'refs/heads/main');
+   publishUpdatePinSource(dir);
+   const hooks = path.join(dir, '.leji', 'mounts', 'store', sha256hex(ACME_SOURCE), 'hooks');
+   fs.mkdirSync(hooks, { recursive: true });
+   fs.writeFileSync(
+      path.join(hooks, 'reference-transaction'),
+      '#!/bin/sh\ncat > /dev/null\necho ran >> ../../../../hook-ran\n',
+      { mode: 0o755 },
+   );
+   git(dir, 'init', '-q', '-b', 'main');
+   git(dir, 'add', '-f', '.leji/mounts', 'leji.json');
+   git(dir, '-c', 'user.name=Parity Tester', '-c', 'user.email=parity@example.com', 'commit', '-q', '-m', 'the layer');
+}
+
+/**
+ * The hydrated host with `.leji/mounts` moved to `elsewhere` in the run directory, and a
+ * relative link in its place that climbs to the run directory's parent, enters the outside
+ * directory, steps back and names `elsewhere`, with the sentinel outside. The moved
+ * sidecar's `hydratedAt` is fixed here, because the snapshot fixes it only at the cache's
+ * own path and the three captures hydrate at different times.
+ */
+function mountsOutAndBack(dir: string): void {
+   hydratedFederatedHost(dir);
+   const mounts = path.join(dir, '.leji', 'mounts');
+   fs.renameSync(mounts, path.join(dir, 'elsewhere'));
+   fs.symlinkSync(`../../outside/../${path.basename(dir)}/elsewhere`, mounts);
+   const cache = path.join(dir, 'elsewhere', 'cache');
+   for (const key of fs.readdirSync(cache)) {
+      const sidecar = path.join(cache, key, 'projection', 'metadata.json');
+      const metadata = JSON.parse(fs.readFileSync(sidecar, 'utf8'));
+      metadata.hydratedAt = '<HYDRATED_AT>';
+      fs.writeFileSync(sidecar, JSON.stringify(metadata, null, 2) + '\n');
+   }
+   plantOutsideSentinel(dir);
+}
 
 function firstDiff(a: string, b: string): string {
    const al = a.split('\n');
@@ -4048,7 +6949,7 @@ function capture(runner: Runner, sc: Scenario, env: NodeJS.ProcessEnv): Captured
    sc.setup(dir);
    const argv = sc.extraArgs ? [...sc.args, ...sc.extraArgs(dir)] : sc.args;
    const extra = sc.envFor ? { ...sc.env, ...sc.envFor(dir) } : sc.env;
-   const r = runner(argv, dir, extra ? { ...env, ...extra } : env);
+   const r = runner(argv, dir, extra ? { ...env, ...extra } : env, sc.stdin);
    // Absolute run-dir paths in output (e.g. `mounts locate`) are per-capture by
    // construction; normalize so byte comparison sees the same text. `observedAt`
    // is the second declared non-deterministic field (after the index's
@@ -4071,6 +6972,105 @@ function diffProblems(ref: Captured, other: Captured, sdk: string): string[] {
    return problems;
 }
 
+/** Today's date in UTC (`YYYY-MM-DD`), read the way the three CLIs read it. */
+function utcDate(): string {
+   return new Date().toISOString().slice(0, 10);
+}
+
+/** Two captures to compare, and the name a difference between them is reported under. */
+interface Pair {
+   ref: Captured;
+   other: Captured;
+   sdk: string;
+}
+
+/** One comparison of a scenario: a capture per SDK, each over its own setup, and a
+ * second per SDK where the scenario names an alias. Returns the pairs it compares, in
+ * the order their differences are reported. */
+function compare(sc: Scenario, env: NodeJS.ProcessEnv, sdks: Record<string, Runner>): Pair[] {
+   const captures: Record<string, Captured> = {
+      node: capture(sdks.node, sc, env),
+      go: capture(sdks.go, sc, env),
+      py: capture(sdks.py, sc, env),
+   };
+   const pairs: Pair[] = [
+      { ref: captures.node, other: captures.go, sdk: 'go' },
+      { ref: captures.node, other: captures.py, sdk: 'py' },
+   ];
+   if (sc.alias) {
+      const aliased: Scenario = { ...sc, args: sc.alias };
+      for (const sdk of Object.keys(sdks)) {
+         const other = capture(sdks[sdk], aliased, env);
+         pairs.push({ ref: captures[sdk], other, sdk: `${sdk} \`${sc.alias.join(' ')}\`` });
+      }
+   }
+   return pairs;
+}
+
+/** Every difference found between the captures of each pair. */
+function differences(pairs: Pair[]): string[] {
+   return pairs.flatMap((p) => diffProblems(p.ref, p.other, p.sdk));
+}
+
+/** A capture read without the given dates: each of them, and the value of every content
+ * hash an index holds, as a placeholder. A document that carries the date hashes
+ * differently on each date; the document itself is read under the same rule. */
+function datesMasked(c: Captured, dates: string[]): Captured {
+   const mask = (s: string): string =>
+      dates
+         .reduce((text, date) => text.split(date).join('<UTC_DATE>'), s)
+         .replace(/("contentHash":\s*")sha256:[0-9a-f]{16}"/g, '$1<CONTENT_HASH>"');
+   return { exit: c.exit, stdout: mask(c.stdout), stderr: mask(c.stderr), tree: mask(c.tree) };
+}
+
+interface Compared {
+   problems: string[];
+   /** Set when the scenario was captured again: the dates its first comparison began and
+    * ended on, how many differences that comparison found, and how many of them the
+    * change of date explains. */
+   again?: { from: string; to: string; found: number; explained: number };
+}
+
+/** A scenario's result, judged on captures taken on one UTC date. The CLIs read today's
+ * date (the dates of a scaffold, an index entry's `lastModified` outside git, whether a
+ * review horizon has passed) and take no fixed one, so captures on two sides of 00:00 UTC
+ * differ where the CLIs agree. The date is read before the first capture and after the
+ * last. When the two differ, the first comparison is read again with both dates, and
+ * every index content hash, as placeholders: a difference that remains is a divergence
+ * and fails. The scenario is then compared once more on fresh captures, which decide
+ * when the date explained every difference; a date that changes during that comparison
+ * as well fails. */
+function compareOnOneDate(
+   sc: Scenario,
+   env: NodeJS.ProcessEnv,
+   sdks: Record<string, Runner>,
+   today: () => string,
+): Compared {
+   const began = today();
+   const first = compare(sc, env, sdks);
+   const ended = today();
+   if (ended === began) return { problems: differences(first) };
+   const found = differences(first).length;
+   const masked = first.map((p) => ({
+      ...p,
+      ref: datesMasked(p.ref, [began, ended]),
+      other: datesMasked(p.other, [began, ended]),
+   }));
+   const kept = differences(masked);
+   const again = { from: began, to: ended, found, explained: found - kept.length };
+   const problems = kept.map((p) => `first comparison, dates masked: ${p}`);
+   const second = compare(sc, env, sdks);
+   const last = today();
+   if (last === ended) {
+      problems.push(...differences(second));
+   } else {
+      problems.push(
+         `the UTC date changed during both comparisons (${began} to ${ended}, then to ${last}); no comparison was taken on one date`,
+      );
+   }
+   return { problems, again };
+}
+
 /** Prove the comparator can fail: two deliberately different captures must be
  * reported as divergent. Guards against a refactor that makes compare a no-op. */
 function selfTest(): void {
@@ -4078,6 +7078,111 @@ function selfTest(): void {
    const b: Captured = { exit: 0, stdout: 'y', stderr: '', tree: '=== f ===\n[-]\nB' };
    if (diffProblems(a, b, 'self').length === 0) {
       throw new Error('parity self-test failed: the comparator did not detect a known divergence');
+   }
+   // A raw byte that is not UTF-8 and the U+FFFD a decoder would put in its place are
+   // two outputs, and two names.
+   const rawByte = { ...a, stdout: textOrBytes(Buffer.from([0x61, 0x9b, 0x0a])) };
+   const replaced = { ...a, stdout: textOrBytes(Buffer.from('a\u{FFFD}\n')) };
+   if (diffProblems(rawByte, replaced, 'self').length === 0) {
+      throw new Error('parity self-test failed: a raw byte compared equal to U+FFFD');
+   }
+   if (shownBytes(Buffer.from([0x61, 0x9b])) === shownBytes(Buffer.from('a\u{FFFD}'))) {
+      throw new Error('parity self-test failed: a name that is not UTF-8 read as the name holding U+FFFD');
+   }
+   if (textOrBytes(Buffer.from('a\u{FFFD}\n')) !== 'a\u{FFFD}\n') {
+      throw new Error('parity self-test failed: output that is valid UTF-8 was not compared as text');
+   }
+   // The one-date rule, on captures that carry a date as the CLIs' do: the setup writes
+   // a record holding it and an index holding that record's content hash, and each
+   // stand-in prints it. `turns` names the stand-in calls, counted from 1 across the
+   // three, after which the date moves on a day. The Go stand-in prints other text on
+   // every call, on its first call only, or on its second call only (its capture in the
+   // second comparison).
+   const rig = (turns: number[], diverges?: 'always' | 'first' | 'second') => {
+      let day = 1;
+      let calls = 0;
+      const today = (): string => `2001-01-0${day}`;
+      const standIn =
+         (sdk: string): Runner =>
+         () => {
+            const call = ++calls;
+            const off =
+               sdk === 'go' &&
+               (diverges === 'always' || (diverges === 'first' && call === 2) || (diverges === 'second' && call === 5));
+            const result = { exit: 0, stdout: off ? 'not the date' : today(), stderr: '' };
+            if (turns.includes(call)) day++;
+            return result;
+         };
+      const sc: Scenario = {
+         name: 'self-test',
+         setup: (dir) => {
+            const record = `date: ${today()}\n`;
+            const hash = crypto.createHash('sha256').update(record).digest('hex').slice(0, 16);
+            fs.writeFileSync(path.join(dir, 'record.md'), record);
+            fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({ contentHash: `sha256:${hash}` }, null, 2));
+         },
+         args: [],
+      };
+      return { sc, sdks: { node: standIn('node'), go: standIn('go'), py: standIn('py') }, today };
+   };
+   const ruled = (turns: number[], diverges?: 'always' | 'first' | 'second'): Compared => {
+      const r = rig(turns, diverges);
+      return compareOnOneDate(r.sc, neutralEnv, r.sdks, r.today);
+   };
+   const straddling = rig([1]);
+   if (differences(compare(straddling.sc, neutralEnv, straddling.sdks)).length === 0) {
+      throw new Error('parity self-test failed: captures on two dates compared equal');
+   }
+   const steady = ruled([]);
+   if (steady.problems.length > 0 || steady.again) {
+      throw new Error('parity self-test failed: captures on one date were not accepted as they stood');
+   }
+   const explained = ruled([1]);
+   const counted = explained.again;
+   if (
+      explained.problems.length > 0 ||
+      !counted ||
+      counted.from !== '2001-01-01' ||
+      counted.to !== '2001-01-02' ||
+      counted.found !== 4 ||
+      counted.explained !== 4
+   ) {
+      throw new Error(
+         'parity self-test failed: differences the date explains were not set aside for a comparison on one date',
+      );
+   }
+   if (ruled([], 'always').problems.length === 0) {
+      throw new Error('parity self-test failed: a divergence on one date passed');
+   }
+   const diverged = ruled([1], 'always');
+   if (diverged.problems.length === 0 || !diverged.again) {
+      throw new Error('parity self-test failed: a divergence passed after a date change');
+   }
+   const once = ruled([1], 'first');
+   if (
+      once.problems.length !== 1 ||
+      !once.problems[0].startsWith('first comparison, dates masked: go: stdout differs') ||
+      once.again?.found !== 4 ||
+      once.again?.explained !== 3
+   ) {
+      throw new Error('parity self-test failed: a divergence in the first comparison alone passed');
+   }
+   const recaptured = ruled([1], 'second');
+   if (
+      recaptured.problems.length !== 1 ||
+      !recaptured.problems[0].startsWith('go: stdout differs') ||
+      recaptured.again?.found !== 4 ||
+      recaptured.again?.explained !== 4
+   ) {
+      throw new Error('parity self-test failed: a divergence in the re-capture alone passed');
+   }
+   const twice = ruled([1, 4]);
+   if (
+      twice.problems.length !== 1 ||
+      twice.problems[0] !==
+         'the UTC date changed during both comparisons (2001-01-01 to 2001-01-02, then to 2001-01-03); no comparison was taken on one date'
+   ) {
+      throw new Error('parity self-test failed: a date that changed during both comparisons did not fail');
    }
 }
 
@@ -4089,26 +7194,29 @@ function main(): number {
       console.log(`\n${SCENARIOS.length} scenarios registered.`);
       return 0;
    }
-   build();
    selfTest();
+   build();
    let failures = 0;
+   let again = 0;
+   let skipped = 0;
    for (const sc of SCENARIOS) {
-      const env = sc.mode === 'real' ? realEnv : neutralEnv;
-      const captures: Record<string, Captured> = {
-         node: capture(runners.node, sc, env),
-         go: capture(runners.go, sc, env),
-         py: capture(runners.py, sc, env),
-      };
-      const ref = captures.node;
-      const problems = [...diffProblems(ref, captures.go, 'go'), ...diffProblems(ref, captures.py, 'py')];
-      if (sc.alias) {
-         const aliased: Scenario = { ...sc, args: sc.alias };
-         for (const sdk of Object.keys(runners)) {
-            problems.push(
-               ...diffProblems(captures[sdk], capture(runners[sdk], aliased, env), `${sdk} \`${sc.alias.join(' ')}\``),
-            );
-         }
+      const cannot = sc.requires?.(mkAbs('leji-parity-requires-')) ?? null;
+      if (cannot !== null) {
+         skipped++;
+         console.log(`SKIP  ${sc.name}: ${cannot}`);
+         continue;
       }
+      const env = sc.mode === 'real' ? realEnv : neutralEnv;
+      const result = compareOnOneDate(sc, env, runners, utcDate);
+      if (result.again) {
+         const { from, to, found, explained } = result.again;
+         again++;
+         console.log(
+            `AGAIN ${sc.name} (the UTC date changed from ${from} to ${to} during its captures; ` +
+               `${found} difference${found === 1 ? '' : 's'} in the first comparison, ${explained} explained by the date)`,
+         );
+      }
+      const problems = result.problems;
       if (problems.length === 0) {
          console.log(`PASS  ${sc.name}`);
       } else {
@@ -4117,8 +7225,20 @@ function main(): number {
          for (const p of problems) console.log('   ' + p.replace(/\n/g, '\n   '));
       }
    }
-   console.log(`\n${SCENARIOS.length - failures}/${SCENARIOS.length} scenarios in parity across node/go/python.`);
+   if (again > 0)
+      console.log(`\n${again} scenario${again === 1 ? '' : 's'} captured again after the UTC date changed.`);
+   const passed = SCENARIOS.length - failures - skipped;
+   const skips = skipped === 0 ? '' : `; ${skipped} skipped`;
+   console.log(`\n${passed}/${SCENARIOS.length} scenarios in parity across node/go/python${skips}.`);
+   // Linux accepts every name these scenarios create, so a skip there is a run that did
+   // not test what it names.
+   if (skipped > 0 && process.platform === 'linux') {
+      console.log(`${skipped} scenario${skipped === 1 ? '' : 's'} skipped on Linux, where each must run.`);
+      return 1;
+   }
    return failures === 0 ? 0 : 1;
 }
 
-process.exit(main());
+// The exit code is set and the process ends on its own, so output still queued for a
+// pipe is written first; process.exit() can end the process before it is.
+process.exitCode = main();

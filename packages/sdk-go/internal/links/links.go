@@ -20,6 +20,9 @@
 // read only to find the closing `)` and is then discarded, and autolinks and raw HTML
 // are not links at all: <a href> is outside the rendering subset, and an autolink is
 // a URL, which this rule never judges.
+//
+// A line ends at a newline, and a carriage return directly before that newline
+// belongs to the line ending; a carriage return anywhere else is a character.
 package links
 
 import (
@@ -77,6 +80,12 @@ func isSpace(text string, i int) bool {
 	return i < len(text) && (text[i] == ' ' || text[i] == '\t')
 }
 
+// isCRLF reports whether a carriage return at i is the first half of a CRLF line
+// ending.
+func isCRLF(text string, i int) bool {
+	return i >= 0 && i+1 < len(text) && text[i] == '\r' && text[i+1] == '\n'
+}
+
 // skipSpaces is the offset just past the run of spaces and tabs at i.
 func skipSpaces(text string, i int) int {
 	j := i
@@ -118,7 +127,7 @@ func destinationAt(text string, i int) (span, bool) {
 			continue
 		}
 		c := text[j]
-		if c == '\n' || c == ' ' || c == '\t' {
+		if c == '\n' || c == ' ' || c == '\t' || isCRLF(text, j) {
 			break
 		}
 		if c == '(' {
@@ -227,6 +236,9 @@ func referenceDefinitionAt(text string, i int) (span, bool) {
 	line := text[i:]
 	if newline := strings.IndexByte(line, '\n'); newline != -1 {
 		line = line[:newline]
+		if isCRLF(text, i+newline-1) {
+			line = line[:newline-1]
+		}
 	}
 	open := referenceOpen.FindString(line)
 	if open == "" {

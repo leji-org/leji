@@ -6,10 +6,10 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any, cast
 
 from .findings import Finding
-from .fsx import join_under_root, resolved_within_root
+from .fsx import guard_root, join_under_root, resolved_within_root
 from .schemas import SUPPORTED_LINES, schema_errors
 
 CATEGORY_IDS = ["domain", "system", "practice", "governance", "decisions"]
@@ -21,7 +21,7 @@ Manifest = dict[str, Any]
 
 @dataclass
 class ManifestLoad:
-    manifest: Optional[Manifest]
+    manifest: Manifest | None
     findings: list[Finding]
 
 
@@ -31,7 +31,23 @@ def load_manifest(root: str) -> ManifestLoad:
     Content-level checks (paths existing, categories populated) live in
     the validate command.
     """
-    abs_path = Path(root) / MANIFEST_FILENAME
+    root_abs = Path(guard_root(root))
+    abs_path = root_abs / MANIFEST_FILENAME
+    # Containment first, so a leji.json linked out of the tree is the escape even when
+    # its target is missing. Only over a root that is a directory: containment fails
+    # closed on a root it cannot resolve, and nothing stands in a root that is not one.
+    if root_abs.is_dir() and not resolved_within_root(str(root_abs), abs_path):
+        return ManifestLoad(
+            manifest=None,
+            findings=[
+                Finding(
+                    "manifest-parse",
+                    "error",
+                    f"{MANIFEST_FILENAME} resolves outside the layer root",
+                    MANIFEST_FILENAME,
+                )
+            ],
+        )
     if not abs_path.is_file():
         return ManifestLoad(
             manifest=None,
@@ -47,7 +63,7 @@ def load_manifest(root: str) -> ManifestLoad:
     # Confine the read: a symlinked leji.json that resolves outside the layer root
     # must not be read (an MCP exposes this read to an agent). Mirrors Node's
     # readTextWithin.
-    if not resolved_within_root(str(Path(root).resolve()), abs_path):
+    if not resolved_within_root(str(Path(guard_root(root))), abs_path):
         return ManifestLoad(
             manifest=None,
             findings=[
@@ -253,7 +269,7 @@ def bind_agent_in_manifest_text(text: str, name: str, profile_rel: str) -> tuple
     agents = json.loads(text).get("agents")
     if isinstance(agents, dict) and name in agents:
         return text, False
-    entry = f'"{name}": "{profile_rel}"'
+    entry = f"{_quoted(name)}: {_quoted(profile_rel)}"
     if not agents:
         return _insert_before_owners(text, ['  "agents": {', f"    {entry}", "  },"]), True
     return _insert_after_marker_line(text, '"agents": {', f"    {entry},"), True
@@ -317,7 +333,7 @@ def _quoted(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)
 
 
-def _unique_member(members: list[_Member], key: str, where: str) -> Optional[_Member]:
+def _unique_member(members: list[_Member], key: str, where: str) -> _Member | None:
     """The one member named ``key``, or None when there is none. Two or more is
     refused: every key this scanner reads sits on the path to the pin, so an
     ambiguous one makes the whole edit ambiguous."""
@@ -443,7 +459,7 @@ def _json_members(text: str, i: int) -> tuple[list[_Member], int]:
         j = _skip_json_value(text, value_at)
 
 
-def _find_mount_pin_span(text: str, name: str) -> Optional[tuple[str, int, int]]:
+def _find_mount_pin_span(text: str, name: str) -> tuple[str, int, int] | None:
     """The raw span of ``federation.mounts[i].pin`` for the mount named ``name``, as
     (current value, content start, content end). None when no such mount, or no
     ``pin`` on it."""

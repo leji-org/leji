@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/leji-org/leji/packages/sdk-go/internal/detect"
 	"github.com/leji-org/leji/packages/sdk-go/internal/fsx"
@@ -156,19 +157,19 @@ func decodeOrderedValue(dec *json.Decoder) (any, error) {
 // `.leji/work/hooks/`; omitted means a context local to this call.
 func EnsureApprovalGuard(root, rootPath string, ignoreContext ...*lejiignore.Context) (GuardAction, error) {
 	_ = rootPath
-	rootAbs, err := filepath.Abs(root)
+	rootAbs, err := fsx.Absolute(root)
 	if err != nil {
 		rootAbs = root
 	}
 	lejiRel := layout.WorkRel
 	scriptRel := lejiRel + "/hooks/approval-guard.mjs"
-	scriptAbs := filepath.Join(rootAbs, scriptRel)
+	scriptAbs := filepath.Join(fsx.GuardRoot(rootAbs), scriptRel)
 	if err := guardWithinRoot(rootAbs, scriptAbs, scriptRel); err != nil {
 		return "", err
 	}
 
 	settingsRel := ".claude/settings.json"
-	settingsAbs := filepath.Join(rootAbs, settingsRel)
+	settingsAbs := filepath.Join(fsx.GuardRoot(rootAbs), settingsRel)
 	if err := guardWithinRoot(rootAbs, settingsAbs, settingsRel); err != nil {
 		return "", err
 	}
@@ -178,6 +179,12 @@ func EnsureApprovalGuard(root, rootPath string, ignoreContext ...*lejiignore.Con
 	existing, _, rerr := readMergeSource(fsx.GuardRoot(rootAbs), settingsAbs, settingsRel)
 	if rerr != nil {
 		return "", rerr
+	}
+	// A file that is not UTF-8 is not JSON: the decoder would replace its bytes in the
+	// document written back, so nothing is written. It runs before the whitespace test,
+	// as in the other SDKs, so only text reaches the empty-file path.
+	if !utf8.ValidString(existing) {
+		return "", fmt.Errorf("%s is not valid JSON; fix it before installing the onboarding guard", settingsRel)
 	}
 	if strings.TrimSpace(existing) != "" {
 		parsed, perr := parseOrderedJSON(existing)
@@ -285,9 +292,10 @@ func OfferApprovalGuard(opts GuardOfferOptions, hio *HandoffIO, out io.Writer) e
 	}
 	answer := strings.ToLower(hio.ReadLine(
 		"Add the temporary onboarding guard for Claude Code, in this repository only? It has the agent print its proposal before asking for approval. Writes two project-local files (a hook entry in this repo’s .claude/settings.json, a script in the gitignored .leji/work/ workspace); nothing outside this repository is touched, and the finalize step removes both",
-		"Y/n",
+		"y/N",
 	))
-	if !(answer == "" || answer == "y" || answer == "yes") {
+	// The guard writes two files here, so it takes a typed yes.
+	if !(answer == "y" || answer == "yes") {
 		return nil
 	}
 	action, err := EnsureApprovalGuard(opts.Root, opts.RootPath, opts.IgnoreContext)

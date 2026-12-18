@@ -127,11 +127,14 @@ const ALLOWED_WRITES: Readonly<Record<string, string>> = {
    'lib/fsx.ts#renameGuarded': 'the chokepoint itself: the guarded rename, both ends judged',
    'lib/fsx.ts#chmodGuarded': 'the chokepoint itself: the guarded mode change',
    'lib/fsx.ts#openWriteGuarded': 'the chokepoint itself: the guarded destination descriptor',
-   'lib/fsx.ts#writeFileAtomicGuarded': 'the chokepoint itself: temp sibling plus rename, both ends judged',
+   'lib/fsx.ts#writeFileAtomicGuarded':
+      "the chokepoint itself: its own temporary file, created exclusively in the destination's directory, then a rename",
    'lib/fsx.ts#openVerifiedSource': 'the verified READ: opens a judged source read-only',
+   'lib/fsx.ts#heldAsGiven': 'opens a directory read-only to ask it for one name; creates nothing',
    'commands/export.ts#copyFromDescriptor': 'writes into the descriptor openWriteGuarded returned, never to a path',
    'lib/mounts.ts#extractProjection': 'mounts per-entry protocol, under a store root the chokepoint established',
    'lib/mounts.ts#publishCacheEntry': 'mounts per-entry protocol: sidecar, marker, publish-by-rename, staging clear',
+   'lib/mounts.ts#createResolverFileExclusive': "the cache entry's own files: created exclusively, following nothing",
    'lib/mounts.ts#hydrateMounts': 'mounts per-entry protocol: clears its own established staging directory',
    'lib/mounts.ts#verifyProjection': 'verification staging under the OS temp directory, outside the repository',
    'commands/init.ts#initLayer': 'root bootstrap: creates the selected root before any repository root exists',
@@ -144,6 +147,7 @@ const ALLOWED_WRITES: Readonly<Record<string, string>> = {
  */
 const ALLOWED_SUBPROCESSES: Readonly<Record<string, string>> = {
    'lib/git.ts#git': 'read-only git queries (log, ls-files, status) in the host repository',
+   'lib/git.ts#gitAnswer': 'read-only `git rev-parse --show-toplevel`, its standard error captured to read the answer',
    'lib/mounts.ts#runGit':
       'the federation resolver: git init/fetch write ONLY into a store or cache root the chokepoint established, plus read-only queries',
    'commands/init.ts#gitConfig': 'read-only `git config --get`',

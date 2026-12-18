@@ -5,17 +5,26 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
+	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/leji-org/leji/packages/sdk-go/internal/assets"
 	"github.com/leji-org/leji/packages/sdk-go/internal/commands/indexgen"
@@ -25,6 +34,8 @@ import (
 	"github.com/leji-org/leji/packages/sdk-go/internal/findings"
 	"github.com/leji-org/leji/packages/sdk-go/internal/fsx"
 	"github.com/leji-org/leji/packages/sdk-go/internal/git"
+	"github.com/leji-org/leji/packages/sdk-go/internal/jsonenc"
+	"github.com/leji-org/leji/packages/sdk-go/internal/layer"
 	"github.com/leji-org/leji/packages/sdk-go/internal/layout"
 	"github.com/leji-org/leji/packages/sdk-go/internal/lejiignore"
 	"github.com/leji-org/leji/packages/sdk-go/internal/manifest"
@@ -59,6 +70,10 @@ type Options struct {
 	// `.leji/.gitignore`, which this command ensures when it creates the onboarding
 	// workspace. Nil means a context local to this call.
 	IgnoreContext *lejiignore.Context
+	// QuestionText is the form a question is shown in, given the question as composed. A
+	// default the person accepts is the value itself, not this form. Without it a
+	// question is shown as composed.
+	QuestionText func(string) string
 }
 
 // workingModes are the layer's working modes: a team of one ("solo") or a team ("team").
@@ -133,8 +148,17 @@ func resolveScaffoldPath(root, rootPath, name string, alternates []string, dir b
 			return rel, nil
 		}
 	}
+	// Past the listed names, a counter. For a file it goes before the extension
+	// (`boot-profile-2.md`), so the name keeps the ending its readers go by: the
+	// manifest schema requires a boot profile path that ends in `.md`. A directory
+	// has no extension to keep, and neither does a file name with no dot past its
+	// first character, so there the counter ends the name.
+	stem, ext := name, ""
+	if dot := strings.LastIndex(name, "."); !dir && dot > 0 {
+		stem, ext = name[:dot], name[dot:]
+	}
 	for n := 2; ; n++ {
-		rel := fsx.JoinUnderRoot(rootPath, fmt.Sprintf("%s-%d%s", name, n, suffix))
+		rel := fsx.JoinUnderRoot(rootPath, fmt.Sprintf("%s-%d%s%s", stem, n, ext, suffix))
 		ok, err := free(rel)
 		if err != nil {
 			return "", err
@@ -213,11 +237,25 @@ var nonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
 var trimDash = regexp.MustCompile(`^-|-$`)
 
 func slugBase(dir string) string {
-	abs, _ := filepath.Abs(dir)
+	abs, _ := fsx.Absolute(dir)
 	base := strings.ToLower(filepath.Base(abs))
 	base = nonAlnum.ReplaceAllString(base, "-")
 	base = trimDash.ReplaceAllString(base, "")
 	return base
+}
+
+// unnamedOwner is the owner name the scaffold falls back to when git has no `user.name`.
+const unnamedOwner = "<named owner>"
+
+// ownerInProse is an owner name as it is written into Markdown prose. The fallback is
+// an angle-bracket placeholder, which CommonMark reads as inline raw HTML: a viewer
+// drops it from the page and `leji export --strict` refuses it. Its `<` is escaped so
+// it renders as the text it is; a name the user gave is written as given.
+func ownerInProse(name string) string {
+	if name == unnamedOwner {
+		return `\` + name
+	}
+	return name
 }
 
 func defaultAnswers(dir string, opts Options) answers {
@@ -228,7 +266,7 @@ func defaultAnswers(dir string, opts Options) answers {
 	}
 	ownerName := gitConfig("user.name")
 	if ownerName == "" {
-		ownerName = "<named owner>"
+		ownerName = unnamedOwner
 	}
 	level := opts.Level
 	if level == "" {
@@ -274,6 +312,39 @@ func normalizeCategories(categories []string, mode string) []string {
 	return out
 }
 
+// closedReader is the channel showQuestion names when it asks again to be told of
+// SIGPIPE. Nothing reads it: the request's whole effect is that a failed write returns
+// its error.
+var closedReader = make(chan os.Signal, 1)
+
+// showQuestion writes a question whose answer is read next. An answer is never read
+// to a question that could not be shown: an empty line takes a question's default,
+// and a line typed earlier would be read as its answer, so reading on would act on a
+// question nobody saw. The CLI
+// asks to be told of a closed pipe instead of being ended by it, so that a report
+// nobody reads keeps the command's exit status. When the question's write fails, that
+// request is undone and the question written again, so where the platform ends a
+// program whose reader has gone (SIGPIPE, status 141 in a shell), it ends this run as
+// it ends any such program. The request is made again straight after that one write:
+// when the write shows the question, every later write keeps the command's exit
+// status, and when it fails, the error line below cannot end the run by SIGPIPE if
+// standard error's reader has gone too. Where the second write fails as well
+// (Windows, or a write error that is not a closed pipe), the run ends with the error
+// and status 2, as a command error does, with nothing after the question run.
+func showQuestion(out io.Writer, text string) {
+	if _, err := io.WriteString(out, text); err == nil {
+		return
+	}
+	signal.Reset(syscall.SIGPIPE)
+	_, err := io.WriteString(out, text)
+	signal.Notify(closedReader, syscall.SIGPIPE)
+	if err == nil {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "leji: %s\n", err.Error())
+	os.Exit(2)
+}
+
 func prompt(opts Options) (answers, error) {
 	defaults := defaultAnswers(opts.Dir, opts)
 	if opts.Mode != "" {
@@ -303,11 +374,14 @@ func prompt(opts Options) (answers, error) {
 		return strings.TrimRight(line, "\r\n")
 	}
 	ask := func(q, fallback string) string {
+		text := q + ": "
 		if fallback != "" {
-			io.WriteString(out, q+" ("+fallback+"): ")
-		} else {
-			io.WriteString(out, q+": ")
+			text = q + " (" + fallback + "): "
 		}
+		if opts.QuestionText != nil {
+			text = opts.QuestionText(text)
+		}
+		showQuestion(out, text)
 		a := strings.TrimSpace(nextLine())
 		if a == "" {
 			return fallback
@@ -319,7 +393,7 @@ func prompt(opts Options) (answers, error) {
 		if fallback {
 			hint = "Y/n"
 		}
-		io.WriteString(out, q+" ["+hint+"]: ")
+		showQuestion(out, q+" ["+hint+"]: ")
 		a := strings.ToLower(strings.TrimSpace(nextLine()))
 		if a == "" {
 			return fallback
@@ -384,7 +458,7 @@ func prompt(opts Options) (answers, error) {
 		categories = append([]string{"domain"}, categories...)
 		io.WriteString(out, "At least domain or system is required; mapping domain.\n")
 	}
-	indexed := askYesNo("Claim the indexed level (adds the machine changelog)?", false)
+	indexed := askYesNo("Claim the indexed level (adds the machine changelog)?", defaults.level == "indexed")
 	level := "core"
 	if indexed {
 		level = "indexed"
@@ -427,9 +501,11 @@ func hasDotDotSegment(p string) bool {
 	return false
 }
 
-// validateRelPath enforces the manifest schema relative-path rule
-// (^(?!/)(?!\./)(?!.*(^|/)\.\.(/|$))(?!.*\\).*$): reject absolute paths, a
-// leading "./", any ".." segment, and backslashes.
+// validateRelPath guards a write path. It enforces the manifest schema
+// relative-path rule (^(?!/)(?!\./)(?!.*(^|/)\.\.(/|$))(?!.*\\).*$): reject
+// absolute paths, a leading "./", any ".." segment, and backslashes. Because it
+// guards write paths, it also refuses "." and an empty path, which the pattern
+// admits but which name no file.
 func validateRelPath(rel string) error {
 	if rel == "" {
 		return fmt.Errorf("empty write path is not allowed")
@@ -453,6 +529,17 @@ func validateRelPath(rel string) error {
 	return nil
 }
 
+// indexCanNameRoot reports whether a `leji-index` entry can name a path under this
+// context root. init writes one entry per category, `- path: <root><category>/`, and the
+// index grammar has no quoted form: a `#` after a space or a tab begins a comment, so the
+// entry's path ends there. Under such a root every category index names some other path,
+// and the new layer fails its own validation. Space and tab are the grammar's whole
+// whitespace alphabet, so the test is on those two characters and consults no runtime
+// whitespace class.
+func indexCanNameRoot(rootPath string) bool {
+	return !strings.Contains(rootPath, " #") && !strings.Contains(rootPath, "\t#")
+}
+
 // resolveUnderRoot validates rel and asserts the resolved target stays under
 // the resolved root, returning the absolute write path.
 func resolveUnderRoot(root, rel string) (string, error) {
@@ -474,7 +561,7 @@ func resolveUnderRoot(root, rel string) (string, error) {
 // they may not write: the layer is scaffolded inside the repository it was pointed
 // at, or not at all.
 func escapeRefusal(rel string) error {
-	return fmt.Errorf("refusing to write through a symlink that escapes the target: %q", rel)
+	return fmt.Errorf("refusing to write through a symlink that escapes the target: \"%s\"", rel)
 }
 
 // guardedOrRefuse turns a refused chokepoint verdict into that same error, so every
@@ -571,7 +658,7 @@ func verifiedVendorFiles(root string) (map[string]string, error) {
 	rootReal := fsx.GuardRoot(root)
 	present := map[string]string{}
 	for _, rel := range validate.KnownVendorFiles {
-		read, err := fsx.VerifiedTargetRead(rootReal, filepath.Join(root, rel), "")
+		read, err := fsx.VerifiedTargetRead(rootReal, filepath.Join(rootReal, rel), "")
 		if err != nil {
 			return nil, err
 		}
@@ -580,6 +667,51 @@ func verifiedVendorFiles(root string) (map[string]string, error) {
 		}
 	}
 	return present, nil
+}
+
+// redirectUpdateNote is the note on a planned overwrite that rewrites Leji's own
+// redirect from one form to the other.
+const redirectUpdateNote = "update Leji's boot-profile redirect (nothing to migrate)"
+
+// redirectCalledFor is the redirect to the boot profile at bootRel this run writes:
+// the full form where that boot profile carries the resuming section and the short
+// form where it does not, so no redirect names a section its boot profile lacks. A
+// boot profile this run writes comes from the template, which carries the section.
+// One it does not write is read through the verified read, and one that cannot be
+// read calls for the short form.
+func redirectCalledFor(root, bootRel string, profileWritten bool) string {
+	if profileWritten {
+		return detect.AdapterContent(bootRel)
+	}
+	rootReal := fsx.GuardRoot(root)
+	read, err := fsx.VerifiedTargetRead(rootReal, filepath.Join(rootReal, bootRel), "")
+	if err == nil && read.Status == fsx.ReadRegular && carriesResumeSection(read.Bytes) {
+		return detect.AdapterContent(bootRel)
+	}
+	return detect.ShortAdapterContent(bootRel)
+}
+
+// carriesResumeSection reports whether a boot profile has a line that is exactly the
+// resuming section's heading, read on bytes as the spec's line grammars read a line:
+// a leading UTF-8 byte order mark is stripped, lines split on LF, and a trailing CR
+// is tolerated, as are trailing spaces and tabs (ASCII space and tab, and nothing
+// else).
+func carriesResumeSection(data []byte) bool {
+	heading := []byte("## " + detect.ResumeSection)
+	body := bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
+	for _, line := range bytes.Split(body, []byte{'\n'}) {
+		line = bytes.TrimRight(bytes.TrimSuffix(line, []byte{'\r'}), " \t")
+		if bytes.Equal(line, heading) {
+			return true
+		}
+	}
+	return false
+}
+
+// planCreates reports whether this run's write plan creates the file at rel, rather
+// than keeping one that stands there.
+func planCreates(root, rel string) bool {
+	return writeplan.Build(root, []writeplan.PlannedWrite{{Rel: rel}}, nil, nil)[0].Status == writeplan.Create
 }
 
 // vendorRels is the present vendor entrypoints in KnownVendorFiles order, which is
@@ -602,11 +734,11 @@ func vendorRels(vendor map[string]string) []string {
 // regular file is the never-overwrite skip; anything else standing there is the
 // escape refusal, with nothing written.
 func writeFileOnce(root, rel, content string, written *[]string) error {
-	abs, err := resolveUnderRoot(root, rel)
+	rootReal := fsx.GuardRoot(root)
+	abs, err := resolveUnderRoot(rootReal, rel)
 	if err != nil {
 		return err
 	}
-	rootReal := fsx.GuardRoot(root)
 	standing, err := fsx.VerifiedTargetRead(rootReal, abs, initRole(rel))
 	if err != nil {
 		return err
@@ -625,19 +757,28 @@ func writeFileOnce(root, rel, content string, written *[]string) error {
 	return nil
 }
 
+// crlfAsLf is a file's text as it is compared with what leji writes: each CR directly
+// followed by an LF is dropped. A checkout that converts line endings hands back with
+// CRLF a file leji wrote with LF, and it is still that file. Only the pair is read
+// this way: a CR with no LF after it stays, and so does every other byte.
+func crlfAsLf(text string) string {
+	return strings.ReplaceAll(text, "\r\n", "\n")
+}
+
 // ensureLejiGitignored idempotently ensures the repo-root .gitignore ignores
 // `.leji/`, the one line that covers every role of the unified tree (chrome,
 // export output, onboarding workspace, mounts) and any role added later. Matches
-// the line exactly, so it never treats a comment or `docs/.leji/` as equivalent.
+// the line exactly, with CRLF read as LF, so it never treats a comment or
+// `docs/.leji/` as equivalent.
 func ensureLejiGitignored(rootAbs string) error {
-	abs := filepath.Join(rootAbs, ".gitignore")
-	const entry = layout.LejiDir + "/"
 	rootReal := fsx.GuardRoot(rootAbs)
+	abs := filepath.Join(rootReal, ".gitignore")
+	const entry = layout.LejiDir + "/"
 	text, _, err := readMergeSource(rootReal, abs, ".gitignore")
 	if err != nil {
 		return err
 	}
-	for _, line := range strings.Split(text, "\n") {
+	for _, line := range strings.Split(crlfAsLf(text), "\n") {
 		if line == entry {
 			return nil
 		}
@@ -670,7 +811,16 @@ func assertLejiWorkspacePrivate(root string) error {
 // write are atomic: a concurrent run or a planted symlink cannot be overwritten or
 // followed. Already-exists is surfaced as each entry point's initial-guard message.
 func writeManifestExclusive(rootAbs, abs string, content []byte, mode string) error {
-	verdict, err := fsx.WriteFileGuarded(fsx.GuardRoot(rootAbs), abs, "", content, fsx.WriteOptions{Exclusive: true})
+	// Both callers build abs under the rootAbs they hand here, so it is spelled under the
+	// resolved root the chokepoint is handed, which is the one it holds.
+	rootReal := fsx.GuardRoot(rootAbs)
+	handed := abs
+	base, berr := fsx.Absolute(rootAbs)
+	candidate, cerr := fsx.Absolute(abs)
+	if rel, rerr := filepath.Rel(base, candidate); berr == nil && cerr == nil && rerr == nil {
+		handed = filepath.Join(rootReal, rel)
+	}
+	verdict, err := fsx.WriteFileGuarded(rootReal, handed, "", content, fsx.WriteOptions{Exclusive: true})
 	if err != nil {
 		return err
 	}
@@ -880,6 +1030,17 @@ func buildBootProfile(a answers) string {
 	// Rewrite the template's docs/ prefixes for the chosen root (JoinUnderRoot(".", "")
 	// is "", so a "." root yields context-index.json, not .context-index.json).
 	text = strings.ReplaceAll(text, "docs/", fsx.JoinUnderRoot(r, ""))
+	// The template names the default profiles directory and index. A layout that moved
+	// either must name the moved path, so the boot profile and the manifest agree. Only
+	// the code spans are matched, so a longer path that contains a default is never
+	// touched, and the swap runs after the root rewrite, which would mangle a chosen
+	// path under a root whose name contains `docs/`.
+	chosen, def := a.effectiveLayout(), defaultLayout(r)
+	for _, pair := range [][2]string{{def.AgentsDir, chosen.AgentsDir}, {def.IndexPath, chosen.IndexPath}} {
+		if pair[0] != pair[1] {
+			text = strings.ReplaceAll(text, "`"+pair[0]+"`", "`"+pair[1]+"`")
+		}
+	}
 
 	if a.level == "core" {
 		// The index ships at every level, so its routing sentence and its regenerate
@@ -895,24 +1056,108 @@ func buildBootProfile(a answers) string {
 		identityRoute := "- identity, positioning, or public claims → `" + fsx.JoinUnderRoot(r, "domain/") + "identity.md`"
 		styleRoute := "- writing or outward-facing communication → `" + fsx.JoinUnderRoot(r, "practice/") + "writing-style.md`"
 		text = strings.Replace(text,
-			"- <task type> → <paths or category>\n- <task type> → <paths or category>\n",
-			identityRoute+"\n"+styleRoute+"\n- <task type> → <paths or category>\n", 1)
+			"- \\<task type> → \\<paths or category>\n- \\<task type> → \\<paths or category>\n",
+			identityRoute+"\n"+styleRoute+"\n- \\<task type> → \\<paths or category>\n", 1)
 	}
 	return text
 }
 
-var governanceLineRe = regexp.MustCompile(`(?m)^ {2}- .*governance/\n`)
+// A string written into YAML frontmatter must read back as the same string. A plain
+// scalar cannot carry every string: a leading indicator, a colon before a space, a
+// space before `#`, an outer space and a control character each change the value or
+// break the document, and a reader resolves some plain words to a number, a boolean
+// or null. Such a string is written double-quoted. So is every word the type-word
+// pattern below holds, some of which the three SDKs' readers keep as text; its comment
+// says why. A string is written plain, as given, only when a plain scalar carries it
+// and the pattern does not hold it. The choice is made on the string alone, so the
+// three SDKs write the same bytes.
+const yamlLeadingIndicators = ",[]{}#&*!|>'\"%@`"
+
+// The words the pattern holds: the YAML 1.2 core nulls, booleans and numbers, which the
+// frontmatter readers of the three SDKs type as other than a string (a number with no
+// finite value, such as `.inf`, they keep as text, as they do quoted), and the YAML 1.1
+// numbers and the merge and value keys, which the Python reader of release 1.5.2 and
+// earlier resolves: quoting them keeps a layer written now reading the same there. The
+// YAML 1.1 words such as `yes`, and dates, are not here, because the three readers keep
+// them as strings, and so does that Python reader. The Node and Python SDKs hold the
+// same pattern.
+var yamlTypeWordRe = regexp.MustCompile("^(?:" + `~|null|Null|NULL|true|True|TRUE|false|False|FALSE|[-+]?[0-9]+|0o[0-7]+|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)|[-+]?0b[0-1_]+|[-+]?0[0-7_]+|[-+]?(?:0|[1-9][0-9_]*)|[-+]?0x[0-9a-fA-F_]+|[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+|[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+][0-9]+)?|\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|<<|=` + ")$")
+
+// yamlNotRaw reports a code point YAML takes only escaped: a C0 or C1 control, DEL, a
+// line or paragraph separator, a noncharacter at the end of the BMP, or a surrogate.
+func yamlNotRaw(r rune) bool {
+	return r <= 0x1f || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 || r == 0xfffe || r == 0xffff ||
+		(r >= 0xd800 && r <= 0xdfff)
+}
+
+func yamlPlainSafe(s string) bool {
+	if s == "" || yamlTypeWordRe.MatchString(s) {
+		return false
+	}
+	for _, r := range s {
+		if yamlNotRaw(r) {
+			return false
+		}
+	}
+	if strings.HasPrefix(s, " ") || strings.HasSuffix(s, " ") || strings.HasSuffix(s, ":") {
+		return false
+	}
+	if strings.IndexByte(yamlLeadingIndicators, s[0]) >= 0 {
+		return false
+	}
+	// A lone `-` or `?` opens a nested collection, as one before a space does.
+	if strings.IndexByte("-?:", s[0]) >= 0 && (len(s) < 2 || s[1] == ' ') {
+		return false
+	}
+	return !strings.Contains(s, ": ") && !strings.Contains(s, " #")
+}
+
+// yamlScalar is a string as one YAML scalar: plain where that reads back as the
+// string, double-quoted otherwise.
+func yamlScalar(s string) string {
+	if yamlPlainSafe(s) {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case yamlNotRaw(r):
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// coreReads is the template's two `requiredRead` entries, which the builder composes.
+const coreReads = "  - docs/boot-profile.md\n  - docs/governance/\n"
 
 func buildCoreProfile(a answers) string {
-	text := readTemplate("agents/core.md")
-	text = strings.ReplaceAll(text, "docs/", fsx.JoinUnderRoot(a.rootPath, ""))
-	// The escalation line names a person, so the scaffold fills it: a profile that
-	// shipped `<ownerName>` would be the placeholder the lint exists to catch.
-	text = strings.ReplaceAll(text, "<ownerName>", a.ownerName)
-	if !contains(a.categories, "governance") {
-		text = governanceLineRe.ReplaceAllString(text, "  - "+fsx.JoinUnderRoot(a.rootPath, "decisions/")+"\n")
+	// Every role reads the boot profile the layer declares, so a layout that moved it
+	// lists the moved one.
+	second := "decisions/"
+	if contains(a.categories, "governance") {
+		second = "governance/"
 	}
-	return text
+	reads := "  - " + yamlScalar(a.effectiveLayout().BootProfilePath) + "\n" +
+		"  - " + yamlScalar(fsx.JoinUnderRoot(a.rootPath, second)) + "\n"
+	// The template's other text takes both rewrites, root and owner. The two entries
+	// take neither: a rewrite run over a composed path changes a root that holds `docs/`
+	// or a replacement pattern. The owner fill stays for the escalation line, which names
+	// a person: a profile that shipped `<ownerName>` would be the placeholder the lint
+	// exists to catch.
+	parts := strings.Split(readTemplate("agents/core.md"), coreReads)
+	for i, part := range parts {
+		part = strings.ReplaceAll(part, "docs/", fsx.JoinUnderRoot(a.rootPath, ""))
+		parts[i] = strings.ReplaceAll(part, "<ownerName>", ownerInProse(a.ownerName))
+	}
+	return strings.Join(parts, reads)
 }
 
 func buildFirstDecision(a answers) string {
@@ -927,7 +1172,7 @@ func buildFirstDecision(a answers) string {
 		"status: accepted\n" +
 		"date: " + today + "\n" +
 		"deciders:\n" +
-		"  - " + a.ownerName + "\n" +
+		"  - " + yamlScalar(a.ownerName) + "\n" +
 		"---\n\n" +
 		"# Adopt the Leji context layer\n\n" +
 		"## Context\n\n" +
@@ -935,7 +1180,7 @@ func buildFirstDecision(a answers) string {
 		"## Decision\n\n" +
 		"Adopt Leji at the `" + a.level + "` level: " + indexedLine + ".\n\n" +
 		"## Consequences\n\n" +
-		"Context changes ride the same review gate as the work that surfaces them, and " + a.ownerName + " owns the layer. Agent entrypoints point at the context layer rather than carrying their own copy: the portable `AGENTS.md` pointer where the scaffold writes one, and vendor entrypoints only where `leji adopt --wire-adapters` converts them with your consent.\n"
+		"Context changes ride the same review gate as the work that surfaces them, and " + ownerInProse(a.ownerName) + " owns the layer. Agent entrypoints point at the context layer rather than carrying their own copy: the portable `AGENTS.md` pointer where the scaffold writes one, and vendor entrypoints only where `leji adopt --wire-adapters` converts them with your consent.\n"
 }
 
 func buildChangelog(a answers, written []string) string {
@@ -1002,10 +1247,15 @@ type HookResult struct {
 	Action  CiAction
 	Snippet string // set only when Action == "manual"
 	Managed string // "file" | "block"
-	// Reason is why a "manual" result was returned: "foreign-hook" (an existing
-	// unmanaged hook) or "outside-root" (a hooks dir resolving outside the repo).
+	// Reason is why a "manual" result was returned: "outside-root" (a hooks dir
+	// resolving outside the repo) or "non-shell-hook" (an existing hook that is not a
+	// POSIX shell script leji can read, so shell lines are never written into it).
 	// Empty otherwise.
 	Reason string
+	// Interpreter is read only when Reason is "non-shell-hook": the name the hook's #!
+	// line runs; "env" and every word after it, when env carries another option or
+	// names nothing; or "" for a binary file. Bytes outside printable ASCII read as "?".
+	Interpreter string
 }
 
 const hookMarker = "# leji pre-commit (managed)"
@@ -1075,9 +1325,10 @@ func hooksPathConfig(root string) string {
 }
 
 // gitHooksDir returns the effective hooks directory git would run, resolved absolute
-// against rootAbs, or "" when this is not a git repository. `git rev-parse --git-path
-// hooks` is authoritative: it honors core.hooksPath scoping and tilde expansion
-// (~/hooks -> $HOME/hooks), and works in linked worktrees where .git is a file.
+// against rootAbs, or "" when there is no repository, or git gave no answer.
+// `git rev-parse --git-path hooks` is authoritative: it honors core.hooksPath scoping
+// and tilde expansion (~/hooks -> $HOME/hooks), and works in linked worktrees where
+// .git is a file.
 func gitHooksDir(rootAbs string) string {
 	out, err := exec.Command("git", "-C", rootAbs, "rev-parse", "--git-path", "hooks").Output()
 	if err != nil {
@@ -1099,7 +1350,7 @@ func gitHooksDir(rootAbs string) string {
 // this working tree's git dir and the common dir it shares with every linked
 // worktree. Both are read-only queries, and together they are what decides whether a
 // hook target is clone-local (personal) rather than committed (shared). ok is false
-// when this is not a git repository.
+// when there is no repository, or git gave no answer.
 func gitDirs(rootAbs string) (gitDir, commonDir string, ok bool) {
 	out, err := exec.Command("git", "-C", rootAbs, "rev-parse", "--git-dir", "--git-common-dir").Output()
 	if err != nil {
@@ -1172,8 +1423,11 @@ type HookReport struct {
 	// else the absolute path git resolved; empty when there is no repository.
 	Path    string
 	Managed string // "file" | "block"
-	// Snippet is what a person adds by hand where leji must not write.
+	// Snippet is what a person adds by hand where leji must not write: the block.
 	Snippet string
+	// NonShell is true only outside husky, for a hook the interpreter rule refuses (not
+	// a POSIX shell script leji can read), which EnsureLocalHook never writes.
+	NonShell bool
 }
 
 // hookText returns the hook file's text, or ok=false when nothing readable stands
@@ -1197,7 +1451,7 @@ func hookText(abs string) (string, bool) {
 // touching anything: `leji start` prints it, and only a consented repair goes on to
 // EnsureLocalHook.
 func HookStatus(root string, runner []string) HookReport {
-	rootAbs, err := filepath.Abs(root)
+	rootAbs, err := fsx.Absolute(root)
 	if err != nil {
 		rootAbs = root
 	}
@@ -1208,20 +1462,12 @@ func HookStatus(root string, runner []string) HookReport {
 	hooksDir := gitHooksDir(rootAbs)
 	gitDir, commonDir, haveGit := gitDirs(rootAbs)
 	if hooksDir == "" || !haveGit {
-		return HookReport{Ownership: "no-git", State: "absent", Managed: "file", Snippet: HookBody(argv)}
+		return HookReport{Ownership: "no-git", State: "absent", Managed: "file", Snippet: HuskyBlock(argv)}
 	}
 	shape := huskyShape(rootAbs, hooksPathConfig(rootAbs))
 	target := filepath.Join(hooksDir, "pre-commit")
 	if shape == "underscore" {
 		target = filepath.Join(filepath.Dir(hooksDir), "pre-commit")
-	}
-	managed := "file"
-	snippet := HookBody(argv)
-	marker := hookMarker
-	if shape != "" {
-		managed = "block"
-		snippet = HuskyBlock(argv)
-		marker = huskyMarkerStart
 	}
 	// Git's directories are tested FIRST: an ordinary .git/hooks also lies inside the
 	// working tree, and it is per-clone state, not something a commit can carry. A
@@ -1240,12 +1486,30 @@ func HookStatus(root string, runner []string) HookReport {
 	case inRepo:
 		ownership = "shared"
 	}
-	state := "absent"
-	if existing, ok := hookText(target); ok {
-		state = "foreign"
-		if strings.Contains(existing, marker) {
+	// The installer's own tests, in the installer's order: outside husky, leji's
+	// standalone file first, then the interpreter, then the block, so a hook the
+	// command refuses to write never reads as current.
+	existing, have := hookText(target)
+	state, nonShell, standalone := "foreign", false, false
+	switch {
+	case !have:
+		state = "absent"
+	case shape != "":
+		if carriesHookBlock(existing) {
 			state = "current"
 		}
+	case !carriesHookBlock(existing) && isStandaloneHook(existing):
+		state, standalone = "current", true
+	default:
+		if _, refused := hookInterpreter(existing); refused {
+			nonShell = true
+		} else if carriesHookBlock(existing) {
+			state = "current"
+		}
+	}
+	managed := "block"
+	if shape == "" && (!have || standalone) {
+		managed = "file"
 	}
 	shown := fsx.ToPosix(target)
 	if inRepo {
@@ -1253,7 +1517,7 @@ func HookStatus(root string, runner []string) HookReport {
 			shown = fsx.ToPosix(rel)
 		}
 	}
-	return HookReport{Ownership: ownership, State: state, Path: shown, Managed: managed, Snippet: snippet}
+	return HookReport{Ownership: ownership, State: state, Path: shown, Managed: managed, Snippet: HuskyBlock(argv), NonShell: nonShell}
 }
 
 // EnsureLocalHook writes a managed pre-commit hook running the same checks CI runs,
@@ -1264,13 +1528,16 @@ func HookStatus(root string, runner []string) HookReport {
 // repo (a global core.hooksPath) is never written. The snippet comes back for a
 // manual hand-add, as does an existing unmanaged hook.
 func EnsureLocalHook(root string, runner []string) (HookResult, error) {
-	rootAbs, err := filepath.Abs(root)
+	rootAbs, err := fsx.Absolute(root)
 	if err != nil {
 		rootAbs = root
 	}
 	hooksDir := gitHooksDir(rootAbs)
 	if hooksDir == "" {
-		return HookResult{}, errors.New("not a git repository (no .git directory); hooks need one")
+		if git.Answer(rootAbs) == git.NoRepository {
+			return HookResult{}, errors.New("not a git repository; hooks need one")
+		}
+		return HookResult{}, errors.New(git.NoAnswerText + "; hooks need a repository git can read")
 	}
 	// The hook runs what a clean install of THIS repository provides: the detected
 	// manager's runner when the CLI is actually declared, else the plain binary on
@@ -1287,84 +1554,102 @@ func EnsureLocalHook(root string, runner []string) (HookResult, error) {
 	if shape == "underscore" {
 		target = filepath.Join(filepath.Dir(hooksDir), "pre-commit")
 	}
-	// The hook is written through the chokepoint, judged on the resolved path at the
-	// act; a target that stopped resolving inside the repository between the check
-	// here and the write comes back as the same hand-add result this check returns.
-	manual := func(managed string) HookResult {
-		if managed == "block" {
-			return HookResult{Path: fsx.ToPosix(target), Action: "manual", Snippet: HuskyBlock(argv), Managed: "block", Reason: "outside-root"}
-		}
-		return HookResult{Path: fsx.ToPosix(target), Action: "manual", Snippet: HookBody(argv), Managed: "file", Reason: "outside-root"}
+	// Never write outside the repository; report the computed target and the block to
+	// add by hand where the hooks run. The hook is written through the chokepoint,
+	// judged on the resolved path at the act, so a target that stopped resolving inside
+	// the repository between this check and the write comes back as the same result.
+	manual := func() HookResult {
+		return HookResult{Path: fsx.ToPosix(target), Action: "manual", Snippet: HuskyBlock(argv), Managed: "block", Reason: "outside-root"}
 	}
 	if !fsx.ResolvedWithinRoot(rootAbs, target) {
-		// Never write outside the repository; report the computed target for a hand-add.
-		if shape != "" {
-			return manual("block"), nil
-		}
-		return manual("file"), nil
+		return manual(), nil
 	}
 	rel, _ := filepath.Rel(rootAbs, target)
 	guardRootAbs := fsx.GuardRoot(rootAbs)
-	if shape != "" {
-		return ensureHuskyBlock(guardRootAbs, target, fsx.ToPosix(rel), shape == "direct", manual, argv)
+	// The writers are handed the resolved root, so the target is spelled under it: git's
+	// relative output lies under the raw root and is moved; an absolute hooks path git
+	// reports under the resolved root already is handed on as it is, never moved twice.
+	// The condition reads its own Rel, since a refused one (another volume) leaves rel
+	// empty, and joining that would hand the root itself.
+	handed := target
+	if r, err := filepath.Rel(rootAbs, target); err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		handed = filepath.Join(guardRootAbs, r)
 	}
-	return ensureHookFile(guardRootAbs, target, fsx.ToPosix(rel), manual, argv)
+	if shape != "" {
+		return ensureHuskyBlock(guardRootAbs, handed, fsx.ToPosix(rel), shape == "direct", manual, argv)
+	}
+	return ensureHookFile(guardRootAbs, handed, fsx.ToPosix(rel), manual, argv)
 }
 
-// ensureHookFile writes/refreshes the standalone managed pre-commit hook at
-// hookAbs. Ours (marker present) is created/updated; an existing unmanaged hook
-// is never touched and its replacement snippet comes back for a manual merge.
-func ensureHookFile(rootAbs, hookAbs, rel string, manual func(managed string) HookResult, runner []string) (HookResult, error) {
+// ensureHookFile writes/refreshes the managed pre-commit hook at hookAbs outside husky.
+// Absent, the standalone file is created; leji's own standalone file is refreshed
+// whole; a hook that is not a POSIX shell script leji can read is never touched, and
+// the block comes back to add by hand; any other hook keeps its own lines and gets the
+// block, replaced in place when it carries one and inserted after its #! line when not.
+func ensureHookFile(rootAbs, hookAbs, rel string, manual func() HookResult, runner []string) (HookResult, error) {
 	body := HookBody(runner)
 	// The hook's own bytes decide whether it is ours to rewrite, so they come from the
 	// verified read: an entry standing at the hook path that cannot be verified as a
-	// regular file inside the repository is reported for a hand-add, never merged.
+	// regular file inside the repository is reported for a hand-add, never merged. Go
+	// strings are bytes, so every byte outside the block is written back as it was.
 	hookRead, err := fsx.VerifiedTargetRead(rootAbs, hookAbs, "")
 	if err != nil {
 		return HookResult{}, err
 	}
 	if hookRead.Status == fsx.ReadRefused {
-		return manual("file"), nil
+		return manual(), nil
 	}
-	existing := ""
-	hasExisting := hookRead.Status == fsx.ReadRegular
-	if hasExisting {
-		existing = string(hookRead.Bytes)
-	}
-	if hasExisting && !strings.Contains(existing, hookMarker) {
-		return HookResult{Path: rel, Action: "manual", Snippet: body, Managed: "file", Reason: "foreign-hook"}, nil
-	}
-	if hasExisting && existing == body {
-		// Byte-current. A standalone hook is run by git itself, so a non-executable
-		// file is a mode-only correction reported updated, not unchanged.
-		exec, err := isExecutable(hookAbs)
+	if hookRead.Status != fsx.ReadRegular {
+		verdict, err := fsx.WriteFileGuarded(rootAbs, hookAbs, "", []byte(body), fsx.WriteOptions{Mode: 0o755})
 		if err != nil {
 			return HookResult{}, err
 		}
-		if !exec {
-			verdict, err := fsx.ChmodGuarded(rootAbs, hookAbs, "", 0o755)
+		if !verdict.OK {
+			return manual(), nil
+		}
+		return HookResult{Path: rel, Action: "created", Managed: "file"}, nil
+	}
+	existing := string(hookRead.Bytes)
+	if !carriesHookBlock(existing) && isStandaloneHook(existing) {
+		// A standalone hook is run by git itself, so a non-executable file is given its
+		// execute bits; byte-current, that is a mode-only correction reported updated.
+		if existing != body {
+			verdict, err := fsx.WriteFileGuarded(rootAbs, hookAbs, "", []byte(body), fsx.WriteOptions{Mode: 0o755})
 			if err != nil {
 				return HookResult{}, err
 			}
 			if !verdict.OK {
-				return manual("file"), nil
+				return manual(), nil
+			}
+		}
+		exec, err := isExecutable(hookAbs)
+		if err != nil {
+			return HookResult{}, err
+		}
+		if exec {
+			if existing == body {
+				return HookResult{Path: rel, Action: "unchanged", Managed: "file"}, nil
 			}
 			return HookResult{Path: rel, Action: "updated", Managed: "file"}, nil
 		}
-		return HookResult{Path: rel, Action: "unchanged", Managed: "file"}, nil
+		ok, err := addExecBits(rootAbs, hookAbs)
+		if err != nil {
+			return HookResult{}, err
+		}
+		if !ok {
+			return manual(), nil
+		}
+		return HookResult{Path: rel, Action: "updated", Managed: "file"}, nil
 	}
-	verdict, err := fsx.WriteFileGuarded(rootAbs, hookAbs, "", []byte(body), fsx.WriteOptions{Mode: 0o755})
-	if err != nil {
-		return HookResult{}, err
+	block := HuskyBlock(runner)
+	if interpreter, nonShell := hookInterpreter(existing); nonShell {
+		return HookResult{Path: rel, Action: "manual", Snippet: block, Managed: "block", Reason: "non-shell-hook", Interpreter: interpreter}, nil
 	}
-	if !verdict.OK {
-		return manual("file"), nil
+	merged := insertHookBlock(existing, block)
+	if carriesHookBlock(existing) {
+		merged = mergeManagedBlock(existing, block, huskyMarkerStart, huskyMarkerEnd)
 	}
-	action := "created"
-	if hasExisting {
-		action = "updated"
-	}
-	return HookResult{Path: rel, Action: action, Managed: "file"}, nil
+	return writeHookBlock(rootAbs, hookAbs, rel, existing, merged, true, manual)
 }
 
 // ensureHuskyBlock merges the managed block into a husky hook file at hookAbs,
@@ -1372,9 +1657,9 @@ func ensureHookFile(rootAbs, hookAbs, rel string, manual func(managed string) Ho
 // (unchanged if byte-identical), append it after one blank line to a file without
 // it, or create the file as "#!/bin/sh" + block (mode 0755) when absent. The rest
 // of a user-authored husky hook is left untouched. requireExec (a direct .husky hook
-// git runs itself) forces mode 0755: a byte-current but non-executable file is a
+// git runs itself): a file with no execute bit gets them, and a byte-current one is a
 // mode-only correction reported "updated".
-func ensureHuskyBlock(rootAbs, hookAbs, rel string, requireExec bool, manual func(managed string) HookResult, runner []string) (HookResult, error) {
+func ensureHuskyBlock(rootAbs, hookAbs, rel string, requireExec bool, manual func() HookResult, runner []string) (HookResult, error) {
 	block := HuskyBlock(runner)
 	// The user's own hook is merged, so its bytes come from the verified read: what the
 	// merge judged is what the rewrite is based on.
@@ -1383,7 +1668,7 @@ func ensureHuskyBlock(rootAbs, hookAbs, rel string, requireExec bool, manual fun
 		return HookResult{}, err
 	}
 	if hookRead.Status == fsx.ReadRefused {
-		return manual("block"), nil
+		return manual(), nil
 	}
 	if hookRead.Status != fsx.ReadRegular {
 		verdict, err := fsx.WriteFileGuarded(rootAbs, hookAbs, "",
@@ -1392,30 +1677,152 @@ func ensureHuskyBlock(rootAbs, hookAbs, rel string, requireExec bool, manual fun
 			return HookResult{}, err
 		}
 		if !verdict.OK {
-			return manual("block"), nil
+			return manual(), nil
 		}
 		return HookResult{Path: rel, Action: "created", Managed: "block"}, nil
 	}
 	existing := string(hookRead.Bytes)
 	merged := mergeManagedBlock(existing, block, huskyMarkerStart, huskyMarkerEnd)
+	return writeHookBlock(rootAbs, hookAbs, rel, existing, merged, requireExec, manual)
+}
+
+// posixShells are the five shells whose scripts a #! line may name for the block to
+// be written in.
+var posixShells = []string{"sh", "bash", "dash", "ksh", "zsh"}
+
+// carriesHookBlock reports whether text carries a managed hook block: a start marker
+// with an end marker after it.
+func carriesHookBlock(text string) bool {
+	_, _, ok := managedBlockSpan(text, huskyMarkerStart, huskyMarkerEnd)
+	return ok
+}
+
+// isStandaloneHook reports whether text opens with the head every release writes for
+// the standalone hook: "#!/bin/sh", then the standalone marker, each ending LF or CRLF.
+// A marker anywhere else does not make a hook leji's to rewrite whole.
+func isStandaloneHook(text string) bool {
+	lines := strings.SplitN(text, "\n", 3)
+	if len(lines) < 3 {
+		return false
+	}
+	return strings.TrimSuffix(lines[0], "\r") == "#!/bin/sh" && strings.TrimSuffix(lines[1], "\r") == hookMarker
+}
+
+// printable replaces every byte of w outside printable ASCII (0x21 to 0x7E) with "?".
+func printable(w string) string {
+	b := []byte(w)
+	for i, c := range b {
+		if c < 0x21 || c > 0x7e {
+			b[i] = '?'
+		}
+	}
+	return string(b)
+}
+
+// hookInterpreter reports what the hook's first line runs. nonShell is false for a
+// POSIX shell script leji can write the block into: a #! line naming sh, bash, dash,
+// ksh or zsh, directly or through env with only -i words, then one -, then NAME=value
+// words before it, in the order env reads them; a #! line naming nothing; or no #! line
+// and no NUL byte, which git runs through sh. Anything else is refused, and name is
+// what the result reports: the name; "env" and every word after it, when env carries
+// another option or names nothing; or "" for a binary file.
+func hookInterpreter(text string) (name string, nonShell bool) {
+	first := text
+	if nl := strings.Index(text, "\n"); nl != -1 {
+		first = text[:nl]
+	}
+	first = strings.TrimSuffix(first, "\r")
+	if !strings.HasPrefix(first, "#!") {
+		return "", strings.Contains(text, "\x00")
+	}
+	words := strings.FieldsFunc(first[2:], func(r rune) bool { return r == ' ' || r == '\t' })
+	if len(words) == 0 {
+		return "", false
+	}
+	base := func(w string) string {
+		if b := w[strings.LastIndex(w, "/")+1:]; b != "" {
+			return b
+		}
+		return w
+	}
+	name = base(words[0])
+	if name == "env" {
+		i := 1
+		for i < len(words) && words[i] == "-i" {
+			i++
+		}
+		if i < len(words) && words[i] == "-" {
+			i++
+		}
+		for i < len(words) && !strings.HasPrefix(words[i], "-") && strings.Index(words[i], "=") > 0 {
+			i++
+		}
+		if i == len(words) || strings.HasPrefix(words[i], "-") {
+			seq := append([]string{"env"}, words[1:]...)
+			for j := range seq {
+				seq[j] = printable(seq[j])
+			}
+			return strings.Join(seq, " "), true
+		}
+		name = base(words[i])
+	}
+	if slices.Contains(posixShells, name) {
+		return "", false
+	}
+	return printable(name), true
+}
+
+// insertHookBlock returns text with the block after its #! line and before its own
+// lines, one blank line between them; with no #! line, the block first. Line endings
+// are not touched.
+func insertHookBlock(text, block string) string {
+	if text == "" {
+		return block
+	}
+	head, rest := "", text
+	if strings.HasPrefix(text, "#!") {
+		if nl := strings.Index(text, "\n"); nl == -1 {
+			head, rest = text+"\n", ""
+		} else {
+			head, rest = text[:nl+1], text[nl+1:]
+		}
+	}
+	if rest == "" {
+		return head + block
+	}
+	return head + block + "\n" + rest
+}
+
+// addExecBits gives a hook git runs itself the execute bits it lacks: one for each
+// class that can read it, and always the owner's, so no read or write bit is added or
+// removed. The mode is read after any write, so the set-id bits are as that write left
+// them. ok=false is a refused chmod.
+func addExecBits(rootAbs, hookAbs string) (bool, error) {
+	info, err := os.Stat(hookAbs)
+	if err != nil {
+		return false, err
+	}
+	m := info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+	verdict, err := fsx.ChmodGuarded(rootAbs, hookAbs, "", m|(m&0o444)>>2|0o100)
+	if err != nil {
+		return false, err
+	}
+	return verdict.OK, nil
+}
+
+// writeHookBlock writes a merged hook in place (its inode and mode are kept) when its
+// bytes changed, then, where git runs it itself (requireExec), adds the execute bits it
+// lacks: either is "updated", neither "unchanged". A refused write or chmod is the
+// hand-add result.
+func writeHookBlock(rootAbs, hookAbs, rel, existing, merged string, requireExec bool, manual func() HookResult) (HookResult, error) {
 	if merged != existing {
 		verdict, err := fsx.WriteFileGuarded(rootAbs, hookAbs, "", []byte(merged), fsx.WriteOptions{})
 		if err != nil {
 			return HookResult{}, err
 		}
 		if !verdict.OK {
-			return manual("block"), nil
+			return manual(), nil
 		}
-		if requireExec {
-			chmod, err := fsx.ChmodGuarded(rootAbs, hookAbs, "", 0o755)
-			if err != nil {
-				return HookResult{}, err
-			}
-			if !chmod.OK {
-				return manual("block"), nil
-			}
-		}
-		return HookResult{Path: rel, Action: "updated", Managed: "block"}, nil
 	}
 	if requireExec {
 		exec, err := isExecutable(hookAbs)
@@ -1423,15 +1830,18 @@ func ensureHuskyBlock(rootAbs, hookAbs, rel string, requireExec bool, manual fun
 			return HookResult{}, err
 		}
 		if !exec {
-			verdict, err := fsx.ChmodGuarded(rootAbs, hookAbs, "", 0o755)
+			ok, err := addExecBits(rootAbs, hookAbs)
 			if err != nil {
 				return HookResult{}, err
 			}
-			if !verdict.OK {
-				return manual("block"), nil
+			if !ok {
+				return manual(), nil
 			}
 			return HookResult{Path: rel, Action: "updated", Managed: "block"}, nil
 		}
+	}
+	if merged != existing {
+		return HookResult{Path: rel, Action: "updated", Managed: "block"}, nil
 	}
 	return HookResult{Path: rel, Action: "unchanged", Managed: "block"}, nil
 }
@@ -1478,6 +1888,10 @@ type CiResult struct {
 	Action   string // "created" | "updated" | "unchanged" | "manual"
 	Snippet  string // set only when Action == "manual"
 	Note     string // set only when Action == "created" for azure
+	// Reason is why a whole file was left "manual": it carries the generator's
+	// marker line and was edited since ("edited"), or it carries none ("foreign").
+	// Empty otherwise.
+	Reason string
 }
 
 // EnsureCiWorkflow adds a CI workflow running `leji validate` (the `leji ci`
@@ -1489,7 +1903,7 @@ type CiResult struct {
 // deterministic text so the three SDKs stay byte-identical. Refuses a symlink that
 // escapes root.
 func EnsureCiWorkflow(root, provider string, report *ecosystem.Report) (CiResult, error) {
-	rootAbs, err := filepath.Abs(root)
+	rootAbs, err := fsx.Absolute(root)
 	if err != nil {
 		return CiResult{}, err
 	}
@@ -1513,7 +1927,7 @@ func EnsureCiWorkflow(root, provider string, report *ecosystem.Report) (CiResult
 
 	// wholeFile is the shared arm: create, replace what we own, or hand back a snippet.
 	wholeFile := func(rel, snippet, note string) (CiResult, error) {
-		abs := filepath.Join(rootAbs, rel)
+		abs := filepath.Join(rootReal, rel)
 		if err := guardWithinRoot(rootAbs, abs, rel); err != nil {
 			return CiResult{}, err
 		}
@@ -1528,11 +1942,15 @@ func EnsureCiWorkflow(root, provider string, report *ecosystem.Report) (CiResult
 			}
 			return CiResult{Provider: provider, Path: rel, Action: "created", Note: note}, nil
 		}
-		if existing == content {
+		// Both tests read the file with CRLF as LF, so a converted copy of leji's own file
+		// is not an edit; the reason a file is left alone is still taken from the file as
+		// read. A file that is not UTF-8 equals no generated text either way.
+		asLf := crlfAsLf(existing)
+		if asLf == content {
 			return CiResult{Provider: provider, Path: rel, Action: "unchanged"}, nil
 		}
-		if !isLejiGenerated(provider, existing) {
-			return CiResult{Provider: provider, Path: rel, Action: "manual", Snippet: snippet}, nil
+		if !isLejiGenerated(provider, asLf) {
+			return CiResult{Provider: provider, Path: rel, Action: "manual", Snippet: snippet, Reason: ciManualReason(existing)}, nil
 		}
 		if err := writeFileAtomic(rootAbs, abs, rel, content); err != nil {
 			return CiResult{}, err
@@ -1544,7 +1962,7 @@ func EnsureCiWorkflow(root, provider string, report *ecosystem.Report) (CiResult
 	case "github":
 		return wholeFile(CIWorkflowPath, buildGithubWorkflow(job), "")
 	case "gitlab":
-		abs := filepath.Join(rootAbs, GitlabCIPath)
+		abs := filepath.Join(rootReal, GitlabCIPath)
 		if err := guardWithinRoot(rootAbs, abs, GitlabCIPath); err != nil {
 			return CiResult{}, err
 		}
@@ -1562,10 +1980,13 @@ func EnsureCiWorkflow(root, provider string, report *ecosystem.Report) (CiResult
 			}
 			return CiResult{Provider: provider, Path: GitlabCIPath, Action: "created"}, nil
 		}
-		merged := mergeGitlabBlock(text, block)
-		if merged == text {
+		// Unchanged when the merge would leave the file, read with CRLF as LF, as it is.
+		// Otherwise what is written is the merge of the bytes as read, as for any file.
+		asLf := crlfAsLf(text)
+		if mergeGitlabBlock(asLf, block) == asLf {
 			return CiResult{Provider: provider, Path: GitlabCIPath, Action: "unchanged"}, nil
 		}
+		merged := mergeGitlabBlock(text, block)
 		if err := writeFileAtomic(rootAbs, abs, GitlabCIPath, merged); err != nil {
 			return CiResult{}, err
 		}
@@ -1588,10 +2009,10 @@ func guardWithinRoot(rootAbs, abs, rel string) error {
 	return nil
 }
 
-// writeFileAtomic writes via a sibling temp file then rename (both ends judged by
-// the write chokepoint), so an interrupted write never leaves a partial file. On
-// failure the temp is removed and a deterministic, OS-text-free error is returned
-// (byte-identical across SDKs).
+// writeFileAtomic writes abs atomically (a file of its own, then a rename, inside the
+// write chokepoint) so an interrupted write never leaves a partial file. On failure
+// that file is removed and a deterministic, OS-text-free error is returned so the three
+// SDKs report I/O failures identically.
 func writeFileAtomic(rootAbs, abs, rel, contents string) error {
 	verdict, err := fsx.WriteFileAtomicGuarded(fsx.GuardRoot(rootAbs), abs, initRole(rel), []byte(contents))
 	if err != nil {
@@ -1633,17 +2054,21 @@ func mergeManagedBlock(text, block, startMarker, endMarker string) string {
 }
 
 // managedBlockSpan returns the [start, end) byte span of the first managed block
-// in text, or ok=false if there is none.
+// in text, or ok=false if there is none. The block ends at the first end marker after
+// the first start marker, through its line, and opens at the last start marker before
+// that end marker: an earlier start marker has no end marker of its own, and it is
+// kept with the lines after it.
 func managedBlockSpan(text, startMarker, endMarker string) (start, end int, ok bool) {
-	start = strings.Index(text, startMarker)
-	if start == -1 {
+	first := strings.Index(text, startMarker)
+	if first == -1 {
 		return 0, 0, false
 	}
-	rel := strings.Index(text[start:], endMarker)
+	rel := strings.Index(text[first:], endMarker)
 	if rel == -1 {
 		return 0, 0, false
 	}
-	endMarkerIdx := start + rel
+	endMarkerIdx := first + rel
+	start = first + strings.LastIndex(text[first:endMarkerIdx], startMarker)
 	nl := strings.Index(text[endMarkerIdx:], "\n")
 	if nl == -1 {
 		end = len(text)
@@ -1653,7 +2078,10 @@ func managedBlockSpan(text, startMarker, endMarker string) (start, end int, ok b
 	return start, end, true
 }
 
-// stripManagedBlocks removes every managed block from text.
+// stripManagedBlocks removes every managed block from text (drops duplicates left
+// after the first), then every start marker a later end marker would pair with,
+// through the end of its line, so the next run finds nothing to pair and deletes no
+// line between them. Every other byte is kept.
 func stripManagedBlocks(text, startMarker, endMarker string) string {
 	var out strings.Builder
 	rest := text
@@ -1661,10 +2089,31 @@ func stripManagedBlocks(text, startMarker, endMarker string) string {
 		start, end, ok := managedBlockSpan(rest, startMarker, endMarker)
 		if !ok {
 			out.WriteString(rest)
-			return out.String()
+			break
 		}
 		out.WriteString(rest[:start])
 		rest = rest[end:]
+	}
+	joined := out.String()
+	lastEnd := strings.LastIndex(joined, endMarker)
+	if lastEnd == -1 {
+		return joined
+	}
+	var kept strings.Builder
+	from := 0
+	for {
+		rel := strings.Index(joined[from:], startMarker)
+		if rel == -1 || from+rel > lastEnd {
+			kept.WriteString(joined[from:])
+			return kept.String()
+		}
+		s := from + rel
+		kept.WriteString(joined[from:s])
+		if nl := strings.Index(joined[s:], "\n"); nl == -1 {
+			from = len(joined)
+		} else {
+			from = s + nl + 1
+		}
 	}
 }
 
@@ -1677,7 +2126,8 @@ func hostIDs() []string {
 }
 
 // agentTokenRe is the agent-profile schema's id pattern: a kebab identifier, safe
-// as a path segment and safe to interpolate into YAML frontmatter and JSON.
+// as a path segment. A token can still be a word YAML resolves (`true`, `null`,
+// `123`), so the profile's head writes each through the scalar rule.
 var agentTokenRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 func assertAgentToken(label, value string) error {
@@ -1690,7 +2140,7 @@ func assertAgentToken(label, value string) error {
 // BuildAgentProfile is a starter agent profile. `reviewer` (the default) keeps the
 // review-focused posture; any other role gets a neutral template. The frontmatter
 // satisfies the agent-profile schema (id/name/role/requiredRead/mustAskWhen).
-func BuildAgentProfile(name, role, hostID, rootPath string) string {
+func BuildAgentProfile(name, role, hostID, bootProfilePath, coreProfilePath string) string {
 	hostLine := ""
 	hostNote := ""
 	if hostID != "" {
@@ -1698,17 +2148,17 @@ func BuildAgentProfile(name, role, hostID, rootPath string) string {
 		hostNote = " (host `" + hostID + "`)"
 	}
 	head := "---\n" +
-		"id: " + name + "\n" +
-		"name: " + name + "\n" +
-		"role: " + role + "\n" +
+		"id: " + yamlScalar(name) + "\n" +
+		"name: " + yamlScalar(name) + "\n" +
+		"role: " + yamlScalar(role) + "\n" +
 		hostLine +
 		"inherits: core\n"
 	if role == "reviewer" {
 		return head +
 			"purpose: Independent review of proposed context-layer changes before a person approves.\n" +
 			"requiredRead:\n" +
-			"  - " + fsx.JoinUnderRoot(rootPath, "boot-profile.md") + "\n" +
-			"  - " + fsx.JoinUnderRoot(rootPath, "agents/core.md") + "\n" +
+			"  - " + yamlScalar(bootProfilePath) + "\n" +
+			"  - " + yamlScalar(coreProfilePath) + "\n" +
 			"mustAskWhen:\n" +
 			"  - a proposal weakens an invariant or guardrail\n" +
 			"  - a change to settled behavior lacks a decision record\n" +
@@ -1723,8 +2173,8 @@ func BuildAgentProfile(name, role, hostID, rootPath string) string {
 	}
 	return head +
 		"requiredRead:\n" +
-		"  - " + fsx.JoinUnderRoot(rootPath, "boot-profile.md") + "\n" +
-		"  - " + fsx.JoinUnderRoot(rootPath, "agents/core.md") + "\n" +
+		"  - " + yamlScalar(bootProfilePath) + "\n" +
+		"  - " + yamlScalar(coreProfilePath) + "\n" +
 		"mustAskWhen:\n" +
 		"  - a change would weaken an invariant or guardrail\n" +
 		"  - a change to settled behavior lacks a decision record\n" +
@@ -1763,11 +2213,39 @@ type AgentResult struct {
 	Note            string
 }
 
+// coreProfileEntry is the core profile a new agent profile lists: the path of the one
+// profile in the layer's profile set whose `id` is `core`, the one its `inherits: core`
+// resolves to, or `<root>agents/core.md` when the set holds none or more than one. Each
+// file is read through the command's verified read and must be valid UTF-8, so a file
+// outside the repository, one in a `.leji/` role or one that is not UTF-8 is passed over
+// the same way in every SDK. Both of the command's targets are judged before this runs,
+// so nothing here may become a new way for it to fail: every read error reads as no
+// profile, and the scan itself returns no error.
+func coreProfileEntry(rootAbs, rootReal string, m *manifest.Manifest) string {
+	read := func(rel string) (string, bool) {
+		found, err := fsx.VerifiedTargetRead(rootReal, filepath.Join(rootReal, rel), "")
+		if err != nil || found.Status != fsx.ReadRegular || !utf8.Valid(found.Bytes) {
+			return "", false
+		}
+		return string(found.Bytes), true
+	}
+	var cores []string
+	for _, p := range layer.ScanProfileSetWith(rootAbs, m, read) {
+		if id, _ := p.Frontmatter["id"].(string); id == "core" {
+			cores = append(cores, p.RelPath)
+		}
+	}
+	if len(cores) == 1 {
+		return cores[0]
+	}
+	return fsx.JoinUnderRoot(m.RootPath, "agents/core.md")
+}
+
 // AddAgent wires a named agent into an existing layer (the `leji agent` command):
 // writes a starter profile and binds it in leji.json via an in-place text edit.
 // Never overwrites an existing profile; re-running with the same args is a no-op.
 func AddAgent(root string, m *manifest.Manifest, opts AgentOptions) (AgentResult, error) {
-	rootAbs, err := filepath.Abs(root)
+	rootAbs, err := fsx.Absolute(root)
 	if err != nil {
 		rootAbs = root
 	}
@@ -1804,8 +2282,8 @@ func AddAgent(root string, m *manifest.Manifest, opts AgentOptions) (AgentResult
 		base += "/"
 	}
 	profileRel := base + name + ".md"
-	profileAbs := filepath.Join(rootAbs, profileRel)
 	rootReal := fsx.GuardRoot(rootAbs)
+	profileAbs := filepath.Join(rootReal, profileRel)
 
 	// Both halves of this command are judged BEFORE either is written: binding an agent
 	// means a profile file and a manifest edit, and a run that can only do one of them
@@ -1813,7 +2291,7 @@ func AddAgent(root string, m *manifest.Manifest, opts AgentOptions) (AgentResult
 	// spliced and written straight back), so a target that cannot be verified as a
 	// regular file inside the repository refuses the whole command with nothing
 	// written. Absent refuses too: this command edits a manifest, it never creates one.
-	manifestAbs := filepath.Join(rootAbs, "leji.json")
+	manifestAbs := filepath.Join(rootReal, "leji.json")
 	manifestRead, err := fsx.VerifiedTargetRead(rootReal, manifestAbs, "")
 	if err != nil {
 		return AgentResult{}, err
@@ -1843,7 +2321,7 @@ func AddAgent(root string, m *manifest.Manifest, opts AgentOptions) (AgentResult
 	profileCreated := profileRead.Status == fsx.ReadAbsent
 
 	if profileCreated {
-		profile := []byte(BuildAgentProfile(name, role, hostID, m.RootPath))
+		profile := []byte(BuildAgentProfile(name, role, hostID, m.BootProfilePath, coreProfileEntry(rootAbs, rootReal, m)))
 		verdict, werr := fsx.WriteFileGuarded(rootReal, profileAbs, "", profile, fsx.WriteOptions{})
 		if err := guardedOrRefuse(profileRel, verdict, werr); err != nil {
 			return AgentResult{}, err
@@ -1890,7 +2368,7 @@ func InitLayer(opts Options) (Result, error) {
 			return Result{}, err
 		}
 	}
-	root, _ := filepath.Abs(opts.Dir)
+	root, _ := fsx.Absolute(opts.Dir)
 	if _, err := os.Stat(filepath.Join(root, "leji.json")); err == nil {
 		return Result{}, errors.New("leji.json already exists here; init refuses to overwrite an existing layer")
 	}
@@ -1908,8 +2386,39 @@ func InitLayer(opts Options) (Result, error) {
 	// The interactive root path (and every path derived from it) must stay a
 	// relative, in-tree path before anything is written, so an answer like
 	// "../../etc/" or an absolute path cannot escape the target directory.
-	if err := validateRelPath(fsx.StripSlash(a.rootPath)); err != nil {
-		return Result{}, fmt.Errorf("context root %q is not a safe relative path: %w", a.rootPath, err)
+	//
+	// "." is the repository root itself, which the manifest schema's rootPath
+	// pattern admits. It is a root to join names under, never a path that is
+	// written: JoinUnderRoot puts nothing before a name under ".", so each derived
+	// path is a fixed name at the top of the target and goes through the same
+	// guarded writes as under any other root. So "." is admitted here, as a root,
+	// while validateRelPath keeps refusing it as a write path.
+	if a.rootPath != "." {
+		if err := validateRelPath(fsx.StripSlash(a.rootPath)); err != nil {
+			return Result{}, fmt.Errorf("context root %q is not a safe relative path: %w", a.rootPath, err)
+		}
+		// The manifest schema's relative-path pattern is ECMAScript, where "." matches
+		// no line feed, carriage return, U+2028 or U+2029, so a root holding one fails
+		// the schema and the reference's guard refuses it. validateRelPath tests the
+		// pattern's four refusals by name and none of these, so they are tested here,
+		// with the same refusal: a context layer written under such a root fails
+		// validation.
+		if strings.ContainsAny(a.rootPath, "\n\r\u2028\u2029") {
+			return Result{}, fmt.Errorf("context root %q is not a safe relative path", a.rootPath)
+		}
+	}
+	// The same place and the same exit as the path guard, and for the same reason: a
+	// root that cannot be scaffolded correctly is refused before anything is written.
+	if !indexCanNameRoot(a.rootPath) {
+		quoted, _ := jsonenc.Marshal(a.rootPath)
+		// jsonenc escapes U+0000 to U+001F and writes a byte that is not UTF-8 as U+FFFD.
+		// U+007F and U+0080 to U+009F are terminal controls it leaves as they are, so they
+		// take the same form text output writes.
+		echoed := regexp.MustCompile(`[\x{7f}-\x{9f}]`).ReplaceAllStringFunc(string(quoted), func(c string) string {
+			return fmt.Sprintf(`\u%04x`, []rune(c)[0])
+		})
+		return Result{}, fmt.Errorf("context root %s is not a path a leji-index entry can name: "+
+			"an entry's path ends at a \"#\" that follows a space or a tab", echoed)
 	}
 	m, ord := buildManifest(a, nil)
 	r := a.rootPath
@@ -1924,7 +2433,9 @@ func InitLayer(opts Options) (Result, error) {
 	// auto-loads it cold-starts into the boot profile. Default-on; --no-agents
 	// skips it, and an existing file is never touched (it stays in wontModify).
 	if !opts.NoAgents && !fsx.IsFile(filepath.Join(root, detect.PortableAdapter)) {
-		writes = append(writes, writeplan.PlannedWrite{Rel: detect.PortableAdapter, Content: detect.AdapterContent(m.BootProfilePath)})
+		bootRel := m.BootProfilePath
+		redirect := redirectCalledFor(root, bootRel, planCreates(root, bootRel))
+		writes = append(writes, writeplan.PlannedWrite{Rel: detect.PortableAdapter, Content: redirect})
 	}
 	for _, category := range a.categories {
 		if category == "decisions" {
@@ -2127,7 +2638,8 @@ type RunOptions struct {
 // HandoffIO is injectable I/O for the handoff offer, so the interactive flow is
 // deterministically testable. DefaultHandoffIO is the production wiring.
 type HandoffIO struct {
-	// ReadLine prompts and returns one trimmed line; "" means accept the default.
+	// ReadLine prompts and returns one trimmed line; "" means nothing was typed: an
+	// empty line, or the end of input. An offer declines on it.
 	ReadLine func(question, fallback string) string
 	// Launch runs the chosen agent with the prompt from cwd; cwd anchors the agent
 	// at the layer root so a relative prompt path resolves (matters for
@@ -2137,6 +2649,10 @@ type HandoffIO struct {
 	// Run runs a host subcommand (the MCP presence check / register) or a bounded
 	// probe from cwd, per RunOptions.
 	Run func(bin string, args []string, cwd string, opts RunOptions) LaunchResult
+	// PrintLine prints a line that carries text from the repository or from git, by
+	// the caller's rule. Without one the line is printed as it is. The launch always
+	// receives the prompt and the arguments unchanged.
+	PrintLine func(out io.Writer, line string)
 }
 
 // DefaultHandoffIO wires a one-shot stdin line reader and a stdio-inherit spawn.
@@ -2144,7 +2660,7 @@ func DefaultHandoffIO(in io.Reader, out io.Writer) *HandoffIO {
 	reader := bufio.NewReader(in)
 	return &HandoffIO{
 		ReadLine: func(question, fallback string) string {
-			io.WriteString(out, question+" ["+fallback+"]: ")
+			showQuestion(out, question+" ["+fallback+"]: ")
 			line, err := reader.ReadString('\n')
 			if err != nil && line == "" {
 				return ""
@@ -2175,7 +2691,7 @@ func DefaultHandoffIO(in io.Reader, out io.Writer) *HandoffIO {
 		},
 		Run: func(bin string, args []string, cwd string, opts RunOptions) LaunchResult {
 			if opts.Capture {
-				return captureRun(bin, args, cwd, opts)
+				return captureRun(bin, args, cwd, opts, probeWaitDelay)
 			}
 			cmd := exec.Command(bin, args...)
 			cmd.Dir = cwd
@@ -2200,7 +2716,19 @@ func DefaultHandoffIO(in io.Reader, out io.Writer) *HandoffIO {
 // captureRun is the bounded probe: stdin closed so nothing can prompt, stderr
 // discarded, output and wall time bounded. Exceeding either bound comes back as a
 // failed run, which every caller treats as a failed probe.
-func captureRun(bin string, args []string, cwd string, opts RunOptions) LaunchResult {
+//
+// The result is the direct child's own exit. Once the child has exited on its own, the
+// run reads on for at most grace, never past the deadline, and then closes its end of
+// the pipe, whatever still holds the other end.
+//
+// What ending this run reaches. At the deadline or the cap the direct child is ended
+// with SIGKILL, the context's kill, and nothing else: the child is started in this
+// process's group, not one of its own, and the kill names it alone, so a process it
+// started keeps running, where the Python CLI on POSIX ends the probe's process group. A
+// process still holding the pipe after the child has exited on its own is never
+// signalled, in any of the three CLIs: the run reads on for probeWaitDelay, closes its
+// end, and returns the child's own exit.
+func captureRun(bin string, args []string, cwd string, opts RunOptions, grace time.Duration) LaunchResult {
 	ctx := context.Background()
 	var cancel context.CancelFunc
 	if opts.TimeoutMs > 0 {
@@ -2214,11 +2742,6 @@ func captureRun(bin string, args []string, cwd string, opts RunOptions) LaunchRe
 	cmd.Dir = cwd
 	cmd.Stdin = nil
 	cmd.Stderr = nil
-	// Killing the child is not enough to return: `Wait` also waits for the goroutine
-	// copying its output, and a descendant the child left behind still holds the write
-	// end of that pipe. WaitDelay bounds that wait and closes the pipes, so the cap and
-	// the deadline bound THIS process however the child behaves.
-	cmd.WaitDelay = probeWaitDelay
 	// The environment is REPLACED, never extended: a non-nil Env is the child's whole
 	// environment, so nothing of this process's reaches the probe. Built from an empty
 	// slice and sorted, so the same options always produce the same environment.
@@ -2228,24 +2751,57 @@ func captureRun(bin string, args []string, cwd string, opts RunOptions) LaunchRe
 	}
 	sort.Strings(env)
 	cmd.Env = env
+	// A pipe of the run's own, its write end an *os.File, so os/exec starts no copying
+	// goroutine and Wait returns at the direct child's exit, not when the pipe closes.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return LaunchResult{Started: false, Err: err}
+	}
+	cmd.Stdout = pw
+	if err := cmd.Start(); err != nil {
+		pr.Close()
+		pw.Close()
+		return LaunchResult{Started: false, Err: err}
+	}
+	// Only the child, and what it starts, hold the write end now.
+	pw.Close()
 	var buf bytes.Buffer
 	capped := &cappedWriter{buf: &buf, limit: opts.MaxBytes, stop: cancel}
+	var sink io.Writer = &buf
 	if opts.MaxBytes > 0 {
-		cmd.Stdout = capped
-	} else {
-		cmd.Stdout = &buf
+		sink = capped
 	}
-	err := cmd.Run()
-	// The cap is checked first: over it the child was killed, so whatever `Run` reports
-	// afterwards (a write error, a signal) describes the kill, not the program.
+	copied := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(sink, pr)
+		close(copied)
+	}()
+	err = cmd.Wait()
+	// A context still live means the child ended on its own: read on until the pipe
+	// closes, the grace ends, or the deadline or the cap ends the context. A context
+	// already done means a bound ended the child, and no grace follows a bound.
+	if ctx.Err() == nil {
+		timer := time.NewTimer(grace)
+		select {
+		case <-copied:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+	}
+	// Closing the read end is what stops the copy; the buffer and the cap's record are
+	// read only after it has stopped.
+	pr.Close()
+	<-copied
+	// The cap is checked first: over it the child was killed, so whatever Wait reports
+	// afterwards (a signal) describes the kill, not the program.
 	if capped.overflowed {
 		return LaunchResult{Started: true, Err: errProbeCapped, Stdout: buf.String()}
 	}
-	if err == nil && ctx.Err() == nil {
-		return LaunchResult{Started: true, Stdout: buf.String()}
-	}
+	// A nil error is the child's own exit 0, which is the result even when the deadline
+	// passed during the grace.
 	if err == nil {
-		return LaunchResult{Started: true, Err: ctx.Err(), Stdout: buf.String()}
+		return LaunchResult{Started: true, Stdout: buf.String()}
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
@@ -2257,8 +2813,9 @@ func captureRun(bin string, args []string, cwd string, opts RunOptions) LaunchRe
 // errProbeCapped is what a run that produced more than the cap comes back as.
 var errProbeCapped = errors.New("probe output exceeded the cap")
 
-// probeWaitDelay is how long the run waits for the output pipe to drain after the
-// child has been ended, before abandoning it.
+// probeWaitDelay is how long a captured run reads on after the direct child has exited
+// on its own, for bytes a process the child started is still writing. A run whose pipe
+// has already closed returns at once and never waits on it.
 const probeWaitDelay = 500 * time.Millisecond
 
 // cappedWriter fails the write once the child has produced more than limit bytes, so
@@ -2291,7 +2848,7 @@ func (w *cappedWriter) Write(p []byte) (int, error) {
 // path that actually exists: the one condition `leji start` refuses to run under,
 // checked before anything is reported or launched.
 func BootProfileReady(root string, m *manifest.Manifest) bool {
-	rootAbs, err := filepath.Abs(root)
+	rootAbs, err := fsx.Absolute(root)
 	if err != nil {
 		rootAbs = root
 	}
@@ -2414,12 +2971,14 @@ func pickFromMultiple(hosts []promptHost, hio *HandoffIO, out io.Writer) *prompt
 }
 
 // chooseHost asks which detected host to hand off to: a single host confirms
-// [Y/n]; several are numbered via pickFromMultiple.
+// [y/N]; several are numbered via pickFromMultiple.
 func chooseHost(hosts []promptHost, promptArg string, hio *HandoffIO, out io.Writer) *promptHost {
 	if len(hosts) == 1 {
 		h := hosts[0]
-		a := strings.ToLower(hio.ReadLine("Hand the scaffold to "+h.name+" now ("+h.bin+" \""+promptArg+"\")?", "Y/n"))
-		if a == "" || a == "y" || a == "yes" {
+		a := strings.ToLower(hio.ReadLine("Hand the scaffold to "+h.name+" now ("+h.bin+" \""+promptArg+"\")?", "y/N"))
+		// Launching an agent is a side effect, so it takes a typed yes: an empty line
+		// and the end of input both decline, as they do in the numbered menu.
+		if a == "y" || a == "yes" {
 			return &h
 		}
 		return nil
@@ -2429,12 +2988,83 @@ func chooseHost(hosts []promptHost, promptArg string, hio *HandoffIO, out io.Wri
 
 // launchHost launches a chosen host from cwd. Returns true only on a clean exit;
 // a spawn failure or non-zero/signalled exit returns false (caller falls back).
-func launchHost(host promptHost, promptArg string, hio *HandoffIO, cwd string, out io.Writer, hostArgs []string) bool {
-	argsShown := ""
-	if len(hostArgs) > 0 {
-		argsShown = strings.Join(hostArgs, " ") + " "
+// windowsQuote writes PowerShell's backtick before each $, backtick and typographic
+// double quote, and doubles each double quote.
+var windowsQuote = strings.NewReplacer("$", "`$", "`", "``", "“", "`“", "”", "`”", "„", "`„", `"`, `""`)
+
+// readBackslash reports whether the backslash at byte i of value is one a shell reads:
+// before another, before a single quote, before a control character, or at the end.
+func readBackslash(value string, i int) bool {
+	if i+1 == len(value) {
+		return true
 	}
-	fmt.Fprintf(out, "\nStarting %s: %s %s\"%s\"\n\n", host.name, host.bin, argsShown, promptArg)
+	next, _ := utf8.DecodeRuneInString(value[i+1:])
+	return next == '\\' || next == '\'' || next <= 0x1f || (next >= 0x7f && next <= 0x9f)
+}
+
+// quoteArgument writes one word of a printed command as one argument for the
+// platform's shell. Letters, digits and _ - . / : + = are printed as they are, unless
+// the word begins with = or, on Windows, begins with - and holds a period. Any other
+// word is in double quotes while nothing in it is read inside them. On Windows,
+// PowerShell's backtick goes before each $, backtick and typographic double quote, and
+// each double quote is doubled; elsewhere a word holding a double quote, $, a
+// backtick, ! or a backslash a shell reads is single-quoted instead, with each such
+// backslash written outside the quotes.
+func quoteArgument(value string, windows bool) string {
+	typed := value != "" && !strings.HasPrefix(value, "=") &&
+		!(windows && strings.HasPrefix(value, "-") && strings.Contains(value, "."))
+	for i := 0; i < len(value) && typed; i++ {
+		c := value[i]
+		typed = c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.IndexByte("_./:+=-", c) >= 0
+	}
+	if typed {
+		return value
+	}
+	if windows {
+		return `"` + windowsQuote.Replace(value) + `"`
+	}
+	single := strings.ContainsAny(value, "\"$`!")
+	for i := 0; i < len(value) && !single; i++ {
+		single = value[i] == '\\' && readBackslash(value, i)
+	}
+	if !single {
+		return `"` + value + `"`
+	}
+	var b strings.Builder
+	b.WriteByte('\'')
+	for i := 0; i < len(value); i++ {
+		switch {
+		case value[i] == '\'':
+			b.WriteString(`'\''`)
+		case value[i] == '\\' && readBackslash(value, i):
+			b.WriteString(`'\\'`)
+		default:
+			b.WriteByte(value[i])
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+// hostCommand is `<bin> <args…> <prompt>` as a person would paste it: each argument and
+// the prompt quoted for the shell of the platform this runs on.
+func hostCommand(bin, promptArg string, hostArgs []string) string {
+	words := []string{bin}
+	for _, w := range append(append([]string{}, hostArgs...), promptArg) {
+		words = append(words, quoteArgument(w, runtime.GOOS == "windows"))
+	}
+	return strings.Join(words, " ")
+}
+
+func launchHost(host promptHost, promptArg string, hio *HandoffIO, cwd string, out io.Writer, hostArgs []string) bool {
+	line := "Starting " + host.name + ": " + hostCommand(host.bin, promptArg, hostArgs)
+	fmt.Fprintln(out)
+	if hio.PrintLine != nil {
+		hio.PrintLine(out, line)
+	} else {
+		fmt.Fprintln(out, line)
+	}
+	fmt.Fprintln(out)
 	res := hio.Launch(host.bin, promptArg, cwd, hostArgs)
 	if !res.Started {
 		fmt.Fprintf(os.Stderr, "\nleji: could not start %s (%v).\n", host.bin, res.Err)
@@ -2572,8 +3202,9 @@ func OfferMcpInstall(opts McpOfferOptions, hio *HandoffIO, out io.Writer) McpOff
 	if target.id == "codex" {
 		scopeNote = " (writes ~/.codex config, user-level)"
 	}
-	answer := strings.ToLower(hio.ReadLine("Register the Leji MCP server for "+target.name+" so the agent can retrieve the spec and validate natively?"+scopeNote, "Y/n"))
-	if !(answer == "" || answer == "y" || answer == "yes") {
+	answer := strings.ToLower(hio.ReadLine("Register the Leji MCP server for "+target.name+" so the agent can retrieve the spec and validate natively?"+scopeNote, "y/N"))
+	// The register writes host configuration, so it takes a typed yes.
+	if !(answer == "y" || answer == "yes") {
 		return outcome
 	}
 	res := hio.Run(target.bin, spec.McpAdd, opts.Root, RunOptions{})
@@ -2631,7 +3262,7 @@ func bootPrompt(bootRel string) string {
 // launch, or StartBootMissing when the boot path is unsafe or absent. A non-nil
 // error means an unknown/non-launchable Agent (usage error → exit 2).
 func EnterLayer(opts StartOptions, hio *HandoffIO, out io.Writer) (StartOutcome, error) {
-	root, err := filepath.Abs(opts.Root)
+	root, err := fsx.Absolute(opts.Root)
 	if err != nil {
 		root = opts.Root
 	}
@@ -2668,16 +3299,12 @@ func EnteringViaBoot(m *manifest.Manifest, hostArgs []string) string {
 	promptArg := bootPrompt(m.BootProfilePath)
 	// Host flags the user asked for (leji start -- <flags>) stay in the printed
 	// commands, so the copy-paste path launches what the direct path would have.
-	flagsShown := ""
-	if len(hostArgs) > 0 {
-		flagsShown = strings.Join(hostArgs, " ") + " "
-	}
 	lines := []string{
 		"",
 		"No coding agent was launched. To enter this context layer, run one of:",
 		"",
-		"   claude " + flagsShown + "\"" + promptArg + "\"",
-		"   codex " + flagsShown + "\"" + promptArg + "\"",
+		"   " + hostCommand("claude", promptArg, hostArgs),
+		"   " + hostCommand("codex", promptArg, hostArgs),
 		"",
 		"Each points the agent at the boot profile, which loads the team context before any work.",
 	}
@@ -2779,6 +3406,16 @@ type AdoptResult struct {
 	WiredOnly bool
 	// Wired lists the vendor entrypoints this run converted to redirects.
 	Wired []string
+	// Recorded lists the vendor entrypoints this run added to vendorAdapters in
+	// leji.json (--wire-adapters on an existing context layer only).
+	Recorded []string
+	// GovernanceIndex is the index file of the governance category this run added to
+	// leji.json (--wire-adapters on an existing context layer only).
+	GovernanceIndex string
+	// ArchivesOutsideLayer lists the archives this run relied on that no category in
+	// leji.json selects, so they are outside the context layer (--wire-adapters on an
+	// existing context layer only).
+	ArchivesOutsideLayer []string
 }
 
 var mdExtRe = regexp.MustCompile(`(?i)\.md$`)
@@ -2833,7 +3470,7 @@ func adoptExistingDecision(a answers, migrated []string) string {
 		"status: accepted\n" +
 		"date: " + today + "\n" +
 		"deciders:\n" +
-		"  - " + a.ownerName + "\n" +
+		"  - " + yamlScalar(a.ownerName) + "\n" +
 		"---\n\n" +
 		"# Adopt existing agent instructions into the context layer\n\n" +
 		"## Context\n\n" +
@@ -2855,7 +3492,7 @@ func AdoptLayer(opts AdoptOptions) (AdoptResult, error) {
 			return AdoptResult{}, err
 		}
 	}
-	root, _ := filepath.Abs(opts.Dir)
+	root, _ := fsx.Absolute(opts.Dir)
 	if _, err := os.Stat(filepath.Join(root, "leji.json")); err == nil {
 		// `adopt --yes` prints `leji adopt --wire-adapters` as the step that finishes
 		// an adoption draft, and by then the layer exists. Refusing the flag here left
@@ -2880,24 +3517,11 @@ func AdoptLayer(opts AdoptOptions) (AdoptResult, error) {
 		return AdoptResult{}, fmt.Errorf("context root %q is not a safe relative path: %w", detectedRoot, err)
 	}
 
-	bootRel := detectedRoot + "boot-profile.md"
-	canonicalRedirect := strings.TrimSpace(detect.AdapterContent(bootRel))
 	vendor, err := verifiedVendorFiles(root)
 	if err != nil {
 		return AdoptResult{}, err
 	}
 	vendorPresent := vendorRels(vendor)
-	// Migrate any vendor file that is not already exactly Leji's redirect, so its
-	// content (whether on its own lines or sharing a line with the boot-path
-	// reference) is archived before --wire-adapters overwrites it. A file that is
-	// already the canonical redirect, or empty, has nothing to preserve.
-	var toMigrate []string
-	for _, rel := range vendorPresent {
-		trimmed := strings.TrimSpace(vendor[rel])
-		if trimmed != "" && trimmed != canonicalRedirect {
-			toMigrate = append(toMigrate, rel)
-		}
-	}
 
 	base := slugBase(root)
 	name := opts.Name
@@ -2906,7 +3530,7 @@ func AdoptLayer(opts AdoptOptions) (AdoptResult, error) {
 	}
 	ownerName := gitConfig("user.name")
 	if ownerName == "" {
-		ownerName = "<named owner>"
+		ownerName = unnamedOwner
 	}
 	mode := "team"
 	if opts.Mode != "" {
@@ -2915,11 +3539,6 @@ func AdoptLayer(opts AdoptOptions) (AdoptResult, error) {
 			return AdoptResult{}, merr
 		}
 	}
-	categories := []string{"domain", "system"}
-	if len(toMigrate) > 0 {
-		categories = append(categories, "governance")
-	}
-	categories = append(categories, "decisions")
 	// Adopt over an existing repository: resolve every scaffold path against what is
 	// already there so the layer never clobbers existing content. The viewer dir
 	// (.leji/, reserved and gitignored) is generated by `leji viewer`, not
@@ -2928,6 +3547,25 @@ func AdoptLayer(opts AdoptOptions) (AdoptResult, error) {
 	if layoutErr != nil {
 		return AdoptResult{}, layoutErr
 	}
+	// Vendor files are judged against a redirect to the boot profile this layer will
+	// declare, the one `leji validate` checks them against, not the default name.
+	bootRel := adoptLayout.BootProfilePath
+	redirect := redirectCalledFor(root, bootRel, planCreates(root, bootRel))
+	// Migrate any vendor file that is not Leji's own redirect to this boot profile, so
+	// its content (whether on its own lines or sharing a line with the boot-path
+	// reference) is archived before --wire-adapters overwrites it. Leji's redirect, in
+	// either form, or an empty file has nothing to preserve.
+	var toMigrate []string
+	for _, rel := range vendorPresent {
+		if strings.TrimSpace(vendor[rel]) != "" && !detect.IsLejiRedirect(vendor[rel], bootRel) {
+			toMigrate = append(toMigrate, rel)
+		}
+	}
+	categories := []string{"domain", "system"}
+	if len(toMigrate) > 0 {
+		categories = append(categories, "governance")
+	}
+	categories = append(categories, "decisions")
 	a := answers{
 		name:         name,
 		description:  "Shared context layer for this repository.",
@@ -2944,13 +3582,15 @@ func AdoptLayer(opts AdoptOptions) (AdoptResult, error) {
 	layout := a.effectiveLayout()
 
 	// Convert only EXISTING vendor entrypoints (never create new ones) that aren't
-	// already the canonical redirect; each has been captured in toMigrate above, so
-	// the overwrite never loses content.
+	// already the redirect this run writes. The verified bytes decide it, the same bytes
+	// toMigrate was built from, so what this run read from an entrypoint is archived
+	// before the entrypoint is overwritten, unless it read only whitespace or Leji's own
+	// redirect in the other form. A second read by pathname could return other bytes, or
+	// fail, and the overwrite would then rest on content this run never verified.
 	var toConvert []string
 	if opts.WireAdapters {
 		for _, rel := range vendorPresent {
-			t, _ := fsx.ReadText(filepath.Join(root, rel))
-			if strings.TrimSpace(t) != canonicalRedirect {
+			if strings.TrimSpace(vendor[rel]) != strings.TrimSpace(redirect) {
 				toConvert = append(toConvert, rel)
 			}
 		}
@@ -2963,7 +3603,7 @@ func AdoptLayer(opts AdoptOptions) (AdoptResult, error) {
 	// The portable discovery adapter, only when no AGENTS.md exists: a present one
 	// keeps the migrate/--wire-adapters flow (its content is archived first).
 	if !opts.NoAgents && !fsx.IsFile(filepath.Join(root, detect.PortableAdapter)) {
-		writes = append(writes, writeplan.PlannedWrite{Rel: detect.PortableAdapter, Content: detect.AdapterContent(m.BootProfilePath)})
+		writes = append(writes, writeplan.PlannedWrite{Rel: detect.PortableAdapter, Content: redirect})
 	}
 	for _, category := range a.categories {
 		if category == "decisions" {
@@ -3034,7 +3674,11 @@ func AdoptLayer(opts AdoptOptions) (AdoptResult, error) {
 	}
 
 	for _, rel := range toConvert {
-		writes = append(writes, writeplan.PlannedWrite{Rel: rel, Content: detect.AdapterContent(m.BootProfilePath)})
+		w := writeplan.PlannedWrite{Rel: rel, Content: redirect}
+		if detect.IsLejiRedirect(vendor[rel], bootRel) {
+			w.Note = redirectUpdateNote
+		}
+		writes = append(writes, w)
 	}
 
 	var wontModify []string
@@ -3097,7 +3741,7 @@ func AdoptLayer(opts AdoptOptions) (AdoptResult, error) {
 			if docRel, ok := migrationDocByVendor[w.Rel]; ok && !contains(written, docRel) {
 				continue
 			}
-			abs, rerr := resolveUnderRoot(root, w.Rel)
+			abs, rerr := resolveUnderRoot(fsx.GuardRoot(root), w.Rel)
 			if rerr != nil {
 				return AdoptResult{}, rerr
 			}
@@ -3141,10 +3785,12 @@ func AdoptLayer(opts AdoptOptions) (AdoptResult, error) {
 }
 
 // archivePath is where a vendor entrypoint's content is archived under
-// governance/: the first free imported-<slug>.md, or "" when this exact migration
-// doc is already on disk (the normal case, AdoptLayer having archived it on the
-// first pass). Mirrors the slug and disambiguation rules AdoptLayer uses.
-func archivePath(root, rootPath, vendorRel, doc string) (string, error) {
+// governance/, and whether this run writes it: the first free imported-<slug>.md,
+// which this run writes (write true), or the name where this exact migration doc,
+// with CRLF read as LF on both sides, is already on disk (the normal case,
+// AdoptLayer having archived it on the first pass), which this run reuses (write
+// false). Mirrors the slug and disambiguation rules AdoptLayer uses.
+func archivePath(root, rootPath, vendorRel, doc string) (rel string, write bool, err error) {
 	rootReal := fsx.GuardRoot(root)
 	base := importedSlug(vendorRel)
 	for n := 1; ; n++ {
@@ -3153,7 +3799,7 @@ func archivePath(root, rootPath, vendorRel, doc string) (string, error) {
 			slug = fmt.Sprintf("%s-%d", base, n)
 		}
 		rel := fsx.JoinUnderRoot(rootPath, "governance/") + "imported-" + slug + ".md"
-		abs := filepath.Join(root, fsx.StripSlash(rel))
+		abs := filepath.Join(rootReal, fsx.StripSlash(rel))
 		// The candidate is judged on the standing entry and, when one stands, on its
 		// verified bytes: a pathname existence check follows symlinks, so a dangling
 		// candidate link would read as free and the write would follow it to its missing
@@ -3162,32 +3808,516 @@ func archivePath(root, rootPath, vendorRel, doc string) (string, error) {
 		// verify) is occupied, and the next name is tried.
 		free, ferr := nothingStandsAt(abs)
 		if ferr != nil {
-			return "", ferr
+			return "", false, ferr
 		}
 		if free {
-			return rel, nil
+			return rel, true, nil
 		}
 		standing, err := fsx.VerifiedTargetRead(rootReal, abs, "")
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
-		if standing.Status == fsx.ReadRegular && string(standing.Bytes) == doc {
-			return "", nil
+		// The doc wraps the vendor file as read: on a converting checkout the vendor
+		// file's own lines in it keep CRLF while leji's lines around them are LF, and the
+		// archive on disk has CRLF on every line. So both sides are read with CRLF as LF.
+		// A Go string is its bytes, so the reading admits nothing but line endings.
+		if standing.Status == fsx.ReadRegular && crlfAsLf(string(standing.Bytes)) == crlfAsLf(doc) {
+			return rel, false, nil
 		}
 	}
 }
 
+// jsonMember is a member of a JSON object in the manifest's text: its key, decoded;
+// where the key's opening quote stands; where its value starts; and the position just
+// past the value.
+type jsonMember struct {
+	key                      string
+	keyAt, valueAt, valueEnd int
+}
+
+// wiringManifest is the manifest the second step edits: its text, the value every
+// decision reads (decoded generically, and typed from the members a parser keeps), and
+// the members of its root object and of categories, with the root's closing brace.
+type wiringManifest struct {
+	text       string
+	parsed     any
+	typed      manifest.Manifest
+	root       []jsonMember
+	rootClose  int
+	categories []jsonMember
+}
+
+var errManifestEdit = errors.New("leji.json: the manifest's text could not be edited in place to record this run; nothing was written")
+
+// jsonWs is JSON whitespace, exactly: space, tab, LF and CR.
+const jsonWs = " \t\n\r"
+
+// jsonSkipWs is the position of the first byte at or after at that is not JSON
+// whitespace.
+func jsonSkipWs(text string, at int) int {
+	for at < len(text) && strings.IndexByte(jsonWs, text[at]) >= 0 {
+		at++
+	}
+	return at
+}
+
+// jsonHex4 reads the four hex digits of a \u escape at at.
+func jsonHex4(text string, at int) (rune, bool) {
+	if at+4 > len(text) {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(text[at:at+4], 16, 32)
+	if err != nil {
+		return 0, false
+	}
+	return rune(v), true
+}
+
+// jsonStringAt is the string whose opening quote is at at, with its escapes decoded as
+// the parser decodes them, and the position just past its closing quote. A high and a
+// low surrogate escape in sequence decode to the one code point they spell.
+func jsonStringAt(text string, at int) (string, int, error) {
+	if at >= len(text) || text[at] != '"' {
+		return "", 0, errManifestEdit
+	}
+	var out strings.Builder
+	i := at + 1
+	for i < len(text) && text[i] != '"' {
+		if text[i] != '\\' {
+			out.WriteByte(text[i])
+			i++
+			continue
+		}
+		if i+1 >= len(text) {
+			return "", 0, errManifestEdit
+		}
+		esc := text[i+1]
+		i += 2
+		switch esc {
+		case '"', '\\', '/':
+			out.WriteByte(esc)
+		case 'b':
+			out.WriteByte('\b')
+		case 'f':
+			out.WriteByte('\f')
+		case 'n':
+			out.WriteByte('\n')
+		case 'r':
+			out.WriteByte('\r')
+		case 't':
+			out.WriteByte('\t')
+		case 'u':
+			unit, ok := jsonHex4(text, i)
+			if !ok {
+				return "", 0, errManifestEdit
+			}
+			i += 4
+			if !utf16.IsSurrogate(unit) {
+				out.WriteRune(unit)
+				break
+			}
+			if i+1 < len(text) && text[i] == '\\' && text[i+1] == 'u' {
+				if lo, ok := jsonHex4(text, i+2); ok {
+					if r := utf16.DecodeRune(unit, lo); r != utf8.RuneError {
+						out.WriteRune(r)
+						i += 6
+						break
+					}
+				}
+			}
+			// An unpaired surrogate decodes to U+FFFD, as the parser decodes it.
+			out.WriteRune(utf8.RuneError)
+		default:
+			return "", 0, errManifestEdit
+		}
+	}
+	if i >= len(text) {
+		return "", 0, errManifestEdit
+	}
+	return out.String(), i + 1, nil
+}
+
+// jsonValueEnd is the position just past the JSON value that starts at at. An object or
+// an array is skipped through its own members, so a key inside a string or a nested
+// object is never read as one of the members the edit reads.
+func jsonValueEnd(text string, at int) (int, error) {
+	if at >= len(text) {
+		return 0, errManifestEdit
+	}
+	switch text[at] {
+	case '"':
+		_, end, err := jsonStringAt(text, at)
+		return end, err
+	case '{':
+		_, closing, err := jsonObjectMembers(text, at)
+		return closing + 1, err
+	case '[':
+		_, closing, err := jsonArrayEnds(text, at)
+		return closing + 1, err
+	}
+	// A number, true, false or null runs to the next separator or whitespace.
+	i := at
+	for i < len(text) && strings.IndexByte(",]}"+jsonWs, text[i]) < 0 {
+		i++
+	}
+	if i == at {
+		return 0, errManifestEdit
+	}
+	return i, nil
+}
+
+// jsonObjectMembers is the members of the object whose opening brace is at at, in
+// order, and the position of its closing brace.
+func jsonObjectMembers(text string, at int) ([]jsonMember, int, error) {
+	if at >= len(text) || text[at] != '{' {
+		return nil, 0, errManifestEdit
+	}
+	var members []jsonMember
+	i := jsonSkipWs(text, at+1)
+	if i < len(text) && text[i] == '}' {
+		return members, i, nil
+	}
+	for {
+		key, keyEnd, err := jsonStringAt(text, i)
+		if err != nil {
+			return nil, 0, err
+		}
+		colon := jsonSkipWs(text, keyEnd)
+		if colon >= len(text) || text[colon] != ':' {
+			return nil, 0, errManifestEdit
+		}
+		valueAt := jsonSkipWs(text, colon+1)
+		valueEnd, err := jsonValueEnd(text, valueAt)
+		if err != nil {
+			return nil, 0, err
+		}
+		members = append(members, jsonMember{key: key, keyAt: i, valueAt: valueAt, valueEnd: valueEnd})
+		i = jsonSkipWs(text, valueEnd)
+		if i < len(text) && text[i] == '}' {
+			return members, i, nil
+		}
+		if i >= len(text) || text[i] != ',' {
+			return nil, 0, errManifestEdit
+		}
+		i = jsonSkipWs(text, i+1)
+	}
+}
+
+// jsonArrayEnds is the position just past each element of the array whose opening
+// bracket is at at, and the position of its closing bracket.
+func jsonArrayEnds(text string, at int) ([]int, int, error) {
+	if at >= len(text) || text[at] != '[' {
+		return nil, 0, errManifestEdit
+	}
+	var ends []int
+	i := jsonSkipWs(text, at+1)
+	if i < len(text) && text[i] == ']' {
+		return ends, i, nil
+	}
+	for {
+		end, err := jsonValueEnd(text, i)
+		if err != nil {
+			return nil, 0, err
+		}
+		ends = append(ends, end)
+		i = jsonSkipWs(text, end)
+		if i < len(text) && text[i] == ']' {
+			return ends, i, nil
+		}
+		if i >= len(text) || text[i] != ',' {
+			return nil, 0, errManifestEdit
+		}
+		i = jsonSkipWs(text, i+1)
+	}
+}
+
+// uniqueJSONMembers refuses a member name the object repeats, compared decoded: an edit
+// made by position and a parser that keeps the last member could act on different
+// members of one name. The first repeat in text order is named.
+func uniqueJSONMembers(members []jsonMember, where string) error {
+	seen := map[string]bool{}
+	for _, m := range members {
+		if seen[m.key] {
+			key, err := jsonenc.Marshal(m.key)
+			if err != nil {
+				return errManifestEdit
+			}
+			return fmt.Errorf("leji.json: the key %s appears more than once %s, so the manifest cannot be edited in place to record this run; nothing was written", key, where)
+		}
+		seen[m.key] = true
+	}
+	return nil
+}
+
+// foldEntryPath folds an entry path as the context layer folds an index entry:
+// normalizeEntryPath in internal/layer, which is unexported there.
+func foldEntryPath(p string) string {
+	return path.Clean(p)
+}
+
+// governanceIndexTarget is the index file of the governance category this run creates,
+// and whether this run writes it: in the directory of the context layer's first index
+// file, the first of governance.md, governance-2.md, ... that is free. A name is
+// occupied when it is the last segment of a path the manifest declares or this run
+// writes, ASCII letters compared without regard to case, whatever the directory, so a
+// filesystem that folds case can never make the two one file. Otherwise it is judged on
+// disk by archivePath's rule: nothing standing there is free and is written; a verified
+// regular file holding the index file's bytes, each CRLF read as LF on both sides, is
+// free and is reused; anything else is occupied.
+func governanceIndexTarget(root string, m *manifest.Manifest, planned []string) (string, bool, error) {
+	first := ""
+	for _, c := range categoryOrder {
+		if cm, ok := m.Categories[c]; ok && len(cm.Indexes) > 0 {
+			first = cm.Indexes[0]
+			break
+		}
+	}
+	if first == "" {
+		return "", false, errManifestEdit
+	}
+	dir := first[:strings.LastIndex(first, "/")+1]
+	declared := []string{
+		manifest.EffectiveIndexPath(m),
+		manifest.EffectiveChangelogPath(m),
+		manifest.EffectiveAgentProfilesPath(m),
+		manifest.EffectiveDecisionRecordsPath(m),
+		m.BootProfilePath,
+	}
+	for _, cm := range m.Categories {
+		declared = append(declared, cm.Indexes...)
+	}
+	declared = append(declared, planned...)
+	taken := map[string]bool{}
+	for _, p := range declared {
+		folded := foldEntryPath(p)
+		name := []byte(folded[strings.LastIndex(folded, "/")+1:])
+		for i, c := range name {
+			if 'A' <= c && c <= 'Z' {
+				name[i] = c + ('a' - 'A')
+			}
+		}
+		taken[string(name)] = true
+	}
+	want := categoryIndexFile(m.RootPath, "governance")
+	rootReal := fsx.GuardRoot(root)
+	for n := 1; ; n++ {
+		name := "governance.md"
+		if n > 1 {
+			name = fmt.Sprintf("governance-%d.md", n)
+		}
+		if taken[name] {
+			continue
+		}
+		rel := dir + name
+		abs, err := resolveUnderRoot(rootReal, rel)
+		if err != nil {
+			return "", false, err
+		}
+		free, err := nothingStandsAt(abs)
+		if err != nil {
+			return "", false, err
+		}
+		if free {
+			return rel, true, nil
+		}
+		standing, err := fsx.VerifiedTargetRead(rootReal, abs, "")
+		if err != nil {
+			return "", false, err
+		}
+		if standing.Status == fsx.ReadRegular && crlfAsLf(string(standing.Bytes)) == crlfAsLf(want) {
+			return rel, false, nil
+		}
+	}
+}
+
+// manifestTextForWiring is the manifest's text as the second step edits it and the
+// value every decision reads: valid UTF-8, parsed, held to the loader's rule that every
+// string is a well-formed Unicode scalar sequence over the text the loader checks (the
+// members a parser keeps), and scanned, refusing a member name repeated in the root
+// object or in categories.
+func manifestTextForWiring(data []byte) (wiringManifest, error) {
+	if !utf8.Valid(data) {
+		return wiringManifest{}, errors.New("leji.json is not valid UTF-8, so it cannot be edited in place to record this run; nothing was written")
+	}
+	w := wiringManifest{text: string(data)}
+	if err := json.Unmarshal(data, &w.parsed); err != nil {
+		return wiringManifest{}, errManifestEdit
+	}
+	kept := manifest.LastMemberText(w.text)
+	if !manifest.AllStringsScalar([]byte(kept)) {
+		return wiringManifest{}, errManifestEdit
+	}
+	if err := json.Unmarshal([]byte(kept), &w.typed); err != nil {
+		return wiringManifest{}, errManifestEdit
+	}
+	var err error
+	w.root, w.rootClose, err = jsonObjectMembers(w.text, jsonSkipWs(w.text, 0))
+	if err != nil {
+		return wiringManifest{}, err
+	}
+	if err := uniqueJSONMembers(w.root, "in the manifest root"); err != nil {
+		return wiringManifest{}, err
+	}
+	for _, m := range w.root {
+		if m.key != "categories" {
+			continue
+		}
+		if w.categories, _, err = jsonObjectMembers(w.text, m.valueAt); err != nil {
+			return wiringManifest{}, err
+		}
+		if err := uniqueJSONMembers(w.categories, "in \"categories\""); err != nil {
+			return wiringManifest{}, err
+		}
+		return w, nil
+	}
+	return wiringManifest{}, errManifestEdit
+}
+
+// wiringRecordedInManifestText is the manifest's text with this run's record inserted,
+// and nothing else changed: the governance category, when governanceIndex names the
+// index file this run creates, before decisions (or before the first category when
+// decisions is not mapped); and recorded at the end of vendorAdapters, which is added as
+// the last root member when absent. Every byte of the text stays, in order, and the
+// added lines end as the line before the root's closing brace ends, so a CRLF manifest
+// stays CRLF. The edited text must parse to exactly the intended change.
+func wiringRecordedInManifestText(w wiringManifest, recorded []string, governanceIndex string) (string, error) {
+	text := w.text
+	// wsStart is where the run of JSON whitespace that ends at end starts.
+	wsStart := func(end int) int {
+		for end > 0 && strings.IndexByte(jsonWs, text[end-1]) >= 0 {
+			end--
+		}
+		return end
+	}
+	nl := "\n"
+	if strings.Contains(text[wsStart(w.rootClose):w.rootClose], "\r\n") {
+		nl = "\r\n"
+	}
+	quote := func(s string) (string, error) {
+		b, err := jsonenc.Marshal(s)
+		return string(b), err
+	}
+	type insert struct {
+		at   int
+		text string
+	}
+	var inserts []insert
+	if governanceIndex != "" {
+		var anchor *jsonMember
+		for i := range w.categories {
+			if w.categories[i].key == "decisions" {
+				anchor = &w.categories[i]
+				break
+			}
+		}
+		if anchor == nil && len(w.categories) > 0 {
+			anchor = &w.categories[0]
+		}
+		if anchor == nil {
+			return "", errManifestEdit
+		}
+		indexPath, err := quote(governanceIndex)
+		if err != nil {
+			return "", errManifestEdit
+		}
+		sep := text[wsStart(anchor.keyAt):anchor.keyAt]
+		member := strings.Join([]string{"\"governance\": {", "      \"indexes\": [", "        " + indexPath, "      ]"}, nl)
+		inserts = append(inserts, insert{anchor.keyAt, member + nl + "    }," + sep})
+	}
+	if len(recorded) > 0 {
+		entries := make([]string, len(recorded))
+		for i, rel := range recorded {
+			q, err := quote(rel)
+			if err != nil {
+				return "", errManifestEdit
+			}
+			entries[i] = "    " + q
+		}
+		var listed *jsonMember
+		for i := range w.root {
+			if w.root[i].key == "vendorAdapters" {
+				listed = &w.root[i]
+			}
+		}
+		switch {
+		case listed == nil:
+			if len(w.root) == 0 {
+				return "", errManifestEdit
+			}
+			inserts = append(inserts, insert{w.root[len(w.root)-1].valueEnd,
+				"," + nl + "  \"vendorAdapters\": [" + nl + strings.Join(entries, ","+nl) + nl + "  ]"})
+		default:
+			ends, _, err := jsonArrayEnds(text, listed.valueAt)
+			if err != nil {
+				return "", err
+			}
+			if len(ends) > 0 {
+				var b strings.Builder
+				for _, e := range entries {
+					b.WriteString("," + nl + e)
+				}
+				inserts = append(inserts, insert{ends[len(ends)-1], b.String()})
+			} else {
+				inserts = append(inserts, insert{listed.valueAt + 1, nl + strings.Join(entries, ","+nl) + nl + "  "})
+			}
+		}
+	}
+	sort.Slice(inserts, func(i, j int) bool { return inserts[i].at > inserts[j].at })
+	edited := text
+	for _, in := range inserts {
+		edited = edited[:in.at] + in.text + edited[in.at:]
+	}
+	var want any
+	if err := json.Unmarshal([]byte(text), &want); err != nil {
+		return "", errManifestEdit
+	}
+	root, ok := want.(map[string]any)
+	if !ok {
+		return "", errManifestEdit
+	}
+	if governanceIndex != "" {
+		categories, ok := root["categories"].(map[string]any)
+		if !ok {
+			return "", errManifestEdit
+		}
+		categories["governance"] = map[string]any{"indexes": []any{governanceIndex}}
+	}
+	if len(recorded) > 0 {
+		list, _ := root["vendorAdapters"].([]any)
+		for _, rel := range recorded {
+			list = append(list, rel)
+		}
+		root["vendorAdapters"] = list
+	}
+	var got any
+	if err := json.Unmarshal([]byte(edited), &got); err != nil {
+		return "", errManifestEdit
+	}
+	if !reflect.DeepEqual(got, want) {
+		return "", errManifestEdit
+	}
+	return edited, nil
+}
+
 // wireAdaptersIntoLayer runs `leji adopt --wire-adapters` against a repository that
 // already has a layer: the second half of the two-step adoption whose first half
-// prints this command. It converts every present vendor entrypoint that does not
-// already redirect to the boot profile, archiving its content under governance/
-// first (the same never-lose-content guarantee AdoptLayer gives) and skipping the
-// archive when the identical migration doc is already there. It scaffolds nothing,
-// rewrites no manifest, and touches no other file.
+// prints this command. It converts every present vendor entrypoint that is not
+// already the redirect the boot profile calls for, archiving its content under
+// governance/ first unless it is Leji's own redirect in the other form (the same
+// never-lose-content guarantee AdoptLayer gives) and skipping the
+// archive when the identical migration doc is already there. It then leaves the
+// context layer the one-step adoption leaves: leji.json lists the entrypoints it
+// converts in vendorAdapters, and where the context layer maps no governance category
+// and the run relies on an archive, it writes the category index file the one-step
+// adoption writes and maps the category, so the archive is governed with the rest of
+// the context layer. A governance the context layer already maps is left as the team
+// curated it. It scaffolds nothing else.
 //
 // The clean-tree check AdoptLayer runs is deliberately skipped: the adopt run this
 // finishes is what left the tree dirty, so requiring a clean tree would reinstate
-// the dead end. Content safety comes from the archive, not from git.
+// the dead end. Content safety comes from the archive, not from git, and leji.json is
+// edited in place: every byte it had stays, and it is replaced in one rename, so an
+// interrupted run leaves it as it was and undoing a run is deleting what it inserted.
 func wireAdaptersIntoLayer(root string, opts AdoptOptions) (AdoptResult, error) {
 	load := manifest.LoadManifest(root)
 	m := load.Manifest
@@ -3196,7 +4326,9 @@ func wireAdaptersIntoLayer(root string, opts AdoptOptions) (AdoptResult, error) 
 	}
 	r := m.RootPath
 	bootRel := m.BootProfilePath
-	redirect := detect.AdapterContent(bootRel)
+	// This run writes no boot profile, so the redirect is the one the boot profile on
+	// disk calls for.
+	redirect := redirectCalledFor(root, bootRel, false)
 	vendor, err := verifiedVendorFiles(root)
 	if err != nil {
 		return AdoptResult{}, err
@@ -3210,27 +4342,86 @@ func wireAdaptersIntoLayer(root string, opts AdoptOptions) (AdoptResult, error) 
 	}
 
 	// Archives first, so a vendor entrypoint is never overwritten before its content
-	// is on disk; an empty file has nothing to preserve.
+	// is on disk; an empty file, or Leji's own redirect in the other form, has nothing
+	// to preserve.
 	var writes []writeplan.PlannedWrite
 	var archived []string
+	// Every archive this run relies on, whether it writes it or finds it already there.
+	var relied []string
 	for _, rel := range toConvert {
 		content := vendor[rel]
-		if strings.TrimSpace(content) == "" {
+		if strings.TrimSpace(content) == "" || detect.IsLejiRedirect(content, bootRel) {
 			continue
 		}
 		doc := migrationDoc(rel, content)
-		docRel, aerr := archivePath(root, r, rel, doc)
+		docRel, write, aerr := archivePath(root, r, rel, doc)
 		if aerr != nil {
 			return AdoptResult{}, aerr
 		}
-		if docRel == "" {
+		relied = append(relied, docRel)
+		if !write {
 			continue
 		}
 		writes = append(writes, writeplan.PlannedWrite{Rel: docRel, Content: doc})
 		archived = append(archived, rel)
 	}
+
+	// With something to convert, the manifest is read once more, before any write and
+	// under --dry-run too, through the verified read: its bytes decide the record and
+	// are the bytes the edit keeps and writes back. A manifest the edit cannot be made
+	// on safely is refused whether or not this run would edit it.
+	rootReal := fsx.GuardRoot(root)
+	var recorded []string
+	governance, governanceWrite := "", false
+	edited, editing := "", false
+	if len(toConvert) > 0 {
+		read, rerr := fsx.VerifiedTargetRead(rootReal, filepath.Join(rootReal, "leji.json"), "")
+		if rerr != nil {
+			return AdoptResult{}, rerr
+		}
+		if read.Status != fsx.ReadRegular {
+			return AdoptResult{}, escapeRefusal("leji.json")
+		}
+		wiring, werr := manifestTextForWiring(read.Bytes)
+		if werr != nil {
+			return AdoptResult{}, werr
+		}
+		for _, rel := range toConvert {
+			if !contains(wiring.typed.VendorAdapters, rel) {
+				recorded = append(recorded, rel)
+			}
+		}
+		if _, mapped := wiring.typed.Categories["governance"]; len(relied) > 0 && !mapped {
+			planned := append(append([]string{}, relied...), toConvert...)
+			var gerr error
+			governance, governanceWrite, gerr = governanceIndexTarget(root, &wiring.typed, planned)
+			if gerr != nil {
+				return AdoptResult{}, gerr
+			}
+		}
+		if len(recorded) > 0 || governance != "" {
+			var eerr error
+			if edited, eerr = wiringRecordedInManifestText(wiring, recorded, governance); eerr != nil {
+				return AdoptResult{}, eerr
+			}
+			editing = true
+		}
+	}
+	// The manifest names the index file only after the file exists, and an entrypoint is
+	// rewritten only after its archive and the manifest are on disk, so a run stopped
+	// after any write is finished by running it again.
+	if governanceWrite {
+		writes = append(writes, writeplan.PlannedWrite{Rel: governance, Content: categoryIndexFile(r, "governance")})
+	}
+	if editing {
+		writes = append(writes, writeplan.PlannedWrite{Rel: "leji.json", Content: edited})
+	}
 	for _, rel := range toConvert {
-		writes = append(writes, writeplan.PlannedWrite{Rel: rel, Content: redirect})
+		w := writeplan.PlannedWrite{Rel: rel, Content: redirect}
+		if detect.IsLejiRedirect(vendor[rel], bootRel) {
+			w.Note = redirectUpdateNote
+		}
+		writes = append(writes, w)
 	}
 
 	var wontModify []string
@@ -3239,16 +4430,46 @@ func wireAdaptersIntoLayer(root string, opts AdoptOptions) (AdoptResult, error) 
 			wontModify = append(wontModify, rel)
 		}
 	}
-	plan := writeplan.Build(root, writes, wontModify, toConvert)
+	overwrite := toConvert
+	if editing {
+		overwrite = append(append([]string{}, toConvert...), "leji.json")
+	}
+	var notes []string
+	if len(recorded) > 0 {
+		notes = append(notes, "list the converted entrypoints in vendorAdapters")
+	}
+	if governance != "" {
+		notes = append(notes, "map "+fsx.JoinUnderRoot(r, "governance/")+" into the governance category")
+	}
+	plan := writeplan.Build(root, writes, wontModify, overwrite)
+	for i := range plan {
+		if plan[i].Rel == "leji.json" && plan[i].Status == writeplan.Overwrite {
+			plan[i].Note = strings.Join(notes, " and ")
+		}
+	}
+	changed := *m
+	if governance != "" {
+		categories := make(map[string]manifest.CategoryMapping, len(m.Categories)+1)
+		for k, v := range m.Categories {
+			categories[k] = v
+		}
+		categories["governance"] = manifest.CategoryMapping{Indexes: []string{governance}}
+		changed.Categories = categories
+	}
+	if len(recorded) > 0 {
+		changed.VendorAdapters = append(append([]string{}, m.VendorAdapters...), recorded...)
+	}
 	// Detected is empty by construction: wiring finishes an adoption rather than
 	// starting one, so this run makes no MCP-install or agent-launch offer.
 	result := AdoptResult{
-		Result:       Result{Manifest: m, Mode: "team", Plan: plan, Detected: nil, Root: root},
-		DetectedRoot: r,
-		Migrated:     archived,
-		Draft:        false,
-		WiredOnly:    true,
-		Wired:        toConvert,
+		Result:          Result{Manifest: &changed, Mode: "team", Plan: plan, Detected: nil, Root: root},
+		DetectedRoot:    r,
+		Migrated:        archived,
+		Draft:           false,
+		WiredOnly:       true,
+		Wired:           toConvert,
+		Recorded:        recorded,
+		GovernanceIndex: governance,
 	}
 	if opts.DryRun {
 		result.Written = []string{}
@@ -3257,28 +4478,77 @@ func wireAdaptersIntoLayer(root string, opts AdoptOptions) (AdoptResult, error) 
 	}
 
 	var written []string
-	rootReal := fsx.GuardRoot(root)
 	for _, w := range writes {
-		abs, rerr := resolveUnderRoot(root, w.Rel)
+		abs, rerr := resolveUnderRoot(rootReal, w.Rel)
 		if rerr != nil {
 			return AdoptResult{}, rerr
 		}
-		verdict, werr := fsx.WriteFileGuarded(rootReal, abs, initRole(w.Rel), []byte(w.Content), fsx.WriteOptions{})
+		// The manifest and the category index file are replaced whole by a rename, so an
+		// interrupted write leaves the file as it was.
+		var verdict layout.TargetVerdict
+		var werr error
+		if w.Rel == "leji.json" || (governanceWrite && w.Rel == governance) {
+			verdict, werr = fsx.WriteFileAtomicGuarded(rootReal, abs, initRole(w.Rel), []byte(w.Content))
+		} else {
+			verdict, werr = fsx.WriteFileGuarded(rootReal, abs, initRole(w.Rel), []byte(w.Content), fsx.WriteOptions{})
+		}
 		if err := guardedOrRefuse(w.Rel, verdict, werr); err != nil {
 			return AdoptResult{}, err
 		}
 		written = append(written, w.Rel)
 	}
-	// Only an archive lands inside the layer, so only an archive can stale the stored
-	// index; a plain wiring run leaves the generated index (and its timestamp) alone.
-	if len(archived) > 0 {
-		idx, ierr := indexgen.WriteIndex(root, m)
-		if ierr != nil {
-			return AdoptResult{}, ierr
-		}
-		result.Findings = idx.Findings
-		if !findings.HasErrors(idx.Findings) {
-			written = append(written, manifest.EffectiveIndexPath(m))
+	if len(toConvert) > 0 {
+		// The context layer as `leji index` reads it after these writes. The stored index
+		// is written when this run archived, when it mapped governance, or when the
+		// reader's own check finds it stale for any reason, so a retry after an
+		// interrupted run brings it current; then it is checked again, since a write can
+		// leave an index the check still rejects. Whether an archive is in the context
+		// layer is the generated index's answer, read whatever its findings.
+		reloaded := manifest.LoadManifest(root)
+		if reloaded.Manifest == nil {
+			result.Findings = append(result.Findings, reloaded.Findings...)
+		} else {
+			layer := reloaded.Manifest
+			generated, gerr := indexgen.GenerateIndex(root, layer)
+			if gerr != nil {
+				return AdoptResult{}, gerr
+			}
+			indexed := map[string]bool{}
+			if generated.Index != nil {
+				for _, e := range generated.Index.Entries {
+					indexed[e.Path] = true
+				}
+			}
+			for _, rel := range relied {
+				if !indexed[rel] {
+					result.ArchivesOutsideLayer = append(result.ArchivesOutsideLayer, rel)
+				}
+			}
+			stale := false
+			if len(archived) == 0 && governance == "" {
+				check, cerr := indexgen.CheckIndex(root, layer)
+				if cerr != nil {
+					return AdoptResult{}, cerr
+				}
+				stale = check.Stale == nil || *check.Stale
+			}
+			if len(archived) > 0 || governance != "" || stale {
+				idx, ierr := indexgen.WriteIndex(root, layer)
+				if ierr != nil {
+					return AdoptResult{}, ierr
+				}
+				result.Findings = append(result.Findings, idx.Findings...)
+				if !findings.HasErrors(idx.Findings) {
+					written = append(written, manifest.EffectiveIndexPath(layer))
+					after, aerr := indexgen.CheckIndex(root, layer)
+					if aerr != nil {
+						return AdoptResult{}, aerr
+					}
+					if after.Stale == nil || *after.Stale {
+						result.Findings = append(result.Findings, after.Findings...)
+					}
+				}
+			}
 		}
 	}
 	sort.Strings(written)
@@ -3313,9 +4583,22 @@ func enteringWired(result AdoptResult) string {
 		return "Every vendor entrypoint already redirects to the boot profile; nothing to wire."
 	}
 	lines := []string{"Wired " + strings.Join(result.Wired, ", ") + " to redirect to " + result.Manifest.BootProfilePath + "."}
+	governanceDir := fsx.JoinUnderRoot(result.Manifest.RootPath, "governance/")
+	if len(result.Recorded) > 0 {
+		lines = append(lines, "Listed "+strings.Join(result.Recorded, ", ")+" in vendorAdapters in leji.json.")
+	}
+	if len(result.Migrated) > 0 || result.GovernanceIndex != "" {
+		lines = append(lines, "")
+	}
 	if len(result.Migrated) > 0 {
+		lines = append(lines, "Archived their previous content in "+governanceDir+"; refine into the right categories.")
+	}
+	if result.GovernanceIndex != "" {
+		lines = append(lines, "Mapped the governance category in leji.json (index file "+result.GovernanceIndex+"): everything in "+governanceDir+" is now part of the context layer.")
+	}
+	if len(result.ArchivesOutsideLayer) > 0 {
 		lines = append(lines, "",
-			"Archived their previous content in "+fsx.JoinUnderRoot(result.Manifest.RootPath, "governance/")+"; refine into the right categories.")
+			strings.Join(result.ArchivesOutsideLayer, ", ")+" outside the context layer: no category in leji.json selects them. To include them, add them, or "+governanceDir+", to an index file of a category, then run leji index.")
 	}
 	lines = append(lines, "", "The layer should now be core-conformant. Confirm with:", "", "   leji validate")
 	return strings.Join(lines, "\n")

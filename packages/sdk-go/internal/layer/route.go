@@ -76,14 +76,10 @@ type RoutedRecord struct {
 // explicit frontmatter `date`, never scraped from prose or filenames.
 var recordDateRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d+)?Z)?$`)
 
-// freshnessOf reads a document's freshness.reviewAfter and whether it has passed asOf.
+// freshnessOf reads a document's review horizon and whether it has passed asOf.
 func freshnessOf(fm map[string]any, asOf string) (*string, bool) {
-	fr, ok := fm["freshness"].(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	ra, ok := fr["reviewAfter"].(string)
-	if !ok {
+	ra := ReadReviewAfter(fm).Horizon
+	if ra == "" {
 		return nil, false
 	}
 	expired := asOf != "" && ra < asOf

@@ -5,7 +5,7 @@ import * as Module from 'node:module';
 import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
    LEJI_IGNORE_CONTENT,
@@ -17,6 +17,7 @@ import {
    run,
 } from '../dist/index.js';
 import { copyTree } from './helpers/copytree.ts';
+import { assertSeedableFixture } from './helpers/seeds.ts';
 
 // The self-managed `.leji/.gitignore`, driven from the shared fixtures: the tool
 // ignores its own tree from inside, so a layer whose root `.gitignore` never
@@ -78,12 +79,23 @@ function copySeed(from: string, to: string): void {
    }
 }
 
+const temps: string[] = [];
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
+
 /** A pristine working copy of the fixture with every declared seed materialized,
  * committed to its own git repository: `git status --porcelain` is one half of what
- * these scenarios assert, and it answers nothing useful over an uncommitted tree. */
+ * these scenarios assert, and it answers nothing useful over an uncommitted tree. A
+ * fixture that declares seeds is refused before anything is copied if it carries a
+ * link or a root `.git`, for the reasons `helpers/seeds.ts` gives. */
 function gitFixture(name: string, seeds: Seed[]): string {
+   const source = path.join(fixturesDir, name);
+   if (seeds.length > 0) assertSeedableFixture(source);
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-ignore-'));
-   copyTree(path.join(fixturesDir, name), dir);
+   temps.push(dir);
+   copyTree(source, dir);
    for (const seed of seeds) {
       const toAbs = path.join(dir, ...fixtureRel(seed.to, 'seed.to').split('/'));
       assert.ok(!fs.existsSync(toAbs), `seed target already exists: ${seed.to}`);
@@ -118,6 +130,7 @@ function plant(dir: string, declaration: Plant): string {
    let target: string;
    if (declaration.symlinkTo === 'outside') {
       target = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-ignore-outside-'));
+      temps.push(target);
    } else {
       target = path.join(dir, ...fixtureRel(declaration.symlinkTo, 'plant.symlinkTo').split('/'));
    }
@@ -233,6 +246,7 @@ for (const name of IGNORE_FIXTURES) {
 /** The smallest layer these unit tests drive, copied out of the fixture family. */
 function freshCopy(): string {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-ignore-unit-'));
+   temps.push(dir);
    copyTree(path.join(fixturesDir, 'valid-leji-ignore-fresh'), dir);
    fs.rmSync(path.join(dir, 'expected.json'), { force: true });
    return dir;
@@ -258,6 +272,36 @@ test('the notice text is frozen, and one context says it exactly once however ma
    }
    assert.equal(text, `${LEJI_IGNORE_NOTICE}\n`, 'one notice per invocation context');
    assert.equal(fs.readFileSync(path.join(dir, '.leji', '.gitignore'), 'utf8'), 'mine\n', 'bytes untouched');
+});
+
+test('a .leji/.gitignore holding * with CRLF is present, and draws no notice', async (t) => {
+   // The file is read with each CRLF as LF, and only that: a lone CR, CR CR LF or any
+   // other byte is somebody else's file, and draws the notice. Nothing is rewritten
+   // either way.
+   for (const [label, before, outcome] of [
+      ['* then CRLF', '*\r\n', 'present'],
+      ['* then LF', '*\n', 'present'],
+      ['* then a lone CR', '*\r', 'left-as-is'],
+      ['* then CR CR LF', '*\r\r\n', 'left-as-is'],
+      ['* and !keep, CRLF', '*\r\n!keep\r\n', 'left-as-is'],
+   ] as const) {
+      await t.test(label, () => {
+         const dir = freshCopy();
+         const abs = path.join(dir, '.leji', '.gitignore');
+         fs.mkdirSync(path.dirname(abs), { recursive: true });
+         fs.writeFileSync(abs, Buffer.from(before, 'latin1'));
+         const captured = capture();
+         let got: string;
+         try {
+            got = ensureLejiIgnoreFile(dir, newLejiIgnoreContext());
+         } finally {
+            captured.restore();
+         }
+         assert.equal(got, outcome);
+         assert.equal(captured.err(), outcome === 'present' ? '' : `${LEJI_IGNORE_NOTICE}\n`);
+         assert.equal(fs.readFileSync(abs, 'latin1'), before, 'bytes untouched');
+      });
+   }
 });
 
 test('a context is per invocation, never per process: a second one notices for its own repository', () => {
@@ -292,34 +336,36 @@ test('the create is exclusive: an entry that appears between the read and the wr
    const ignoreAbs = path.join(dir, '.leji', '.gitignore');
 
    // Builtin ESM bindings are snapshotted at link time, hence the CJS patch plus the
-   // resync (the idiom the canary suite's interception spies use). The read's own
-   // failed open arms the swap, so the plant lands after the read has decided and
-   // before the exclusive create asks.
+   // resync (the idiom the canary suite's interception spies use). The read's own look
+   // at the target arms the swap, and the plant lands at the parent directory's
+   // establishment, the last act before the create: after every check has judged the
+   // target absent, so only the exclusive create stands between the link and a write
+   // through it.
    const require = createRequire(import.meta.url);
    const nodeFs = require('node:fs') as Record<string, unknown>;
-   const openSync = nodeFs.openSync as (...args: unknown[]) => unknown;
    const lstatSync = nodeFs.lstatSync as (...args: unknown[]) => unknown;
+   const mkdirSync = nodeFs.mkdirSync as (...args: unknown[]) => unknown;
    let armed = false;
    let planted = false;
-   nodeFs.openSync = (...args: unknown[]): unknown => {
-      if (typeof args[0] === 'string' && path.resolve(args[0]) === ignoreAbs) armed = true;
-      return openSync(...args);
-   };
    nodeFs.lstatSync = (...args: unknown[]): unknown => {
-      const result = lstatSync(...args);
-      if (armed && !planted && typeof args[0] === 'string' && path.resolve(args[0]) === ignoreAbs) {
+      if (typeof args[0] === 'string' && path.resolve(args[0]) === ignoreAbs) armed = true;
+      return lstatSync(...args);
+   };
+   nodeFs.mkdirSync = (...args: unknown[]): unknown => {
+      const result = mkdirSync(...args);
+      if (armed && !planted && typeof args[0] === 'string' && path.resolve(args[0]) === path.dirname(ignoreAbs)) {
          planted = true;
          fs.symlinkSync(decoy, ignoreAbs);
       }
-      return result; // what stood there BEFORE the plant: that is the race
+      return result;
    };
    Module.syncBuiltinESMExports();
    let outcome: string;
    try {
       outcome = ensureLejiIgnoreFile(dir);
    } finally {
-      nodeFs.openSync = openSync;
       nodeFs.lstatSync = lstatSync;
+      nodeFs.mkdirSync = mkdirSync;
       Module.syncBuiltinESMExports();
    }
 
@@ -457,6 +503,7 @@ function stores(dir: string): string[] {
 
 test('conformance --federation probes every declared mount and notices once for the invocation', async () => {
    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-ignore-conformance-'));
+   temps.push(parent);
    const one = siblingRepo(parent, 'one', ['a.md']);
    const two = siblingRepo(parent, 'two', ['b.md']);
    const sources = { one: 'https://github.com/acme/one', two: 'https://github.com/acme/two' };
@@ -485,11 +532,11 @@ test('conformance --federation probes every declared mount and notices once for 
    assert.equal(stores(dir).length, 2, `both mounts established a store (stderr: ${text})`);
    assert.equal(text.split(LEJI_IGNORE_NOTICE).length - 1, 1, `one notice for the invocation (stderr: ${text})`);
    assert.equal(fs.readFileSync(path.join(dir, '.leji', '.gitignore'), 'utf8'), 'mine\n', 'bytes untouched');
-   fs.rmSync(parent, { recursive: true, force: true });
 });
 
 test('mounts update-pin --fetch retains twice and notices once for the invocation', async () => {
    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-ignore-updatepin-'));
+   temps.push(parent);
    const source = 'https://github.com/acme/one';
    const sibling = siblingRepo(parent, 'one', ['a.md', 'b.md']);
    const dir = mountedLayer([
@@ -515,5 +562,20 @@ test('mounts update-pin --fetch retains twice and notices once for the invocatio
    assert.deepEqual(pinRefs, [...sibling.pins].sort(), 'the current pin and the target were both retained');
    assert.equal(text.split(LEJI_IGNORE_NOTICE).length - 1, 1, `one notice for the invocation (stderr: ${text})`);
    assert.equal(fs.readFileSync(path.join(dir, '.leji', '.gitignore'), 'utf8'), 'mine\n', 'bytes untouched');
-   fs.rmSync(parent, { recursive: true, force: true });
+});
+
+test('gitFixture refuses a seed carrying a symbolic link, before any copy', () => {
+   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-ignore-refusal-'));
+   temps.push(root);
+   fs.mkdirSync(path.join(root, '.leji-seed'));
+   fs.writeFileSync(path.join(root, '.leji-seed', 's.md'), 's\n');
+   // Dangling: in the Python and Go suites a copy made before the refusal fails on it instead.
+   fs.symlinkSync('missing.md', path.join(root, '.leji-seed', 'link'));
+   const made = temps.length;
+   assert.throws(() => gitFixture(path.relative(fixturesDir, root), [{ from: '.leji-seed', to: '.leji' }]), {
+      name: 'AssertionError',
+      message:
+         'a fixture that declares seeds carries regular files and directories only, and no .git at its root; refused: .leji-seed/link',
+   });
+   assert.equal(temps.length, made, 'no working copy is made before the refusal');
 });

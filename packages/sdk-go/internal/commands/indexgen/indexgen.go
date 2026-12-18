@@ -88,7 +88,6 @@ var idPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 var recordDateRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 var nonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
 var trimDash = regexp.MustCompile(`^-+|-+$`)
-var headingRe = regexp.MustCompile(`(?m)^#\s+(.+)$`)
 
 func slugify(stem string) string {
 	s := strings.ToLower(stem)
@@ -97,21 +96,67 @@ func slugify(stem string) string {
 	return s
 }
 
-func firstHeading(body string) string {
-	m := headingRe.FindStringSubmatch(body)
+// JSIsSpace reports whether r is a character JavaScript's String.prototype.trim strips
+// and its \s matches (WhiteSpace and LineTerminator), so a title or a label is the same
+// string whichever SDK produced it. strings.TrimSpace strips U+0085 and keeps U+FEFF,
+// where JavaScript does the reverse.
+func JSIsSpace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', ' ', 0x00A0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
+		return true
+	}
+	return r >= 0x2000 && r <= 0x200A
+}
+
+// JSTrim is JavaScript's String.prototype.trim.
+func JSTrim(s string) string { return strings.TrimFunc(s, JSIsSpace) }
+
+// firstHeadingRe is a line that is `#`, then whitespace that is not a line terminator,
+// then text whose first character is not whitespace, read to the end of that line: the
+// Node SDK's /^#[^\S\n\r\u2028\u2029]+(\S.*)$/m with the sets written out, since RE2
+// has no lookbehind, its \s is ASCII, and its (?m) breaks lines only at U+000A.
+var firstHeadingRe = regexp.MustCompile(`(?:\A|[\n\r\x{2028}\x{2029}])#[\t\v\f \x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}\x{FEFF}]+([^\t\n\v\f\r \x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}][^\n\r\x{2028}\x{2029}]*)`)
+
+// FirstHeading returns the document's first heading, trimmed, or "" when it has none.
+// A `#` line with nothing after it is not a heading, so the next qualifying line
+// decides, and a heading is never empty.
+func FirstHeading(body string) string {
+	m := firstHeadingRe.FindStringSubmatch(body)
 	if m == nil {
 		return ""
 	}
-	return strings.TrimSpace(m[1])
+	return JSTrim(m[1])
 }
 
-func contentHash(root, relPath string) (string, error) {
+// crlfAsLf is a document's bytes as its content hash takes them: each CRLF read as LF.
+// A checkout that converts line endings hands back with CRLF a document committed with
+// LF, and it is the same document, so it has to hash the same on every checkout. Only
+// the pair is read this way: a carriage return with no line feed directly after it
+// stays, and so does every other byte. The bytes are never decoded.
+func crlfAsLf(b []byte) []byte {
+	return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
+}
+
+func sha16(b []byte) string {
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])[:16]
+}
+
+// contentHash returns the content hash the index stores, and the hash of the bytes
+// exactly as read. The second is only matched, by the carry across a move: it is the
+// hash earlier releases stored for a document that had CRLF. The two are one value when
+// the document has no CRLF.
+func contentHash(root, relPath string) (string, string, error) {
 	b, err := os.ReadFile(filepath.Join(root, relPath))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	sum := sha256.Sum256(b)
-	return "sha256:" + hex.EncodeToString(sum[:])[:16], nil
+	lf := crlfAsLf(b)
+	hash := sha16(lf)
+	if len(lf) == len(b) {
+		return hash, hash, nil
+	}
+	return hash, sha16(b), nil
 }
 
 func str(v any) string {
@@ -146,7 +191,7 @@ func strArray(v any) []string {
 // the write chokepoint judges the destination again on its own.
 func LoadStoredIndex(root string, m *manifest.Manifest) (map[string]any, error) {
 	rel := manifest.EffectiveIndexPath(m)
-	abs := filepath.Join(root, rel)
+	abs := filepath.Join(fsx.GuardRoot(root), rel)
 	// An operational read failure on an allowed path is the filesystem failing rather
 	// than the boundary refusing, so it travels out as an error, exactly as the
 	// reference lets it throw: the run reports it and stops instead of generating an
@@ -195,23 +240,84 @@ func GenerateIndex(root string, m *manifest.Manifest) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	currentPaths := map[string]bool{}
+	for _, d := range docs {
+		currentPaths[d.RelPath] = true
+	}
 	storedByPath := map[string]map[string]any{}
-	// Carry an id by content-hash only when that hash maps to exactly one stored
-	// entry: two byte-identical documents share a hash, so a hash-carry there would
-	// misattribute one document's id to the other on a move.
-	hashEntries := map[string][]map[string]any{}
-	for _, entry := range storedEntries(stored) {
-		if p, ok := entry["path"].(string); ok {
+	// A document at a new path may take the id of a stored entry whose path is gone,
+	// when it holds that entry's content: a pure move. An entry whose path is still in
+	// the context layer keeps its id there, so it is never a candidate, and a copy gets
+	// an id of its own. The map holds positions in se, since an entry map cannot be a map
+	// key.
+	se := storedEntries(stored)
+	vanishedByHash := map[string][]int{}
+	for k, entry := range se {
+		p, isPath := entry["path"].(string)
+		if isPath {
 			storedByPath[p] = entry
 		}
-		if h, ok := entry["contentHash"].(string); ok && h != "" {
-			hashEntries[h] = append(hashEntries[h], entry)
+		if h, ok := entry["contentHash"].(string); ok && h != "" && !currentPaths[p] {
+			vanishedByHash[h] = append(vanishedByHash[h], k)
 		}
 	}
-	storedByHash := map[string]map[string]any{}
-	for h, arr := range hashEntries {
-		if len(arr) == 1 {
-			storedByHash[h] = arr[0]
+	// A document matches a gone entry by its hash, or by the hash of its bytes as read,
+	// the hash earlier releases stored for a document that had CRLF. Neither match wins:
+	// a document whose content matches two gone entries is ambiguous, and so is one gone
+	// entry that two documents would each take, so neither is carried. Every document is
+	// matched before any id is given, so the answer does not depend on the order the
+	// documents come in. A document whose read failed is no one's claimant; its finding
+	// is added at its turn in the loop.
+	type docHash struct {
+		hash, raw string
+		err       error
+	}
+	hashes := make([]docHash, len(docs))
+	movedFrom := make([]int, len(docs))
+	claims := map[int]int{}
+	for i, doc := range docs {
+		h, raw, err := contentHash(root, doc.RelPath)
+		hashes[i] = docHash{hash: h, raw: raw, err: err}
+		movedFrom[i] = -1
+		if err != nil || storedByPath[doc.RelPath] != nil {
+			continue
+		}
+		found := map[int]bool{}
+		for _, k := range vanishedByHash[h] {
+			found[k] = true
+		}
+		for _, k := range vanishedByHash[raw] {
+			found[k] = true
+		}
+		if len(found) == 1 {
+			for k := range found {
+				movedFrom[i] = k
+			}
+			claims[movedFrom[i]]++
+		}
+	}
+	// Every id that is not taken from a file name is known before any id is given: a
+	// frontmatter `id`, the stored id at a document's own path, and the id the carry
+	// gives. They are reserved, so a document that takes its file name's id never takes
+	// one another document holds, whichever of the two comes first. A document whose
+	// read failed holds none, since the loop skips it.
+	reserved := map[string]bool{}
+	for i, doc := range docs {
+		if hashes[i].err != nil {
+			continue
+		}
+		held := str(doc.Frontmatter["id"])
+		if held == "" {
+			carried := storedByPath[doc.RelPath]
+			if k := movedFrom[i]; carried == nil && k >= 0 && claims[k] == 1 {
+				carried = se[k]
+			}
+			if cid, ok := carried["id"].(string); ok {
+				held = cid
+			}
+		}
+		if held != "" {
+			reserved[held] = true
 		}
 	}
 
@@ -220,20 +326,20 @@ func GenerateIndex(root string, m *manifest.Manifest) (Result, error) {
 	used := map[string]string{}
 	var entries []IndexEntry
 
-	for _, doc := range docs {
+	for i, doc := range docs {
 		fm := doc.Frontmatter
 		if fm == nil {
 			fm = map[string]any{}
 		}
-		hash, err := contentHash(root, doc.RelPath)
+		hash, err := hashes[i].hash, hashes[i].err
 		if err != nil {
 			fs = append(fs, findings.New("artifact-parse", findings.Error,
 				"could not read document for hashing: "+err.Error(), doc.RelPath))
 			continue
 		}
 		carried := storedByPath[doc.RelPath]
-		if carried == nil {
-			carried = storedByHash[hash]
+		if carried == nil && movedFrom[i] >= 0 && claims[movedFrom[i]] == 1 {
+			carried = se[movedFrom[i]]
 		}
 
 		id := str(fm["id"])
@@ -245,7 +351,8 @@ func GenerateIndex(root string, m *manifest.Manifest) (Result, error) {
 		if id == "" {
 			stem := strings.TrimSuffix(path.Base(doc.RelPath), ".md")
 			id = slugify(stem)
-			if _, taken := used[id]; taken {
+			// A file-name id gives way to an id already given and to one reserved above.
+			if _, taken := used[id]; taken || reserved[id] {
 				parent := slugify(path.Base(path.Dir(doc.RelPath)))
 				if parent != "" {
 					id = parent + "-" + id
@@ -254,7 +361,7 @@ func GenerateIndex(root string, m *manifest.Manifest) (Result, error) {
 			candidate := id
 			n := 2
 			for {
-				if _, taken := used[candidate]; !taken {
+				if _, taken := used[candidate]; !taken && !reserved[candidate] {
 					break
 				}
 				candidate = fmt.Sprintf("%s-%d", id, n)
@@ -274,10 +381,13 @@ func GenerateIndex(root string, m *manifest.Manifest) (Result, error) {
 
 		title := str(fm["title"])
 		if title == "" {
-			title = firstHeading(doc.Body)
+			title = FirstHeading(doc.Body)
 		}
 		if title == "" {
 			title = strings.TrimSuffix(path.Base(doc.RelPath), ".md")
+		}
+		if title == "" {
+			title = path.Base(doc.RelPath)
 		}
 		entry := IndexEntry{ID: id, Path: doc.RelPath, Title: title, Category: doc.Category, Kind: doc.Kind}
 		if doc.Kind == "record" {
@@ -306,25 +416,22 @@ func GenerateIndex(root string, m *manifest.Manifest) (Result, error) {
 			entry.LastModified = today
 		}
 		entry.ContentHash = hash
-		if fresh, ok := fm["freshness"].(map[string]any); ok {
-			if ra := str(fresh["reviewAfter"]); ra != "" {
-				entry.Freshness = &Freshness{ReviewAfter: ra}
-			}
+		if ra := layer.ReadReviewAfter(fm).Horizon; ra != "" {
+			entry.Freshness = &Freshness{ReviewAfter: ra}
 		}
 		entry.Links = strArray(fm["links"])
 		entries = append(entries, entry)
 	}
 
-	// Id churn: a stored id whose path is gone and that did not reappear at a new path
-	// vanished (a document moved AND edited with no frontmatter id mints a fresh slug).
-	// Inbound references to the old id now dangle; warn so it is caught, not silent.
+	// Id churn: a stored id whose path is gone and that did not reappear has vanished: its
+	// document was removed, or moved with no frontmatter id and not carried, because its
+	// content, as it is and with each CRLF read as LF, matched no gone entry, or more than
+	// one, or another moved document matched that entry alone. Inbound references to the
+	// old id now dangle; warn so it is caught, not silent. A frontmatter id makes ids
+	// move-proof.
 	newIDs := map[string]bool{}
 	for _, e := range entries {
 		newIDs[e.ID] = true
-	}
-	currentPaths := map[string]bool{}
-	for _, d := range docs {
-		currentPaths[d.RelPath] = true
 	}
 	for _, entry := range storedEntries(stored) {
 		p, _ := entry["path"].(string)
@@ -494,14 +601,16 @@ func CheckIndex(root string, m *manifest.Manifest) (Result, error) {
 	rel := manifest.EffectiveIndexPath(m)
 	var fs []findings.Finding
 	staleTrue := true
-	if !fsx.IsFile(filepath.Join(root, rel)) {
-		fs = append(fs, findings.New("index-required", findings.Error,
-			"index "+rel+" does not exist; run `leji index`", rel))
-		return Result{Index: nil, Findings: fs, Stale: &staleTrue}, nil
-	}
+	// Containment first: an index linked out of the tree is the escape even when its
+	// target is missing, never an index to regenerate in place.
 	if !fsx.ResolvedWithinRoot(root, filepath.Join(root, rel)) {
 		fs = append(fs, findings.New("artifact-parse", findings.Error,
 			fmt.Sprintf("artifact %s resolves outside the layer root", rel), rel))
+		return Result{Index: nil, Findings: fs, Stale: &staleTrue}, nil
+	}
+	if !fsx.IsFile(filepath.Join(root, rel)) {
+		fs = append(fs, findings.New("index-required", findings.Error,
+			"index "+rel+" does not exist; run `leji index`", rel))
 		return Result{Index: nil, Findings: fs, Stale: &staleTrue}, nil
 	}
 
@@ -542,8 +651,15 @@ func CheckIndex(root string, m *manifest.Manifest) (Result, error) {
 		fs = append(fs, regenErrors...)
 		return Result{Index: nil, Findings: fs, Stale: &staleTrue}, nil
 	}
-	wantEntries := make([]any, 0, len(regen.Index.Entries))
-	for _, e := range regen.Index.Entries {
+	// Both sides in the order of the path as the index shows it, each byte that is not
+	// UTF-8 as U+FFFD, stably, so two names shown alike keep the order they were written in.
+	regenEntries := make([]IndexEntry, len(regen.Index.Entries))
+	copy(regenEntries, regen.Index.Entries)
+	sort.SliceStable(regenEntries, func(i, j int) bool {
+		return string([]rune(regenEntries[i].Path)) < string([]rune(regenEntries[j].Path))
+	})
+	wantEntries := make([]any, 0, len(regenEntries))
+	for _, e := range regenEntries {
 		wantEntries = append(wantEntries, entryComparable(e))
 	}
 	want := StableStringify(map[string]any{
@@ -775,7 +891,7 @@ func WriteIndex(root string, m *manifest.Manifest) (Result, error) {
 		}
 	}
 	if result.Index != nil {
-		abs := filepath.Join(root, rel)
+		abs := filepath.Join(fsx.GuardRoot(root), rel)
 		// The write chokepoint judges the RESOLVED destination immediately before the
 		// write, catching a symlinked ancestor before anything is created under it.
 		verdict, err := fsx.WriteFileGuarded(fsx.GuardRoot(root), abs, "",

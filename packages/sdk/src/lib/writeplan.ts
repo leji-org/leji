@@ -1,5 +1,6 @@
-import * as fs from 'node:fs';
+import fs from './diskfs.js';
 import * as path from 'node:path';
+import { resolvedWithinRoot } from './fsx.js';
 
 /**
  * Disposition of a single path in a planned operation. Leji writes only files it
@@ -12,6 +13,8 @@ export type PlanStatus = 'create' | 'skip-exists' | 'wont-modify' | 'overwrite';
 export interface PlannedWrite {
    rel: string;
    content: string;
+   /** What an overwrite of this file does, where the conversion note does not say it. */
+   note?: string;
 }
 
 /** One classified path in a write plan. */
@@ -36,12 +39,15 @@ export function buildWritePlan(
    const allowOverwrite = new Set(overwrite);
    const entries: PlanEntry[] = [];
    for (const w of writes) {
-      const exists = fs.existsSync(path.resolve(rootAbs, w.rel));
+      // Walked from the root before the test: a path through a link that leaves the
+      // root is not present here, and the guarded write that follows refuses it.
+      const target = path.resolve(rootAbs, w.rel);
+      const exists = resolvedWithinRoot(rootAbs, target) && fs.existsSync(target);
       if (exists && allowOverwrite.has(w.rel)) {
          entries.push({
             rel: w.rel,
             status: 'overwrite',
-            note: 'convert to a boot-profile redirect (content migrated first)',
+            note: w.note ?? 'convert to a boot-profile redirect (content migrated first)',
          });
       } else {
          entries.push({ rel: w.rel, status: exists ? 'skip-exists' : 'create' });

@@ -49,7 +49,7 @@ Những thuật ngữ sau được dùng nhất quán trong mọi tài liệu ch
 | **tool** (công cụ) | Một năng lực gọi được mà agent sử dụng (shell, tìm kiếm, một MCP server). Không bao giờ là tên một sản phẩm. |
 | **vendor adapter** | Một tệp điểm vào của agent host, chỉ chuyển hướng tới boot profile và không bao giờ giữ nội dung chính thống. Một số tệp dùng chung được cho nhiều host (`AGENTS.md`); số khác chỉ phục vụ một host (`CLAUDE.md`, `.cursor/rules`). Quy tắc cho cả hai là như nhau; khác biệt chỉ nằm ở chỗ công cụ sinh ra gì theo mặc định. |
 | **boot profile** | Điểm vào không phụ thuộc agent của lớp ngữ cảnh, dành cho cả người lẫn agent. |
-| **agent profile** | Một tài liệu về cách nạp và tư thế làm việc theo từng vai trò, dành cho agent. |
+| **agent profile** | Một tài liệu về cách nạp và quy tắc ứng xử theo từng vai trò, dành cho agent. |
 | **AI** | Dùng như tính từ (AI-native) và trong tên các luồng **người với người**, **người với AI**, **người với AI với người**. Trong tên luồng, "AI" chỉ những agent hoạt động thông qua một agent host. |
 | **model** (mô hình) | Cỗ máy dự đoán mà một agent chạy trên đó. Mô hình không đọc lớp ngữ cảnh; agent mới đọc. Từ này chỉ xuất hiện ở nơi cần phân biệt cỗ máy với chủ thể hành động (ví dụ việc chọn mô hình, vốn là một cơ chế riêng của từng host). |
 

@@ -1,0 +1,51 @@
+---
+// Brazilian Portuguese translation of src/pages/adopters.astro. The English page is the
+// page of record; `source` is its git blob sha at the revision this translation
+// follows.
+import Doc from '../../layouts/Doc.astro';
+import TranslationNote from '../../components/TranslationNote.astro';
+import { translationStrings } from '../../data/i18n';
+import { adopters } from '../../data/adopters';
+
+const source = 'fee29a281296f5ea7a8a18d7d4eef65c2b163321';
+const strings = translationStrings('pt-br');
+---
+
+<Doc
+   lang="pt-br"
+   kind="guide"
+   title="Adotantes · Leji"
+   description="Repositórios públicos que contêm uma camada de contexto do Leji, começando pelo próprio repositório do Leji, e como adicionar o seu."
+>
+   <h1>Adotantes</h1>
+   <TranslationNote strings={strings.note} href="/adopters/" />
+   <p>
+      Repositórios públicos com um <code>leji.json</code> na raiz, cada um deles uma camada de contexto que você pode abrir
+      e ler. A lista começa pelo próprio repositório do Leji e cresce por pull request. Estar na lista indica que o repositório
+      contém uma camada de contexto; a conformidade dessa camada de contexto é declarada pelo próprio repositório, da forma
+      que o documento de <a href="/pt-br/spec/conformance/">conformidade</a> descreve.
+   </p>
+   <ul>
+      {
+         adopters.map((adopter) => (
+            <li>
+               <a href={adopter.repository} target="_blank" rel="noopener">
+                  {adopter.name}
+               </a>
+            </li>
+         ))
+      }
+   </ul>
+
+   <h2>Como entrar na lista</h2>
+   <p>Duas condições: o repositório é público e tem um <code>leji.json</code> na raiz.</p>
+   <p>
+      Depois, abra um único pull request que adicione uma linha a <code>packages/site/src/data/adopters.ts</code>, o
+      arquivo a partir do qual esta lista é gerada: <a
+         href="https://github.com/leji-org/leji/edit/main/packages/site/src/data/adopters.ts"
+         target="_blank"
+         rel="noopener">edite o arquivo no GitHub</a
+      >, adicione uma linha com o nome e a URL do repositório e abra o pull request. Ele passa pela mesma revisão de
+      qualquer outra mudança; depois de mesclado, a linha aparece aqui na próxima versão publicada.
+   </p>
+</Doc>

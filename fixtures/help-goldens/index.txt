@@ -5,13 +5,18 @@ Usage: leji index [--check] [--root <dir>] [--json]
 
 Resolves the category index files to the documents they list and writes the
 context index to machine.indexPath. Ids are carried across a move when the move
-is unambiguous: a document whose path changes keeps its id if its content is
-unchanged and that content is unique in the context layer. A move that also
-edits the content, or that moves one of several byte-identical documents, cannot
-be carried and mints a fresh id. Declare a frontmatter id to make a document's
-id survive any move; that is the only unconditional guarantee. With --check it
-writes nothing and instead fails when the stored index no longer matches what
-the index files resolve to (a stale index is a hard failure).
+is unambiguous. The stored index records a hash of each document's content: from
+Leji 1.5.3 it is taken with each CRLF read as LF, so a change between LF and
+CRLF alone leaves it unchanged, and before Leji 1.5.3 it was taken over the
+bytes as they were. A document at a new path matches a document that has left
+its path when the hash recorded for that one equals the document's own, taken
+over its bytes as they are or with each CRLF read as LF. It takes that
+document's id when that is the only one it matches and no other document at a
+new path matches only that one; otherwise it mints a fresh id. Declare a
+frontmatter id to make a document's id survive any move; that is the only
+unconditional guarantee. With --check it writes nothing and instead fails when
+the stored index no longer matches what the index files resolve to (a stale
+index is a hard failure).
 
 Options:
    --check             Verify the stored index is current with the tree; write

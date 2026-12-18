@@ -1,12 +1,14 @@
 package initcmd
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/leji-org/leji/packages/sdk-go/internal/findings"
 	"github.com/leji-org/leji/packages/sdk-go/internal/manifest"
 )
 
@@ -192,6 +194,178 @@ func TestAdoptTreatsADanglingScaffoldNameAsOccupied(t *testing.T) {
 	}
 	if !isSymlink(t, link) {
 		t.Fatal("the planted link must be left exactly as it was")
+	}
+}
+
+// seededRepo is a committed repository holding exactly files, so adopt runs on a
+// clean tree.
+func seededRepo(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	gitInit(t, dir)
+	for rel, body := range files {
+		abs := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitCommitAll(t, dir)
+	return dir
+}
+
+// writtenManifest is leji.json as adopt wrote it, read without the schema check, so a
+// failing test shows the path that was declared rather than a refused load.
+func writtenManifest(t *testing.T, dir string) manifest.Manifest {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "leji.json"))
+	if err != nil {
+		t.Fatalf("read leji.json: %v", err)
+	}
+	var m manifest.Manifest
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("parse leji.json: %v", err)
+	}
+	return m
+}
+
+// Mirrors onboarding.test.ts "adopt: with a file's default and alternate names both
+// taken, the next name is numbered before its extension".
+func TestAdoptWithAFilesDefaultAndAlternateNamesBothTakenNumbersTheNextNameBeforeItsExtension(t *testing.T) {
+	// The counter goes before the extension, so the boot profile path is one the manifest
+	// schema accepts and the adopted layer passes its own validate.
+	seeded := map[string]string{
+		"docs/boot-profile.md":             "# An older boot document\n",
+		"docs/leji-boot-profile.md":        "# Another older boot document\n",
+		"docs/context-index.json":          "{}\n",
+		"docs/leji-context-index.json":     "{}\n",
+		"docs/context-changelog.json":      "{}\n",
+		"docs/leji-context-changelog.json": "{}\n",
+	}
+	dir := seededRepo(t, seeded)
+
+	if _, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true}); err != nil {
+		t.Fatalf("AdoptLayer: %v", err)
+	}
+
+	m := writtenManifest(t, dir)
+	var machine manifest.Machine
+	if m.Machine != nil {
+		machine = *m.Machine
+	}
+	got := [3]string{m.BootProfilePath, machine.IndexPath, machine.ChangelogPath}
+	want := [3]string{"docs/boot-profile-2.md", "docs/context-index-2.json", "docs/context-changelog-2.json"}
+	if got != want {
+		t.Fatalf("declared paths = %q, want %q", got, want)
+	}
+	for _, rel := range []string{"docs/boot-profile-2.md", "docs/context-index-2.json"} {
+		if !standsAt(t, filepath.Join(dir, filepath.FromSlash(rel))) {
+			t.Fatalf("%s must be written where it is declared", rel)
+		}
+	}
+	for rel, body := range seeded {
+		if b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel))); err != nil || string(b) != body {
+			t.Fatalf("%s must be left as it was, got %q (%v)", rel, b, err)
+		}
+	}
+	for _, f := range validateLayer(t, dir, false).Findings {
+		if f.Rule == "manifest-schema" || f.Severity == findings.Error {
+			t.Fatalf("the adopted layer must pass its own validate, got %+v", f)
+		}
+	}
+}
+
+// Mirrors onboarding.test.ts "adopt: a numbered name that is taken is passed over for
+// the next number".
+func TestAdoptPassesOverATakenNumberedNameForTheNextNumber(t *testing.T) {
+	// Occupancy is judged on the numbered name itself, so a team's own
+	// `docs/boot-profile-2.md` is never declared as the layer's boot profile.
+	dir := seededRepo(t, map[string]string{
+		"docs/boot-profile.md":      "# An older boot document\n",
+		"docs/leji-boot-profile.md": "# Another older boot document\n",
+		"docs/boot-profile-2.md":    "# A third older boot document\n",
+	})
+
+	if _, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true}); err != nil {
+		t.Fatalf("AdoptLayer: %v", err)
+	}
+
+	if got := writtenManifest(t, dir).BootProfilePath; got != "docs/boot-profile-3.md" {
+		t.Fatalf("bootProfilePath = %q, want %q", got, "docs/boot-profile-3.md")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "docs", "boot-profile-2.md")); err != nil || string(b) != "# A third older boot document\n" {
+		t.Fatalf("the taken numbered name must be left as it was, got %q (%v)", b, err)
+	}
+}
+
+// Mirrors onboarding.test.ts "adopt: with every directory name taken, the numbered
+// directory is spelled <name>-2".
+func TestAdoptWithEveryDirectoryNameTakenSpellsTheNumberedDirectoryName2(t *testing.T) {
+	files := map[string]string{}
+	for _, name := range []string{"context", "leji-context", "context-layer", "agents", "agent-profiles", "leji-agents"} {
+		files["docs/"+name+"/notes.md"] = "# Notes\n"
+	}
+	dir := seededRepo(t, files)
+
+	if _, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true}); err != nil {
+		t.Fatalf("AdoptLayer: %v", err)
+	}
+
+	m := writtenManifest(t, dir)
+	if m.Machine == nil || m.Machine.AgentProfilesPath != "docs/agents-2/" {
+		t.Fatalf("machine = %+v, want agentProfilesPath %q", m.Machine, "docs/agents-2/")
+	}
+	if got := m.Categories["domain"].Indexes; len(got) == 0 || got[0] != "docs/context-2/domain.md" {
+		t.Fatalf("the domain indexes = %q, want %q first", got, "docs/context-2/domain.md")
+	}
+}
+
+// Mirrors onboarding.test.ts "adopt: a free default name, and a free alternate, are
+// taken unnumbered".
+func TestAdoptTakesAFreeDefaultNameAndAFreeAlternateUnnumbered(t *testing.T) {
+	// Every default name free: the manifest names the defaults and needs no machine block.
+	fresh := seededRepo(t, map[string]string{"docs/README.md": "# Docs\n"})
+	if _, err := AdoptLayer(AdoptOptions{Dir: fresh, Yes: true}); err != nil {
+		t.Fatalf("AdoptLayer: %v", err)
+	}
+	atDefaults := writtenManifest(t, fresh)
+	if atDefaults.BootProfilePath != "docs/boot-profile.md" {
+		t.Fatalf("bootProfilePath = %q, want %q", atDefaults.BootProfilePath, "docs/boot-profile.md")
+	}
+	if atDefaults.Machine != nil {
+		t.Fatalf("machine = %+v, want none", *atDefaults.Machine)
+	}
+	if got := atDefaults.Categories["domain"].Indexes; len(got) == 0 || got[0] != "docs/context/domain.md" {
+		t.Fatalf("the domain indexes = %q, want %q first", got, "docs/context/domain.md")
+	}
+
+	// Every default name taken and every first alternate free.
+	taken := seededRepo(t, map[string]string{
+		"docs/boot-profile.md":        "# An older boot document\n",
+		"docs/context/notes.md":       "# Notes\n",
+		"docs/agents/notes.md":        "# Notes\n",
+		"docs/context-index.json":     "{}\n",
+		"docs/context-changelog.json": "{}\n",
+	})
+	if _, err := AdoptLayer(AdoptOptions{Dir: taken, Yes: true}); err != nil {
+		t.Fatalf("AdoptLayer: %v", err)
+	}
+	atAlternates := writtenManifest(t, taken)
+	if atAlternates.BootProfilePath != "docs/leji-boot-profile.md" {
+		t.Fatalf("bootProfilePath = %q, want %q", atAlternates.BootProfilePath, "docs/leji-boot-profile.md")
+	}
+	wantMachine := manifest.Machine{
+		IndexPath:         "docs/leji-context-index.json",
+		ChangelogPath:     "docs/leji-context-changelog.json",
+		AgentProfilesPath: "docs/agent-profiles/",
+	}
+	if atAlternates.Machine == nil || *atAlternates.Machine != wantMachine {
+		t.Fatalf("machine = %+v, want %+v", atAlternates.Machine, wantMachine)
+	}
+	if got := atAlternates.Categories["domain"].Indexes; len(got) == 0 || got[0] != "docs/leji-context/domain.md" {
+		t.Fatalf("the domain indexes = %q, want %q first", got, "docs/leji-context/domain.md")
 	}
 }
 

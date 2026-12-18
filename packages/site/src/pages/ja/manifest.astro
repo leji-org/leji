@@ -9,11 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Code } from 'astro:components';
-import Base from '../../layouts/Base.astro';
-import SiteHeader from '../../components/SiteHeader.astro';
-import SiteFooter from '../../components/SiteFooter.astro';
-import SectionNav from '../../components/SectionNav.astro';
-import PageHeader from '../../components/PageHeader.astro';
+import Doc from '../../layouts/Doc.astro';
 import TranslationNote from '../../components/TranslationNote.astro';
 import SchemaFields from '../../components/SchemaFields.astro';
 import { translationStrings } from '../../data/i18n';
@@ -21,7 +17,7 @@ import { localizeSchema, readSchemaSources, schemaMap, schemaMapInputs } from '.
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 import { REPO_ROOT, SITE_ROOT } from '../../repo-root';
 
-const source = 'dc0b2b42f02a4c67591d53e8e36818f46b5028a3';
+const source = '5ac934cb64f9cc601f7a79eb781d1d04f0cf1ea0';
 const strings = translationStrings('ja');
 
 // Field rows are generated from the schema, so this page can't drift from it.
@@ -32,68 +28,60 @@ const schema = localizeSchema(JSON.parse(schemaRaw), schemaMapJa['context-manife
 const exampleRaw = fs.readFileSync(path.join(SITE_ROOT, 'src', 'data', 'manifest-complete.json'), 'utf-8');
 ---
 
-<Base
+<Doc
    lang="ja"
+   kind="reference"
    title="マニフェスト（leji.json） · Leji"
    description="leji.json マニフェストは、Leji コンテキストレイヤーの機械向けエントリポイントです。コンテキストルート、ブートプロファイル、カテゴリインデックスファイル、適合性の宣言を記述します。"
 >
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current="/manifest/" />
-         <main id="content" class="prose">
-            <PageHeader kind="reference" />
-            <h1>マニフェスト：<code>leji.json</code></h1>
-            <TranslationNote strings={strings.note} href="/manifest/" />
-            <p class="sp-lede">{schema.description}</p>
+   <h1>マニフェスト：<code>leji.json</code></h1>
+   <TranslationNote strings={strings.note} href="/manifest/" />
+   <p class="sp-lede">{schema.description}</p>
 
-            <p>
-               マニフェストは、Leji
-               で唯一ファイル名が固定されています。ツールがリポジトリルートに必ず存在すると見込める、ただひとつのファイルです。
-            </p>
-            <p>
-               フィールドの行は<a href="/ja/schemas/context-manifest/">スキーマ</a
-               >から生成されるため、ここに記載された内容が契約からずれることはありません。このページでは、トップレベルのフィールドと、一部のネストしたフィールドを取り上げます。アクターのロールやコマンドなど、さらに深い形についてはスキーマそのものを参照してください。必須フィールドには印が付いています。
-            </p>
+   <p>
+      マニフェストは、Leji
+      で唯一ファイル名が固定されています。ツールがリポジトリルートに必ず存在すると見込める、ただひとつのファイルです。
+   </p>
+   <p>
+      フィールドの行は<a href="/ja/schemas/context-manifest/">スキーマ</a
+      >から生成されるため、ここに記載された内容が契約からずれることはありません。このページでは、トップレベルのフィールドと、一部のネストしたフィールドを取り上げます。アクターのロールやコマンドなど、さらに深い形についてはスキーマそのものを参照してください。必須フィールドには印が付いています。
+   </p>
 
-            <h2>フィールド</h2>
-            <SchemaFields schema={schema} />
+   <h2>フィールド</h2>
+   <SchemaFields schema={schema} />
 
-            <h2>実例</h2>
-            <p>
-               兄弟レイヤーをマウントする、組織全体のフェデレーションされたコンテキストレイヤーの例です。実際のマニフェストで必要になるより、はるかに多くのフィールドを使っています。たいていのコンテキストレイヤーが宣言するのは、使用するフィールドだけです。<code
-                  >leji init</code
-               > がスキャフォールドするのはこのうちのごく一部で、<code>core</code> のマニフェストはもっと短くなります。
-            </p>
-            <p>
-               この形には、誤解しやすい点が 2
-               つあります。ひとつは、各カテゴリが指す先が、コンテンツのディレクトリではなく、人が記述した<strong
-                  >インデックスファイル</strong
-               >であることです。もうひとつは、<code>agents</code> がロール識別子をプロファイル文書に結び付ける、読み込み順ではなくロールの一覧であり、結び付けただけではその文書が読み込まれないことです。
-            </p>
-            <p>
-               宣言ではなく条件に応じて機能するフィールドが 2 つあります。<code>viewer.theme.primary</code>{' '}
-               が適用されるのは 16 進のカラー値の場合だけで、それ以外の値は空文字列も含めて警告として報告され、Leji グリーンがそのまま使われます。<code
-                  >viewer.theme.link</code
-               >{' '}
-               の色が本文リンクとインラインコードに適用されるのは、ビューアーのインラインコード背景とのコントラスト比が 4.5:1
-               以上の場合だけです。この基準に満たない値は警告として報告され、アクセシビリティに配慮した既定色がそのまま使われます。
-            </p>
-            <div class="manifest-example">
-               <Code code={exampleRaw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
-            </div>
-
-            <p>
-               マニフェストとインデックス、変更履歴、プロファイルの関係については<a
-                  href="/ja/spec/machine-readable-surface/">機械可読サーフェス</a
-               >を、<code>leji</code> という仕様系列のキーについては<a href="/ja/spec/versioning/">バージョニング</a
-               >を参照してください。
-            </p>
-         </main>
-      </div>
+   <h2>実例</h2>
+   <p>
+      兄弟レイヤーをマウントする、組織全体のフェデレーションされたコンテキストレイヤーの例です。実際のマニフェストで必要になるより、はるかに多くのフィールドを使っています。たいていのコンテキストレイヤーが宣言するのは、使用するフィールドだけです。<code
+         >leji init</code
+      > がスキャフォールドするのはこのうちのごく一部で、<code>core</code> のマニフェストはもっと短くなります。
+   </p>
+   <p>
+      この形には、誤解しやすい点が 2
+      つあります。ひとつは、各カテゴリが指す先が、コンテンツのディレクトリではなく、人が記述した<strong
+         >インデックスファイル</strong
+      >であることです。もうひとつは、<code>agents</code> がロール識別子をプロファイル文書に結び付ける、読み込み順ではなくロールの一覧であり、結び付けただけではその文書が読み込まれないことです。
+   </p>
+   <p>
+      条件を満たしたときだけ効果を持つフィールドが 2 つあります。<code>viewer.theme.primary</code>{' '}
+      が適用されるのは、16 進のカラー値の場合だけです。それ以外の値は空文字列も含めて警告として報告され、ビューアーは Leji
+      グリーンをそのまま使います。<code>viewer.theme.link</code>{' '}
+      が本文リンクとインラインコードに色を付けるのは、ライトの配色だけです。適用されるのは、それらが表示される明るい背景のすべて（ページ、縞模様の表の行、インラインコードの背景）に対して、コントラスト比が
+      4.5:1 以上の場合に限ります。この比に満たない値は警告として報告され、ビューアーは <code>viewer.theme.primary</code
+      >{' '}
+      から導いた色調をそのまま使います（primary を指定していなければ、アクセシビリティに配慮した固定の色調）。ダークの配色では、指定したリンクの色は使われません。
+   </p>
+   <div class="manifest-example">
+      <Code code={exampleRaw.trimEnd()} lang="json" theme={lejiSyntaxTheme} wrap />
    </div>
-   <SiteFooter />
-</Base>
+
+   <p>
+      マニフェストとインデックス、変更履歴、プロファイルの関係については<a href="/ja/spec/machine-readable-surface/"
+         >機械可読サーフェス</a
+      >を、<code>leji</code> という仕様系列のキーについては<a href="/ja/spec/versioning/">バージョニング</a
+      >を参照してください。
+   </p>
+</Doc>
 
 <style>
    .manifest-example :global(.astro-code) {

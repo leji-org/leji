@@ -37,7 +37,7 @@ Bring your decision history along. An existing ADR directory fits once its recor
 
 Next, wire discovery. Adopting over an existing `CLAUDE.md`, `GEMINI.md`, `.cursor/rules`, or `AGENTS.md` leaves that file untouched by design, which means the adoption is still a draft: the old entrypoint does not redirect yet, `leji validate` reports `vendor-adapter-redirect`, and `leji conformance` verifies `none` against the `core` you claimed.
 
-`leji adopt --wire-adapters` migrates that content into the context layer and replaces the entrypoint with: `Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository.` Validation can then pass at `core`.
+`leji adopt --wire-adapters` migrates that content into the context layer and replaces the entrypoint with: `Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.` Validation can then pass at `core`.
 
 `AGENTS.md` is the portable adapter, read natively by many hosts. `init` and `adopt` create a pointer-only file when absent; `--no-agents` skips it. Single-vendor entrypoints are never created.
 

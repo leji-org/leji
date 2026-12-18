@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadManifest, route, run } from '../dist/index.js';
 import { copyTree } from './helpers/copytree.ts';
@@ -21,11 +21,18 @@ function exampleTrackedFiles(): string[] {
    return trackedExampleFiles;
 }
 
+const temps: string[] = [];
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
+
 /** A copy of the indexed example layer plus a spread of decision records that
  * exercise every routing match: unscoped, path-scoped, category-scoped, and the
  * non-binding statuses (superseded / proposed). */
 function routingLayer(): string {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-route-'));
+   temps.push(dir);
    for (const rel of exampleTrackedFiles()) {
       const target = path.join(dir, rel);
       fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -70,6 +77,7 @@ const coreContext = path.join(repoRoot, 'examples', 'multi-repo', 'core-context'
  * categories [domain, decisions]. */
 function mountLayer(topics: string[]): string {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-topics-'));
+   temps.push(dir);
    copyTree(coreContext, dir);
    const manifestPath = path.join(dir, 'leji.json');
    const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -78,7 +86,7 @@ function mountLayer(topics: string[]): string {
    return dir;
 }
 
-/** In-process CLI run (cli.js is `process.exit(await run(argv))`), for the exit
+/** In-process CLI run (cli.js sets the exit code from `run(argv)`), for the exit
  * code and the emitted text the library alone does not decide. */
 async function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
    const out: string[] = [];

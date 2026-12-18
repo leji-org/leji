@@ -1,0 +1,42 @@
+{
+  "validate": {
+    "exit": 0,
+    "findings": []
+  },
+  "export": {
+    "exit": 0,
+    "findings": [],
+    "out": ".leji/dist",
+    "layout": {
+      "roles": {
+        "viewer": ".leji/viewer/",
+        "dist": ".leji/dist/"
+      },
+      "present": [
+        ".leji/viewer/index.html",
+        ".leji/dist/index.html",
+        ".leji/dist/content/_sidebar.md",
+        ".leji/dist/content/boot-profile.md"
+      ],
+      "absent": ["docs/.leji/"],
+      "preserved": []
+    },
+    "indexHtml": {
+      "contains": [
+        ":root { --leji-link: #f97316; --leji-heading: #f97316; }"
+      ],
+      "absent": [
+        "--leji-code-bg:",
+        "prefers-color-scheme: light"
+      ]
+    },
+    "rerun": {
+      "byteIdentical": true
+    },
+    "goldenTree": {
+      "status": "baked",
+      "contentDir": "expected-export/content",
+      "manifest": "expected-export.manifest.json"
+    }
+  }
+}

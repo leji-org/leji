@@ -20,7 +20,7 @@ const mounts = `"federation": {
 }`;
 
 const commands = `leji mounts hydrate --fetch      # materialize each sibling's layer projection at its pin
-leji mounts status               # availability, integrity, and how far each pin is behind
+leji mounts status               # availability and how far each pin is behind; --check-integrity also checks integrity
 leji mounts update-pin <name>    # move one pin forward to the witnessed commit
 leji mounts locate <name>        # where a reader should read the sibling from`;
 ---
@@ -78,8 +78,9 @@ leji mounts locate <name>        # where a reader should read the sibling from`;
       Use <code>hydrate --fetch</code> to materialize every projection at its pin, with an explicit network fetch. Use{
          ' '
       }
-      <code>status</code> to inspect availability, integrity, and pin staleness. Use <code>locate</code> to get the resolver-managed
-      path where a reader should open one sibling.
+      <code>status</code> to inspect availability and pin staleness. Add <code>--check-integrity</code> to also rebuild each
+      projection from a local object store and compare it byte for byte with the cache. Use <code>locate</code> to get the
+      resolver-managed path where a reader should open one sibling.
    </p>
    <p>
       Keeping a mount current is that same loop, once around: <code>hydrate --fetch</code> to observe the sources,{' '}

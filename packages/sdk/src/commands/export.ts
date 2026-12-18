@@ -1,11 +1,14 @@
-import * as fs from 'node:fs';
+import fs from '../lib/diskfs.js';
 import * as path from 'node:path';
 import { type Finding, sortFindings } from '../lib/findings.js';
+import { withoutYamlWarnings } from '../lib/frontmatter.js';
 import {
+   guardRoot,
+   guardedWrite,
    mkdirpGuarded,
    openVerifiedSource,
    openWriteGuarded,
-   resolvedPath,
+   resolvedUnderRoot,
    resolvedWithinRoot,
    rmGuarded,
    stripSlash,
@@ -25,15 +28,19 @@ import {
 import { type LejiIgnoreContext, ensureLejiIgnoreFile, newLejiIgnoreContext } from '../lib/leji-ignore.js';
 import { type Manifest } from '../lib/manifest.js';
 import { renderLintFindings } from '../lib/renderlint.js';
+import { diskBytes } from '../lib/diskname.js';
 import {
    ACTIVE_EXTENSIONS,
    DECISIONS_REL,
+   NOT_FOUND_REL,
    OVERVIEW_REL,
+   ROUTES_REL,
    buildIndexHtml,
    generateViewer,
    hasDecisionsPage,
    renderOverview,
    resolvedProfilePages,
+   servedProfilePage,
 } from './viewer.js';
 
 /**
@@ -96,6 +103,9 @@ export interface BuildResult {
 export interface BuildOptions {
    strict?: boolean;
    ignoreContext?: LejiIgnoreContext;
+   /** Writes one line the export reports on standard error, a source it did not carry.
+    * Without it the line is written to standard error as it is. */
+   printLine?: (line: string) => void;
 }
 
 /**
@@ -110,33 +120,63 @@ export const STRICT_LINT_RULES: ReadonlySet<string> = new Set(['render-unsupport
 /**
  * Export a self-contained static viewer into `outRel` with the same URL contract
  * the local server serves (chrome at the web root, layer markdown under /content/),
- * so any static host serves it as-is. The pipeline is fixed: regenerate the chrome
- * (server flavor, always), run the pre-write checks, and only on a clean result
- * clear and write the target, so a failing check leaves a pre-existing export
- * byte-untouched. The exported index.html carries the protect-your-context warning
- * as a comment.
+ * so any static host serves it as-is. The pipeline is fixed: judge the output path,
+ * regenerate the chrome (server flavor, always), run the pre-write checks, and only
+ * on a clean result clear and write the target. Every refusal of the output path
+ * comes before the chrome is regenerated, so a refused export writes nothing
+ * anywhere, and a failing check leaves a pre-existing export byte-untouched. The
+ * exported index.html carries the protect-your-context warning as a comment.
  */
 export function buildViewer(root: string, manifest: Manifest, outRel?: string, opts: BuildOptions = {}): BuildResult {
    // One context for the whole run, whether the caller supplied it or not: this
    // command establishes two roles (the chrome it regenerates and its own output),
    // and a caller that passes none is still one call.
    const ignoreContext = opts.ignoreContext ?? newLejiIgnoreContext();
-   const gen = generateViewer(root, manifest, ignoreContext);
-   // Every path below is resolved, root included, so the path a check judges is the
-   // path the write lands on: a symlinked component (or a case-variant spelling of
-   // a reserved role on a case-insensitive filesystem) resolves to its real name
-   // here, before the reservation and containment rules are applied to it.
-   const rootAbs = resolvedPath(path.resolve(root)) ?? path.resolve(root);
+   // Every path below is resolved by the containment walk from the root, so the path a
+   // check judges is the location the write lands on, and nothing outside the root
+   // decides it: a symlinked component (or a case-variant spelling of a reserved role
+   // on a case-insensitive filesystem) resolves to its real name here, before the
+   // reservation and containment rules are applied to it.
+   const rootAbs = guardRoot(root);
    const rootDir = stripSlash(manifest.rootPath) || '.';
    const contentAbs = rootDir === '.' ? rootAbs : path.join(rootAbs, rootDir);
+   // Null when the content root's walk leaves the root or cannot settle: such a
+   // content root carries nothing into the export.
+   const contentLoc = resolvedUnderRoot(rootAbs, contentAbs);
    const distAbs = path.join(rootAbs, DIST_REL);
-   const requestedOut = outRel === undefined ? distAbs : path.resolve(rootAbs, outRel);
-   // The ORIGINAL entry is judged before resolution, because a dangling symlink is a
-   // standing entry and never an absence: resolved first, `.leji/dist -> missing` hands
-   // every check below the link's MISSING destination, which reads as an unoccupied
-   // target the export then clears and creates: a write through the link. An lstat or
-   // stat that fails for any other reason (permission, I/O, a symlink loop) is not an
-   // absence either; that path is refused by the resolution check just below.
+   // `--out` is read by its text: joined under the root and cleaned, so a `..` cancels
+   // the name before it, whatever stands at that name. A path spelled through the root
+   // as the command received it (an absolute `--out`, or a relative one that climbs out
+   // and back in by the root's own name) is then rebased onto the resolved root, the
+   // one spelling of the root the walk below is handed.
+   const received = path.resolve(root);
+   const requested = outRel === undefined ? distAbs : path.resolve(rootAbs, outRel);
+   const requestedOut =
+      requested === received || requested.startsWith(received + path.sep)
+         ? path.join(rootAbs, requested.slice(received.length))
+         : requested;
+   const outsideRefusal = `refusing to build the viewer into "${outRel ?? DIST_REL}": it resolves outside the repository; every write stays inside the repository root, so copy the exported folder to your host instead`;
+   // Check-before-act: the output target is walked from the root BEFORE it is judged
+   // or written. A walk that leaves the root or cannot settle has no location, and the
+   // guarded write, handed the same root and the same path, says which of the two it
+   // was; its operation never runs, since the walk refused. An unresolvable path
+   // (permission/I/O error, a loop, not mere absence) fails the check rather than being
+   // rebuilt lexically and written to.
+   const outAbs = resolvedUnderRoot(rootAbs, requestedOut);
+   if (outAbs === null) {
+      const verdict = guardedWrite(rootAbs, requestedOut, DIST_REL, () => {});
+      throw new Error(
+         verdict.outsideRoot === true
+            ? outsideRefusal
+            : `refusing to build the viewer into "${outRel ?? DIST_REL}": the output path cannot be resolved (permission or I/O error)`,
+      );
+   }
+   // The ORIGINAL entry is judged as well as its location, because a dangling symlink is
+   // a standing entry and never an absence: judged by its location alone,
+   // `.leji/dist -> missing` hands every check below the link's MISSING destination,
+   // which reads as an unoccupied target the export then clears and creates: a write
+   // through the link. The walk above judged this path inside the root, so nothing
+   // these two calls follow leaves it.
    let danglingOut = false;
    try {
       danglingOut =
@@ -150,22 +190,8 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
          `refusing to build the viewer into "${outRel ?? DIST_REL}": it is a dangling symlink; remove the symlink or pass --out`,
       );
    }
-   // Check-before-act: resolve the output target with native realpath BEFORE judging or writing it.
-   // An unresolvable path (permission/I/O error, not mere absence) fails the check
-   // rather than being rebuilt lexically and written to.
-   const outAbs = resolvedPath(requestedOut);
-   if (outAbs === null) {
-      throw new Error(
-         `refusing to build the viewer into "${outRel ?? DIST_REL}": the output path cannot be resolved (permission or I/O error)`,
-      );
-   }
    const outDisplay = path.relative(rootAbs, outAbs);
 
-   // Never run the destructive export when generation failed: the viewer was not
-   // written, and the rm -rf below could otherwise delete an escaped output path.
-   if (gen.findings.some((f) => f.severity === 'error')) {
-      return { out: outDisplay, findings: gen.findings, wrote: false };
-   }
    // Check-before-act: the output target is validated against the write rule
    // BEFORE any clean or write, UNCONDITIONALLY: the default `.leji/dist` and a
    // caller `--out` alike, with no `outRel === undefined` fast path around it. It must
@@ -180,7 +206,7 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
    if (!outVerdict.ok) {
       throw new Error(
          outVerdict.outsideRoot === true
-            ? `refusing to build the viewer into "${outRel ?? DIST_REL}": it resolves outside the repository; every write stays inside the repository root, so copy the exported folder to your host instead`
+            ? outsideRefusal
             : `refusing to build the viewer into "${outRel ?? DIST_REL}": it resolves into ${LEJI_DIR}/${outVerdict.role} (private), reserved for the tool's own roles; remove the symlink or pass --out`,
       );
    }
@@ -198,13 +224,16 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
    // is answered for both by the write rule. A `--out` must additionally stay clear of
    // the context root in BOTH directions, so an export never deletes governed content
    // or the layer that contains it, and it says so as a usage error before work starts.
+   // A location is compared with a location: the content root's, or its spelling when
+   // its walk was refused.
+   const contentAt = contentLoc ?? contentAbs;
    if (
       outRel !== undefined &&
       (outAbs === rootAbs ||
-         outAbs === contentAbs ||
+         outAbs === contentAt ||
          !resolvedWithinRoot(rootAbs, outAbs) ||
-         insideContent(outAbs, contentAbs) ||
-         insideContent(contentAbs, outAbs))
+         insideContent(outAbs, contentAt) ||
+         insideContent(contentAt, outAbs))
    ) {
       throw new Error(
          `refusing to build the viewer into "${outRel}": --out must be a path inside the repository, and must not be the repository root, the context root, inside the context root, or a directory containing the context root`,
@@ -217,11 +246,20 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
          `refusing to build the viewer into "${outRel ?? outDisplay}": the target exists and is neither empty nor a previous viewer export; remove it or pick another --out`,
       );
    }
-   // The export reads the chrome by name; each file is realpath-checked against the
-   // servable whitelist in `copyChrome` below, and the generation pass above already
-   // refused a `.leji/viewer/` that does not resolve inside its own role, so the two
-   // vectors that a separate identity check guarded are closed at their operations.
-   const viewerAbs = path.join(rootAbs, VIEWER_REL);
+
+   // The output path has passed every check, so the chrome is regenerated only now: a
+   // refused export has written nothing, the viewer included.
+   const gen = generateViewer(root, manifest, ignoreContext);
+   // Never run the destructive export when generation failed: the viewer was not
+   // written, so there is nothing to export.
+   if (gen.findings.some((f) => f.severity === 'error')) {
+      return { out: outDisplay, findings: gen.findings, wrote: false };
+   }
+   // The export reads the chrome by name, at the viewer directory's location; each file
+   // is checked against the servable whitelist in `copyChrome` below, and the generation
+   // pass above has already refused a `.leji/viewer/` that does not resolve inside its
+   // own role.
+   const viewerLoc = resolvedUnderRoot(rootAbs, path.join(rootAbs, VIEWER_REL));
    const outContent = path.join(outAbs, 'content');
 
    // Every destination act below goes through the write chokepoint with the export's
@@ -257,9 +295,9 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
    const boundarySkip = (childRel: string, real: string): void => {
       if (boundarySkipped.has(childRel)) return;
       boundarySkipped.add(childRel);
-      process.stderr.write(
-         `skipped ${childRel}: resolves into ${LEJI_DIR}/${lejiRole(rootAbs, real)} (private); not served or exported\n`,
-      );
+      const line = `skipped ${childRel}: resolves into ${LEJI_DIR}/${lejiRole(rootAbs, real)} (private); not served or exported`;
+      if (opts.printLine) opts.printLine(line);
+      else process.stderr.write(`${line}\n`);
    };
    // Enumerate the content root (every file and directory /content will carry),
    // skipping ALL dotfiles/dot-dirs and symlinks: an export is a self-contained
@@ -267,19 +305,21 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
    // it. Explicit walk, not fs.cpSync, so the default output dir under the content
    // root isn't copied into itself. Enumerating BEFORE the clean below is what lets
    // the rendering lint read exactly the set the export will carry while the target
-   // is still untouched; the copy then replays this list.
+   // is still untouched; the copy then replays this list. Each directory is listed at
+   // the location the walk gave it, so a child is that location plus its name, with
+   // no link above it.
    const carried: { rel: string; dir: boolean }[] = [];
-   const walkContent = (rel: string): void => {
-      const srcDir = rel === '' ? contentAbs : path.join(contentAbs, rel);
+   const walkContent = (rel: string, srcDir: string): void => {
       for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
          if (entry.name.startsWith('.')) continue;
          const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`;
-         const childAbs = path.join(contentAbs, childRel);
+         const childAbs = path.join(srcDir, entry.name);
          // A symlink is never exported (snapshot semantics). An ordinary one is a
          // routine, silent exclusion; one resolving into a private role is a boundary
-         // skip: a servable-looking source withheld, named once on stderr.
+         // skip: a servable-looking source withheld, named once on stderr. One whose
+         // walk leaves the root has no location and is left out silently.
          if (entry.isSymbolicLink()) {
-            const real = resolvedPath(childAbs);
+            const real = resolvedUnderRoot(rootAbs, childAbs);
             if (real !== null && !servablePath(rootAbs, real)) boundarySkip(childRel, real);
             continue;
          }
@@ -291,13 +331,17 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
          // name below. Independent of the dot-skip above, which also covers it; a
          // withheld servable-looking source is named once, exactly as a boundary skip.
          if (!servablePath(rootAbs, childAbs)) {
-            const real = resolvedPath(childAbs);
+            const real = resolvedUnderRoot(rootAbs, childAbs);
             if (real !== null && !servablePath(rootAbs, real)) boundarySkip(childRel, real);
             continue;
          }
          if (entry.isDirectory()) {
+            // Entering a directory follows it, so it is walked before it is listed; one
+            // the walk refuses contributes nothing.
+            const childLoc = resolvedUnderRoot(rootAbs, childAbs);
+            if (childLoc === null) continue;
             carried.push({ rel: childRel, dir: true });
-            walkContent(childRel);
+            walkContent(childRel, childLoc);
          } else if (entry.isFile()) {
             // Active types never ride along: the export is meant to be hosted, and
             // a static host would serve them as same-origin documents with no policy.
@@ -306,29 +350,34 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
          }
       }
    };
-   walkContent('');
+   if (contentLoc !== null) walkContent('', contentLoc);
 
    // A carried source is BOUND to its bytes at the moment it is used, not trusted from
    // the walk: between enumeration and use, the file (or any directory above it) can
    // become a symlink, and a read or copy by path then follows it past every check the
-   // walk made. So each source is resolved natively, the RESOLVED path is judged
-   // against the content root and the servable whitelist, and its bytes come from the
-   // descriptor `fstat` proved a regular file: check and use hold the same inode. A
-   // source that fails is dropped from the export with the same check-before-act semantics the walk
-   // applies: silent for an ordinary redirect or a vanished file, named once on stderr
-   // when it resolves into a private role.
-   const contentReal = resolvedPath(contentAbs) ?? contentAbs;
+   // walk made. So each source is resolved by the walk from the root, the RESOLVED path
+   // is judged against the content root's location and the servable whitelist, and its
+   // bytes come from the descriptor `fstat` proved a regular file: check and use hold
+   // the same inode. A source that fails is dropped from the export with the same
+   // check-before-act semantics the walk applies: silent for an ordinary redirect, a
+   // vanished file or a path whose walk leaves the root, named once on stderr when it
+   // resolves into a private role.
    const carriedSource = (real: string): boolean =>
-      servablePath(rootAbs, real) && (real === contentReal || real.startsWith(contentReal + path.sep));
-   const openCarried = (childRel: string): number | null => {
-      const { fd, real } = openVerifiedSource(path.join(contentAbs, childRel), carriedSource);
+      contentLoc !== null &&
+      servablePath(rootAbs, real) &&
+      (real === contentLoc || real.startsWith(contentLoc + path.sep));
+   const openCarried = (childRel: string): { fd: number; real: string } | null => {
+      const { fd, real } = openVerifiedSource(path.join(contentAbs, childRel), carriedSource, (p) =>
+         resolvedUnderRoot(rootAbs, p),
+      );
       if (fd === null && real !== null && !servablePath(rootAbs, real)) boundarySkip(childRel, real);
-      return fd;
+      return fd === null || real === null ? null : { fd, real };
    };
    // The copy streams from that descriptor in bounded chunks rather than buffering the
-   // file: only the linted markdown is held in memory, as before, and the bytes still
-   // come from the checked inode instead of from the path.
-   const copyFromDescriptor = (fd: number, dest: string): void => {
+   // file: only the linted markdown is held in memory, with one file at a time that
+   // opens with `---`, and the bytes still come from the checked inode instead of from
+   // the path. `held`, when given, is written in place of the stream.
+   const copyFromDescriptor = (fd: number, dest: string, held?: string | Buffer): void => {
       const buffer = Buffer.allocUnsafe(64 * 1024);
       // The destination is judged and opened by the chokepoint; the bytes then go
       // into that descriptor, so the copy can never reopen (or redirect to) a path.
@@ -336,6 +385,12 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
       if (!opened.ok) throw refusedDest(dest, opened);
       const out = opened.fd;
       try {
+         if (held !== undefined) {
+            const bytes = typeof held === 'string' ? diskBytes(held) : held;
+            let written = 0;
+            while (written < bytes.length) written += fs.writeSync(out, bytes, written, bytes.length - written);
+            return;
+         }
          let read = fs.readSync(fd, buffer, 0, buffer.length, null);
          while (read > 0) {
             // A write may be short (a pipe-backed or unusual destination): the chunk is
@@ -357,20 +412,21 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
    // Each document is read EXACTLY ONCE, and the bytes read are the bytes exported
    // below: the lint's verdict and the exported file are then the same document, with
    // no window in which one is judged and the other written. Only markdown is held
-   // (the set the lint reads); every other file streams straight through the copy.
+   // here (the set the lint reads), with the location it was read from; every other
+   // file goes through the copy.
    const lint: Finding[] = [];
-   const linted = new Map<string, Buffer>();
+   const linted = new Map<string, { bytes: Buffer; real: string }>();
    for (const item of carried) {
       if (item.dir || path.extname(item.rel).toLowerCase() !== '.md') continue;
-      const fd = openCarried(item.rel);
-      if (fd === null) continue;
+      const opened = openCarried(item.rel);
+      if (opened === null) continue;
       let bytes: Buffer;
       try {
-         bytes = fs.readFileSync(fd);
+         bytes = fs.readFileSync(opened.fd);
       } finally {
-         fs.closeSync(fd);
+         fs.closeSync(opened.fd);
       }
-      linted.set(item.rel, bytes);
+      linted.set(item.rel, { bytes, real: opened.real });
       const repoRel = rootDir === '.' ? item.rel : `${rootDir}/${item.rel}`;
       lint.push(...renderLintFindings(repoRel, bytes.toString('utf8')));
    }
@@ -401,6 +457,32 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
          `refusing to write "${LEJI_IGNORE_REL}": it does not resolve to a regular file inside ${LEJI_DIR}/; remove the symlink`,
       );
    }
+   // Each inheriting profile's resolved page, by its own path under the content root.
+   const ownPages = resolvedProfilePages(rootAbs, manifest);
+   const ownPage = new Map(ownPages.map(({ rel, page }) => [rel, page]));
+   // The judgment runs with the frontmatter reader's warnings off. A block that draws a
+   // warning is reported by the reads the export already makes, so judging a file adds
+   // nothing to the output.
+   const judged = (rel: string, real: string, bytes: Uint8Array): string | null =>
+      withoutYamlWarnings(() =>
+         servedProfilePage(rootAbs, () => manifest, real, bytes, rootDir === '.' ? rel : `${rootDir}/${rel}`),
+      );
+   // Only a file that opens with `---` can declare `inherits`, so any other streams. One
+   // that does is held, judged like a markdown file, written with its source's mode,
+   // and released before the next file.
+   const heldBytes = (rel: string, fd: number, real: string): string | Buffer | undefined => {
+      const own = ownPage.get(rel);
+      if (own !== undefined) return own;
+      const head = Buffer.alloc(3);
+      if (fs.readSync(fd, head, 0, 3, 0) < 3 || head.toString('latin1') !== '---') return undefined;
+      const bytes = fs.readFileSync(fd);
+      return judged(rel, real, bytes) ?? bytes;
+   };
+   // A carried file that declares `inherits` is written as authored only when it is no
+   // profile of the layer. Otherwise it is written as the page the local server answers
+   // for it: the resolved profile, or its findings. A file at a path a resolved profile
+   // page is written for takes that page. Every other file is judged on the bytes about
+   // to be written, by the function the server calls before it sends a file.
    for (const item of carried) {
       const dest = path.join(outContent, item.rel);
       if (item.dir) {
@@ -411,52 +493,65 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
       // the lint judged is what the export carries. A document the re-check dropped
       // has no snapshot and is not exported.
       //
-      // The overview homepage is the one path whose exported copy is not its source:
-      // the layer map is substituted between its markers here, after the lint has
-      // judged the source bytes, from the entries the generation above already
-      // projected. The layer's own file is not touched, and the map an export carries
-      // is the map the local server renders from the same function.
+      // The overview homepage, when it is no page, is the one path whose exported copy
+      // is not its source: the layer map is substituted between its markers here, after
+      // the lint has judged the source bytes, from the entries the generation above
+      // already projected. The layer's own file is not touched, and the map an export
+      // carries is the map the local server renders from the same function.
       if (path.extname(item.rel).toLowerCase() === '.md') {
-         const bytes = linted.get(item.rel);
-         if (bytes === undefined) continue;
-         if (item.rel === OVERVIEW_REL) {
-            const rendered = renderOverview(bytes.toString('utf8'), manifest, gen.indexEntries);
-            writeDest(dest, rendered.markersFound ? rendered.text : bytes);
+         const held = linted.get(item.rel);
+         if (held === undefined) continue;
+         const page = ownPage.get(item.rel) ?? judged(item.rel, held.real, held.bytes);
+         if (page !== null) {
+            writeDest(dest, page);
             continue;
          }
-         writeDest(dest, bytes);
+         if (item.rel === OVERVIEW_REL) {
+            const rendered = renderOverview(held.bytes.toString('utf8'), manifest, gen.indexEntries);
+            writeDest(dest, rendered.markersFound ? rendered.text : held.bytes);
+            continue;
+         }
+         writeDest(dest, held.bytes);
          continue;
       }
-      const fd = openCarried(item.rel);
-      if (fd === null) continue;
+      const opened = openCarried(item.rel);
+      if (opened === null) continue;
       try {
-         copyFromDescriptor(fd, dest);
+         copyFromDescriptor(opened.fd, dest, heldBytes(item.rel, opened.fd, opened.real));
       } finally {
-         fs.closeSync(fd);
+         fs.closeSync(opened.fd);
       }
    }
-   // An inheriting agent profile exports resolved, exactly as the local server
-   // renders it: the copied file is only its own half of the profile.
-   for (const { rel, page } of resolvedProfilePages(rootAbs, manifest)) {
-      const target = path.join(outContent, rel);
-      if (!resolvedWithinRoot(outContent, target)) continue;
+   // Every inheriting profile's page is also written at its own path, exactly as the
+   // local server renders it, a path the walk does not carry (a link, or one behind a
+   // link) included.
+   // Each page is judged as a location under the root and kept only inside the export's
+   // own content directory, itself a location: the output location plus the directory
+   // this run created after clearing it.
+   for (const { rel, page } of ownPages) {
+      const target = resolvedUnderRoot(rootAbs, path.join(outContent, rel));
+      if (target === null || !target.startsWith(outContent + path.sep)) continue;
       writeDest(target, page);
    }
-   // One generated chrome file into the export. A symlink is not a generated file:
-   // `lstat` refuses it without following it, and the bytes come from the same guarded
-   // open the content copy uses (the resolved path judged by the whitelist, the
-   // descriptor proved to be that file), so nothing planted inside the chrome tree can
-   // pull a private role's bytes along, and no copy reopens a checked path.
-   const copyChrome = (srcAbs: string, destAbs: string): void => {
-      const st = fs.lstatSync(srcAbs, { throwIfNoEntry: false });
+   // One generated chrome file into the export, by its directory's location plus its
+   // name, so no link stands above it; `srcRel` names it in a refusal. A symlink is not
+   // a generated file: `lstat` refuses it without following it, and the bytes come from
+   // the same guarded open the content copy uses (the location the walk resolves judged
+   // by the whitelist, the descriptor proved to be that file), so nothing planted inside
+   // the chrome tree can pull a private role's bytes along, and no copy reopens a
+   // checked path. A file with no location is refused the same way.
+   const copyChrome = (srcAbs: string | null, srcRel: string, destAbs: string): void => {
+      const st = srcAbs === null ? undefined : fs.lstatSync(srcAbs, { throwIfNoEntry: false });
       const { fd } =
-         st !== undefined && st.isFile()
-            ? openVerifiedSource(srcAbs, (real) => servablePath(rootAbs, real))
+         srcAbs !== null && st !== undefined && st.isFile()
+            ? openVerifiedSource(
+                 srcAbs,
+                 (real) => servablePath(rootAbs, real),
+                 (p) => resolvedUnderRoot(rootAbs, p),
+              )
             : { fd: null };
       if (fd === null) {
-         throw new Error(
-            `refusing to export "${path.relative(rootAbs, srcAbs)}": the export carries only generated files from ${VIEWER_REL}/`,
-         );
+         throw new Error(`refusing to export "${srcRel}": the export carries only generated files from ${VIEWER_REL}/`);
       }
       try {
          copyFromDescriptor(fd, destAbs);
@@ -465,28 +560,39 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
       }
    };
    // The chrome asset tree, entry by entry rather than fs.cpSync: dot-entries and
-   // symlinks are skipped exactly as the content walk skips them.
-   const copyChromeTree = (srcAbs: string, destAbs: string): void => {
+   // symlinks are skipped exactly as the content walk skips them. Entering a directory
+   // follows it, so each is walked before it is listed and is listed at its location;
+   // one the walk refuses contributes nothing.
+   const copyChromeTree = (srcAbs: string | null, srcRel: string, destAbs: string): void => {
+      const dirLoc = srcAbs === null ? null : resolvedUnderRoot(rootAbs, srcAbs);
+      if (dirLoc === null) return;
       mkdirDest(destAbs);
-      for (const entry of fs.readdirSync(srcAbs, { withFileTypes: true })) {
+      for (const entry of fs.readdirSync(dirLoc, { withFileTypes: true })) {
          if (entry.name.startsWith('.')) continue;
          if (entry.isSymbolicLink()) continue;
-         const childSrc = path.join(srcAbs, entry.name);
+         const childSrc = path.join(dirLoc, entry.name);
+         const childRel = path.join(srcRel, entry.name);
          const childDest = path.join(destAbs, entry.name);
-         if (entry.isDirectory()) copyChromeTree(childSrc, childDest);
-         else if (entry.isFile()) copyChrome(childSrc, childDest);
+         if (entry.isDirectory()) copyChromeTree(childSrc, childRel, childDest);
+         else if (entry.isFile()) copyChrome(childSrc, childRel, childDest);
       }
    };
+   const chromeFile = (name: string): string | null => (viewerLoc === null ? null : path.join(viewerLoc, name));
+   const copyNamed = (name: string, destAbs: string): void =>
+      copyChrome(chromeFile(name), path.join(VIEWER_REL, name), destAbs);
    // The generated sidebar is served as if at the content root.
-   copyChrome(path.join(viewerAbs, '_sidebar.md'), path.join(outContent, '_sidebar.md'));
-   copyChrome(path.join(viewerAbs, '_manifest.md'), path.join(outContent, '_manifest.md'));
+   copyNamed('_sidebar.md', path.join(outContent, '_sidebar.md'));
+   copyNamed('_manifest.md', path.join(outContent, '_manifest.md'));
+   // The route list and the not-found page the boot script reads, frozen with the tree.
+   copyNamed(ROUTES_REL, path.join(outContent, ROUTES_REL));
+   copyNamed(NOT_FOUND_REL, path.join(outContent, NOT_FOUND_REL));
    // The Decisions page exists only where the layer declares a decisions category,
    // so the copy is conditional on the same predicate the generation used.
    if (hasDecisionsPage(manifest)) {
-      copyChrome(path.join(viewerAbs, DECISIONS_REL), path.join(outContent, DECISIONS_REL));
+      copyNamed(DECISIONS_REL, path.join(outContent, DECISIONS_REL));
    }
    // The viewer assets at the web root.
-   copyChromeTree(path.join(viewerAbs, 'assets'), path.join(outAbs, 'assets'));
+   copyChromeTree(chromeFile('assets'), path.join(VIEWER_REL, 'assets'), path.join(outAbs, 'assets'));
    // index.html at the web root, with the protect-your-context warning prepended.
    // The export flavor is GENERATED here, by the same code path that wrote the
    // served one, with the base that lets the tree host under a subpath: the

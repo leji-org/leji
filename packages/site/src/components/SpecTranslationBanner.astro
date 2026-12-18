@@ -10,7 +10,7 @@
 // composed from ten files rather than one, so its sentence invites a pull request from
 // the links beside the document headings instead of one of its own.
 import { templateParts, type NoteStrings, type SpecBannerStrings } from '../data/i18n';
-import { correctionLinks, localeOf, sentenceGap } from '../i18n';
+import { correctionLinks, localeOf, sentenceGap, type CorrectionLinks } from '../i18n';
 
 interface Props {
    strings: SpecBannerStrings;
@@ -18,10 +18,13 @@ interface Props {
    note: NoteStrings;
    /** The normative English page this one translates. */
    href: string;
+   /** The page's correction links, for a caller that resolves them against an index of
+    *  its own. The site's pages pass none, and the links come from the site's index. */
+   links?: CorrectionLinks;
 }
 
 const { strings, note, href } = Astro.props;
-const { issueHref, editHref } = correctionLinks(Astro.url.pathname);
+const { issueHref, editHref } = Astro.props.links ?? correctionLinks(Astro.url.pathname);
 // The sentences are joined here rather than in the strings file, so how a language
 // separates them is decided once for every locale (`zh-hans` and `ja` abut).
 const gap = sentenceGap(localeOf(Astro.url.pathname));

@@ -13,11 +13,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import NoReturn, Optional
+from typing import NoReturn
 
 import pytest
-
 from helpers.copytree import copy_tree
+
 import leji.ecosystem
 import leji.localcli
 from leji.cli import effective_root, main
@@ -84,7 +84,7 @@ def install(
     *,
     version: str = "1.4.0",
     name: str = "leji",
-    meta_name: Optional[str] = None,
+    meta_name: str | None = None,
     body: str = MARKER,
     dist_infos: int = 1,
     padding: int = 0,
@@ -178,10 +178,10 @@ def seed(name: str, tmp_path: Path) -> Path:
 
 def resolve_in(
     root: Path,
-    extra: Optional[list[str]] = None,
-    env: Optional[dict[str, str]] = None,
+    extra: list[str] | None = None,
+    env: dict[str, str] | None = None,
     platform: str = HOST,
-) -> Optional[LocalCliHandoff]:
+) -> LocalCliHandoff | None:
     argv = ["--root", str(root), *(extra or [])]
     return resolve_local_cli(argv, env or {}, platform, NOT_SELF)
 
@@ -788,10 +788,10 @@ HANDOFF = LocalCliHandoff(
 def recorder(
     platform: str = "linux",
     *,
-    exec_error: Optional[OSError] = None,
+    exec_error: OSError | None = None,
     exec_returns: bool = False,
     code: int = 0,
-    run_error: Optional[OSError] = None,
+    run_error: OSError | None = None,
 ) -> tuple[LaunchIo, dict]:
     log: dict = {"stderr": [], "exits": [], "execs": [], "runs": []}
 
@@ -880,6 +880,23 @@ def test_launch_windows_run_failure_fails_closed() -> None:
     assert log["exits"] == [2]
 
 
+def test_the_launcher_line_a_declared_entry_holding_control_characters_is_named_as_escapes() -> (
+    None
+):
+    # No state of this SDK puts repository text in the target's name; the line is composed
+    # as the reference SDK composes its own, whose target the installed package declares.
+    handoff = LocalCliHandoff(
+        bin="/repo/.venv/bin/leji", args=["validate"], display=".venv/bin/le\x1b[2J\x7f\x9bji"
+    )
+    io, log = recorder(exec_error=OSError(2, "No such file or directory"))
+    with pytest.raises(Exited):
+        launch_local_cli(handoff, io)
+    assert log["stderr"] == [
+        "leji: cannot run the repository's Leji CLI at .venv/bin/le\\u001b[2J\\u007f\\u009bji: ENOENT"
+    ]
+    assert log["exits"] == [2]
+
+
 # --- through the installed console script ---------------------------------------
 # The decision table above is unit level; what is proved here is that the console
 # script performs it, that a real argv survives the crossing byte for byte, and that
@@ -892,7 +909,7 @@ console_only = pytest.mark.skipif(
 
 
 def run_console(
-    argv: list[str], cwd: Path, env: Optional[dict[str, str]] = None
+    argv: list[str], cwd: Path, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(CONSOLE), *argv],
@@ -901,6 +918,7 @@ def run_console(
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
 
 
@@ -995,6 +1013,35 @@ def test_console_fails_closed_when_the_target_cannot_run(tmp_path: Path) -> None
     assert result.stderr.startswith(
         "leji: cannot run the repository's Leji CLI at .venv/bin/leji: "
     )
+
+
+@console_only
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX: the console script under bin/")
+@pytest.mark.parametrize("encoding", ["cp1252", "ascii"])
+def test_python_the_launcher_line_is_written_as_utf8_whatever_the_encoding_of_standard_error(
+    encoding: str, tmp_path: Path
+) -> None:
+    # The environment is named by UV_PROJECT_ENVIRONMENT, and its name holds U+203A, the
+    # byte 0x9B in cp1252, which a terminal reads as a control.
+    root = tmp_path / "repo"
+    copy_tree(FIXTURES / "python-uv-env-var", root)
+    install(root / "envs" / "a›", body=UNRUNNABLE)
+    result = subprocess.run(
+        [str(CONSOLE), "validate"],
+        cwd=str(root),
+        env={
+            **os.environ,
+            "UV_PROJECT_ENVIRONMENT": "envs/a›",
+            "PYTHONIOENCODING": encoding,
+            "PYTHONUTF8": "0",
+        },
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 2
+    line = "leji: cannot run the repository's Leji CLI at envs/a›/bin/leji: ENOENT"
+    assert result.stderr == line.encode("utf-8") + b"\n"
 
 
 @console_only

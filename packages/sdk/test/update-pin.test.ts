@@ -4,7 +4,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { loadManifest, replaceMountPinInManifestText, run, updatePinRun } from '../dist/index.js';
@@ -32,7 +32,15 @@ const repoRoot = path.resolve(pkgRoot, '..', '..');
 const fixturesDir = path.join(repoRoot, 'fixtures');
 const cli = path.join(pkgRoot, 'dist', 'cli.js');
 
-const tmpdir = (prefix: string): string => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+const temps: string[] = [];
+const tmpdir = (prefix: string): string => {
+   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+   temps.push(dir);
+   return dir;
+};
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 // --- the pin-span scanner -----------------------------------------------------
 
@@ -287,7 +295,6 @@ test('selectComparison and comparePins answer exactly what mountStatus reports',
       assert.equal(cmp.ahead, row.pinReport.ahead);
       assert.equal(cmp.ancestryComplete, row.pinReport.ancestryComplete);
    }
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('selectComparison reports every degraded reason status reports, without selecting', () => {
@@ -300,7 +307,6 @@ test('selectComparison reports every degraded reason status reports, without sel
       reason: 'mount-source-unnormalizable',
    });
    assert.deepEqual(selectComparison(dir, mount, 'refs/heads/main@{1}'), { reason: 'mount-tracking-ref-invalid' });
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('retainPinInStore establishes the store and retains one commit, without touching the witness', () => {
@@ -324,7 +330,6 @@ test('retainPinInStore establishes the store and retains one commit, without tou
    const gone = retainPinInStore(host, { ...mount, source: path.join(dir, 'gone') }, ACME_IDENTITY, OID.s);
    assert.equal(gone.repo, null);
    assert.equal(gone.error, 'the pin could not be fetched from the source');
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 // --- the shared fixtures' `updatePin` block -----------------------------------
@@ -827,7 +832,6 @@ test('run: the mounts sub-guard accepts update-pin and still rejects everything 
    for (const sub of [[], ['nope'], ['update'], ['updatepin'], ['update-pins'], ['Update-Pin']]) {
       assert.equal(await quiet(() => run(['mounts', ...sub, '--root', dir])), 2, `mounts ${sub.join(' ')}`);
    }
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('run: update-pin takes exactly one positional, and only its declared flags', async () => {
@@ -877,7 +881,6 @@ test('run: update-pin takes exactly one positional, and only its declared flags'
       await quiet(() => run(['mounts', 'update-pin', 'product-context', '--allow-non-fast-forward', '--root', dir])),
       2,
    );
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('run: `mounts update-pin --help` exits 0 and names no network destination', async () => {
@@ -898,4 +901,97 @@ test('run: `mounts update-pin --help` exits 0 and names no network destination',
    for (const banned of ['endpoint', 'token', 'upload', 'registry', 'api.', 'http://', 'account']) {
       assert.ok(!help.toLowerCase().includes(banned), `help must not mention "${banned}"`);
    }
+});
+
+// --- a mount name holding control characters ----------------------------------
+// Text output writes U+0000 to U+001F, U+007F and U+0080 to U+009F as escapes, in the
+// form `--json` uses; the document itself carries the exact name.
+
+/** A mount name holding one control character of each kind text output writes. */
+const KINDS = 'acme\u001b[2J\tname\nline\u007f\u009bcontext';
+const KINDS_SHOWN = 'acme\\u001b[2J\\tname\\nline\\u007f\\u009bcontext';
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+/** The warn-update-pin scaffold pinned at `pin`, its store's witness at `b`, with its
+ * mount renamed to `name` and the manifest's text then given to `edit`. */
+function namedScaffold(dir: string, name: string, pin: string, edit: (text: string) => string = (t) => t): string {
+   const sibling = path.join(dir, 'sibling');
+   const host = path.join(dir, 'host');
+   buildAcmeSibling(sibling);
+   copyTree(path.join(fixturesDir, 'warn-update-pin'), host);
+   repin(host, pin, 'keep');
+   buildStore(host, sibling, { pin, witnessRef: 'refs/heads/main', witnessOid: OID.b, depth: null });
+   const mp = path.join(host, 'leji.json');
+   const text = fs.readFileSync(mp, 'utf8').replace('"name": "product-context"', `"name": ${JSON.stringify(name)}`);
+   fs.writeFileSync(mp, edit(text));
+   return host;
+}
+
+/** The CLI in process, both streams captured as lines. */
+async function captured(argv: string[]): Promise<{ code: number; out: string[]; err: string[] }> {
+   const out: string[] = [];
+   const err: string[] = [];
+   const { log, error } = console;
+   console.log = (...a: unknown[]) => out.push(...a.join(' ').split('\n'));
+   console.error = (...a: unknown[]) => err.push(...a.join(' ').split('\n'));
+   try {
+      return { code: await run(argv), out, err };
+   } finally {
+      console.log = log;
+      console.error = error;
+   }
+}
+
+test('the update-pin lines: a mount name holding control characters prints them as escapes', async () => {
+   const host = namedScaffold(tmpdir('leji-updatepin-kinds-'), KINDS, OID.a);
+   const report =
+      `${KINDS_SHOWN} @ ${OID.a.slice(0, 12)} → ${OID.b.slice(0, 12)} · pin: behind (behind 1, ahead 0) · ` +
+      'via managed-store (last observed witness; run with --fetch to observe the source)';
+   const dry = await captured(['mounts', 'update-pin', KINDS, '--dry-run', '--root', host]);
+   assert.deepEqual(dry.out, [
+      report,
+      `Would update leji.json: ${KINDS_SHOWN} pin ${OID.a.slice(0, 12)} → ${OID.b.slice(0, 12)} (dry run)`,
+   ]);
+   assert.equal(dry.code, 0);
+   const moved = await captured(['mounts', 'update-pin', KINDS, '--root', host]);
+   assert.deepEqual(moved.out.slice(0, 2), [
+      report,
+      `Updated leji.json: ${KINDS_SHOWN} pin ${OID.a.slice(0, 12)} → ${OID.b.slice(0, 12)}`,
+   ]);
+   assert.equal(moved.code, 0);
+   for (const r of [dry, moved]) {
+      const withControl = [...r.out, ...r.err].filter((l) => CONTROL.test(l));
+      assert.deepEqual(withControl, []);
+   }
+   // The document carries the name exactly.
+   const json = await captured(['mounts', 'update-pin', KINDS, '--json', '--root', host]);
+   assert.equal(JSON.parse(json.out.join('\n')).mount.name, KINDS);
+   assert.equal(json.code, 0);
+});
+
+test('the update-pin write error: a mount name holding control characters prints them as escapes', async () => {
+   // A repeated `pin` member on the mount: the manifest parses, and the rewrite refuses
+   // the document, naming the mount.
+   const pin = `"pin": "${OID.a}"`;
+   const host = namedScaffold(tmpdir('leji-updatepin-kinds-write-'), KINDS, OID.a, (t) =>
+      t.replace(pin, `${pin},\n        ${pin}`),
+   );
+   const r = await captured(['mounts', 'update-pin', KINDS, '--root', host]);
+   assert.deepEqual(r.err, [`leji: leji.json: duplicate key "pin" in mount "${KINDS_SHOWN}"`]);
+   assert.deepEqual(r.out, []);
+   assert.equal(r.code, 2);
+});
+
+test('the Refused line reads the same whatever the mount is named', async () => {
+   // A refusal's sentence and detail are leji's own words: the line holds no name.
+   const lines = [];
+   for (const name of ['product-context', KINDS]) {
+      const host = namedScaffold(tmpdir('leji-updatepin-refused-'), name, OID.s);
+      const r = await captured(['mounts', 'update-pin', name, '--root', host]);
+      assert.equal(r.code, 1);
+      lines.push(r.out.filter((l) => l.startsWith('Refused: ')));
+   }
+   assert.equal(lines[0].length, 1);
+   assert.deepEqual(lines[1], lines[0]);
+   assert.doesNotMatch(lines[1][0], CONTROL);
 });

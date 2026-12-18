@@ -22,7 +22,6 @@ import datetime as dt
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
 from .findings import Finding
 from .fsx import guard_root, verified_target_read, write_file_atomic_guarded
@@ -35,6 +34,7 @@ from .manifest import (
 from .mounts import (
     MountDecl,
     compare_pins,
+    git_repo_args,
     normalize_source,
     refresh_witness,
     resolve_default_ref,
@@ -119,17 +119,17 @@ class UpdatePinResult:
 
     #: ``{name, sourceIdentity, trackingRef, from, to}`` in the order --json emits.
     mount: dict[str, object]
-    pin_report: Optional[dict[str, object]]
+    pin_report: dict[str, object] | None
     #: 'updated' | 'unchanged' | 'dry-run' | 'refused'
     action: str
     override: bool
     findings: list[Finding] = field(default_factory=list)
     #: Stable code, present only when the run refused.
-    reason: Optional[str] = None
+    reason: str | None = None
     #: An internal refusal with no document to report: the manifest parsed and
     #: validated, but the pin's own span could not be located or did not hold what
     #: the comparison was computed against. Exit 2.
-    write_error: Optional[str] = None
+    write_error: str | None = None
 
 
 def short_oid(oid: str) -> str:
@@ -170,7 +170,7 @@ def _now_iso(now: dt.datetime | None) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
-def update_pin_run(  # noqa: C901
+def update_pin_run(
     root: str,
     manifest: Manifest,
     name: str,
@@ -321,18 +321,24 @@ def update_pin_run(  # noqa: C901
         return refuse(selection.reason, None, degraded(selection.reason, effective_ref))
     repo = str(selection.repo)
     tip_oid = str(selection.tip_oid)
+    managed_store = selection.comparison_repository == "managed-store"
 
     # (d) The target: an explicit ``--to`` must be held by the repository the
     # comparison ran in; otherwise the witness tip itself.
     target = tip_oid if to is None else to
-    if to is not None and not run_git(["-C", repo, "cat-file", "-e", f"{to}^{{commit}}"]).ok:
+    if (
+        to is not None
+        and not run_git(
+            [*git_repo_args(repo, managed_store), "cat-file", "-e", f"{to}^{{commit}}"]
+        ).ok
+    ):
         report = degraded("mount-target-unavailable", effective_ref)
         report["comparisonRepository"] = selection.comparison_repository
         report["witnessProvenance"] = selection.witness_provenance
         return refuse("mount-target-unavailable", {"to": to}, report)
 
     # (e) The report, computed from the same snapshot ``status`` would report from.
-    comparison = compare_pins(repo, mount.pin, tip_oid)
+    comparison = compare_pins(repo, mount.pin, tip_oid, managed_store=managed_store)
     mount_block: dict[str, object] = {
         "name": mount.name,
         "sourceIdentity": identity,
@@ -396,7 +402,9 @@ def update_pin_run(  # noqa: C901
     if target == mount.pin:
         return settled("unchanged", False, [])
     override = False
-    ancestor = run_git(["-C", repo, "merge-base", "--is-ancestor", mount.pin, target])
+    ancestor = run_git(
+        [*git_repo_args(repo, managed_store), "merge-base", "--is-ancestor", mount.pin, target]
+    )
     if not ancestor.ok:
         # Exit 1 is the answer "no"; anything else is the repository unable to answer.
         # A "no" from truncated history is not an answer either, so an incomplete
@@ -439,7 +447,7 @@ def update_pin_run(  # noqa: C901
 
     # (h) The rewrite, through the verified read the trust boundary requires.
     root_real = guard_root(root)
-    manifest_abs = str(Path(root) / MANIFEST_FILENAME)
+    manifest_abs = str(Path(root_real) / MANIFEST_FILENAME)
     read = verified_target_read(root_real, manifest_abs, None)
     if read.status != "regular":
         result = settled("refused", override, warnings)

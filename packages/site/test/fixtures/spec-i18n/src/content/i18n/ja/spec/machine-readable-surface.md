@@ -6,10 +6,14 @@ source: 444444444444444444444444444444444444444f
 
 Placeholder body for the machine-readable-surface document. Not a translation and not the specification.
 
-## Requirements
+## Placeholder heading 1
 
-A heading every document repeats, so the one-page view has to namespace its ids.
+Placeholder text under it.
 
-### A nested heading
+## Placeholder heading 2
 
-Text under it, to give the outline a third level.
+Placeholder text under it.
+
+## Placeholder heading 3
+
+Placeholder text under it.

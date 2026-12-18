@@ -1,6 +1,6 @@
 {
    "name": "@leji-org/leji",
-   "version": "1.5.2",
+   "version": "1.5.3",
    "license": "Apache-2.0",
    "exports": "./src/index.ts",
    "publish": {

@@ -3,10 +3,11 @@ import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { run } from '../../dist/index.js';
+import { parseFrontmatter } from '../../dist/lib/frontmatter.js';
 import { displayVersion } from '../../dist/lib/schemas.js';
 import { copyTree } from '../helpers/copytree.ts';
 
@@ -15,6 +16,12 @@ const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..',
 const repoRoot = path.resolve(pkgRoot, '..', '..');
 const cli = path.join(pkgRoot, 'dist', 'cli.js');
 const exampleDir = path.join(repoRoot, 'examples', 'monorepo');
+
+const temps: string[] = [];
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 interface CliResult {
    code: number;
@@ -38,9 +45,9 @@ async function runCliProc(args: string[], opts: { input?: string; cwd?: string }
 
 // In-process runner: same result shape, but calls run() directly and captures
 // console output, with no node cold-start (so it does not contend under the
-// concurrent suite). cli.js is just `process.exit(await run(argv))`, so the exit
-// code and console output match the bin for every command that needs neither a
-// real process exit nor stdin.
+// concurrent suite). cli.js sets the exit code from `run(argv)`, so the exit code
+// and console output match the bin for every command that needs neither a real
+// process exit nor stdin.
 async function runCli(args: string[]): Promise<CliResult> {
    const outLines: string[] = [];
    const errLines: string[] = [];
@@ -109,6 +116,7 @@ test('cli validate --json emits the stable findings shape', async () => {
 
 test('cli validate flags a non-git layer with git-required', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-git-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    const result = await runCli(['validate', '--root', dir, '--json']);
    const payload = JSON.parse(result.stdout);
@@ -137,6 +145,7 @@ test('cli changelog without subcommand exits 2', async () => {
 
 test('cli changelog check --strict makes unverifiable an error', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    const lax = await runCli(['changelog', 'check', '--root', dir]);
    assert.equal(lax.code, 0);
@@ -145,7 +154,9 @@ test('cli changelog check --strict makes unverifiable an error', async () => {
    assert.equal(strict.code, 1);
 });
 
-test('cli freshness --json carries expired and upcoming lists', async () => {
+test('cli freshness --json carries expired and upcoming lists', async (t) => {
+   // The example declares a fixed review date, so the clock is pinned to a day well before it.
+   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-06-01T00:00:00Z') });
    const result = await runCli(['freshness', '--root', exampleDir, '--json']);
    assert.equal(result.code, 0);
    const payload = JSON.parse(result.stdout);
@@ -183,6 +194,7 @@ test('cli conformance --json carries the checklist items', async () => {
 
 test('cli init interactive prompts drive the bootstrap', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-init-'));
+   temps.push(dir);
    // name, description, root, owner name, owner contact,
    // domain? system? practice? governance?, indexed?
    const answers = ['acme-context', 'Acme layer.', 'context/', 'Jo', 'jo@acme.example', 'y', 'n', 'n', 'n', 'y'];
@@ -198,8 +210,250 @@ test('cli init interactive prompts drive the bootstrap', async () => {
    assert.equal(validate.code, 0, validate.stdout);
 });
 
+// --- --level as the default answer to the level question ---
+
+/** A piped `leji init --name pin` with `flags`: nine empty answers, then `last` for the
+ * level question. Returns the new directory and the run's output. */
+async function initLevel(flags: string[], last: string): Promise<{ dir: string; result: CliResult }> {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-level-'));
+   temps.push(dir);
+   const input = '\n'.repeat(9) + last + '\n';
+   const result = await runCliProc(['init', '--dir', dir, '--name', 'pin', ...flags], { input });
+   assert.equal(result.code, 0, result.stderr);
+   return { dir, result };
+}
+
+function claimedLevel(dir: string): string {
+   return JSON.parse(fs.readFileSync(path.join(dir, 'leji.json'), 'utf8')).conformance.claimedLevel;
+}
+
+/** The ten questions a piped run shows, in order, the level question ending in `marker`.
+ * The owner's two defaults come from the machine's git configuration, so they match any text. */
+function tenQuestions(marker: string): RegExp {
+   const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+   return new RegExp(
+      '^' +
+         esc('Layer name (pin): One-line description (Shared context layer for this repository.): ') +
+         esc('Context root (docs/): Primary owner (name) (') +
+         '[^\\n]*?' +
+         esc('): Primary owner (contact)') +
+         '(?: \\([^\\n]*?\\))?' +
+         esc(': Map domain (business language, product semantics)? [Y/n]: ') +
+         esc('Map system (architecture, invariants)? [Y/n]: Map practice (conventions, proven patterns)? [y/N]: ') +
+         esc('Map governance (agent guardrails, operating rules)? [y/N]: ') +
+         esc(`Claim the indexed level (adds the machine changelog)? [${marker}]: `),
+   );
+}
+
+test('init --level indexed makes indexed the default answer to the level question', async () => {
+   const { dir, result } = await initLevel(['--level', 'indexed'], '');
+   assert.equal(claimedLevel(dir), 'indexed');
+   assert.ok(fs.existsSync(path.join(dir, 'docs', 'context-changelog.json')), 'the machine changelog is written');
+   assert.match(result.stdout, tenQuestions('Y/n'));
+});
+
+test('init --level indexed: an answer of n at the level question claims core', async () => {
+   const { dir } = await initLevel(['--level', 'indexed'], 'n');
+   assert.equal(claimedLevel(dir), 'core');
+});
+
+test('init --level core keeps no as the default answer to the level question', async () => {
+   const { dir, result } = await initLevel(['--level', 'core'], '');
+   assert.equal(claimedLevel(dir), 'core');
+   assert.match(result.stdout, tenQuestions('y/N'));
+});
+
+// --- the context root given at the prompt, as the core profile lists it ---
+
+/** `leji init` in a new directory, the context root answered at the prompt: domain and
+ * system mapped, practice not, governance as asked, the core level. */
+async function initWithRoot(root: string, governance: boolean): Promise<string> {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-root-'));
+   temps.push(dir);
+   const answers = ['demo-context', 'A demo layer.', root, 'Jo', 'jo@acme.example', 'y', 'y', 'n'];
+   answers.push(governance ? 'y' : 'n', 'n');
+   const result = await runCliProc(['init', '--dir', dir], { input: answers.join('\n') + '\n' });
+   assert.equal(result.code, 0, result.stderr);
+   return dir;
+}
+
+/** The core profile's `requiredRead` block, as written. */
+function coreReads(dir: string, root: string): string {
+   const block = /^requiredRead:\n((?: {2}- .*\n)*)/m.exec(
+      fs.readFileSync(path.join(dir, root, 'agents', 'core.md'), 'utf8'),
+   );
+   assert.ok(block, 'the core profile has a requiredRead block');
+   return block[1];
+}
+
+/** Each category index names its directory plain: the index grammar has no quoted form. */
+function assertPlainIndexLines(dir: string, root: string): void {
+   const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'leji.json'), 'utf8'));
+   for (const [category, { indexes }] of Object.entries(manifest.categories as Record<string, { indexes: string[] }>)) {
+      const text = fs.readFileSync(path.join(dir, indexes[0]), 'utf8');
+      assert.ok(text.split('\n').includes(`- path: ${root}/${category}/`), text);
+   }
+}
+
+test('init: a context root YAML cannot carry plain is written double-quoted in the core profile, and the layer validates', async () => {
+   // Written plain, `&ctx/...` opens an anchor, and the profile's frontmatter fails.
+   for (const [governance, second] of [
+      [true, 'governance/'],
+      [false, 'decisions/'],
+   ] as const) {
+      const dir = await initWithRoot('&ctx', governance);
+      assert.equal(coreReads(dir, '&ctx'), `  - "&ctx/boot-profile.md"\n  - "&ctx/${second}"\n`);
+      assertPlainIndexLines(dir, '&ctx');
+      const validate = await runCli(['validate', '--root', dir, '--json']);
+      assert.equal(JSON.parse(validate.stdout).summary.errors, 0, validate.stdout);
+   }
+});
+
+test("init: the core profile's entries are the root as given, whatever replacement patterns it holds", async () => {
+   for (const root of ['my$docs', 'a$$b']) {
+      const dir = await initWithRoot(root, false);
+      assert.equal(coreReads(dir, root), `  - ${root}/boot-profile.md\n  - ${root}/decisions/\n`);
+   }
+});
+
+test('init: a root that reads back plain and holds no $ is written plain', async () => {
+   for (const root of ['my docs', "it's ctx"]) {
+      const dir = await initWithRoot(root, true);
+      assert.equal(coreReads(dir, root), `  - ${root}/boot-profile.md\n  - ${root}/governance/\n`);
+      assertPlainIndexLines(dir, root);
+   }
+});
+
+// --- a context root no index entry can name ---
+
+/** `leji init` into a directory that does not exist yet, the context root answered at
+ * the prompt: the result, and whether the directory was created. */
+async function initInNewDir(root: string, flags: string[] = []): Promise<CliResult & { created: boolean }> {
+   const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-unnamed-'));
+   temps.push(parent);
+   const dir = path.join(parent, 'repo');
+   const answers = ['demo-context', 'A demo layer.', root, 'Jo', 'jo@acme.example', 'y', 'y', 'y', 'y', 'y'];
+   const result = await runCliProc(['init', '--dir', dir, ...flags], { input: answers.join('\n') + '\n' });
+   return { ...result, created: fs.existsSync(dir) };
+}
+
+test('init: a context root no index entry can name is refused before anything is written', async () => {
+   // The root is written as a JSON string, so a tab shows as \t.
+   for (const [root, flags, stderr] of [
+      [
+         'ctx #1',
+         [],
+         `leji: context root "ctx #1/" is not a path a leji-index entry can name: an entry's path ends at a "#" that follows a space or a tab\n`,
+      ],
+      [
+         'ctx\t#1',
+         [],
+         `leji: context root "ctx\\t#1/" is not a path a leji-index entry can name: an entry's path ends at a "#" that follows a space or a tab\n`,
+      ],
+      [
+         'a/b #c',
+         [],
+         `leji: context root "a/b #c/" is not a path a leji-index entry can name: an entry's path ends at a "#" that follows a space or a tab\n`,
+      ],
+      [
+         'ctx #1',
+         ['--dry-run'],
+         `leji: context root "ctx #1/" is not a path a leji-index entry can name: an entry's path ends at a "#" that follows a space or a tab\n`,
+      ],
+      [
+         'ctx #1',
+         ['--json'],
+         `leji: context root "ctx #1/" is not a path a leji-index entry can name: an entry's path ends at a "#" that follows a space or a tab\n`,
+      ],
+   ] as const) {
+      const label = JSON.stringify([root, ...flags]);
+      const result = await initInNewDir(root, [...flags]);
+      assert.equal(result.code, 2, label);
+      assert.equal(result.stderr, stderr, label);
+      assert.equal(result.created, false, label);
+   }
+});
+
+test('init: a root that is unsafe and cannot be named keeps the path refusal', async () => {
+   const result = await initInNewDir('../x #1');
+   assert.equal(result.code, 2);
+   assert.equal(
+      result.stderr,
+      'leji: refusing unsafe path "../x #1/": must be repository-root-relative (no absolute, .., ./, or \\)\n',
+   );
+   assert.equal(result.created, false);
+});
+
+test('init: a "#" that begins no comment is part of the root', async () => {
+   for (const root of ['ctx#1', 'my docs']) {
+      const dir = await initWithRoot(root, true);
+      assertPlainIndexLines(dir, root);
+      const validate = await runCli(['validate', '--root', dir, '--json']);
+      assert.equal(JSON.parse(validate.stdout).summary.errors, 0, validate.stdout);
+   }
+});
+
+// --- the owner's name given at the prompt, as the first decision record lists it ---
+
+/** `leji init` in a new directory, the owner's name answered at the prompt: domain and
+ * system mapped, practice and governance not, the core level. */
+async function initWithOwner(owner: string): Promise<string> {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-owner-'));
+   temps.push(dir);
+   const answers = ['demo-context', 'A demo layer.', 'docs', owner, 'jane@example.invalid', 'y', 'y', 'n', 'n', 'n'];
+   const result = await runCliProc(['init', '--dir', dir], { input: answers.join('\n') + '\n' });
+   assert.equal(result.code, 0, result.stderr);
+   return dir;
+}
+
+function firstDecision(dir: string): string {
+   return fs.readFileSync(path.join(dir, 'docs', 'decisions', '0001-adopt-leji.md'), 'utf8');
+}
+
+async function assertValidates(dir: string): Promise<void> {
+   const validate = await runCli(['validate', '--root', dir, '--json']);
+   assert.equal(JSON.parse(validate.stdout).summary.errors, 0, validate.stdout);
+}
+
+test('init: an owner name YAML cannot carry plain is written double-quoted in the first decision record, and the layer validates', async () => {
+   // Written plain, `@jane` cannot start a scalar, so the record does not parse, and
+   // `Jane Doe #1` reads back as `Jane Doe`, since a space before `#` opens a comment.
+   for (const owner of ['@jane', 'Jane Doe #1']) {
+      const dir = await initWithOwner(owner);
+      const record = firstDecision(dir);
+      assert.ok(record.includes(`\ndeciders:\n  - "${owner}"\n---\n`), record);
+      assert.deepEqual(parseFrontmatter(record).data?.deciders, [owner]);
+      assert.ok(record.includes(`and ${owner} owns the layer`), record);
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'leji.json'), 'utf8'));
+      assert.equal(manifest.owners.primary.name, owner);
+      await assertValidates(dir);
+   }
+});
+
+test('a name that reads back plain is written plain', async () => {
+   const layers: string[] = [];
+   for (const owner of ['Jane Doe', 'yes', "O'Brien"]) {
+      const dir = await initWithOwner(owner);
+      assert.ok(firstDecision(dir).includes(`\ndeciders:\n  - ${owner}\n---\n`), firstDecision(dir));
+      await assertValidates(dir);
+      layers.push(dir);
+   }
+   const [dir] = layers;
+   for (const [args, file, head] of [
+      [['--name', 'yes'], 'yes.md', 'id: yes\nname: yes\nrole: reviewer\n'],
+      [['--name', 'porter', '--role', 'advisor'], 'porter.md', 'id: porter\nname: porter\nrole: advisor\n'],
+   ] as const) {
+      const result = await runCli(['agent', ...args, '--root', dir]);
+      assert.equal(result.code, 0, result.stderr);
+      const profile = fs.readFileSync(path.join(dir, 'docs', 'agents', file), 'utf8');
+      assert.ok(profile.startsWith(`---\n${head}inherits: core\n`), profile);
+   }
+   await assertValidates(dir);
+});
+
 test('cli init refusal surfaces as exit 2', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-init2-'));
+   temps.push(dir);
    await runCli(['init', '--dir', dir, '--yes']);
    const again = await runCli(['init', '--dir', dir, '--yes']);
    assert.equal(again.code, 2);
@@ -208,6 +462,7 @@ test('cli init refusal surfaces as exit 2', async () => {
 
 test('cli index generate writes and reports entries', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-idx-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    const result = await runCli(['index', '--root', dir, '--json']);
    assert.equal(result.code, 0);
@@ -224,6 +479,7 @@ const UNINDEXED_LINE = (n: number): string =>
 
 test('cli index generate reports the unindexed count as its last line', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-unindexed-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    // Two markdown files under the governed root that no category index lists.
    fs.mkdirSync(path.join(dir, 'docs', 'notes'), { recursive: true });
@@ -238,6 +494,7 @@ test('cli index generate reports the unindexed count as its last line', async ()
 
 test('cli index generate is quiet when nothing is unindexed', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-indexed-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    const result = await runCli(['index', '--root', dir]);
    assert.equal(result.code, 0);
@@ -248,6 +505,7 @@ test('cli index generate is quiet when nothing is unindexed', async () => {
 
 test('cli index --check is unaffected by the unindexed count', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-unindexed-check-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    fs.writeFileSync(path.join(dir, 'docs', 'stray.md'), '# Stray\n');
    const result = await runCli(['index', '--check', '--root', dir]);
@@ -269,6 +527,7 @@ function hasKeyDeep(value: unknown, key: string): boolean {
 
 test('cli index --json carries no trailing nudge line', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-unindexed-json-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    fs.writeFileSync(path.join(dir, 'docs', 'stray.md'), '# Stray\n');
    const result = await runCli(['index', '--root', dir, '--json']);
@@ -286,6 +545,7 @@ test('cli index generate prints no nudge when the index write fails', async () =
    // Root bypasses permission bits, so the write would succeed; skip there.
    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cli-unindexed-denied-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    fs.writeFileSync(path.join(dir, 'docs', 'stray.md'), '# Stray\n');
    // The nudge would have something to say here: the count is nonzero, so the
@@ -317,6 +577,7 @@ test('cli.json documents exactly the commands the CLI accepts', async () => {
    for (const name of documented) {
       const argv = name.split(' '); // e.g. "changelog check" -> ["changelog","check"]
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-cmd-'));
+      temps.push(dir);
       const extra =
          name === 'init'
             ? ['--yes']

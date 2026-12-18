@@ -90,7 +90,7 @@ func SeedChangelogIfMissing(root string, m *manifest.Manifest) (string, error) {
 		return "", nil
 	}
 	rel := manifest.EffectiveChangelogPath(m)
-	abs := filepath.Join(root, rel)
+	abs := filepath.Join(fsx.GuardRoot(root), rel)
 	log := map[string]any{
 		"$schema":       "https://leji.org/schemas/v1.0/context-changelog.schema.json",
 		"schemaVersion": "1.0",
@@ -153,7 +153,7 @@ func CompactChangelog(root string, m *manifest.Manifest, opts CompactOptions) (C
 	// than the boundary refusing, so it travels out as an error and the command reports
 	// it, exactly as the reference lets it throw. Only containment, entry kind and
 	// verification become findings.
-	read, err := fsx.VerifiedTargetRead(rootReal, filepath.Join(root, rel), "")
+	read, err := fsx.VerifiedTargetRead(rootReal, filepath.Join(rootReal, rel), "")
 	if err != nil {
 		return CompactResult{}, err
 	}
@@ -298,7 +298,7 @@ func CompactChangelog(root string, m *manifest.Manifest, opts CompactOptions) (C
 	}
 	next["entries"] = nextEntries
 
-	abs := filepath.Join(root, rel)
+	abs := filepath.Join(rootReal, rel)
 	verdict, err := fsx.WriteFileGuarded(rootReal, abs, "", []byte(serializeChangelog(next)), fsx.WriteOptions{})
 	if err != nil {
 		return CompactResult{

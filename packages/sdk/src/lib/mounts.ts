@@ -1,14 +1,16 @@
 import * as crypto from 'node:crypto';
-import * as fs from 'node:fs';
+import fs from './diskfs.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { exists, guardRoot, isDir, isFile, mkdirpGuarded, readTextWithin } from './fsx.js';
+import { exists, guardRoot, isDir, isFile, mkdirpGuarded, readTextWithin, resolvedUnderRoot } from './fsx.js';
+import { dirForGit } from './git.js';
 import { MOUNTS_REL } from './layout.js';
 import { type LejiIgnoreContext, ensureLejiIgnoreFile, newLejiIgnoreContext } from './leji-ignore.js';
 import { type Manifest, allStringsScalar } from './manifest.js';
 import { schemaErrors } from './schemas.js';
 import { byteCompare } from './text.js';
+import { nameFromDisk, shownName } from './diskname.js';
 
 /**
  * The federation resolver: materializes a mount's pinned layer projection into
@@ -184,7 +186,10 @@ export function mountsDir(root: string): string {
  * this function checked and returned, never under a path re-joined from `root`.
  */
 function establishMountsDir(root: string, dirAbs: string, ignoreContext?: LejiIgnoreContext): string | null {
-   const established = mkdirpGuarded(guardRoot(root), dirAbs, MOUNTS_REL);
+   // Every caller builds `dirAbs` under the `root` it hands here, so it is spelled
+   // under the resolved root the chokepoint is handed, which is the one it holds.
+   const rootReal = guardRoot(root);
+   const established = mkdirpGuarded(rootReal, path.join(rootReal, path.relative(root, dirAbs)), MOUNTS_REL);
    if (!established.ok) return null;
    // A role under `.leji/` now exists, so the tool's own ignore file is ensured here
    // as it is at every other establisher. A refusal is this destination refusing:
@@ -209,6 +214,173 @@ export function readHints(root: string): Record<string, string> {
    }
 }
 
+/**
+ * Configuration every git process the resolver starts runs under. A command-line value
+ * is read after every configuration file, so these win over the repository's own.
+ *
+ * A store, a hint and a submodule are repositories this code did not write every byte
+ * of, and git runs a repository's hooks on ordinary commands. No hook is ever wanted
+ * here, so the hooks path names a place no file can stand under on any platform: below
+ * a device on POSIX, and through a name Windows does not allow on Windows, where
+ * `/dev/null` alone is an ordinary path any user can create. The two event switches
+ * stop hooks that configuration defines, on the git versions that honour them. No
+ * declared source is reached through the `ext` transport, whose address is a command
+ * line. This is a short list and not a sandbox: git still reads the rest of a
+ * repository's configuration.
+ */
+const GIT_OVERRIDES = [
+   '-c',
+   'core.hooksPath=/dev/null/?',
+   '-c',
+   'protocol.ext.allow=never',
+   '-c',
+   'hook.reference-transaction.enabled=false',
+   '-c',
+   'hook.pre-auto-gc.enabled=false',
+];
+
+/** The resolver writes each pathspec's magic itself and asks git to read it as written,
+ * so the variables that change how git reads every pathspec are not passed on. */
+const PATHSPEC_VARIABLES: ReadonlySet<string> = new Set([
+   'GIT_LITERAL_PATHSPECS',
+   'GIT_GLOB_PATHSPECS',
+   'GIT_NOGLOB_PATHSPECS',
+   'GIT_ICASE_PATHSPECS',
+]);
+
+/** `env` without the pathspec variables. Windows reads an environment name without
+ * regard to case, so there a name in any case is removed. */
+export function withoutPathspecVariables(
+   env: NodeJS.ProcessEnv,
+   platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+   const fold = platform === 'win32';
+   return Object.fromEntries(
+      Object.entries(env).filter(([name]) => !PATHSPEC_VARIABLES.has(fold ? name.toUpperCase() : name)),
+   );
+}
+
+/** `env` with the entry `ext` taken out of an inherited `GIT_ALLOW_PROTOCOL`. Git reads
+ * that list in place of the `protocol.*.allow` configuration, so an `ext` entry there
+ * would reopen the transport the overrides close. Every other entry stays, in order,
+ * and a list that held only `ext` becomes empty, which allows nothing: the user's
+ * restriction is never widened. The name is matched as the pathspec variables are. */
+export function withoutExtTransport(
+   env: NodeJS.ProcessEnv,
+   platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+   const fold = platform === 'win32';
+   return Object.fromEntries(
+      Object.entries(env).map(([name, value]) =>
+         (fold ? name.toUpperCase() : name) === 'GIT_ALLOW_PROTOCOL' && value !== undefined
+            ? [
+                 name,
+                 value
+                    .split(':')
+                    .filter((entry) => entry !== 'ext')
+                    .join(':'),
+              ]
+            : [name, value],
+      ),
+   );
+}
+
+/** The inherited names that begin `GIT_` and still reach the git processes the resolver
+ * starts. None of them says where a repository, an object store, a ref store, an index or
+ * a work tree is. */
+export const MOUNTS_KEPT_GIT_ENV: ReadonlySet<string> = new Set([
+   // The bounds of git's upward search for a repository.
+   'GIT_CEILING_DIRECTORIES',
+   'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+   // Where git's own programs are installed.
+   'GIT_EXEC_PATH',
+   // The program fetch runs in place of ssh, and how its arguments are spelled.
+   'GIT_SSH',
+   'GIT_SSH_COMMAND',
+   'GIT_SSH_VARIANT',
+   // The program git asks for a password.
+   'GIT_ASKPASS',
+   // The proxy for the git protocol.
+   'GIT_PROXY_COMMAND',
+   // Which protocols may be used: each can only refuse a transport.
+   'GIT_ALLOW_PROTOCOL',
+   'GIT_PROTOCOL_FROM_USER',
+   // TLS to the server.
+   'GIT_SSL_NO_VERIFY',
+   'GIT_SSL_CAINFO',
+   'GIT_SSL_CAPATH',
+   'GIT_SSL_CERT',
+   'GIT_SSL_KEY',
+   'GIT_SSL_CERT_PASSWORD_PROTECTED',
+   'GIT_SSL_CERT_TYPE',
+   'GIT_SSL_KEY_TYPE',
+   'GIT_SSL_VERSION',
+   'GIT_SSL_CIPHER_LIST',
+   // An HTTPS proxy.
+   'GIT_HTTP_PROXY_AUTHMETHOD',
+   'GIT_PROXY_SSL_CAINFO',
+   'GIT_PROXY_SSL_CERT',
+   'GIT_PROXY_SSL_KEY',
+   'GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED',
+   // HTTP behaviour.
+   'GIT_HTTP_USER_AGENT',
+   'GIT_HTTP_LOW_SPEED_LIMIT',
+   'GIT_HTTP_LOW_SPEED_TIME',
+   'GIT_HTTP_MAX_REQUESTS',
+   'GIT_HTTP_KEEPALIVE_IDLE',
+   'GIT_HTTP_KEEPALIVE_INTERVAL',
+   'GIT_HTTP_KEEPALIVE_COUNT',
+   'GIT_HTTP_RETRY_AFTER',
+   'GIT_HTTP_MAX_RETRIES',
+   'GIT_HTTP_MAX_RETRY_TIME',
+   'GIT_CURL_FTP_NO_EPSV',
+   // Where the user's git configuration comes from, with the numbered pairs below.
+   'GIT_CONFIG_GLOBAL',
+   'GIT_CONFIG_SYSTEM',
+   'GIT_CONFIG_NOSYSTEM',
+   'GIT_CONFIG_COUNT',
+   // Git's switch that makes every repository look owned by another user: it can only make
+   // git refuse a repository.
+   'GIT_TEST_ASSUME_DIFFERENT_OWNER',
+]);
+
+/** The numbered configuration pairs `GIT_CONFIG_COUNT` counts. */
+export const MOUNTS_KEPT_GIT_ENV_INDEXED = /^GIT_CONFIG_(KEY|VALUE)_[0-9]+$/;
+
+/**
+ * The inherited part of a resolver git process's environment: `inherited` without the
+ * names that begin `GIT_`, except the kept ones. Every command here names the repository
+ * it acts on, but git reads the repository, its object store, its ref store, its index and
+ * its work tree from the environment before it looks at `-C`, and the names that can do
+ * that grow with git, so the list is of what is kept: the bounds of git's search, the place
+ * of git's own programs, the variables git documents for its transport settings, since
+ * `--fetch` is where the resolver reaches a remote, the sources of the user's git
+ * configuration, and one switch that can only make git refuse a repository. Every name
+ * that does not begin `GIT_` passes with its own spelling and value.
+ *
+ * Windows looks a name up without regard to case, so there a kept name is handed on once,
+ * spelled in upper case, with the value a read of that name returns: git and every reader
+ * of the environment in this process see one value. Computed at each call, since the
+ * environment can change between calls; `inherited` is not changed.
+ */
+export function inheritedEnvForGit(
+   inherited: NodeJS.ProcessEnv = process.env,
+   platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+   const windows = platform === 'win32';
+   const out: [string, string | undefined][] = [];
+   for (const key of Object.keys(inherited)) {
+      if (inherited[key] === undefined) continue;
+      const name = windows ? key.replace(/[a-z]/g, (c) => c.toUpperCase()) : key;
+      if (!name.startsWith('GIT_')) out.push([key, inherited[key]]);
+      else if (MOUNTS_KEPT_GIT_ENV.has(name) || MOUNTS_KEPT_GIT_ENV_INDEXED.test(name)) {
+         if (!windows) out.push([key, inherited[key]]);
+         else if (inherited[name] !== undefined) out.push([name, inherited[name]]);
+      }
+   }
+   return Object.fromEntries(out);
+}
+
 /** Run git with a fixed, non-interactive environment; argv-array only, never a shell. */
 export function runGit(
    args: string[],
@@ -223,12 +395,14 @@ export function runGit(
    /** The output did not fit `maxBuffer`. Tagged here, where the errno is still
     * available, so no caller has to recognize a transport failure by its message. */
    overflowed?: boolean;
+   /** No git program could be found: the one failure a caller may read as "no git here". */
+   missing?: boolean;
 } {
    try {
-      const stdout = execFileSync('git', ['--no-replace-objects', ...args], {
+      const stdout = execFileSync('git', ['--no-replace-objects', ...GIT_OVERRIDES, ...args], {
          cwd: opts.cwd,
          env: {
-            ...process.env,
+            ...withoutExtTransport(withoutPathspecVariables(inheritedEnvForGit())),
             LC_ALL: 'C',
             GIT_PAGER: 'cat',
             GIT_TERMINAL_PROMPT: '0',
@@ -251,6 +425,7 @@ export function runGit(
          error: stderr || err.message || 'git failed',
          // Node reports an exceeded maxBuffer as ENOBUFS with no exit status.
          ...(err.code === 'ENOBUFS' ? { overflowed: true } : {}),
+         ...(err.code === 'ENOENT' && typeof err.status !== 'number' ? { missing: true } : {}),
       };
    }
 }
@@ -260,19 +435,105 @@ function isGitRepo(dir: string): boolean {
    return runGit(['-C', dir, 'rev-parse', '--git-dir'], {}).ok;
 }
 
-function hasCommit(repo: string, pin: string): boolean {
-   return runGit(['-C', repo, 'cat-file', '-e', `${pin}^{commit}`]).ok;
+/** The leading arguments of a git command on `repo`. With `safe.bareRepository` set to
+ * `explicit`, git refuses a bare repository it finds by searching from a directory, and
+ * the managed store is one. The resolver made the store and owns it, so its own commands
+ * on the store lift that policy for themselves alone; every other repository, a hint's
+ * and the one that holds the context layer included, keeps git's policy. */
+export function gitRepoArgs(repo: string, managedStore = false): string[] {
+   return managedStore ? ['-C', repo, '-c', 'safe.bareRepository=all'] : ['-C', repo];
+}
+
+/** Git's output as the bytes it printed, less one trailing line feed and a carriage
+ * return directly before it. Nothing else is removed: a path git prints may begin or end
+ * with a space, and an inherited `GIT_DIR` is printed as given. */
+function gitAnswer(stdout: Buffer): string {
+   let text = stdout.toString('latin1');
+   if (text.endsWith('\n')) {
+      text = text.slice(0, -1);
+      if (text.endsWith('\r')) text = text.slice(0, -1);
+   }
+   return text;
+}
+
+/** True when `dir` is a repository of its own. Git searches upward, so for a store
+ * directory that is not a repository it answers with the repository whose work tree the
+ * store sits in, and every `git -C <store>` after that would read and write there. Only
+ * git's `.` says the search ended at the store. That question lifts git's bare-repository
+ * policy, and lifted from a directory that is not a repository, the search would be
+ * answered by a bare repository around it. So git is first asked, without opening any
+ * repository, whether this directory is one. */
+function isStoreRepo(dir: string): boolean {
+   if (!isDir(dir)) return false;
+   const shape = runGit(['-C', dir, 'rev-parse', '--resolve-git-dir', '.']);
+   if (!shape.ok || gitAnswer(shape.stdout) !== '.') return false;
+   const r = runGit([...gitRepoArgs(dir, true), 'rev-parse', '--git-dir']);
+   return r.ok && gitAnswer(r.stdout) === '.';
+}
+
+/** Make the store a repository of its own when it is not one, and say whether it now is.
+ * The init is trusted only by a second test: `git init` exits 0 on a directory it could
+ * not make a repository, and with a `GIT_DIR` in the environment the commands that follow
+ * would act on another repository. */
+function ensureStoreRepo(store: string): boolean {
+   if (isStoreRepo(store)) return true;
+   if (!runGit(['init', '--bare', '-q', store]).ok) return false;
+   return isStoreRepo(store);
+}
+
+/** Git's common directory for `dir` as an absolute path, or null when git gives none. A
+ * git before 2.31 does not know `--path-format`, prints it back and exits 0, so only one
+ * line that is an absolute path counts as an answer. */
+function commonGitDir(dir: string): string | null {
+   const r = runGit(['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+   if (!r.ok) return null;
+   const answer = gitAnswer(r.stdout);
+   return answer !== '' && !answer.includes('\n') && path.isAbsolute(answer) ? answer : null;
+}
+
+/** True when a submodule path is a repository of its own, apart from the one that holds
+ * the context layer. A submodule that is not initialized is an empty directory, which git
+ * answers for with the repository around it. Git answers for the context layer's own
+ * repository, and for a worktree of it, exactly as for a submodule, so the common
+ * directories git gives are compared. Where git gives the root none, a ceiling in the
+ * environment may be what hides the root's repository, so no path counts then. */
+function isOwnWorkTree(dir: string, root: string): boolean {
+   if (!isDir(dir)) return false;
+   const top = runGit(['-C', dir, 'rev-parse', '--is-inside-work-tree', '--show-prefix']);
+   if (!top.ok) return false;
+   // Git ends each line with a line feed, and only a carriage return directly before one
+   // is part of that ending, so the raw text is two lines and nothing after the last.
+   const parts = top.stdout.toString('latin1').split('\n');
+   if (parts.length !== 3 || parts[2] !== '') return false;
+   const [first, second] = parts.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+   if (first !== 'true' || second !== '') return false;
+   const own = commonGitDir(dir);
+   if (own === null) return false;
+   const layers = commonGitDir(root);
+   if (layers === null) return (process.env.GIT_CEILING_DIRECTORIES ?? '') === '';
+   return own !== layers;
+}
+
+function hasCommit(repo: string, pin: string, managedStore = false): boolean {
+   return runGit([...gitRepoArgs(repo, managedStore), 'cat-file', '-e', `${pin}^{commit}`]).ok;
 }
 
 /** Resolve a revision to a commit id in `repo`; null when it does not resolve. */
-export function revOid(repo: string, rev: string): string | null {
-   const r = runGit(['-C', repo, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`]);
+export function revOid(repo: string, rev: string, managedStore = false): string | null {
+   const r = runGit([...gitRepoArgs(repo, managedStore), 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`]);
    return r.ok ? r.stdout.toString('utf8').trim() : null;
 }
 
 /** The resolver-managed bare store for a source identity. */
 function storeDir(root: string, sourceIdentity: string): string {
    return path.join(mountsDir(root), 'store', sha256Hex(sourceIdentity));
+}
+
+/** The managed store's location by the walk from the root, or null when the walk refuses
+ * it. Every read of the store and every git command run in it takes this location: a
+ * link at `.leji` or below it would otherwise carry them out of the repository. */
+function storeLocation(root: string, sourceIdentity: string): string | null {
+   return resolvedUnderRoot(root, storeDir(root, sourceIdentity));
 }
 
 /**
@@ -328,7 +589,9 @@ function submoduleCandidates(root: string, sourceIdentity: string): string[] {
          if (ident !== null && ident === sourceIdentity) out.push(path.join(root, currentPath));
       }
    }
-   return out.filter((p) => isGitRepo(p));
+   // Each path is walked from the root, and git runs on the location: a submodule path
+   // that leads out of the root is no candidate.
+   return out.map((p) => resolvedUnderRoot(root, p)).filter((p): p is string => p !== null && isOwnWorkTree(p, root));
 }
 
 export type ObjectSourceKind = 'hint' | 'store' | 'submodule';
@@ -346,6 +609,7 @@ export function objectSourceCandidates(
    root: string,
    mount: MountDecl,
    sourceIdentity: string,
+   tracked?: boolean,
 ): { candidates: { repo: string; kind: ObjectSourceKind }[]; ambiguous: boolean } {
    const candidates: { repo: string; kind: ObjectSourceKind }[] = [];
    const hint = readHints(root)[mount.name];
@@ -353,8 +617,12 @@ export function objectSourceCandidates(
       const abs = path.isAbsolute(hint) ? hint : path.join(root, hint);
       if (isGitRepo(abs) && hasCommit(abs, mount.pin)) candidates.push({ repo: abs, kind: 'hint' });
    }
-   const store = storeDir(root, sourceIdentity);
-   if (isGitRepo(store) && hasCommit(store, mount.pin)) candidates.push({ repo: store, kind: 'store' });
+   if (!mountsTracked(root, tracked)) {
+      const store = storeLocation(root, sourceIdentity);
+      if (store !== null && isStoreRepo(store) && hasCommit(store, mount.pin, true)) {
+         candidates.push({ repo: store, kind: 'store' });
+      }
+   }
    const subs = submoduleCandidates(root, sourceIdentity);
    if (subs.length === 1 && hasCommit(subs[0], mount.pin)) candidates.push({ repo: subs[0], kind: 'submodule' });
    return { candidates, ambiguous: subs.length > 1 };
@@ -365,8 +633,9 @@ export function findObjectSource(
    root: string,
    mount: MountDecl,
    sourceIdentity: string,
+   tracked?: boolean,
 ): { repo: string | null; kind: ObjectSourceKind | null; ambiguous?: boolean } {
-   const { candidates, ambiguous } = objectSourceCandidates(root, mount, sourceIdentity);
+   const { candidates, ambiguous } = objectSourceCandidates(root, mount, sourceIdentity, tracked);
    if (candidates.length > 0) return { repo: candidates[0].repo, kind: candidates[0].kind };
    return { repo: null, kind: null, ...(ambiguous ? { ambiguous: true } : {}) };
 }
@@ -405,18 +674,16 @@ export function retainPinInStore(
    const failed = (error: string) => ({ repo: null, error });
    // The locator becomes argv here: anything option-shaped is refused, never passed.
    if (mount.source.startsWith('-')) return failed('the source locator may not begin with "-"');
+   if (mountsTracked(root)) return failed('the managed store could not be initialized');
    const store = establishMountsDir(root, storeDir(root, sourceIdentity), ignoreContext);
    if (store === null) return failed('the managed store could not be initialized');
-   if (!isGitRepo(store)) {
-      if (!runGit(['init', '--bare', '-q', store]).ok) return failed('the managed store could not be initialized');
-   }
+   if (!ensureStoreRepo(store)) return failed('the managed store could not be initialized');
    // A commit id is immutable: a store that already holds it needs no round trip.
    // The id is resolved directly, never read back out of FETCH_HEAD, so the fetch
    // has no reason to write one and races with a concurrent fetch.
-   if (!hasCommit(store, oid)) {
+   if (!hasCommit(store, oid, true)) {
       const spec = [
-         '-C',
-         store,
+         ...gitRepoArgs(store, true),
          '-c',
          'fetch.recurseSubmodules=no',
          'fetch',
@@ -429,11 +696,11 @@ export function retainPinInStore(
    }
    // Retain it by a ref of our own: without it, git maintenance may prune the
    // version of record.
-   const pinOid = revOid(store, oid);
+   const pinOid = revOid(store, oid, true);
    if (pinOid === null) return failed('fetched, but the pin is not reachable');
    if (
       retentionInjectedFailure(pinOid) ||
-      !runGit(['-C', store, 'update-ref', pinRefFor(sourceIdentity, pinOid), pinOid]).ok
+      !runGit([...gitRepoArgs(store, true), 'update-ref', pinRefFor(sourceIdentity, pinOid), pinOid]).ok
    ) {
       return failed('the pin could not be retained by a ref in the managed store');
    }
@@ -469,8 +736,8 @@ export function fetchIntoStore(
 }
 
 /** The raw object a ref points at, unpeeled; null when the ref does not exist. */
-export function refOid(repo: string, ref: string): string | null {
-   const r = runGit(['-C', repo, 'rev-parse', '--verify', '--quiet', ref]);
+export function refOid(repo: string, ref: string, managedStore = false): string | null {
+   const r = runGit([...gitRepoArgs(repo, managedStore), 'rev-parse', '--verify', '--quiet', ref]);
    return r.ok ? r.stdout.toString('utf8').trim() : null;
 }
 
@@ -497,8 +764,7 @@ export function refreshWitness(
    // fetch cares about is the temporary one in the refspec, and a FETCH_HEAD left
    // behind is a per-run path recorded inside the managed store.
    const fetch = runGit([
-      '-C',
-      store,
+      ...gitRepoArgs(store, true),
       '-c',
       'fetch.recurseSubmodules=no',
       'fetch',
@@ -507,12 +773,12 @@ export function refreshWitness(
       mount.source,
       spec,
    ]);
-   const tip = fetch.ok ? refOid(store, tempRef) : null;
+   const tip = fetch.ok ? refOid(store, tempRef, true) : null;
    // An empty <oldvalue> is git's "must not exist yet".
-   const expected = refOid(store, witnessRef) ?? '';
+   const expected = refOid(store, witnessRef, true) ?? '';
    let published = false;
    if (tip !== null) {
-      const cas = runGit(['-C', store, 'update-ref', witnessRef, tip, expected]);
+      const cas = runGit([...gitRepoArgs(store, true), 'update-ref', witnessRef, tip, expected]);
       if (cas.ok) {
          published = true;
       } else {
@@ -521,12 +787,12 @@ export function refreshWitness(
          // malformed-ref, lock and disk failures are not lost races, so the ref itself
          // decides: a valid witness present means someone published, anything else is
          // an operational failure that must not read as success.
-         published = refOid(store, witnessRef) !== null && refOid(store, witnessRef) !== expected;
+         published = refOid(store, witnessRef, true) !== null && refOid(store, witnessRef, true) !== expected;
       }
    }
    // Cleanup is not part of the outcome: the canonical ref has already moved, and a
    // surviving temporary is inert (nothing reads the tmp namespace as a witness).
-   runGit(['-C', store, 'update-ref', '-d', tempRef]);
+   runGit([...gitRepoArgs(store, true), 'update-ref', '-d', tempRef]);
    if (published) return { ok: true };
    // Two failure classes, and no third: the tracking ref never arrived, or it
    // arrived and the canonical ref would not take it.
@@ -564,8 +830,9 @@ function listTree(
    repo: string,
    pin: string,
    selectsRawPath: (raw: Buffer) => boolean,
+   managedStore = false,
 ): { entries: TreeEntry[]; error?: string; kind?: ProjectionFailureKind } {
-   const args = ['-C', repo, 'ls-tree', '-r', '-z', '--full-tree', pin];
+   const args = [...gitRepoArgs(repo, managedStore), 'ls-tree', '-r', '-z', '--full-tree', pin];
    const r = runGit(args, { maxBuffer: MAX_TREE_LISTING_BYTES });
    if (!r.ok) {
       // Transport, not content: the listing did not fit, so nothing can be said
@@ -586,15 +853,16 @@ function listTree(
       if (Buffer.from(utf8, 'utf8').compare(rawPath) !== 0) {
          // The routing decision needs no decode: the selections compare as bytes.
          if (!selectsRawPath(rawPath)) continue;
-         return { entries: [], error: `non-UTF-8 path in the pinned tree: ${utf8}`, kind: 'safety' };
+         const shown = shownName(nameFromDisk(rawPath));
+         return { entries: [], error: `non-UTF-8 path in the pinned tree: ${shown}`, kind: 'safety' };
       }
       entries.push({ mode, type, oid, relPath: utf8 });
    }
    return { entries };
 }
 
-function catBlob(repo: string, oid: string): Buffer | null {
-   const r = runGit(['-C', repo, 'cat-file', 'blob', oid], { maxBuffer: MAX_PROJECTION_BYTES });
+function catBlob(repo: string, oid: string, managedStore = false): Buffer | null {
+   const r = runGit([...gitRepoArgs(repo, managedStore), 'cat-file', 'blob', oid], { maxBuffer: MAX_PROJECTION_BYTES });
    return r.ok ? r.stdout : null;
 }
 
@@ -681,17 +949,17 @@ interface ClosureResult {
  * Every failure is tagged with its class where it is created, so the caller decides
  * unavailability from provenance rather than from the sentence it is about to print.
  */
-function computeClosure(repo: string, pin: string): ClosureResult {
+function computeClosure(repo: string, pin: string, managedStore = false): ClosureResult {
    const unavailable = (error: string): ClosureResult => ({ ok: false, error, kind: 'unavailable' });
    const unsafe = (error: string): ClosureResult => ({ ok: false, error, kind: 'safety' });
 
-   const commitR = runGit(['-C', repo, 'rev-parse', `${pin}^{commit}`]);
+   const commitR = runGit([...gitRepoArgs(repo, managedStore), 'rev-parse', `${pin}^{commit}`]);
    if (!commitR.ok) return unavailable('pin does not resolve to a commit');
    const commit = commitR.stdout.toString('utf8').trim();
-   const treeR = runGit(['-C', repo, 'rev-parse', `${pin}^{tree}`]);
+   const treeR = runGit([...gitRepoArgs(repo, managedStore), 'rev-parse', `${pin}^{tree}`]);
    const tree = treeR.ok ? treeR.stdout.toString('utf8').trim() : '';
 
-   const manifestRaw = runGit(['-C', repo, 'cat-file', 'blob', `${commit}:leji.json`]);
+   const manifestRaw = runGit([...gitRepoArgs(repo, managedStore), 'cat-file', 'blob', `${commit}:leji.json`]);
    if (!manifestRaw.ok) return unavailable('the pinned tree has no leji.json at its root');
    let parsedManifest: unknown;
    try {
@@ -822,7 +1090,7 @@ function computeClosure(repo: string, pin: string): ClosureResult {
    // Content closure: the pinned generated index names the governed paths, which are
    // required wherever they live. Read as JSON from the object store; no new parser.
    const indexPath = machineFiles[0];
-   const indexRaw = runGit(['-C', repo, 'cat-file', 'blob', `${commit}:${indexPath}`]);
+   const indexRaw = runGit([...gitRepoArgs(repo, managedStore), 'cat-file', 'blob', `${commit}:${indexPath}`]);
    if (indexRaw.ok) {
       let stored: unknown;
       try {
@@ -852,7 +1120,12 @@ function computeClosure(repo: string, pin: string): ClosureResult {
    // it is a pinned machine artifact, and a projection that publishes one which does
    // not validate hands the host malformed content under the schema's name. Absent is
    // normal (a core layer has no changelog) and contributes nothing.
-   const changelogRaw = runGit(['-C', repo, 'cat-file', 'blob', `${commit}:${machineFiles[1]}`]);
+   const changelogRaw = runGit([
+      ...gitRepoArgs(repo, managedStore),
+      'cat-file',
+      'blob',
+      `${commit}:${machineFiles[1]}`,
+   ]);
    if (changelogRaw.ok) {
       let storedChangelog: unknown;
       try {
@@ -893,7 +1166,7 @@ function computeClosure(repo: string, pin: string): ClosureResult {
       );
    };
 
-   const listed = listTree(repo, commit, selectsRawPath);
+   const listed = listTree(repo, commit, selectsRawPath, managedStore);
    if (listed.error) return { ok: false, error: listed.error, kind: listed.kind };
 
    let files = 0;
@@ -916,12 +1189,14 @@ function computeClosure(repo: string, pin: string): ClosureResult {
       const lower = asciiFold(e.relPath);
       if (lowered.has(lower)) return unsafe(`case collision in the pinned tree: ${e.relPath}`);
       lowered.add(lower);
+      const atResolverName = resolverFileNameRefusal(e.mode, e.relPath);
+      if (atResolverName !== null) return unsafe(atResolverName);
       if (e.mode === '160000') {
          gitlinks.push({ path: e.relPath, oid: e.oid });
          continue;
       }
       if (e.mode === '120000') {
-         const target = catBlob(repo, e.oid);
+         const target = catBlob(repo, e.oid, managedStore);
          if (target === null) return unsafe(`unreadable symlink ${e.relPath}`);
          // A target that is not valid UTF-8 is refused rather than decoded. The three
          // runtimes disagree about what decoding even means here (Node substitutes
@@ -963,10 +1238,63 @@ function computeClosure(repo: string, pin: string): ClosureResult {
    }
 
    // Symlink targets must stay inside the projection after resolution.
-   const projected = new Set(writes.map((w) => w.relPath));
-   for (const s of symlinks) {
+   const refusal = projectedLinkRefusal(
+      writes.map((w) => w.relPath),
+      symlinks,
+      prefixes,
+   );
+   if (refusal !== null) return unsafe(refusal);
+
+   return {
+      ok: true,
+      commit,
+      tree,
+      siblingName: typeof sibling.name === 'string' ? sibling.name : undefined,
+      prefixes,
+      writes,
+      symlinks,
+      gitlinks,
+   };
+}
+
+/**
+ * The message refusing an entry of the pinned tree that stands at one of the cache
+ * entry's own file names, or null. The cache entry's own files are written at
+ * `metadata.json` and `complete` in the projection's top directory, so no file or link
+ * of the pinned tree is projected there, ASCII letter case ignored. A gitlink is not
+ * projected and is not refused.
+ */
+export function resolverFileNameRefusal(mode: string, relPath: string): string | null {
+   // Folding keeps a path's length, so a path of another length is neither name.
+   if (mode === '160000' || (relPath.length !== 8 && relPath.length !== 13)) return null;
+   const folded = asciiFold(relPath);
+   if (folded !== 'metadata.json' && folded !== 'complete') return null;
+   return `unsupported entry ${mode} ${relPath} in the pinned tree`;
+}
+
+/**
+ * The projected-link check: the message of the first rule a projected link breaks, or
+ * null. `files` and `links` are the projected regular files and links in listing order,
+ * and `prefixes` the selected directories ('.' = the whole tree). It reads neither git
+ * nor the disk.
+ *
+ * Each target is judged as text first: one that is absolute, holds a backslash, or
+ * cleans to a path outside the projection is refused. A target whose second code point
+ * is `:` names a drive on Windows, and a pinned tree means the same on every platform,
+ * so it is refused everywhere. No projected path may lie beneath a projected link,
+ * ASCII letter case ignored. Then each target is resolved as the operating system
+ * resolves it inside the projection, following every projected link it names, and must
+ * end at a projected file or under a selected directory.
+ */
+export function projectedLinkRefusal(
+   files: string[],
+   links: { relPath: string; target: string }[],
+   prefixes: Set<string>,
+): string | null {
+   const projected = new Set(files);
+   for (const s of links) {
       if (s.target.startsWith('/') || s.target.includes('\\')) {
-         return unsafe(`unsafe symlink target in ${s.relPath}`);
+         return `unsafe symlink target in ${s.relPath}`;
       }
       // Trailing slashes come off the resolved path before it is compared. An
       // ordinary directory symlink (`ln -s sub/ link`) resolves to `dir/sub/`, which
@@ -979,20 +1307,78 @@ function computeClosure(repo: string, pin: string): ClosureResult {
          path.posix.normalize(path.posix.join(path.posix.dirname(s.relPath), s.target)),
       );
       if (!containedRelPath(resolved) || (!projected.has(resolved) && !isUnderAny(resolved, prefixes))) {
-         return unsafe(`symlink ${s.relPath} escapes the projection`);
+         return `symlink ${s.relPath} escapes the projection`;
+      }
+   }
+   for (const s of links) {
+      if (Array.from(s.target)[1] === ':') return `unsafe symlink target in ${s.relPath}`;
+   }
+   const paths = [...files, ...links.map((s) => s.relPath)];
+   const foldedLinks = new Set(links.map((s) => asciiFold(s.relPath)));
+   for (const p of paths) {
+      const folded = asciiFold(p);
+      for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) {
+         if (foldedLinks.has(folded.slice(0, i))) return `unsafe path in the pinned tree: ${p}`;
       }
    }
 
-   return {
-      ok: true,
-      commit,
-      tree,
-      siblingName: typeof sibling.name === 'string' ? sibling.name : undefined,
-      prefixes,
-      writes,
-      symlinks,
-      gitlinks,
+   // The directories extraction creates: the top and every proper ancestor of an entry.
+   const dirs = new Set<string>(['']);
+   for (const p of paths) {
+      for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) dirs.add(p.slice(0, i));
+   }
+   const byPath = new Map(links.map((s) => [s.relPath, s]));
+   type Place = { names: string[]; onMap: boolean; followed: number };
+   const resolved = new Map<string, Place>();
+   const resolving = new Set<string>();
+   // A place is on the map while it is a directory extraction creates. A `..` steps out
+   // only of such a directory. Out of any other name, what the name is depends on the
+   // filesystem, so the target is refused. At most 255 links are followed, as the
+   // containment walk follows, and nesting stops at the same depth.
+   const resolve = (link: { relPath: string; target: string }): Place | null => {
+      const done = resolved.get(link.relPath);
+      if (done !== undefined) return done;
+      if (resolving.has(link.relPath) || resolving.size > 255) return null;
+      resolving.add(link.relPath);
+      let names = link.relPath.split('/').slice(0, -1);
+      let onMap = true;
+      let followed = 0;
+      for (const name of link.target.split('/')) {
+         if (name === '' || name === '.') continue;
+         if (name === '..') {
+            if (names.length === 0 || !onMap) return null;
+            names.pop();
+            continue;
+         }
+         const next = [...names, name].join('/');
+         const through = byPath.get(next);
+         if (through !== undefined) {
+            const r = resolve(through);
+            if (r === null) return null;
+            followed += 1 + r.followed;
+            if (followed > 255) return null;
+            names = [...r.names];
+            onMap = r.onMap;
+         } else if (foldedLinks.has(asciiFold(next))) {
+            // A link in another letter case: followed on a filesystem that folds case
+            // and not on one that does not.
+            return null;
+         } else {
+            names.push(name);
+            onMap = dirs.has(next);
+         }
+      }
+      resolving.delete(link.relPath);
+      const end = names.join('/');
+      if (!containedRelPath(end) || (!projected.has(end) && !isUnderAny(end, prefixes))) return null;
+      const place = { names, onMap, followed };
+      resolved.set(link.relPath, place);
+      return place;
    };
+   for (const s of links) {
+      if (resolve(s) === null) return `symlink ${s.relPath} escapes the projection`;
+   }
+   return null;
 }
 
 /** Every trailing `/` removed. A resolved symlink target names an entry, and an
@@ -1013,13 +1399,13 @@ function joinPosix(prefix: string, name: string): string {
  * Extract the layer projection of the pinned sibling into `destDir`: the closure,
  * materialized. Byte limits bind here, where content is actually read.
  */
-export function extractProjection(repo: string, pin: string, destDir: string): ProjectionResult {
-   const closure = computeClosure(repo, pin);
+export function extractProjection(repo: string, pin: string, destDir: string, managedStore = false): ProjectionResult {
+   const closure = computeClosure(repo, pin, managedStore);
    if (!closure.ok) return { ok: false, error: closure.error, kind: closure.kind };
 
    let bytes = 0;
    for (const w of closure.writes!) {
-      const blob = catBlob(repo, w.oid);
+      const blob = catBlob(repo, w.oid, managedStore);
       if (blob === null) return { ok: false, error: `unreadable blob for ${w.relPath}`, kind: 'safety' };
       bytes += blob.length;
       if (bytes > MAX_PROJECTION_BYTES) {
@@ -1029,10 +1415,14 @@ export function extractProjection(repo: string, pin: string, destDir: string): P
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, blob, { mode: w.mode });
    }
+   // Every directory is made before any link, so each link is created in a real
+   // directory and none is created through another link. A link at a name the
+   // filesystem already holds fails here, and nothing is published.
    for (const s of closure.symlinks!) {
-      const abs = path.join(destDir, ...s.relPath.split('/'));
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.symlinkSync(s.target, abs);
+      fs.mkdirSync(path.dirname(path.join(destDir, ...s.relPath.split('/'))), { recursive: true });
+   }
+   for (const s of closure.symlinks!) {
+      fs.symlinkSync(s.target, path.join(destDir, ...s.relPath.split('/')));
    }
 
    return {
@@ -1055,10 +1445,11 @@ export type SelfProjection =
    | { state: 'no-commit' };
 
 export function selfProjection(root: string): SelfProjection {
-   const head = runGit(['-C', root, 'rev-parse', 'HEAD^{commit}']);
+   const at = dirForGit(root);
+   const head = runGit(['-C', at, 'rev-parse', 'HEAD^{commit}']);
    if (!head.ok) return { state: 'no-commit' };
    const commit = head.stdout.toString('utf8').trim();
-   const closure = computeClosure(root, commit);
+   const closure = computeClosure(at, commit);
    if (!closure.ok) return { state: 'fail', commit, detail: closure.error! };
    return { state: 'ok', commit, files: closure.writes!.length + closure.symlinks!.length };
 }
@@ -1116,10 +1507,19 @@ function projectionDir(root: string, key: string): string {
    return path.join(mountsDir(root), 'cache', key, 'projection');
 }
 
+/** True when the projection's completion marker stands at the location the walk from
+ * the root gives it: the one file test of the role's paths. */
+function markerPublished(root: string, projection: string): boolean {
+   const marker = resolvedUnderRoot(root, completeMarker(projection));
+   return marker !== null && isFile(marker);
+}
+
 /** True when this cache key holds a published entry. The directory existing proves
- * nothing; only the marker inside it does. */
-function cacheEntryPublished(root: string, key: string): boolean {
-   return isFile(completeMarker(projectionDir(root, key)));
+ * nothing; only the marker inside it does. A marker the walk refuses, such as one
+ * reached through a link that leaves the root, is an entry that is not there. */
+function cacheEntryPublished(root: string, key: string, tracked?: boolean): boolean {
+   if (mountsTracked(root, tracked)) return false;
+   return markerPublished(root, projectionDir(root, key));
 }
 
 /**
@@ -1142,6 +1542,27 @@ function stagingToken(): string {
 type PublishResult = { status: 'hydrated' | 'cached' } | { status: 'error'; detail: string };
 
 /**
+ * Write one of the cache entry's own files. The name is created exclusively: when
+ * anything already stands there, nothing is written and nothing is followed. True when
+ * the file was written.
+ */
+export function writeResolverFile(directory: string, name: string, bytes: string | Buffer): boolean {
+   return createResolverFileExclusive(path.join(directory, name), bytes);
+}
+
+/** Create `file` exclusively: false, with nothing written, when anything already stands
+ * at the name, a link included, whether or not the link's target exists. */
+export function createResolverFileExclusive(file: string, bytes: string | Buffer): boolean {
+   try {
+      fs.writeFileSync(file, bytes, { flag: 'wx' });
+      return true;
+   } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw e;
+   }
+}
+
+/**
  * Publish the staged tree as this key's projection.
  *
  * The sidecar and the marker are written into staging first, so the single rename
@@ -1154,9 +1575,22 @@ type PublishResult = { status: 'hydrated' | 'cached' } | { status: 'error'; deta
  * mean deciding from the outside that no other process is mid-publish, and that
  * decision cannot be made without reintroducing the race this protocol removes.
  */
-function publishCacheEntry(cacheDir: string, staging: string, metadataJson: string): PublishResult {
-   fs.writeFileSync(path.join(staging, 'metadata.json'), metadataJson);
-   fs.writeFileSync(completeMarker(staging), '');
+export function publishCacheEntry(
+   root: string,
+   cacheDir: string,
+   staging: string,
+   metadataJson: string,
+): PublishResult {
+   let written = false;
+   try {
+      written = writeResolverFile(staging, 'metadata.json', metadataJson) && writeResolverFile(staging, 'complete', '');
+   } catch {
+      // A filesystem failure on either write is this entry's failure, not the run's.
+   }
+   if (!written) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      return { status: 'error', detail: 'the projection could not be published into the cache' };
+   }
    const target = path.join(cacheDir, 'projection');
    try {
       fs.renameSync(staging, target);
@@ -1167,15 +1601,193 @@ function publishCacheEntry(cacheDir: string, staging: string, metadataJson: stri
          return { status: 'error', detail: 'the projection could not be published into the cache' };
       }
    }
-   if (isFile(completeMarker(target))) return { status: 'cached' };
+   if (markerPublished(root, target)) return { status: 'cached' };
    return { status: 'error', detail: 'the cache entry is incomplete and is not repaired automatically' };
 }
 
-/** Reject outright when any file under .leji/mounts/ is git-tracked in the host. */
-export function trackedCacheFiles(root: string): string[] {
-   const r = runGit(['-C', root, 'ls-files', '--', '.leji/mounts']);
-   if (!r.ok) return [];
-   return r.stdout.toString('utf8').split('\n').filter(Boolean);
+/** What the repository holding the role's directory says of it: nothing tracked under
+ * it, a tracked path (relative to the layer root, with forward slashes), or a listing
+ * that failed, with its cause. */
+export type TrackedAnswer =
+   | { state: 'none' }
+   | { state: 'tracked'; path: string }
+   | { state: 'unknown'; cause: string };
+
+/**
+ * The top of the repository that holds `start`: the first directory, from `start`
+ * upward, that holds an entry named `.git`. A repository cannot carry an entry of that
+ * name, so its content cannot add one. Every directory up to the layer root `R` is
+ * looked at, as git never passes over the directory it starts in; above `R`, a
+ * directory `GIT_CEILING_DIRECTORIES` names stops the search, as it stops git's own.
+ */
+function repositoryTop(start: string, R: string): string | null {
+   const ceilings = new Set<string>();
+   for (const entry of (process.env.GIT_CEILING_DIRECTORIES ?? '').split(path.delimiter)) {
+      if (!path.isAbsolute(entry)) continue;
+      ceilings.add(guardRoot(entry));
+   }
+   let aboveR = false;
+   for (let dir = start; ; ) {
+      try {
+         if (fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false }) !== undefined) return dir;
+      } catch {
+         // An entry that cannot be read is no entry.
+      }
+      if (dir === R) aboveR = true;
+      const parent = path.dirname(dir);
+      if (parent === dir || (aboveR && ceilings.has(parent))) return null;
+      dir = parent;
+   }
+}
+
+function swapAsciiCase(s: string): string {
+   let out = '';
+   for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      out +=
+         c >= 0x41 && c <= 0x5a
+            ? String.fromCharCode(c + 32)
+            : c >= 0x61 && c <= 0x7a
+              ? String.fromCharCode(c - 32)
+              : s[i];
+   }
+   return out;
+}
+
+/**
+ * Whether `dir` folds letter case, asked of the file system itself at its entry `name`:
+ * the entry as the directory spells it, with the case of each ASCII letter swapped,
+ * finds an entry the listing does not hold. False when the entry or the listing is
+ * missing. The directory is asked where it is, rather than git's `core.ignoreCase`,
+ * which records where the repository was made.
+ */
+export function foldsCase(dir: string, name: string): boolean {
+   let listing: string[];
+   try {
+      listing = fs.readdirSync(dir);
+   } catch {
+      return false;
+   }
+   const held = listing.includes(name) ? name : listing.find((n) => asciiFold(n) === asciiFold(name));
+   if (held === undefined) return false;
+   const swapped = swapAsciiCase(held);
+   if (swapped === held || listing.includes(swapped)) return false;
+   try {
+      return fs.lstatSync(path.join(dir, swapped), { throwIfNoEntry: false }) !== undefined;
+   } catch {
+      return false;
+   }
+}
+
+/**
+ * Whether a path git listed lies under the queried path: each of its components equals
+ * the queried one exactly or, where the directory holding that component folds case
+ * (`folds`, one flag per queried component), ignoring ASCII case. Git compares a folded
+ * pathspec as a whole, so a case variant held by a directory that keeps case apart is
+ * another directory and is dropped here. Components below the queried path are not
+ * compared.
+ */
+export function keptByFold(listed: string, queried: string[], folds: boolean[]): boolean {
+   const parts = listed.split('/');
+   return queried.every(
+      (q, i) => parts[i] === q || (folds[i] === true && parts[i] !== undefined && asciiFold(parts[i]) === asciiFold(q)),
+   );
+}
+
+/**
+ * Whether the role's store or cache may have come from a checkout. An answer other than
+ * none means nothing under `.leji/mounts` is used, and a listing that fails is not read
+ * as "nothing tracked".
+ *
+ * The question is asked of the repository that holds the directory, found by its `.git`
+ * entry and never by letting git search from the layer root: a repository cannot carry
+ * `.git`, but it can carry a directory git would take for a repository. The search
+ * starts inside what the containment walk accepted, so it never looks beneath a link the
+ * walk refused, and it never starts above the root. The path is matched without regard
+ * to case only where a directory on it folds case, as the file system will open it.
+ * `folds` is the case probe, replaceable so a layout no file system here can make is
+ * still asked.
+ */
+export function trackedCacheFiles(
+   root: string,
+   folds: (dir: string, name: string) => boolean = foldsCase,
+): TrackedAnswer {
+   const R = guardRoot(root);
+   const spelled = path.join(R, '.leji', 'mounts');
+   const located = resolvedUnderRoot(root, mountsDir(root));
+   const below = located !== null && located !== R;
+   // Git is handed no inherited location variable (`runGit`), so the repository found
+   // here is the one git reads.
+   const top = repositoryTop(below ? path.dirname(located) : R, R);
+   if (top === null) return { state: 'none' };
+   const outside = (rel: string): boolean => rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+   const parts = (p: string): string[] | null => {
+      const rel = path.relative(top, p);
+      if (rel === '') return [];
+      return outside(rel) ? null : rel.split(path.sep);
+   };
+   // The directories that may be asked whether they fold: the root's ancestors from the
+   // top down, the root, and the link-free location inside it. None is beneath a link.
+   const real = new Set<string>();
+   for (let d = R; ; d = path.dirname(d)) {
+      real.add(d);
+      if (d === top || path.dirname(d) === d || parts(d) === null) break;
+   }
+   if (below) for (let d = path.dirname(located); d !== R && d.startsWith(R); d = path.dirname(d)) real.add(d);
+   const queried = (located === null ? [spelled] : located === R ? [spelled, R] : [located, spelled])
+      .filter((q, i, all) => all.indexOf(q) === i)
+      .map(parts)
+      .filter((q): q is string[] => q !== null);
+   // A component held by a directory that is not asked (one beneath a link) folds when
+   // any directory of the layer that was asked does.
+   const flags = queried.map((q) =>
+      q.map((name, i) => {
+         const holder = path.join(top, ...q.slice(0, i));
+         return real.has(holder) ? folds(holder, name) : null;
+      }),
+   );
+   const inner = flags.some((f, n) =>
+      f.some((v, i) => v === true && !outside(path.relative(R, path.join(top, ...queried[n]!.slice(0, i))))),
+   );
+   const resolved = flags.map((f) => f.map((v) => v ?? inner));
+   const icase = resolved.some((f) => f.some(Boolean));
+   const specs = queried.map((q) => `:(literal${icase ? ',icase' : ''})${q.join('/') || '.'}`);
+   const r = runGit(['-C', top, 'ls-files', '-z', '--', ...specs]);
+   if (!r.ok) {
+      if (r.missing) return { state: 'none' };
+      if (r.overflowed) return { state: 'unknown', cause: 'git ls-files printed more than 64 MiB' };
+      if (typeof r.code === 'number') return { state: 'unknown', cause: `git ls-files exited ${r.code}` };
+      return { state: 'unknown', cause: 'git ls-files did not finish' };
+   }
+   const first = nameFromDisk(r.stdout)
+      .split('\0')
+      .find((listed) => listed !== '' && queried.some((q, n) => keptByFold(listed, q, resolved[n]!)));
+   if (first === undefined) return { state: 'none' };
+   // Named from the layer root: the root's own prefix from the top is removed by its
+   // component count, so a prefix spelled in another case is removed too.
+   const rootParts = parts(R);
+   const named =
+      rootParts === null
+         ? [...path.relative(R, top).split(path.sep), first].join('/')
+         : first.split('/').slice(rootParts.length).join('/');
+   return { state: 'tracked', path: named };
+}
+
+/** The guard's answer: the caller's, when it already asked, else asked now. */
+function mountsTracked(root: string, tracked?: boolean): boolean {
+   return tracked ?? trackedCacheFiles(root).state !== 'none';
+}
+
+/** The refusal for an answer other than none, or null: the one place either sentence is
+ * written. */
+export function trackedMountsRefusal(root: string, answer: TrackedAnswer = trackedCacheFiles(root)): string | null {
+   if (answer.state === 'tracked') {
+      return `git-tracked files under .leji/mounts/ (${answer.path}); the cache is never committed`;
+   }
+   if (answer.state === 'unknown') {
+      return `could not list git-tracked files under .leji/mounts/ (${answer.cause}); the cache is never committed`;
+   }
+   return null;
 }
 
 function declaredMounts(manifest: Manifest): MountDecl[] {
@@ -1202,14 +1814,8 @@ export function hydrateMounts(
    // directory per declared mount, and they are all one invocation.
    const ignoreContext = opts.ignoreContext ?? newLejiIgnoreContext();
    const reasons = new Map<string, string>();
-   const tracked = trackedCacheFiles(root);
-   if (tracked.length > 0) {
-      return {
-         outcomes: [],
-         fatal: `git-tracked files under .leji/mounts/ (${tracked[0]}); the cache is never committed`,
-         reasons,
-      };
-   }
+   const fatal = trackedMountsRefusal(root);
+   if (fatal !== null) return { outcomes: [], fatal, reasons };
    const mounts = declaredMounts(manifest).filter((m) => !opts.names || opts.names.includes(m.name));
    const outcomes: HydrateOutcome[] = [];
    for (const mount of mounts) {
@@ -1249,11 +1855,11 @@ export function hydrateMounts(
       });
       const key = cacheKeyFor(identity, mount.pin);
       const cacheDir = path.join(mountsDir(root), 'cache', key);
-      if (cacheEntryPublished(root, key)) {
+      if (cacheEntryPublished(root, key, false)) {
          outcomes.push(outcome({ name: mount.name, status: 'cached', cacheKey: key }));
          continue;
       }
-      const src = findObjectSource(root, mount, identity);
+      const src = findObjectSource(root, mount, identity, false);
       if (src.ambiguous) {
          outcomes.push(
             outcome({
@@ -1291,7 +1897,7 @@ export function hydrateMounts(
          continue;
       }
       const cacheEntryDir = path.dirname(staging);
-      const projected = extractProjection(src.repo, mount.pin, staging);
+      const projected = extractProjection(src.repo, mount.pin, staging, src.kind === 'store');
       if (!projected.ok) {
          fs.rmSync(staging, { recursive: true, force: true });
          // The class the failure was tagged with at its own site decides this, never
@@ -1326,7 +1932,7 @@ export function hydrateMounts(
          hydratedAt: new Date().toISOString(),
       };
       // The whole tree is extracted and validated before it is publishable.
-      const published = publishCacheEntry(cacheEntryDir, staging, JSON.stringify(metadata, null, 2) + '\n');
+      const published = publishCacheEntry(root, cacheEntryDir, staging, JSON.stringify(metadata, null, 2) + '\n');
       if (published.status === 'error') {
          outcomes.push(outcome({ name: mount.name, status: 'error', detail: published.detail }));
          continue;
@@ -1351,17 +1957,21 @@ export function hydrateMounts(
  * file's bytes and mode against the pinned tree. Returns null when a prerequisite
  * for verifying is unavailable (no reachable object store, an unresolvable pin,
  * no writable temp dir), leaving the projection unverified rather than judged;
- * true/false otherwise.
+ * true/false otherwise. The projection and its sidecar are read at the locations the
+ * walk from the root gives them: one the walk refuses does not match, and neither does
+ * an entry of the projection that names another location.
  */
-export function verifyProjection(root: string, mount: MountDecl): boolean | null {
+export function verifyProjection(root: string, mount: MountDecl, tracked?: boolean): boolean | null {
    const identity = normalizeSource(mount.source);
    if (identity === null) return false;
    const key = cacheKeyFor(identity, mount.pin);
-   if (!cacheEntryPublished(root, key)) return false;
-   const projDir = path.join(mountsDir(root), 'cache', key, 'projection');
-   const src = findObjectSource(root, mount, identity);
+   const storeTracked = mountsTracked(root, tracked);
+   if (!cacheEntryPublished(root, key, storeTracked)) return false;
+   const projDir = resolvedUnderRoot(root, projectionDir(root, key));
+   if (projDir === null) return false;
+   const src = findObjectSource(root, mount, identity, storeTracked);
    if (src.repo === null) return null;
-   const commitR = runGit(['-C', src.repo, 'rev-parse', `${mount.pin}^{commit}`]);
+   const commitR = runGit([...gitRepoArgs(src.repo, src.kind === 'store'), 'rev-parse', `${mount.pin}^{commit}`]);
    if (!commitR.ok) return null;
    const commit = commitR.stdout.toString('utf8').trim();
    // Staging happens outside the host: verifying is a read-only question, so asking
@@ -1378,52 +1988,70 @@ export function verifyProjection(root: string, mount: MountDecl): boolean | null
       return null;
    }
    try {
-      const projected = extractProjection(src.repo, commit, staging);
+      const projected = extractProjection(src.repo, commit, staging, src.kind === 'store');
       if (!projected.ok) return false;
       // The published entry carries two resolver files the pinned tree does not: the
       // completion marker and the sidecar. Staging them too keeps the comparison a
       // comparison of sibling content, rather than one that always finds two extras.
-      fs.writeFileSync(completeMarker(staging), '');
-      fs.writeFileSync(path.join(staging, 'metadata.json'), fs.readFileSync(path.join(projDir, 'metadata.json')));
+      // A refusal means the published entry is one the resolver would not publish.
+      if (!writeResolverFile(staging, 'complete', '')) return false;
+      const sidecar = resolvedUnderRoot(root, path.join(projectionDir(root, key), 'metadata.json'));
+      if (sidecar === null) return false;
+      if (!writeResolverFile(staging, 'metadata.json', fs.readFileSync(sidecar))) return false;
       return treesEqual(staging, projDir);
    } finally {
       fs.rmSync(staging, { recursive: true, force: true });
    }
 }
 
+/**
+ * Each entry is typed by the listing, which follows nothing: on Windows the listing
+ * types every reparse point as a link, while `lstat` of one the runtime cannot read as a
+ * link follows it, as the containment walk's own classifier reads it. A link or such a
+ * reparse point is a leaf, never descended.
+ */
 function treesEqual(a: string, b: string): boolean {
-   const listA = walkAll(a).sort(byteCompare);
-   const listB = walkAll(b).sort(byteCompare);
-   if (listA.length !== listB.length || listA.some((p, i) => p !== listB[i])) return false;
-   for (const rel of listA) {
+   const listA = walkAll(a).sort((x, y) => byteCompare(x.rel, y.rel));
+   const listB = walkAll(b).sort((x, y) => byteCompare(x.rel, y.rel));
+   if (listA.length !== listB.length || listA.some((p, i) => p.rel !== listB[i].rel)) return false;
+   for (const [i, { rel, link }] of listA.entries()) {
       const fa = path.join(a, rel);
       const fb = path.join(b, rel);
-      const sa = fs.lstatSync(fa);
-      const sb = fs.lstatSync(fb);
-      if (sa.isSymbolicLink() !== sb.isSymbolicLink()) return false;
-      if (sa.isSymbolicLink()) {
+      if (link !== listB[i].link) return false;
+      if (link) {
          // Bytes, not decoded strings. Two targets that differ in bytes can decode to
          // the same string (a replacement character stands in for any invalid
          // sequence), and integrity is a claim about what is on disk: the string
          // compare reported a tampered link as verified.
          const ta = fs.readlinkSync(fa, { encoding: 'buffer' });
-         const tb = fs.readlinkSync(fb, { encoding: 'buffer' });
+         let tb: Buffer;
+         try {
+            tb = fs.readlinkSync(fb, { encoding: 'buffer' });
+         } catch (e) {
+            // Listed as a link and not one by `lstat`: on Windows, a reparse point the
+            // runtime cannot read as a link, which is not followed and does not match.
+            // Any other failure to read a link is an error.
+            if (!fs.lstatSync(fb).isSymbolicLink()) return false;
+            throw e;
+         }
          if (ta.compare(tb) !== 0) return false;
          continue;
       }
+      const sa = fs.lstatSync(fa);
+      const sb = fs.lstatSync(fb);
       if ((sa.mode & 0o777) !== (sb.mode & 0o777)) return false;
       if (fs.readFileSync(fa).compare(fs.readFileSync(fb)) !== 0) return false;
    }
    return true;
 }
 
-function walkAll(dir: string, prefix = ''): string[] {
-   const out: string[] = [];
-   for (const name of fs.readdirSync(dir).sort(byteCompare)) {
-      const abs = path.join(dir, name);
-      const rel = prefix === '' ? name : `${prefix}/${name}`;
-      if (fs.lstatSync(abs).isDirectory()) out.push(...walkAll(abs, rel));
-      else out.push(rel);
+function walkAll(dir: string, prefix = ''): { rel: string; link: boolean }[] {
+   const out: { rel: string; link: boolean }[] = [];
+   const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((x, y) => byteCompare(x.name, y.name));
+   for (const entry of entries) {
+      const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) out.push(...walkAll(path.join(dir, entry.name), rel));
+      else out.push({ rel, link: entry.isSymbolicLink() });
    }
    return out;
 }
@@ -1455,8 +2083,9 @@ export function locateMount(root: string, manifest: Manifest, name: string): Loc
    }
    const key = cacheKeyFor(identity, mount.pin);
    const projDir = path.join(mountsDir(root), 'cache', key, 'projection');
-   const present = cacheEntryPublished(root, key);
-   const verified = present ? verifyProjection(root, mount) === true : false;
+   const tracked = mountsTracked(root);
+   const present = cacheEntryPublished(root, key, tracked);
+   const verified = present ? verifyProjection(root, mount, tracked) === true : false;
    return {
       name,
       sourceIdentity: identity,
@@ -1496,23 +2125,33 @@ export type ComparisonSelection =
  * from it and `update-pin` targets, counts and gates from it, so no caller can end
  * up describing two different commits by re-reading a ref that moved in between.
  */
-export function selectComparison(root: string, mount: MountDecl, effectiveRef: string): ComparisonSelection {
+export function selectComparison(
+   root: string,
+   mount: MountDecl,
+   effectiveRef: string,
+   tracked?: boolean,
+): ComparisonSelection {
    const identity = normalizeSource(mount.source);
    if (identity === null) return { reason: 'mount-source-unnormalizable' };
    if (!validTrackingRef(effectiveRef)) return { reason: 'mount-tracking-ref-invalid' };
    // Row 1: the managed store holds the pin and the resolver's own witness.
-   const store = storeDir(root, identity);
+   const storeTracked = mountsTracked(root, tracked);
+   const store = storeTracked ? null : storeLocation(root, identity);
    const managedTip =
-      isGitRepo(store) && hasCommit(store, mount.pin) ? revOid(store, witnessRefFor(identity, effectiveRef)) : null;
+      store !== null && isStoreRepo(store) && hasCommit(store, mount.pin, true)
+         ? revOid(store, witnessRefFor(identity, effectiveRef), true)
+         : null;
    // Row 2: the first pin-holding source that also resolves the ref itself. A
    // candidate holding only the pin is passed over, never allowed to mask a
    // later one holding both.
    const offline =
-      managedTip === null ? objectSourceCandidates(root, mount, identity) : { candidates: [], ambiguous: false };
+      managedTip === null
+         ? objectSourceCandidates(root, mount, identity, storeTracked)
+         : { candidates: [], ambiguous: false };
    let selected: { repo: string; kind: ObjectSourceKind; tip: string } | null =
-      managedTip === null ? null : { repo: store, kind: 'store', tip: managedTip };
+      managedTip === null || store === null ? null : { repo: store, kind: 'store', tip: managedTip };
    for (const candidate of offline.candidates) {
-      const tip = revOid(candidate.repo, effectiveRef);
+      const tip = revOid(candidate.repo, effectiveRef, candidate.kind === 'store');
       if (tip !== null) {
          selected = { ...candidate, tip };
          break;
@@ -1547,18 +2186,21 @@ export function mountStatus(
 ): StatusResult[] {
    // One observation time for the whole execution, injectable so tests are stable.
    const observedAt = (opts.now ? opts.now() : new Date()).toISOString();
+   // Asked once for the whole operation, on first need.
+   let trackedAnswer: boolean | undefined;
+   const tracked = (): boolean => (trackedAnswer ??= mountsTracked(root));
    return [...declaredMounts(manifest)]
       .sort((a, b) => byteCompare(a.name, b.name))
       .map((mount) => {
          const identity = normalizeSource(mount.source);
-         const present = identity !== null && cacheEntryPublished(root, cacheKeyFor(identity, mount.pin));
+         const present = identity !== null && cacheEntryPublished(root, cacheKeyFor(identity, mount.pin), tracked());
          const base = {
             name: mount.name,
             sourceIdentity: identity,
             pin: mount.pin,
             trackingRef: mount.trackingRef ?? null,
             present,
-            verified: opts.checkIntegrity && present ? verifyProjection(root, mount) : null,
+            verified: opts.checkIntegrity && present ? verifyProjection(root, mount, tracked()) : null,
          };
          const unknown = (
             reason: string,
@@ -1580,11 +2222,11 @@ export function mountStatus(
          if (mount.trackingRef === undefined) return unknown('mount-no-tracking-ref');
          if (!validTrackingRef(mount.trackingRef)) return unknown('mount-tracking-ref-invalid');
 
-         const selection = selectComparison(root, mount, mount.trackingRef);
+         const selection = selectComparison(root, mount, mount.trackingRef, tracked());
          if ('reason' in selection) return unknown(selection.reason);
          const { repo, tipOid, comparisonRepository, witnessProvenance } = selection;
 
-         const comparison = comparePins(repo, mount.pin, tipOid);
+         const comparison = comparePins(repo, mount.pin, tipOid, comparisonRepository === 'managed-store');
          if ('reason' in comparison) {
             return unknown(comparison.reason, comparisonRepository, witnessProvenance);
          }
@@ -1622,12 +2264,13 @@ export function comparePins(
    repo: string,
    pin: string,
    tipOid: string,
+   managedStore = false,
 ): PinComparison | { reason: 'mount-ancestry-incomplete' } {
    const incomplete = { reason: 'mount-ancestry-incomplete' } as const;
-   const behind = countRange(repo, pin, tipOid);
-   const ahead = countRange(repo, tipOid, pin);
+   const behind = countRange(repo, pin, tipOid, managedStore);
+   const ahead = countRange(repo, tipOid, pin, managedStore);
    if (behind === null || ahead === null) return incomplete;
-   const shallow = runGit(['-C', repo, 'rev-parse', '--is-shallow-repository']);
+   const shallow = runGit([...gitRepoArgs(repo, managedStore), 'rev-parse', '--is-shallow-repository']);
    const ancestryComplete = shallow.ok && shallow.stdout.toString('utf8').trim() === 'false';
    // Both counts positive is either divergence or two unrelated histories, and
    // only a merge base tells them apart. Exit 1 is the answer "no merge base";
@@ -1636,7 +2279,7 @@ export function comparePins(
    // is a claim only complete ancestry makes.
    let disjoint = false;
    if (behind > 0 && ahead > 0) {
-      const mergeBase = runGit(['-C', repo, 'merge-base', pin, tipOid]);
+      const mergeBase = runGit([...gitRepoArgs(repo, managedStore), 'merge-base', pin, tipOid]);
       if (!mergeBase.ok && mergeBase.code !== 1) return incomplete;
       disjoint = !mergeBase.ok;
       if (disjoint && !ancestryComplete) return incomplete;
@@ -1655,8 +2298,8 @@ export function comparePins(
 }
 
 /** Commits in `from..to`, or null when the range cannot be counted (missing objects). */
-function countRange(repo: string, from: string, to: string): number | null {
-   const r = runGit(['-C', repo, 'rev-list', '--count', `${from}..${to}`]);
+function countRange(repo: string, from: string, to: string, managedStore = false): number | null {
+   const r = runGit([...gitRepoArgs(repo, managedStore), 'rev-list', '--count', `${from}..${to}`]);
    if (!r.ok) return null;
    const n = parseInt(r.stdout.toString('utf8').trim(), 10);
    return Number.isFinite(n) ? n : null;
@@ -1724,22 +2367,31 @@ export function checkPinReachability(
    const tip = line.split('\t')[0];
    // Establish ancestry in the resolver store: fetch the witness ref (full history,
    // no promisor state), then ask whether the pin is an ancestor of its tip.
+   if (mountsTracked(root))
+      return { state: 'unknown', witnessRef, detail: 'the managed store could not be initialized' };
    const store = establishMountsDir(root, path.join(mountsDir(root), 'store', sha256Hex(identity)), ignoreContext);
    if (store === null) {
       return { state: 'unknown', witnessRef, detail: 'the managed store could not be initialized' };
    }
-   if (!isGitRepo(store)) {
-      const init = runGit(['init', '--bare', '-q', store]);
-      if (!init.ok) return { state: 'unknown', witnessRef, detail: 'the managed store could not be initialized' };
+   if (!ensureStoreRepo(store)) {
+      return { state: 'unknown', witnessRef, detail: 'the managed store could not be initialized' };
    }
-   const fetch = runGit(['-C', store, '-c', 'fetch.recurseSubmodules=no', 'fetch', '-q', mount.source, witnessRef]);
+   const fetch = runGit([
+      ...gitRepoArgs(store, true),
+      '-c',
+      'fetch.recurseSubmodules=no',
+      'fetch',
+      '-q',
+      mount.source,
+      witnessRef,
+   ]);
    if (!fetch.ok) {
       return { state: 'unknown', witnessRef, detail: 'the witness ref could not be fetched from the source' };
    }
-   const anc = runGit(['-C', store, 'merge-base', '--is-ancestor', mount.pin, tip]);
+   const anc = runGit([...gitRepoArgs(store, true), 'merge-base', '--is-ancestor', mount.pin, tip]);
    if (anc.ok) return { state: 'reachable', witnessRef };
    // is-ancestor distinguishes "no" (exit 1) from "cannot answer" (missing objects).
-   const pinKnown = hasCommit(store, mount.pin);
+   const pinKnown = hasCommit(store, mount.pin, true);
    if (!pinKnown) {
       return { state: 'unreachable', witnessRef, detail: 'the pin is not in the history advertised by the source' };
    }
@@ -1768,11 +2420,14 @@ export function federationEnforcement(
    taskMountNames: Set<string> | null,
 ): EnforcementFinding[] {
    const out: EnforcementFinding[] = [];
+   // Asked once for the whole operation, on first need.
+   let trackedAnswer: boolean | undefined;
+   const tracked = (): boolean => (trackedAnswer ??= mountsTracked(root));
    for (const mount of declaredMounts(manifest)) {
       if (mode === 'required' && (taskMountNames === null || !taskMountNames.has(mount.name))) continue;
       const identity = normalizeSource(mount.source);
       if (identity === null) continue; // declaration errors are ordinary validation's
-      if (!cacheEntryPublished(root, cacheKeyFor(identity, mount.pin))) {
+      if (!cacheEntryPublished(root, cacheKeyFor(identity, mount.pin), tracked())) {
          out.push({
             rule: 'mount-enforcement',
             severity: 'error',
@@ -1781,7 +2436,7 @@ export function federationEnforcement(
          });
          continue;
       }
-      const verified = verifyProjection(root, mount);
+      const verified = verifyProjection(root, mount, tracked());
       if (verified !== true) {
          out.push({
             rule: 'mount-enforcement',

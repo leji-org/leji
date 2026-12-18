@@ -8,12 +8,13 @@ import json
 import posixpath
 import re
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
+from .diskname import shown_name
 from .findings import Finding
-from .fsx import guard_root, resolved_within_root, verified_target_read, write_file_guarded
+from .fsx import guard_root, resolved_within_root, rooted, verified_target_read, write_file_guarded
 from .gitutil import git_last_modified, git_toplevel
+from .horizon import read_review_after
 from .layer import duplicate_id_findings, scan_categories
 from .manifest import Manifest, effective_index_path
 from .schemas import SDK_VERSION, SUPPORTED_LINES, schema_errors
@@ -36,44 +37,111 @@ ENTRY_KEY_ORDER = [
     "links",
 ]
 
-MOUNT_KEY_ORDER = ["path", "name", "owner", "role", "categories", "topics", "requiredWhen"]
+# The keys of a mount record, in the order the index writes them: the keys the index
+# schema defines, in the Node SDK's order. serialize_index writes only the keys listed
+# here, so a key the record carries and this list lacks never reaches the index.
+MOUNT_KEY_ORDER = [
+    "name",
+    "source",
+    "pin",
+    "trackingRef",
+    "owner",
+    "role",
+    "categories",
+    "topics",
+    "requiredWhen",
+]
 
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# The characters JavaScript's String.prototype.trim strips and its \s matches
+# (WhiteSpace and LineTerminator), so a title or a label is the same string whichever
+# SDK produced it. Python's own str.strip and \s cover a different set (U+0085 in,
+# U+FEFF out), and its re breaks lines only at U+000A where JavaScript also breaks at
+# U+000D, U+2028 and U+2029.
+JS_WHITESPACE = (
+    "\t\n\x0b\x0c\r \xa0"
+    + "\u1680"
+    + "".join(chr(c) for c in range(0x2000, 0x200B))
+    + "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_JS_LINE_TERMINATORS = "\n\r\u2028\u2029"
+_JS_SEPARATOR = "".join(c for c in JS_WHITESPACE if c not in _JS_LINE_TERMINATORS)
+
+# A line that is `#`, then whitespace that is not a line terminator, then text whose
+# first character is not whitespace, read to the end of that line: the Node SDK's
+# /^#[^\S\n\r\u2028\u2029]+(\S.*)$/m spelled with the sets above.
+_FIRST_HEADING_RE = re.compile(
+    r"(?:^|(?<=["
+    + re.escape(_JS_LINE_TERMINATORS)
+    + r"]))#["
+    + re.escape(_JS_SEPARATOR)
+    + r"]+([^"
+    + re.escape(JS_WHITESPACE)
+    + r"][^"
+    + re.escape(_JS_LINE_TERMINATORS)
+    + r"]*)"
+)
 
 
 @dataclass
 class IndexResult:
-    index: Optional[dict]
+    index: dict | None
     findings: list[Finding]
-    stale: Optional[bool] = None
+    stale: bool | None = None
 
 
 def _slugify(stem: str) -> str:
     return re.sub(r"^-+|-+$", "", re.sub(r"[^a-z0-9]+", "-", stem.lower()))
 
 
-def _first_heading(body: str) -> Optional[str]:
-    m = re.search(r"^#\s+(.+)$", body, re.MULTILINE)
-    return m.group(1).strip() if m else None
+def _js_trim(s: str) -> str:
+    """JavaScript ``String.prototype.trim``."""
+    return s.strip(JS_WHITESPACE)
 
 
-def _content_hash(root: str, rel_path: str) -> str:
-    digest = hashlib.sha256((Path(root) / rel_path).read_bytes()).hexdigest()
-    return "sha256:" + digest[:16]
+def first_heading(body: str) -> str | None:
+    """The document's first heading, trimmed, or None when it has none. A `#` line with
+    nothing after it is not a heading, so the next qualifying line decides, and what this
+    returns is never empty."""
+    m = _FIRST_HEADING_RE.search(body)
+    return _js_trim(m.group(1)) if m else None
 
 
-def _str(v: Any) -> Optional[str]:
+def _crlf_as_lf(data: bytes) -> bytes:
+    """A document's bytes as its content hash takes them: each CRLF read as LF. A
+    checkout that converts line endings hands back with CRLF a document committed with
+    LF, and it is the same document, so it has to hash the same on every checkout. Only
+    the pair is read this way: a carriage return with no line feed directly after it
+    stays, and so does every other byte. The bytes are never decoded."""
+    return data.replace(b"\r\n", b"\n")
+
+
+def _sha16(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()[:16]
+
+
+def _content_hash(root: str, rel_path: str) -> tuple[str, str]:
+    """The content hash the index stores, and the hash of the bytes exactly as read,
+    which only the carry across a move matches (see generate_index)."""
+    data = rooted(root, rel_path).read_bytes()
+    lf = _crlf_as_lf(data)
+    digest = _sha16(lf)
+    return digest, (digest if len(lf) == len(data) else _sha16(data))
+
+
+def _str(v: Any) -> str | None:
     return v if isinstance(v, str) and v != "" else None
 
 
-def _str_array(v: Any) -> Optional[list[str]]:
+def _str_array(v: Any) -> list[str] | None:
     if not isinstance(v, list):
         return None
     out = [x for x in v if isinstance(x, str)]
     return out or None
 
 
-def load_stored_index(root: str, manifest: Manifest) -> Optional[dict]:
+def load_stored_index(root: str, manifest: Manifest) -> dict | None:
     """The stored index, or None when there is none this run can act on. Read through
     the verified read, not by pathname: generation carries ids out of these bytes into
     the index it writes back to this same path, so the file that was judged must be
@@ -81,7 +149,8 @@ def load_stored_index(root: str, manifest: Manifest) -> Optional[dict]:
     verified all mean "no stored index": nothing is carried, and the write chokepoint
     judges the destination again on its own."""
     rel = effective_index_path(manifest)
-    read = verified_target_read(guard_root(root), str(Path(root) / rel), None)
+    root_real = guard_root(root)
+    read = verified_target_read(root_real, str(rooted(root_real, rel)), None)
     if read.status != "regular":
         return None
     try:
@@ -95,47 +164,77 @@ def generate_index(root: str, manifest: Manifest) -> IndexResult:
     """Generate the context index from the tree.
 
     Id stability, in priority order: document frontmatter ``id``, the stored
-    index's id for the same path, the stored index's id for the same
-    contentHash (a pure move), then a filename slug (de-collided with the
-    parent directory).
+    index's id for the same path, the stored id of the one entry whose path is
+    gone that this document's content matches, when no other document's content
+    matches that entry alone (a pure move), then a filename slug, de-collided
+    with the parent directory and then a number against the ids already given
+    and every id not taken from a file name.
     """
     findings: list[Finding] = []
     scan = scan_categories(root, manifest)
     findings.extend(scan.findings)
     docs = scan.docs
     stored = load_stored_index(root, manifest)
+    current_paths = {d.rel_path for d in docs}
     stored_by_path: dict[str, dict] = {}
-    # Carry an id by content-hash only when that hash maps to exactly one stored
-    # entry: two byte-identical documents share a hash, so a hash-carry there would
-    # misattribute one document's id to the other on a move.
-    hash_entries: dict[str, list[dict]] = {}
+    # A document at a new path may take the id of a stored entry whose path is gone,
+    # when it holds that entry's content: a pure move. An entry whose path is still in
+    # the context layer keeps its id there, so it is never a candidate, and a copy gets
+    # an id of its own.
+    vanished_by_hash: dict[str, list[dict]] = {}
     for stored_entry in (stored or {}).get("entries", []):
         stored_by_path[stored_entry.get("path", "")] = stored_entry
-        if stored_entry.get("contentHash"):
-            hash_entries.setdefault(stored_entry["contentHash"], []).append(stored_entry)
-    stored_by_hash: dict[str, dict] = {
-        h: arr[0] for h, arr in hash_entries.items() if len(arr) == 1
-    }
+        if stored_entry.get("contentHash") and stored_entry.get("path", "") not in current_paths:
+            vanished_by_hash.setdefault(stored_entry["contentHash"], []).append(stored_entry)
+    # A document matches a gone entry by its hash, or by the hash of its bytes as read,
+    # the hash earlier releases stored for a document that had CRLF. Neither match wins:
+    # a document whose content matches two gone entries is ambiguous, and so is one gone
+    # entry that two documents would each take, so neither is carried. Every document is
+    # matched before any id is given, so the answer does not depend on the order the
+    # documents come in. A stored entry is a dict, which is not hashable, so the set and
+    # the count key on the parsed entry's id(), which lives for the whole call.
+    hashes = [_content_hash(root, d.rel_path) for d in docs]
+    moved_from: list[dict | None] = []
+    for doc, (digest, raw) in zip(docs, hashes, strict=True):
+        found = {id(e): e for e in vanished_by_hash.get(digest, []) + vanished_by_hash.get(raw, [])}
+        alone = not stored_by_path.get(doc.rel_path) and len(found) == 1
+        moved_from.append(next(iter(found.values())) if alone else None)
+    claims: dict[int, int] = {}
+    for moved in moved_from:
+        if moved is not None:
+            claims[id(moved)] = claims.get(id(moved), 0) + 1
+    # Every id that is not taken from a file name is known before any id is given: a
+    # frontmatter `id`, the stored id at a document's own path, and the id the carry
+    # gives. They are reserved, so a document that takes its file name's id never takes
+    # one another document holds, whichever of the two comes first.
+    reserved: set[str] = set()
+    for doc, moved in zip(docs, moved_from, strict=True):
+        sole = moved if moved is not None and claims[id(moved)] == 1 else None
+        carried = stored_by_path.get(doc.rel_path) or sole
+        held = _str((doc.frontmatter or {}).get("id")) or _str((carried or {}).get("id"))
+        if held:
+            reserved.add(held)
 
     in_git = git_toplevel(root) is not None
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
     used: dict[str, str] = {}
     entries: list[dict] = []
 
-    for doc in docs:
+    for doc, (content_hash, _raw), moved in zip(docs, hashes, moved_from, strict=True):
         fm = doc.frontmatter or {}
-        content_hash = _content_hash(root, doc.rel_path)
-        carried = stored_by_path.get(doc.rel_path) or stored_by_hash.get(content_hash)
+        sole = moved if moved is not None and claims[id(moved)] == 1 else None
+        carried = stored_by_path.get(doc.rel_path) or sole
 
         entry_id = _str(fm.get("id")) or (carried or {}).get("id")
         if not entry_id:
             stem = posixpath.basename(doc.rel_path).removesuffix(".md")
             entry_id = _slugify(stem)
-            if entry_id in used:
+            # A file-name id gives way to an id already given and to one reserved above.
+            if entry_id in used or entry_id in reserved:
                 parent = _slugify(posixpath.basename(posixpath.dirname(doc.rel_path)))
                 entry_id = f"{parent}-{entry_id}" if parent else entry_id
             candidate, n = entry_id, 2
-            while candidate in used:
+            while candidate in used or candidate in reserved:
                 candidate = f"{entry_id}-{n}"
                 n += 1
             entry_id = candidate
@@ -163,8 +262,9 @@ def generate_index(root: str, manifest: Manifest) -> IndexResult:
             "id": entry_id,
             "path": doc.rel_path,
             "title": _str(fm.get("title"))
-            or _first_heading(doc.body)
-            or posixpath.basename(doc.rel_path).removesuffix(".md"),
+            or first_heading(doc.body)
+            or posixpath.basename(doc.rel_path).removesuffix(".md")
+            or posixpath.basename(doc.rel_path),
             "category": doc.category,
             "kind": doc.kind,
         }
@@ -185,8 +285,7 @@ def generate_index(root: str, manifest: Manifest) -> IndexResult:
             entry["owners"] = owners
         entry["lastModified"] = (git_last_modified(root, doc.rel_path) if in_git else None) or today
         entry["contentHash"] = content_hash
-        freshness = fm.get("freshness") or {}
-        review_after = _str(freshness.get("reviewAfter")) if isinstance(freshness, dict) else None
+        _, review_after = read_review_after(fm)
         if review_after:
             entry["freshness"] = {"reviewAfter": review_after}
         links = _str_array(fm.get("links"))
@@ -194,11 +293,13 @@ def generate_index(root: str, manifest: Manifest) -> IndexResult:
             entry["links"] = links
         entries.append(entry)
 
-    # Id churn: a stored id whose path is gone and that did not reappear at a new path
-    # vanished (a document moved AND edited with no frontmatter id mints a fresh slug).
-    # Inbound references to the old id now dangle; warn so it is caught, not silent.
+    # Id churn: a stored id whose path is gone and that did not reappear has vanished: its
+    # document was removed, or moved with no frontmatter id and not carried, because its
+    # content, as it is and with each CRLF read as LF, matched no gone entry, or more than
+    # one, or another moved document matched that entry alone. Inbound references to the
+    # old id now dangle; warn so it is caught, not silent. A frontmatter id makes ids
+    # move-proof.
     new_ids = {e["id"] for e in entries}
-    current_paths = {d.rel_path for d in docs}
     for stored_entry in (stored or {}).get("entries", []):
         p = stored_entry.get("path", "")
         sid = stored_entry.get("id", "")
@@ -249,8 +350,10 @@ def _comparable(entry: dict) -> dict:
 
 
 def _stable_stringify(value: object) -> str:
-    """Key-order-insensitive serialization, mirrored by the Node SDK."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Key-order-insensitive serialization, mirrored by the Node SDK. A name read from
+    disk is serialized as the index writes it."""
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return shown_name(text)
 
 
 def check_index(root: str, manifest: Manifest) -> IndexResult:
@@ -261,20 +364,22 @@ def check_index(root: str, manifest: Manifest) -> IndexResult:
     """
     rel = effective_index_path(manifest)
     findings: list[Finding] = []
-    if not (Path(root) / rel).is_file():
+    # Containment first: an index linked out of the tree is the escape even when its
+    # target is missing, never an index to regenerate in place.
+    if not resolved_within_root(root, rooted(root, rel)):
+        findings.append(
+            Finding(
+                "artifact-parse", "error", f"artifact {rel} resolves outside the layer root", rel
+            )
+        )
+        return IndexResult(index=None, findings=findings, stale=True)
+    if not rooted(root, rel).is_file():
         findings.append(
             Finding(
                 "index-required",
                 "error",
                 f"index {rel} does not exist; run `leji index`",
                 rel,
-            )
-        )
-        return IndexResult(index=None, findings=findings, stale=True)
-    if not resolved_within_root(root, Path(root) / rel):
-        findings.append(
-            Finding(
-                "artifact-parse", "error", f"artifact {rel} resolves outside the layer root", rel
             )
         )
         return IndexResult(index=None, findings=findings, stale=True)
@@ -308,10 +413,15 @@ def check_index(root: str, manifest: Manifest) -> IndexResult:
     if regen_errors:
         findings.extend(regen_errors)
         return IndexResult(index=stored, findings=findings, stale=True)
+    # Both sides in the order of the path as the index shows it, stably, so two names
+    # shown alike keep the order they were written in.
     want = _stable_stringify(
         {
             "rootPath": regen.index["rootPath"],
-            "entries": [_comparable(e) for e in regen.index["entries"]],
+            "entries": [
+                _comparable(e)
+                for e in sorted(regen.index["entries"], key=lambda e: shown_name(e["path"]))
+            ],
             "mounts": regen.index.get("mounts", []),
         }
     )
@@ -378,7 +488,7 @@ def serialize_index(index: dict) -> str:
     }
     if index.get("mounts"):
         out["mounts"] = [_ordered_mount(m) for m in index["mounts"]]
-    return json.dumps(out, indent=2, ensure_ascii=False) + "\n"
+    return shown_name(json.dumps(out, indent=2, ensure_ascii=False)) + "\n"
 
 
 def write_index(root: str, manifest: Manifest) -> IndexResult:
@@ -390,7 +500,7 @@ def write_index(root: str, manifest: Manifest) -> IndexResult:
     if any(f.severity == "error" for f in result.findings):
         return result
     if result.index is not None:
-        abs_path = Path(root) / rel
+        abs_path = rooted(guard_root(root), rel)
         # Contain before creating any directory: resolved_within_root resolves the
         # nearest existing ancestor, so a symlinked ancestor of this not-yet-existing
         # target is caught before mkdir/write can escape the layer root.

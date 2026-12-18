@@ -59,10 +59,12 @@ leji's own flag check, not something `create-leji` absorbs, so when you need a b
 flag, pick the branch with `--init` or `--adopt` rather than relying on the routing rule.
 
 The target directory is the positional argument, or a `--dir <path>` you write yourself, or
-`--root <path>` when there is no `--dir`, or the current directory, in that order. Both flags
-take either spelling, `--dir <path>` or `--dir=<path>`, as `leji` does. That is exactly how
-`leji` resolves it, so the directory the routing rule reads is always the directory the command
-acts on. Give it once: a positional plus `--dir` in either spelling is an error.
+`--root <path>` when there is no `--dir`, or the current directory, in that order. A
+positional or a `--dir` that is exactly `.` counts as not given, so a `--root` beside it
+decides the directory. Both flags take either spelling, `--dir <path>` or `--dir=<path>`, as
+`leji` does. That is exactly how `leji` resolves it, so the directory the routing rule reads
+is always the directory the command acts on. Give it once: a positional plus `--dir` in
+either spelling is an error.
 
 **Package managers differ in how flags reach the package.** npm needs `--` before them:
 

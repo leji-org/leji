@@ -9,8 +9,8 @@ Writes nothing; use it to decide which host to open with `leji start --agent
 <name>` (launchable hosts today: claude-code and codex; other detected hosts
 enter the context layer through their vendor-file redirect). Also reports the
 repository's own dependency ecosystem: the package manager its manifest and
-lockfiles name, whether the Leji CLI is already declared as a dev dependency
-there, and the command that would declare it.
+lockfiles name, whether the repository already declares the Leji CLI, and the
+command that would declare it.
 
 Global options: see leji --help.
 

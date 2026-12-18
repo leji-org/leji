@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as vm from 'node:vm';
 import {
@@ -24,7 +24,9 @@ import {
    compactChangelog,
    conformanceReport,
    freshnessReport,
+   generateIndex,
    generateViewer,
+   hookStatus,
    loadManifest,
    pickDocsRoot,
    renderOverview,
@@ -36,6 +38,8 @@ import {
    writeIndex,
 } from '../dist/index.js';
 import { bindAgentInManifestText } from '../dist/lib/manifest.js';
+import { indexCanNameRoot, yamlScalar } from '../dist/commands/init.js';
+import { parseFrontmatter } from '../dist/lib/frontmatter.js';
 import {
    cacheKeyFor,
    hydrateMounts,
@@ -46,6 +50,7 @@ import {
 } from '../dist/lib/mounts.js';
 import { finding, hasErrors, summarize } from '../dist/lib/findings.js';
 import { joinUnderRoot, walkMd, underPath } from '../dist/lib/fsx.js';
+import { parseIndexFile } from '../dist/lib/indexfile.js';
 import { templatesDir } from '../dist/lib/schemas.js';
 import { excludedFromCategories, scanAgentProfiles, scanCategories, scanDecisionRecords } from '../dist/lib/layer.js';
 import { route } from '../dist/lib/route.js';
@@ -54,10 +59,21 @@ import { copyTree } from './helpers/copytree.ts';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const exampleDir = path.join(repoRoot, 'examples', 'monorepo');
+const hookGolden = (name: string) => fs.readFileSync(path.join(repoRoot, 'fixtures', 'ci-goldens', name), 'utf8');
+/** The hook block for the plain `leji` on PATH, from its committed golden. */
+const BLOCK = hookGolden('husky-fallback.sh');
+
+const temps: string[] = [];
 
 function tmpdir(prefix: string): string {
-   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   temps.push(dir);
+   return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** Every entry under `dir` as `path -> bytes` (symlinks by their target), so a run
  * that must write nothing can be held to the whole tree rather than to one file. */
@@ -398,13 +414,564 @@ test('quality: generated index content is exact for the example layer', () => {
          category: 'system',
          kind: 'intent',
          summary: 'Money handling, ledger append-only rule, service boundaries.',
-         freshness: { reviewAfter: '2026-12-10' },
+         freshness: { reviewAfter: '2999-01-01' },
       },
    ]);
    assert.equal(result.index!.schemaVersion, '1.0');
    assert.equal(result.index!.rootPath, 'docs/');
    for (const entry of result.index!.entries) {
       assert.match(entry.contentHash!, /^sha256:[0-9a-f]{16}$/);
+   }
+});
+
+// Line endings and the stored index. Every document below is written and read one byte
+// per character (`latin1`), so a carriage return, or a byte that is not UTF-8, is written
+// and compared as itself and never through a text mode.
+const GLOSSARY = 'docs/domain/glossary.md';
+/** The hash the example's committed index holds for its glossary, written from LF. */
+const GLOSSARY_HASH = 'sha256:22d9bcc4fe0ce860';
+const GLOSSARY_SUMMARY = 'What invoice, credit note, and settlement mean at Acme.';
+
+/** A stored content hash's form: `sha256:` and the first sixteen hex digits of SHA-256. */
+function sha16(bytes: string): string {
+   return 'sha256:' + crypto.createHash('sha256').update(Buffer.from(bytes, 'latin1')).digest('hex').slice(0, 16);
+}
+
+function readDoc(dir: string, rel: string): string {
+   return fs.readFileSync(path.join(dir, rel), 'latin1');
+}
+
+function writeDoc(dir: string, rel: string, bytes: string): void {
+   fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+   fs.writeFileSync(path.join(dir, rel), Buffer.from(bytes, 'latin1'));
+}
+
+const withCrlf = (bytes: string): string => bytes.replaceAll('\n', '\r\n');
+
+type StoredEntries = { entries: { id: string; path: string; summary?: string; contentHash?: string }[] };
+
+function readStoredIndex(dir: string): StoredEntries {
+   return JSON.parse(fs.readFileSync(path.join(dir, 'docs', 'context-index.json'), 'utf8'));
+}
+
+function writeStoredIndex(dir: string, index: StoredEntries): void {
+   fs.writeFileSync(path.join(dir, 'docs', 'context-index.json'), JSON.stringify(index, null, 2) + '\n');
+}
+
+/** Every governed document rewritten with CRLF, as a checkout that converts line endings
+ * hands it back, while the stored index stays as it was written. */
+function governedWithCrlf(dir: string): void {
+   for (const { path: rel } of readStoredIndex(dir).entries) writeDoc(dir, rel, withCrlf(readDoc(dir, rel)));
+}
+
+/** A stored index with each entry's hash taken over its document's bytes exactly as they
+ * now stand, every other field as stored, as earlier releases wrote it. */
+function asEarlierReleaseWrote(dir: string): void {
+   const index = readStoredIndex(dir);
+   for (const entry of index.entries) entry.contentHash = sha16(readDoc(dir, entry.path));
+   writeStoredIndex(dir, index);
+}
+
+const errorFindings = <F extends { severity: string }>(findings: F[]): F[] =>
+   findings.filter((f) => f.severity === 'error');
+
+test("index: a document's content hash reads each CRLF as LF, and no other byte", async (t) => {
+   const g = readDoc(exampleDir, GLOSSARY);
+   const firstLf = g.indexOf('\n');
+   const lastLf = g.lastIndexOf('\n');
+   // The phrase is in one body line, once, so the carriage return put into it lands
+   // inside a line and nowhere else.
+   assert.equal(g.split('Immutable once sent').length, 2);
+   const loneCr = g.replace('Immutable once sent', 'Immutable\r once sent');
+   const trailingCr = `${g.slice(0, lastLf)}\r${g.slice(lastLf + 1)}`;
+   const rows: [label: string, bytes: string, hash: string, notTheLfHash: boolean][] = [
+      ['an LF document', g, GLOSSARY_HASH, false],
+      ['every LF as CRLF', withCrlf(g), GLOSSARY_HASH, false],
+      ['only the first LF as CRLF', `${g.slice(0, firstLf)}\r${g.slice(firstLf)}`, GLOSSARY_HASH, false],
+      [
+         'every LF but the first as CRLF',
+         g.slice(0, firstLf + 1) + withCrlf(g.slice(firstLf + 1)),
+         GLOSSARY_HASH,
+         false,
+      ],
+      ['a carriage return inside a line is hashed as it is', loneCr, sha16(loneCr), true],
+      ['a carriage return in place of the last LF is hashed as it is', trailingCr, sha16(trailingCr), true],
+      ['CR CR LF loses only the carriage return before the LF', g.replaceAll('\n', '\r\r\n'), sha16(withCrlf(g)), true],
+      [
+         'bytes that are not UTF-8 are read by the same rule',
+         `${withCrlf(g)}\xff\xfe\r\n`,
+         sha16(`${g}\xff\xfe\n`),
+         false,
+      ],
+   ];
+   for (const [label, bytes, hash, notTheLfHash] of rows) {
+      await t.test(label, () => {
+         const dir = copyExample();
+         writeDoc(dir, GLOSSARY, bytes);
+         const result = generateIndex(dir, loadManifest(dir).manifest!);
+         const stored = result.index!.entries.find((e) => e.path === GLOSSARY)?.contentHash;
+         assert.equal(stored, hash);
+         if (notTheLfHash) assert.notEqual(stored, GLOSSARY_HASH);
+      });
+   }
+});
+
+test('index --check and validate: governed documents with CRLF are current against an index written from LF', async (t) => {
+   const fields = (index: StoredEntries) =>
+      index.entries
+         .map(({ id, path: p, contentHash, summary }) => ({ id, path: p, contentHash, summary }))
+         .sort((a, b) => (a.path < b.path ? -1 : 1));
+   const committed = fields(readStoredIndex(exampleDir));
+
+   await t.test('every governed document with CRLF, the committed index', () => {
+      const dir = copyExample();
+      governedWithCrlf(dir);
+      const check = checkIndex(dir, loadManifest(dir).manifest!);
+      assert.equal(check.stale, false);
+      assert.deepEqual(errorFindings(check.findings), []);
+      const validated = validateLayer(dir).findings;
+      assert.deepEqual(
+         validated.filter((f) => f.rule === 'index-stale'),
+         [],
+      );
+      assert.deepEqual(errorFindings(validated), []);
+   });
+
+   await t.test('the same documents, the stored index as an earlier release wrote it', () => {
+      const dir = copyExample();
+      governedWithCrlf(dir);
+      asEarlierReleaseWrote(dir);
+      const check = checkIndex(dir, loadManifest(dir).manifest!);
+      assert.equal(check.stale, true);
+      const stale = check.findings.filter((f) => f.rule === 'index-stale');
+      assert.equal(stale.length, 1);
+      assert.ok(stale[0].message.endsWith('(entry content drifted); run `leji index`'), stale[0].message);
+   });
+
+   await t.test('then the index written again', () => {
+      const dir = copyExample();
+      governedWithCrlf(dir);
+      asEarlierReleaseWrote(dir);
+      const { manifest } = loadManifest(dir);
+      assert.deepEqual(errorFindings(writeIndex(dir, manifest!).findings), []);
+      assert.equal(checkIndex(dir, manifest!).stale, false);
+      assert.deepEqual(fields(readStoredIndex(dir)), committed);
+   });
+
+   await t.test("one document with CRLF in an earlier release's index, then CR CR LF in place of each CR LF", () => {
+      const dir = copyExample();
+      writeDoc(dir, GLOSSARY, withCrlf(readDoc(dir, GLOSSARY)));
+      asEarlierReleaseWrote(dir);
+      const before = fields(readStoredIndex(dir));
+      writeDoc(dir, GLOSSARY, readDoc(dir, GLOSSARY).replaceAll('\r\n', '\r\r\n'));
+      const { manifest } = loadManifest(dir);
+      assert.equal(checkIndex(dir, manifest!).stale, false);
+      writeIndex(dir, manifest!);
+      assert.deepEqual(fields(readStoredIndex(dir)), before);
+   });
+});
+
+test('index: a moved document keeps its id when its content is unchanged, line endings aside, and the move is unambiguous', async (t) => {
+   type Step = (dir: string) => void;
+   const steps =
+      (...all: Step[]): Step =>
+      (dir) => {
+         for (const step of all) step(dir);
+      };
+   const domain = (name: string) => `docs/domain/${name}`;
+   const system = (name: string) => `docs/system/${name}`;
+   const add =
+      (rel: string, bytes: string): Step =>
+      (dir) =>
+         writeDoc(dir, rel, bytes);
+   const rewrite =
+      (rel: string, edit: (bytes: string) => string): Step =>
+      (dir) =>
+         writeDoc(dir, rel, edit(readDoc(dir, rel)));
+   const mv =
+      (from: string, to: string): Step =>
+      (dir) => {
+         fs.mkdirSync(path.dirname(path.join(dir, to)), { recursive: true });
+         fs.renameSync(path.join(dir, from), path.join(dir, to));
+      };
+   const cp =
+      (from: string, to: string): Step =>
+      (dir) =>
+         fs.copyFileSync(path.join(dir, from), path.join(dir, to));
+   const rm =
+      (rel: string): Step =>
+      (dir) =>
+         fs.rmSync(path.join(dir, rel));
+   const indexed: Step = (dir) => {
+      assert.deepEqual(errorFindings(writeIndex(dir, loadManifest(dir).manifest!).findings), []);
+   };
+   const storedSummary =
+      (rel: string, summary: string): Step =>
+      (dir) => {
+         const index = readStoredIndex(dir);
+         index.entries.find((e) => e.path === rel)!.summary = summary;
+         writeStoredIndex(dir, index);
+      };
+   const governedWithLf: Step = (dir) => {
+      for (const { path: rel } of readStoredIndex(dir).entries)
+         writeDoc(dir, rel, readDoc(dir, rel).replaceAll('\r\n', '\n'));
+   };
+   // The glossary's frontmatter holds only its summary, so the stored entry is left the
+   // one place that summary is kept.
+   const glossaryWithoutSummary = (frontmatterId: boolean): Step =>
+      rewrite(GLOSSARY, (bytes) => {
+         const out = bytes.replace(/^---\nsummary: [^\n]*\n---\n\n/, frontmatterId ? '---\nid: glossary\n---\n\n' : '');
+         assert.notEqual(out, bytes);
+         return out;
+      });
+   const text = '# Same text\n\nOne line.\n';
+   const textCrlf = withCrlf(text);
+   const textCrCrLf = text.replaceAll('\n', '\r\r\n');
+   const textMixed = text.replace('\n', '\r\n');
+   const other = '# Other text\n';
+   const kept = '# Kept text\n\nA document kept at its own path.\n';
+   const held = 'Held in the index only.';
+   const terms = domain('terms.md');
+   const [alpha, beta, gamma, delta] = ['alpha.md', 'beta.md', 'gamma.md', 'delta.md'].map(domain);
+   const twins = steps(add(alpha, text), add(beta, text), indexed);
+
+   interface Row {
+      label: string;
+      before?: Step;
+      change: Step;
+      ids?: Record<string, string>;
+      summaries?: Record<string, string>;
+      /** The ids the `id-vanished` warnings name, sorted. */
+      vanished?: string[];
+      /** Each error finding as `rule path: message`. */
+      errors?: string[];
+   }
+   const rows: Row[] = [
+      {
+         label: 'an LF document renamed, the committed index',
+         change: mv(GLOSSARY, terms),
+         ids: { [terms]: 'glossary' },
+         vanished: [],
+      },
+      {
+         label: 'a CRLF document renamed, the committed index written from LF',
+         before: governedWithCrlf,
+         change: mv(GLOSSARY, terms),
+         ids: { [terms]: 'glossary' },
+         vanished: [],
+      },
+      {
+         label: "a CRLF document renamed, an earlier release's index of it",
+         before: steps(governedWithCrlf, asEarlierReleaseWrote),
+         change: mv(GLOSSARY, terms),
+         ids: { [terms]: 'glossary' },
+         summaries: { [terms]: GLOSSARY_SUMMARY },
+         vanished: [],
+      },
+      {
+         label: "an earlier release's index of CRLF documents met on an LF checkout",
+         before: steps(governedWithCrlf, asEarlierReleaseWrote, governedWithLf),
+         change: mv(GLOSSARY, terms),
+         ids: { [terms]: 'terms' },
+         vanished: ['glossary'],
+      },
+      {
+         label: 'a summary held only in the stored index is carried',
+         before: steps(glossaryWithoutSummary(false), governedWithCrlf, asEarlierReleaseWrote),
+         change: mv(GLOSSARY, terms),
+         ids: { [terms]: 'glossary' },
+         summaries: { [terms]: GLOSSARY_SUMMARY },
+      },
+      {
+         label: 'a summary held only in the stored index is carried beside a frontmatter id',
+         before: steps(glossaryWithoutSummary(true), governedWithCrlf, asEarlierReleaseWrote),
+         change: mv(GLOSSARY, terms),
+         ids: { [terms]: 'glossary' },
+         summaries: { [terms]: GLOSSARY_SUMMARY },
+      },
+      {
+         label: "a CRLF document renamed while its LF twin stays, an earlier release's index",
+         before: steps(add(alpha, text), add(beta, textCrlf), indexed, asEarlierReleaseWrote),
+         change: mv(beta, gamma),
+         ids: { [gamma]: 'beta', [alpha]: 'alpha' },
+         vanished: [],
+         errors: [],
+      },
+      {
+         label: "a CRLF document renamed and its LF twin removed, an earlier release's index",
+         before: steps(add(alpha, text), add(beta, textCrlf), indexed, asEarlierReleaseWrote),
+         change: steps(rm(alpha), mv(beta, gamma)),
+         ids: { [gamma]: 'gamma' },
+         vanished: ['alpha', 'beta'],
+      },
+      {
+         label: "an LF document and its CRLF twin both renamed, an earlier release's index",
+         before: steps(add(alpha, text), add(beta, textCrlf), indexed, asEarlierReleaseWrote),
+         change: steps(mv(alpha, gamma), mv(beta, delta)),
+         ids: { [gamma]: 'alpha', [delta]: 'delta' },
+         vanished: ['beta'],
+      },
+      {
+         label: 'a mixed document a checkout rewrote all in CRLF, renamed, its LF twin removed',
+         before: steps(
+            add(alpha, text),
+            add(beta, textMixed),
+            indexed,
+            asEarlierReleaseWrote,
+            storedSummary(alpha, held),
+         ),
+         change: steps(
+            rewrite(beta, (bytes) => bytes.replace(/\r?\n/g, '\r\n')),
+            rm(alpha),
+            mv(beta, gamma),
+         ),
+         ids: { [gamma]: 'alpha' },
+         summaries: { [gamma]: held },
+         vanished: ['beta'],
+      },
+      {
+         label: 'an LF document renamed while its CRLF twin stays, indexed by this release',
+         before: steps(add(alpha, text), add(beta, textCrlf), indexed),
+         change: mv(alpha, gamma),
+         ids: { [gamma]: 'alpha' },
+         vanished: [],
+      },
+      {
+         label: 'an LF document removed and its CRLF twin renamed, indexed by this release',
+         before: steps(add(alpha, text), add(beta, textCrlf), indexed),
+         change: steps(rm(alpha), mv(beta, gamma)),
+         ids: { [gamma]: 'gamma' },
+         vanished: ['alpha', 'beta'],
+      },
+      {
+         label: 'a CR CR LF document removed and its CRLF twin renamed, indexed by this release',
+         before: steps(add(alpha, textCrlf), add(beta, textCrCrLf), indexed),
+         change: steps(rm(beta), mv(alpha, gamma)),
+         ids: { [gamma]: 'gamma' },
+         vanished: ['alpha', 'beta'],
+      },
+      {
+         label: "a CRLF document renamed, its CRLF and LF twins removed, an earlier release's index",
+         before: steps(
+            add(alpha, text),
+            add(beta, textCrlf),
+            add(domain('beta-two.md'), textCrlf),
+            indexed,
+            asEarlierReleaseWrote,
+         ),
+         change: steps(rm(alpha), rm(domain('beta-two.md')), mv(beta, gamma)),
+         ids: { [gamma]: 'gamma' },
+         vanished: ['alpha', 'beta', 'beta-two'],
+      },
+      {
+         label: 'CR CR LF in place of the CR LF an earlier release hashed, and a rename',
+         before: steps(glossaryWithoutSummary(false), rewrite(GLOSSARY, withCrlf), asEarlierReleaseWrote),
+         change: steps(
+            rewrite(GLOSSARY, (bytes) => bytes.replaceAll('\r\n', '\r\r\n')),
+            mv(GLOSSARY, terms),
+         ),
+         ids: { [terms]: 'glossary' },
+         summaries: { [terms]: GLOSSARY_SUMMARY },
+         vanished: [],
+      },
+      {
+         label: 'CR LF in place of the CR CR LF this release hashed, and a rename',
+         before: steps(add(delta, textCrCrLf), indexed, storedSummary(delta, held)),
+         change: steps(
+            rewrite(delta, (bytes) => bytes.replaceAll('\r\r\n', '\r\n')),
+            mv(delta, gamma),
+         ),
+         ids: { [gamma]: 'delta' },
+         summaries: { [gamma]: held },
+         vanished: [],
+      },
+      {
+         label: 'a renamed document not carried falls back to a file name with no letter or digit',
+         before: steps(add(alpha, text), indexed),
+         change: steps(mv(alpha, domain('中文.md')), add(domain('copy.md'), textCrlf)),
+         ids: { [domain('copy.md')]: 'copy' },
+         vanished: ['alpha'],
+         errors: [`id-pattern ${domain('中文.md')}: derived id "" is not lowercase-hyphen`],
+      },
+      {
+         label: 'a copy beside its original gets its own id',
+         change: cp(GLOSSARY, terms),
+         ids: { [GLOSSARY]: 'glossary', [terms]: 'terms' },
+         vanished: [],
+         errors: [],
+      },
+      {
+         label: 'a document moved and copied gives both new paths fresh ids',
+         change: steps(mv(GLOSSARY, terms), cp(terms, domain('terms-copy.md'))),
+         ids: { [terms]: 'terms', [domain('terms-copy.md')]: 'terms-copy' },
+         vanished: ['glossary'],
+         errors: [],
+      },
+      {
+         label: "a new document of the moved one's old file name, visited first, steps around the carried id",
+         change: steps(mv(GLOSSARY, system('zeta.md')), add(system('glossary.md'), other)),
+         ids: { [system('zeta.md')]: 'glossary', [system('glossary.md')]: 'system-glossary' },
+         summaries: { [system('zeta.md')]: GLOSSARY_SUMMARY },
+         errors: [],
+      },
+      {
+         label: "a new document of the moved one's old file name, visited after it, gets the same id",
+         change: steps(mv(GLOSSARY, domain('a.md')), add(system('glossary.md'), other)),
+         ids: { [domain('a.md')]: 'glossary', [system('glossary.md')]: 'system-glossary' },
+         errors: [],
+      },
+      {
+         label: 'byte-identical twins, one renamed while the other stays',
+         before: twins,
+         change: mv(beta, gamma),
+         ids: { [gamma]: 'beta', [alpha]: 'alpha' },
+         vanished: [],
+      },
+      {
+         label: 'byte-identical twins, both renamed',
+         before: twins,
+         change: steps(mv(alpha, gamma), mv(beta, delta)),
+         ids: { [gamma]: 'gamma', [delta]: 'delta' },
+         vanished: ['alpha', 'beta'],
+      },
+      {
+         label: 'byte-identical twins, one removed and the other renamed',
+         before: twins,
+         change: steps(rm(alpha), mv(beta, gamma)),
+         ids: { [gamma]: 'gamma' },
+         vanished: ['alpha', 'beta'],
+      },
+      {
+         label: 'a twin renamed and copied, the copy visited first',
+         before: twins,
+         change: steps(mv(beta, gamma), cp(gamma, delta)),
+         ids: { [alpha]: 'alpha', [gamma]: 'gamma', [delta]: 'delta' },
+         vanished: ['beta'],
+         errors: [],
+      },
+      {
+         label: 'a twin renamed and copied, the copy visited after',
+         before: twins,
+         change: steps(mv(beta, gamma), cp(gamma, domain('zeta.md'))),
+         ids: { [alpha]: 'alpha', [gamma]: 'gamma', [domain('zeta.md')]: 'zeta' },
+         vanished: ['beta'],
+         errors: [],
+      },
+      {
+         label: 'a twin renamed beside a new document of its old file name, visited first',
+         before: twins,
+         change: steps(mv(beta, system('zeta.md')), add(system('beta.md'), other)),
+         ids: { [system('zeta.md')]: 'beta', [system('beta.md')]: 'system-beta' },
+         vanished: [],
+         errors: [],
+      },
+      {
+         label: 'a twin renamed beside a new document of its old file name, visited after it',
+         before: twins,
+         change: steps(mv(beta, domain('a.md')), add(system('beta.md'), other)),
+         ids: { [domain('a.md')]: 'beta', [system('beta.md')]: 'system-beta' },
+         vanished: [],
+         errors: [],
+      },
+      {
+         label: 'a carried id that another document declares in its frontmatter still stops the run',
+         before: twins,
+         change: steps(mv(beta, gamma), add(system('new.md'), '---\nid: beta\n---\n\n# New\n')),
+         errors: [`id-duplicate ${system('new.md')}: index id "beta" already used by ${gamma}`],
+      },
+      {
+         label: 'a twin renamed beside a new document of its old file name, the prefixed id kept by a document visited later',
+         before: steps(
+            add(alpha, text),
+            add(beta, text),
+            add(system('beta.md'), kept),
+            indexed,
+            mv(system('beta.md'), system('zeta.md')),
+            indexed,
+         ),
+         change: steps(mv(beta, gamma), add(system('beta.md'), other)),
+         ids: { [gamma]: 'beta', [system('beta.md')]: 'system-beta-2', [system('zeta.md')]: 'system-beta' },
+         vanished: [],
+         errors: [],
+      },
+      {
+         label: 'a twin moved beside a new document of its old file name, visited first, the prefixed id kept by a document visited later',
+         before: steps(add(alpha, text), add(beta, text), add(system('system-beta.md'), kept), indexed),
+         change: steps(mv(beta, system('zeta.md')), add(system('beta.md'), other)),
+         ids: {
+            [system('zeta.md')]: 'beta',
+            [system('beta.md')]: 'system-beta-2',
+            [system('system-beta.md')]: 'system-beta',
+         },
+         errors: [],
+      },
+      {
+         label: 'a twin moved beside a new document of its old file name, visited first, the prefixed id declared by a document visited later',
+         before: twins,
+         change: steps(
+            mv(beta, system('zeta.md')),
+            add(system('system-beta.md'), `---\nid: system-beta\n---\n\n${kept}`),
+            add(system('beta.md'), other),
+         ),
+         ids: {
+            [system('zeta.md')]: 'beta',
+            [system('beta.md')]: 'system-beta-2',
+            [system('system-beta.md')]: 'system-beta',
+         },
+         errors: [],
+      },
+      {
+         label: 'a new document whose file-name id another document keeps at its stored path, visited first',
+         before: steps(mv(GLOSSARY, system('zeta.md')), indexed),
+         change: add(system('glossary.md'), other),
+         ids: { [system('glossary.md')]: 'system-glossary', [system('zeta.md')]: 'glossary' },
+         summaries: { [system('zeta.md')]: GLOSSARY_SUMMARY },
+         errors: [],
+      },
+      {
+         label: 'a new document whose file-name id another document keeps at its stored path, visited after it',
+         before: steps(mv(GLOSSARY, domain('a.md')), indexed),
+         change: add(system('glossary.md'), other),
+         ids: { [domain('a.md')]: 'glossary', [system('glossary.md')]: 'system-glossary' },
+      },
+      {
+         label: 'a new document whose file-name id another document declares in its frontmatter, visited first',
+         change: steps(add(system('alpha.md'), other), add(system('zeta.md'), `---\nid: alpha\n---\n\n${kept}`)),
+         ids: { [system('alpha.md')]: 'system-alpha', [system('zeta.md')]: 'alpha' },
+         errors: [],
+      },
+      {
+         label: 'a new document whose file-name id another document declares in its frontmatter, visited after it',
+         change: steps(add(domain('zeta.md'), `---\nid: alpha\n---\n\n${kept}`), add(system('alpha.md'), other)),
+         ids: { [domain('zeta.md')]: 'alpha', [system('alpha.md')]: 'system-alpha' },
+      },
+   ];
+
+   for (const row of rows) {
+      await t.test(row.label, () => {
+         const dir = copyExample();
+         row.before?.(dir);
+         row.change(dir);
+         const result = generateIndex(dir, loadManifest(dir).manifest!);
+         const byPath = new Map(result.index!.entries.map((e) => [e.path, e]));
+         const pick = (want: Record<string, string>, field: 'id' | 'summary') =>
+            Object.fromEntries(Object.keys(want).map((rel) => [rel, byPath.get(rel)?.[field]]));
+         if (row.ids) assert.deepEqual(pick(row.ids, 'id'), row.ids);
+         if (row.summaries) assert.deepEqual(pick(row.summaries, 'summary'), row.summaries);
+         if (row.vanished) {
+            const named = result.findings
+               .filter((f) => f.rule === 'id-vanished')
+               .map((f) => /^stored id "([^"]*)"/.exec(f.message)?.[1])
+               .sort();
+            assert.deepEqual(named, row.vanished);
+         }
+         if (row.errors) {
+            assert.deepEqual(
+               errorFindings(result.findings).map((f) => `${f.rule} ${f.path}: ${f.message}`),
+               row.errors,
+            );
+         }
+      });
    }
 });
 
@@ -819,7 +1386,7 @@ test('compact orders folds by the canonical (date, id) tiebreak when dates colli
 
 test('compact refuses to write through a symlinked ancestor that escapes the root', () => {
    const dir = seedWithEntries('leji-compact-symesc-', 6);
-   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-compact-outside-'));
+   const outside = tmpdir('leji-compact-outside-');
    // Replace docs with a symlink to an outside dir, then point the changelog at a
    // real, foldable file living under that escaping path.
    fs.symlinkSync(outside, path.join(dir, 'docs', 'evil'));
@@ -926,7 +1493,7 @@ test('seedChangelogIfMissing treats a dangling changelog link as present, never 
 test('seedChangelogIfMissing refuses a changelog link resolving outside the repository', () => {
    const dir = tmpdir('leji-seed-outlink-');
    copyTree(path.join(repoRoot, 'fixtures', 'valid-minimal-core'), dir);
-   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-seed-outside-link-'));
+   const outside = tmpdir('leji-seed-outside-link-');
    const mp = path.join(dir, 'leji.json');
    const m = JSON.parse(fs.readFileSync(mp, 'utf8'));
    m.conformance = { ...(m.conformance ?? {}), claimedLevel: 'indexed' };
@@ -943,7 +1510,7 @@ test('seedChangelogIfMissing refuses a changelog link resolving outside the repo
 test('seedChangelogIfMissing refuses a path escaping the root via a symlinked ancestor', () => {
    const dir = tmpdir('leji-seed-symesc-');
    copyTree(path.join(repoRoot, 'fixtures', 'valid-minimal-core'), dir);
-   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-seed-outside-'));
+   const outside = tmpdir('leji-seed-outside-');
    fs.symlinkSync(outside, path.join(dir, 'docs', 'evil'));
    const mp = path.join(dir, 'leji.json');
    const m = JSON.parse(fs.readFileSync(mp, 'utf8'));
@@ -1054,7 +1621,7 @@ test('buildManifestPage: escapes hostile strings, covers drift states, byte-orde
    );
    // Declaration-driven, columns Mount|Availability|Drift|Owner|…: charlie has no status and no role/owner-name.
    assert.ok(
-      /\| charlie \| unknown \| unknown \| — \|/.test(page),
+      /\| charlie \| unknown \| unknown \| \u2014 \|/.test(page),
       'no status → unknown availability+drift; absent owner → em dash',
    );
    assert.ok(
@@ -1300,6 +1867,7 @@ test('buildDecisionsPage: the first listed record reserves its id even when it i
 
 test('viewer: generates viewer + sidebar that reflect the layer', () => {
    const dir = copyExample();
+   fs.rmSync(path.join(dir, 'docs', 'overview.md'), { force: true }); // drop the example's own overview so the seed runs
    const { manifest } = loadManifest(dir);
    const result = generateViewer(dir, manifest!);
    assert.deepEqual(result.written, [
@@ -1337,6 +1905,8 @@ test('viewer: generates viewer + sidebar that reflect the layer', () => {
       'docs/overview.md',
       '.leji/viewer/_manifest.md',
       '.leji/viewer/_decisions.md',
+      '.leji/viewer/_routes.json',
+      '.leji/viewer/_404.md',
    ]);
    const viewer = path.join(dir, '.leji', 'viewer');
    // The Manifest page is generated chrome in the viewer dir (reserved underscore
@@ -1451,6 +2021,7 @@ test('viewer: brand config (logo, primary color, title, favicon, pins) flows int
 
 test('viewer: seeds an editable overview homepage whose markers stand empty', () => {
    const dir = copyExample();
+   fs.rmSync(path.join(dir, 'docs', 'overview.md'), { force: true }); // drop the example's own overview so the seed runs
    const { manifest } = loadManifest(dir);
    generateViewer(dir, manifest!);
    const overview = path.join(dir, 'docs', 'overview.md');
@@ -1471,6 +2042,7 @@ test('viewer: seeds an editable overview homepage whose markers stand empty', ()
 
 test('viewer: the layer map is rendered from the index, never written into the source', () => {
    const dir = copyExample();
+   fs.rmSync(path.join(dir, 'docs', 'overview.md'), { force: true }); // drop the example's own overview so the seed runs
    const { manifest } = loadManifest(dir);
    generateViewer(dir, manifest!);
    const overview = path.join(dir, 'docs', 'overview.md');
@@ -2016,8 +2588,9 @@ test('viewer: serve sends policy headers on every response and never an active c
       assert.match(shell.headers.get('content-security-policy') ?? '', /frame-src 'none'/);
       const doc = await fetch(`http://127.0.0.1:${port}/content/domain/glossary.md`);
       assert.match(doc.headers.get('content-security-policy') ?? '', /sandbox/);
-      // A NUL in the path is a clean 404, not a crash.
-      assert.equal((await fetch(`http://127.0.0.1:${port}/content/%00`)).status, 404);
+      // A NUL in the path is a clean refusal, not a crash: the walk cannot settle a
+      // spelling the runtime refuses, and a path it cannot place inside the root is 403.
+      assert.equal((await fetch(`http://127.0.0.1:${port}/content/%00`)).status, 403);
    } finally {
       server.close();
    }
@@ -2115,6 +2688,48 @@ test('init: a .gitignore symlinked out of the repository is refused, and the tar
    );
    assert.equal(fs.readFileSync(target, 'utf8'), 'node_modules/\n', 'the out-of-tree file is byte-untouched');
    assert.equal(fs.existsSync(path.join(dir, 'leji.json')), false, 'and the refusal came before any layer write');
+});
+
+test('init: a .gitignore that is not UTF-8 keeps its bytes', async (t) => {
+   const { initLayer: init } = await import('../dist/index.js');
+   // One byte per character (`latin1`), so a byte that is not UTF-8 is written and compared as itself.
+   for (const [label, before, after] of [
+      ['a trailing line feed', 'node_modules/\n# caf\xe9 \xff\n', 'node_modules/\n# caf\xe9 \xff\n.leji/\n'],
+      ['no trailing line feed', 'node_modules/\n# caf\xe9', 'node_modules/\n# caf\xe9\n.leji/\n'],
+      ['already ignoring .leji/', 'node_modules/\n# caf\xe9\n.leji/\n', 'node_modules/\n# caf\xe9\n.leji/\n'],
+   ]) {
+      await t.test(label, async () => {
+         const dir = tmpdir('leji-gitignore-bytes-');
+         fs.writeFileSync(path.join(dir, '.gitignore'), Buffer.from(before, 'latin1'));
+         await init({ dir, yes: true, name: 'demo-context' });
+         assert.equal(fs.readFileSync(path.join(dir, '.gitignore'), 'latin1'), after);
+      });
+   }
+});
+
+test('init: a .gitignore whose .leji/ line ends in CRLF gets no second line', async (t) => {
+   const { initLayer: init } = await import('../dist/index.js');
+   // A checkout that converts line endings hands the line back as `.leji/` then CRLF,
+   // and it is still the line. Only a CR directly before a line feed is read that way:
+   // a lone CR, or CR CR LF, leaves a line that is not `.leji/`, so one is appended.
+   for (const [label, before, after] of [
+      ['CRLF on every line', 'node_modules/\r\n.leji/\r\n', 'node_modules/\r\n.leji/\r\n'],
+      ['CRLF on the .leji/ line only', 'node_modules/\n.leji/\r\n', 'node_modules/\n.leji/\r\n'],
+      ['.leji/ first, then a comment, CRLF', '.leji/\r\n# mine\r\n', '.leji/\r\n# mine\r\n'],
+      ['LF on every line', 'node_modules/\n.leji/\n', 'node_modules/\n.leji/\n'],
+      ['CRLF, then .leji/ with no final line break', 'node_modules/\r\n.leji/', 'node_modules/\r\n.leji/'],
+      ['a lone CR after .leji/ at the end', 'node_modules/\n.leji/\r', 'node_modules/\n.leji/\r\n.leji/\n'],
+      ['a lone CR inside the line', 'node_modules/\n.l\reji/\n', 'node_modules/\n.l\reji/\n.leji/\n'],
+      ['CR CR LF on every line', 'node_modules/\r\r\n.leji/\r\r\n', 'node_modules/\r\r\n.leji/\r\r\n.leji/\n'],
+      ['CRLF, and only docs/.leji/', 'node_modules/\r\ndocs/.leji/\r\n', 'node_modules/\r\ndocs/.leji/\r\n.leji/\n'],
+   ]) {
+      await t.test(label, async () => {
+         const dir = tmpdir('leji-gitignore-crlf-');
+         fs.writeFileSync(path.join(dir, '.gitignore'), Buffer.from(before, 'latin1'));
+         await init({ dir, yes: true, name: 'demo-context' });
+         assert.equal(fs.readFileSync(path.join(dir, '.gitignore'), 'latin1'), after);
+      });
+   }
 });
 
 test('agent: a leji.json rewrite that would escape the repository is refused, and NOTHING is written', async () => {
@@ -2335,12 +2950,11 @@ test('check-before-act: an overview.md swapped between the authorization and the
    // the resolution that authorizes the source and BEFORE the bytes are taken, at a
    // target inside the repository but outside the content mount, where the private-role
    // and containment guards alone say yes. Deterministic, not a race: the patched
-   // resolver performs the swap inline, so the window is exercised on every run (the
-   // idiom the export canaries use).
+   // `readlinkSync` performs the swap inline, so the window is exercised on every run
+   // (the idiom the export canaries use).
    //
-   // Mutation that reddens: give the route back its unguarded shape, a `realpathSync`
-   // that authorizes the path followed by a read that resolves the path again
-   // (`verifiedTargetRead`), and the swapped-in file's bytes are served with a 200.
+   // The test proves the verified open's recheck refuses the source: the route never
+   // answers 200 for a link that by then leads outside the content mount.
    const dir = fs.realpathSync(copyExample());
    const { manifest } = loadManifest(dir);
    generateViewer(dir, manifest!);
@@ -2356,30 +2970,26 @@ test('check-before-act: an overview.md swapped between the authorization and the
    const { server, port } = await serveOnFreePort(dir, manifest!.rootPath);
 
    // Builtin ESM bindings are snapshotted at link time, hence the CJS patch plus the
-   // resync. BOTH spellings are patched: `resolvedPath` (and so the verified open)
-   // resolves with `realpathSync.native`, while a route that authorizes with the
-   // JavaScript `realpathSync` must fall into the same window, or the mutation above
-   // could not be observed.
+   // resync. The route walks overview.md from the root twice before it reads: once
+   // before anything is opened, and once inside the verified open, whose answer
+   // authorizes the source. Each walk reads the link's text with `readlinkSync`, so the
+   // swap lands just after the second read: the authorizing walk has judged the old
+   // target, and the open and its recheck are still to come.
    const require = createRequire(import.meta.url);
    const nodeFs = require('node:fs') as Record<string, unknown>;
-   type Realpath = ((p: unknown, o?: unknown) => string) & { native: (p: unknown, o?: unknown) => string };
-   const original = nodeFs.realpathSync as Realpath;
-   const originalNative = original.native;
+   const original = nodeFs.readlinkSync as (p: unknown, o?: unknown) => string;
    let armed = false;
    let swapped = false;
-   // Called with the answer the real resolver just produced: the caller is about to
-   // judge or open THAT path, and the entry it came from is retargeted first.
-   const swapAfter = (p: unknown, answer: string): string => {
-      if (armed && !swapped && typeof p === 'string' && path.resolve(p) === overview) {
+   let reads = 0;
+   nodeFs.readlinkSync = (p: unknown, o?: unknown): string => {
+      const answer = original(p, o);
+      if (armed && !swapped && typeof p === 'string' && path.resolve(p) === overview && ++reads === 2) {
          swapped = true;
          fs.rmSync(overview, { force: true });
          fs.symlinkSync(outside, overview);
       }
       return answer;
    };
-   const patched = ((p: unknown, o?: unknown) => swapAfter(p, original(p, o))) as Realpath;
-   patched.native = (p: unknown, o?: unknown): string => swapAfter(p, originalNative(p, o));
-   nodeFs.realpathSync = patched;
    Module.syncBuiltinESMExports();
    let res: Response;
    let body: string;
@@ -2389,7 +2999,7 @@ test('check-before-act: an overview.md swapped between the authorization and the
       body = await res.text();
    } finally {
       armed = false;
-      nodeFs.realpathSync = original;
+      nodeFs.readlinkSync = original;
       Module.syncBuiltinESMExports();
       server.close();
    }
@@ -2565,7 +3175,11 @@ test('viewer: the routing config ships in the served boot script and in the buil
    // config block, so the assertion is on the asset text.
    const assertRouting = (boot: string, where: string): void => {
       assert.match(boot, /relativePath:\s*true/, `relativePath is on in the ${where} boot script`);
-      assert.match(boot, /notFoundPage:\s*false/, `notFoundPage is off in the ${where} boot script`);
+      assert.match(
+         boot,
+         /notFoundPage:\s*'_404\.md'/,
+         `notFoundPage names the generated page in the ${where} boot script`,
+      );
    };
    const { server, port } = await serveOnFreePort(dir, manifest!.rootPath);
    try {
@@ -2622,21 +3236,113 @@ test('viewer: the links a nested page carries resolve to documents the server ac
    }
 });
 
-test('viewer: an unknown document route 404s, and there is no _404.md to chase', async () => {
+/** The generated not-found page, byte for byte: identical in every SDK. */
+const NOT_FOUND_BYTES =
+   '# Not found\n\nThis context layer has no page at this address. The sidebar lists the pages this context layer has, and the search box finds one by its text.\n\n[Back to the start page](/)\n';
+
+test('viewer: the generated _404.md carries the fixed bytes and is served under the content root', async () => {
    const dir = copyExample();
    const { manifest } = loadManifest(dir);
    const result = generateViewer(dir, manifest!);
    const viewer = path.join(dir, '.leji', 'viewer');
-   // The config disables Docsify's secondary _404.md fetch (pinned by the routing
-   // config test above) and the viewer generates no such page. That the browser
-   // therefore makes exactly one failing request is verified at the browser level,
-   // not here.
-   assert.ok(!fs.existsSync(path.join(viewer, '_404.md')), 'no _404.md in the generated viewer');
-   assert.ok(!result.written.some((w) => w.endsWith('_404.md')), '_404.md is not written anywhere');
+   // The page the boot script renders for a route the route list does not name, and
+   // the page Docsify's own not-found fallback fetches when the list cannot be read
+   // (pinned by the routing config test above). That the browser never requests
+   // the missing document is verified at the browser level, not here.
+   assert.equal(fs.readFileSync(path.join(viewer, '_404.md'), 'utf8'), NOT_FOUND_BYTES);
+   assert.ok(result.written.includes('.leji/viewer/_404.md'), '_404.md is written into the viewer dir');
    const { server, port } = await serveOnFreePort(dir, manifest!.rootPath);
    try {
+      const page = await fetch(`http://127.0.0.1:${port}/content/_404.md`);
+      assert.equal(page.status, 200);
+      assert.equal(await page.text(), NOT_FOUND_BYTES);
       const missing = await fetch(`http://127.0.0.1:${port}/content/does-not-exist.md`);
-      assert.equal(missing.status, 404, 'the missing document itself is the one 404');
+      assert.equal(missing.status, 404, 'the server still answers a missing document with a 404');
+   } finally {
+      server.close();
+   }
+});
+
+/** The live route list, parsed. */
+async function servedRoutes(port: number): Promise<string[]> {
+   const res = await fetch(`http://127.0.0.1:${port}/content/_routes.json`);
+   assert.equal(res.status, 200);
+   assert.equal(res.headers.get('content-type'), 'application/json; charset=utf-8');
+   return ((await res.json()) as { routes: string[] }).routes;
+}
+
+test('viewer: on a layer without links, the served _routes.json is the generated one and names a document added after startup', async () => {
+   const dir = copyExample();
+   const { manifest } = loadManifest(dir);
+   generateViewer(dir, manifest!);
+   const generated = fs.readFileSync(path.join(dir, '.leji', 'viewer', '_routes.json'), 'utf8');
+   const { server, port } = await serveOnFreePort(dir, manifest!.rootPath);
+   try {
+      const first = await fetch(`http://127.0.0.1:${port}/content/_routes.json`);
+      assert.equal(await first.text(), generated, 'the server answers with the bytes the generator wrote');
+      for (const chrome of ['_sidebar.md', '_manifest.md', '_decisions.md', '_404.md', 'overview.md']) {
+         assert.ok((JSON.parse(generated) as { routes: string[] }).routes.includes(chrome), `${chrome} is listed`);
+      }
+      assert.ok(!(await servedRoutes(port)).includes('notes/late.md'));
+      writeUnder(dir, 'docs/notes/late.md', '# Late\n');
+      assert.ok((await servedRoutes(port)).includes('notes/late.md'), 'the next request lists the new document');
+   } finally {
+      server.close();
+   }
+});
+
+test('viewer: the served _routes.json names a document added under node_modules after startup', async () => {
+   const dir = copyExample();
+   const { manifest } = loadManifest(dir);
+   generateViewer(dir, manifest!);
+   const { server, port } = await serveOnFreePort(dir, manifest!.rootPath);
+   try {
+      assert.ok(!(await servedRoutes(port)).includes('node_modules/pkg/README.md'));
+      // The export carries node_modules, and the sidebar walk does not: the cache key
+      // has to cover the wider set or this request would answer from the old list.
+      writeUnder(dir, 'docs/node_modules/pkg/README.md', '# Package\n');
+      assert.ok((await servedRoutes(port)).includes('node_modules/pkg/README.md'));
+   } finally {
+      server.close();
+   }
+});
+
+test('viewer: a bound symlinked profile that gains inherits after startup is listed on the next request', async () => {
+   const dir = copyExample();
+   // The bound path is under the content root; its target is outside it. Neither the
+   // walk (which skips the symlink) nor leji.json moves when the target is edited.
+   const reviewer = (inherits: boolean): string =>
+      [
+         '---',
+         'id: reviewer',
+         'name: Reviewer',
+         'role: reviewer',
+         'purpose: Reviews a change before it lands.',
+         ...(inherits ? ['inherits: core'] : []),
+         'requiredRead:',
+         '  - docs/boot-profile.md',
+         'mustAskWhen:',
+         '  - the change deletes customer data',
+         '---',
+         '',
+         '# Reviewer',
+         '',
+      ].join('\n');
+   writeUnder(dir, 'shared/reviewer.md', reviewer(false));
+   fs.mkdirSync(path.join(dir, 'docs', 'roles'));
+   fs.symlinkSync(path.join('..', '..', 'shared', 'reviewer.md'), path.join(dir, 'docs', 'roles', 'reviewer.md'));
+   const manifestFile = path.join(dir, 'leji.json');
+   const data = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as { agents: Record<string, string> };
+   data.agents.reviewer = 'docs/roles/reviewer.md';
+   fs.writeFileSync(manifestFile, JSON.stringify(data, null, 2) + '\n');
+   const { manifest } = loadManifest(dir);
+   const generated = generateViewer(dir, manifest!);
+   assert.ok(!generated.findings.some((f) => f.severity === 'error'), JSON.stringify(generated.findings));
+   const { server, port } = await serveOnFreePort(dir, manifest!.rootPath);
+   try {
+      assert.ok(!(await servedRoutes(port)).includes('roles/reviewer.md'), 'a profile that inherits nothing');
+      fs.writeFileSync(path.join(dir, 'shared', 'reviewer.md'), reviewer(true));
+      assert.ok((await servedRoutes(port)).includes('roles/reviewer.md'), 'the resolved page is listed');
    } finally {
       server.close();
    }
@@ -3092,6 +3798,238 @@ test('sidebar order: a document takes the position of the selector that won it',
    );
 });
 
+test('sidebar labels: a bound profile outside the profiles directory, governed through an index, takes its name', () => {
+   const { groups } = fixtureSidebarGroups('valid-sidebar-profile-label');
+   const roles = groups.find((g) => g.label === 'Roles');
+   assert.ok(roles, 'the governance index file contributes a group');
+   // docs/roles/planner.md is bound in `agents` and claimed by the governance
+   // index; its frontmatter name labels it, as the Agents group labels a profile.
+   // The plain document beside it keeps the filename label.
+   assert.deepEqual(roles!.entries, [
+      { rel: 'roles/planner.md', title: 'Plan Writer' },
+      { rel: 'roles/charter.md', title: 'Charter' },
+   ]);
+});
+
+test('sidebar labels: the Agents group keeps its members, the bound profile outside the directory not among them', () => {
+   const { groups } = fixtureSidebarGroups('valid-sidebar-profile-label');
+   const agents = groups.find((g) => g.label === '🤖 Agents');
+   assert.ok(agents, 'the profiles directory contributes the Agents group');
+   assert.deepEqual(agents!.entries, [{ rel: 'agents/reviewer.md', title: 'Release Reviewer' }]);
+});
+
+test('sidebar labels: a governed profile whose name is blank falls back to the filename', () => {
+   const dir = tmpdir('leji-profile-label-');
+   copyTree(path.join(repoRoot, 'fixtures', 'valid-sidebar-profile-label'), dir);
+   const profile = path.join(dir, 'docs', 'roles', 'planner.md');
+   fs.writeFileSync(profile, fs.readFileSync(profile, 'utf8').replace('name: Plan Writer', 'name: " "'));
+   const { manifest } = loadManifest(dir);
+   assert.ok(manifest, 'the copied manifest must load');
+   const entries = scanCategories(dir, manifest!).docs.map((d) => ({ path: d.relPath, title: d.relPath }));
+   const roles = buildSidebarGroups(dir, manifest!, entries).find((g) => g.label === 'Roles');
+   assert.ok(roles, 'the governance index file contributes a group');
+   assert.equal(roles!.entries[0].title, 'Planner');
+});
+
+test('sidebar labels: a governed profile whose name is a lone BOM falls back to the filename', () => {
+   // `.trim()` strips U+FEFF, so a BOM-only name is blank; the ports mirror this.
+   const dir = tmpdir('leji-profile-label-');
+   copyTree(path.join(repoRoot, 'fixtures', 'valid-sidebar-profile-label'), dir);
+   const profile = path.join(dir, 'docs', 'roles', 'planner.md');
+   fs.writeFileSync(profile, fs.readFileSync(profile, 'utf8').replace('name: Plan Writer', 'name: \ufeff'));
+   const { manifest } = loadManifest(dir);
+   assert.ok(manifest, 'the copied manifest must load');
+   const entries = scanCategories(dir, manifest!).docs.map((d) => ({ path: d.relPath, title: d.relPath }));
+   const roles = buildSidebarGroups(dir, manifest!, entries).find((g) => g.label === 'Roles');
+   assert.ok(roles, 'the governance index file contributes a group');
+   assert.equal(roles!.entries[0].title, 'Planner');
+});
+
+/** The spine groups of a valid-sidebar-profile-label copy with one file rewritten. */
+function rewrittenLabelGroups(file: string, rewrite: (text: string) => string) {
+   const dir = tmpdir('leji-label-trim-');
+   copyTree(path.join(repoRoot, 'fixtures', 'valid-sidebar-profile-label'), dir);
+   const target = path.join(dir, file);
+   fs.writeFileSync(target, rewrite(fs.readFileSync(target, 'utf8')));
+   const { manifest } = loadManifest(dir);
+   assert.ok(manifest, 'the copied manifest must load');
+   const entries = scanCategories(dir, manifest!).docs.map((d) => ({ path: d.relPath, title: d.relPath }));
+   return buildSidebarGroups(dir, manifest!, entries);
+}
+
+const labelTrimManifest = { rootPath: 'docs/', bootProfilePath: 'docs/boot-profile.md' } as Parameters<
+   typeof buildSidebar
+>[0];
+
+test('sidebar labels: a governed document whose title is a lone BOM falls back to the filename', () => {
+   // `.trim()` strips U+FEFF, so a BOM-only title is blank; the ports mirror this.
+   const groups = rewrittenLabelGroups('docs/roles/charter.md', (text) => `---\ntitle: \ufeff\n---\n${text}`);
+   const roles = groups.find((g) => g.label === 'Roles');
+   assert.ok(roles, 'the governance index file contributes a group');
+   assert.deepEqual(roles!.entries[1], { rel: 'roles/charter.md', title: 'Charter' });
+});
+
+test("sidebar labels: an index file's H1 ending in a BOM labels its group without it", () => {
+   const groups = rewrittenLabelGroups('docs/context/governance.md', (text) =>
+      text.replace('# Roles\n', '# Roles\ufeff\n'),
+   );
+   const roles = groups.find((g) => g.label === 'Roles');
+   assert.ok(roles, 'the group label is the H1 with the BOM trimmed');
+   assert.deepEqual(
+      roles!.entries.map((e) => e.rel),
+      ['roles/planner.md', 'roles/charter.md'],
+   );
+});
+
+test("sidebar labels: an index file's H1 is matched as the reference's regex matches it", () => {
+   // JS `\s` matches U+00A0 and not U+0085: `#` then U+00A0 is an H1, and the
+   // U+0085 after `# ` stays in the label; the ports mirror both.
+   const nbsp = rewrittenLabelGroups('docs/context/governance.md', (text) =>
+      text.replace('# Roles\n', '#\u00a0Roles\n'),
+   );
+   assert.deepEqual(
+      nbsp.find((g) => g.label === 'Roles')?.entries.map((e) => e.rel),
+      ['roles/planner.md', 'roles/charter.md'],
+   );
+   const nel = rewrittenLabelGroups('docs/context/governance.md', (text) =>
+      text.replace('# Roles\n', '# \u0085Roles\n'),
+   );
+   assert.deepEqual(
+      nel.find((g) => g.label === '\u0085Roles')?.entries.map((e) => e.rel),
+      ['roles/planner.md', 'roles/charter.md'],
+   );
+});
+
+test("index titles: a document's first heading is `#`, whitespace, then text on one line", () => {
+   const charter = (dir: string) => path.join(dir, 'docs', 'roles', 'charter.md');
+   const heading = (line: string) => (dir: string) =>
+      fs.writeFileSync(charter(dir), fs.readFileSync(charter(dir), 'utf8').replace('# Charter\n', line));
+   const rows: { input: string; rel: string; edit: (dir: string) => void; want: string }[] = [
+      { input: '#\u00a0Charter', rel: 'docs/roles/charter.md', edit: heading('#\u00a0Charter\n'), want: 'Charter' },
+      { input: '# \ufeffCharter', rel: 'docs/roles/charter.md', edit: heading('# \ufeffCharter\n'), want: 'Charter' },
+      {
+         input: '# \u0085Charter',
+         rel: 'docs/roles/charter.md',
+         edit: heading('# \u0085Charter\n'),
+         want: '\u0085Charter',
+      },
+      { input: 'x\\r# Charter', rel: 'docs/roles/charter.md', edit: heading('x\r# Charter\n'), want: 'Charter' },
+      { input: '#   , then prose', rel: 'docs/roles/charter.md', edit: heading('#   \n'), want: 'charter' },
+      { input: '#   \\n# Charter', rel: 'docs/roles/charter.md', edit: heading('#   \n# Charter\n'), want: 'Charter' },
+      { input: '#\\nCharter', rel: 'docs/roles/charter.md', edit: heading('#\nCharter\n'), want: 'charter' },
+      {
+         input: 'the whole body is #   ',
+         rel: 'docs/roles/charter.md',
+         edit: (dir) => fs.writeFileSync(charter(dir), '#   '),
+         want: 'charter',
+      },
+      {
+         input: 'docs/roles/.md whose whole body is #   ',
+         rel: 'docs/roles/.md',
+         edit: (dir) => {
+            fs.writeFileSync(path.join(dir, 'docs', 'roles', '.md'), '#   ');
+            const index = path.join(dir, 'docs', 'context', 'governance.md');
+            fs.writeFileSync(
+               index,
+               fs
+                  .readFileSync(index, 'utf8')
+                  .replace(
+                     '- path: docs/roles/charter.md\n',
+                     '- path: docs/roles/charter.md\n- path: docs/roles/.md\n',
+                  ),
+            );
+         },
+         want: '.md',
+      },
+   ];
+   for (const row of rows) {
+      const dir = tmpdir('leji-index-title-');
+      copyTree(path.join(repoRoot, 'fixtures', 'valid-sidebar-profile-label'), dir);
+      row.edit(dir);
+      const { manifest } = loadManifest(dir);
+      assert.ok(manifest, 'the copied manifest must load');
+      const entry = generateIndex(dir, manifest!).index?.entries.find((e) => e.path === row.rel);
+      assert.equal(entry?.title, row.want, `${JSON.stringify(row.input)}: the index title of ${row.rel}`);
+   }
+});
+
+test("sidebar labels: an index file's `#` line with nothing after it is no heading", () => {
+   const label = (groups: ReturnType<typeof buildSidebarGroups>) =>
+      groups.find((g) => g.entries.map((e) => e.rel).join() === 'roles/planner.md,roles/charter.md')?.label;
+   const governance = 'docs/context/governance.md';
+   assert.equal(
+      label(rewrittenLabelGroups(governance, (text) => text.replace('# Roles\n', '#   \n'))),
+      'governance',
+      '#   , then prose',
+   );
+   assert.equal(
+      label(rewrittenLabelGroups(governance, (text) => text.replace('# Roles\n', '#   \n# Roles\n'))),
+      'Roles',
+      '#   \\n# Roles',
+   );
+   assert.equal(
+      label(rewrittenLabelGroups(governance, (text) => text.replace('# Roles\n', '#\nRoles\n'))),
+      'governance',
+      '#\\nRoles',
+   );
+   assert.equal(
+      label(rewrittenLabelGroups(governance, (text) => text.replace('# Roles\n', '') + '#   ')),
+      'governance',
+      'the body ends in #   ',
+   );
+   // An index file moved to a name that prettifies to nothing labels its group with the name.
+   for (const [name, want] of [
+      ['--.md', '--'],
+      ['.md', '.md'],
+   ]) {
+      const dir = tmpdir('leji-label-trim-');
+      copyTree(path.join(repoRoot, 'fixtures', 'valid-sidebar-profile-label'), dir);
+      const moved = `docs/context/${name}`;
+      const text = fs.readFileSync(path.join(dir, governance), 'utf8');
+      fs.writeFileSync(path.join(dir, moved), text.replace('# Roles\n', '#   \n'));
+      fs.rmSync(path.join(dir, governance));
+      const manifestPath = path.join(dir, 'leji.json');
+      fs.writeFileSync(
+         manifestPath,
+         fs.readFileSync(manifestPath, 'utf8').replace(`"${governance}"`, JSON.stringify(moved)),
+      );
+      const { manifest } = loadManifest(dir);
+      assert.ok(manifest, `the manifest naming ${moved} must load`);
+      const entries = scanCategories(dir, manifest!).docs.map((d) => ({ path: d.relPath, title: d.relPath }));
+      assert.equal(label(buildSidebarGroups(dir, manifest!, entries)), want, `${moved}: #   , then prose`);
+   }
+});
+
+test('sidebar labels: a group directory ending in a BOM prettifies without it', () => {
+   const lines = buildSidebar(labelTrimManifest, [
+      {
+         label: 'Roles',
+         entries: [
+            { rel: 'roles/a.md', title: 'A' },
+            { rel: 'roles/sub\ufeff/b.md', title: 'B' },
+         ],
+      },
+   ]).split('\n');
+   assert.ok(lines.includes('  - **Sub**'), 'the directory label is trimmed before title-casing');
+   assert.ok(!lines.some((l) => l.includes('Sub\ufeff')), 'no label keeps the BOM');
+});
+
+test('sidebar labels: a group label ending in a BOM still hoists its matching directory', () => {
+   // A pin: the label key drops every character but letters, digits and spaces
+   // before it trims, so the BOM is gone either way.
+   const lines = buildSidebar(labelTrimManifest, [
+      {
+         label: 'Roles\ufeff',
+         entries: [
+            { rel: 'roles/roles/a.md', title: 'A' },
+            { rel: 'roles/b.md', title: 'B' },
+         ],
+      },
+   ]).split('\n');
+   assert.ok(!lines.includes('  - **Roles**'), 'the matching directory level is hoisted away');
+   assert.ok(lines.includes('  - [A](/roles/roles/a.md)'), 'its member renders at the group first indent');
+});
+
 test('changelog: a declared changelog that does not exist is changelog-required', () => {
    const dir = copyExample();
    const result = checkChangelogAppendOnly(dir, 'docs/missing-changelog.json');
@@ -3265,14 +4203,16 @@ test('validate: a .leji/ under the context root is one legacy-leji-dir warning, 
    assert.deepEqual(validateLayer(dir).findings, [legacy]);
    // A resolver that throws is a different tree, never a failure: a dangling root
    // .leji symlink that disappears between lstat and readlink, simulated through the
-   // builtin's CJS binding plus the resync.
+   // builtin's CJS binding plus the resync. The walk reads the link at the root's
+   // resolved spelling, so that is the spelling the patch matches.
    const rootLeji = path.join(dir, '.leji');
    fs.symlinkSync('gone', rootLeji);
+   const resolvedRootLeji = path.join(fs.realpathSync(dir), '.leji');
    const nodeFs = createRequire(import.meta.url)('node:fs') as Record<string, unknown>;
    const readlink = nodeFs.readlinkSync as (p: unknown, o?: unknown) => string;
    let thrown = false;
    nodeFs.readlinkSync = (p: unknown, o?: unknown): string => {
-      if (typeof p === 'string' && path.resolve(p) === rootLeji) {
+      if (typeof p === 'string' && path.resolve(p) === resolvedRootLeji) {
          thrown = true;
          throw Object.assign(new Error(`ENOENT: no such file or directory, readlink '${p}'`), { code: 'ENOENT' });
       }
@@ -3374,11 +4314,207 @@ test('bindAgentInManifestText prepends a second agent and is idempotent', () => 
    assert.equal(again.text, two.text);
 });
 
+test('bindAgentInManifestText writes the name and the path as JSON strings', () => {
+   // A path holding `"` is written as a JSON string, so it cannot end the spliced string
+   // early and leave a manifest that does not parse. Both branches: the map created, and
+   // an entry prepended.
+   const quoted = 'docs/my "roles"/porter.md';
+   const one = bindAgentInManifestText(MANIFEST_NO_AGENTS, 'reviewer', 'docs/agents/reviewer.md').text;
+   for (const [text, line] of [
+      [MANIFEST_NO_AGENTS, '    "porter": "docs/my \\"roles\\"/porter.md"'],
+      [one, '    "porter": "docs/my \\"roles\\"/porter.md",'],
+   ]) {
+      const res = bindAgentInManifestText(text, 'porter', quoted).text;
+      assert.equal(JSON.parse(res).agents.porter, quoted);
+      assert.ok(res.split('\n').includes(line), res);
+   }
+   // A tab takes JSON's short escape; a line separator and a letter beyond ASCII are
+   // written as themselves, as the JSON encoder writes them.
+   const unusual = 'docs/a\tb\u2028c\u00e9/porter.md';
+   const res = bindAgentInManifestText(MANIFEST_NO_AGENTS, 'porter', unusual).text;
+   assert.equal(JSON.parse(res).agents.porter, unusual);
+   assert.ok(res.split('\n').includes('    "porter": "docs/a\\tb\u2028c\u00e9/porter.md"'), res);
+});
+
+// --- a scaffolded path as one YAML scalar (the Python and Go suites hold the same rows) ---
+
+const asGiven = (s: string): [string, string] => [s, s];
+const quoted = (s: string): [string, string] => [s, `"${s}"`];
+
+/** Each string, and the scalar a profile's `requiredRead` entry writes it as. */
+const YAML_SCALAR_CASES: [string, string][] = [
+   ...['docs/boot-profile.md', 'boot-profile.md', 'my docs/governance/', "it's ctx/boot-profile.md"].map(asGiven),
+   ...['c#/x.md', 'a:b/x.md', 'a "b" c/x.md', 'a&b/[c]/{d}/x.md', 'a\\b/x.md'].map(asGiven),
+   ...['-docs/x.md', '~/x.md', '123/', 'true/x.md', '2001-01-01/'].map(asGiven),
+   ...['\u6587\u6863/x.md', 'a\u00a0#b/x.md', 'a\ufeffb/x.md'].map(asGiven),
+   ...['core', 'README', 'yes', 'on', '2001-01-01', 'nan', '0X1F', '1:60', '-x', '---'].map(asGiven),
+   ...['ctx #1/boot-profile.md', 'ctx: 1/governance/'].map(quoted),
+   ...[',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', "'", '%', '@', '`'].map((c) => quoted(`${c}ctx/x.md`)),
+   ['"ctx"/x.md', '"\\"ctx\\"/x.md"'],
+   ...[' ctx/x.md', 'ctx/x.md ', 'ctx/x:'].map(quoted),
+   ...['- ctx/x.md', '? ctx/x.md', ': ctx/x.md', '-', '?', ':'].map(quoted),
+   [' a\\b/x.md', '" a\\\\b/x.md"'],
+   ['a\tb/x.md', '"a\\u0009b/x.md"'],
+   ['a\nb/x.md', '"a\\u000ab/x.md"'],
+   ['a\u0085b/x.md', '"a\\u0085b/x.md"'],
+   ['a\u007fb/x.md', '"a\\u007fb/x.md"'],
+   ['a\u2028b/x.md', '"a\\u2028b/x.md"'],
+   ['a\rb', '"a\\u000db"'],
+   ['a\u2029b', '"a\\u2029b"'],
+   ...['true', 'False', 'null', 'NULL', '~', ''].map(quoted),
+   ...['123', '-1', '08', '0o17', '0x1F', '-0x1F', '0b101', '1_000'].map(quoted),
+   ...['1.5', '.5', '1e3', '1.0e+3', '.inf', '-.inf', '.NaN', '1:30', '190:20:30.15'].map(quoted),
+   ...['<<', '='].map(quoted),
+];
+
+test('a scaffolded path is written plain when it reads back plain, and double-quoted when it does not', () => {
+   for (const [s, scalar] of YAML_SCALAR_CASES) {
+      const label = JSON.stringify(s);
+      assert.equal(yamlScalar(s), scalar, label);
+      const fm = parseFrontmatter(`---\nrequiredRead:\n  - ${scalar}\n---\n`);
+      assert.equal(fm.error, undefined, label);
+      assert.deepEqual(fm.data, { requiredRead: [s] }, label);
+   }
+});
+
+// --- a scaffolded name as one YAML scalar (the Python and Go suites hold the same rows) ---
+
+/** Each string, and the scalar a decision record's decider or a profile's `name` writes it as. */
+const YAML_NAME_CASES: [string, string][] = [
+   ...[
+      'Jane Doe',
+      'jane',
+      "O'Brien",
+      'Jane Doe, PhD',
+      'J. Doe',
+      'Jane "JD" Doe',
+      'Jane & John',
+      'Jane <jane@example.invalid>',
+      '<named owner>',
+   ].map(asGiven),
+   ...['x:y', 'x#y', '-Jane', '?Jane', ':Jane', '---', '~Jane', 'A$$AP', 'a\\b', '\u6587\u6863', 'Jane\u00a0Doe'].map(
+      asGiven,
+   ),
+   ...['porter', 'thought-partner', 'core', 'README', '1-2', 'v1', '2nd', '3M', '123 Main', '2001-01-01', '12-30'].map(
+      asGiven,
+   ),
+   ...['yes', 'Yes', 'no', 'on', 'off', 'y', 'n', 'nil', 'None', 'NaN', 'inf', 'nULL', 'tRUE', '~~'].map(asGiven),
+   ...[
+      '1.5.2',
+      '1e',
+      '0x',
+      '0xg',
+      '0o8',
+      '0b12',
+      '-0o17',
+      '0X1F',
+      '1:60',
+      '0:30',
+      '01:30',
+      '.',
+      '...',
+      '+',
+      '-.nan',
+      '.iNf',
+      '<',
+      '<<<',
+      '==',
+   ].map(asGiven),
+   ...['@jane', '#1 Dev', 'Jane Doe #1', 'Dr. Jane: PhD', 'Jane:'].map(quoted),
+   ...['- Jane', '? Jane', ': Jane', '-', '?', ':'].map(quoted),
+   ...[',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', "'", '%', '@', '`'].map((c) => quoted(`${c}Jane`)),
+   ['"Jane"', '"\\"Jane\\""'],
+   ...[' Jane', 'Jane '].map(quoted),
+   ['Ja\tne', '"Ja\\u0009ne"'],
+   ['Ja\u0085ne', '"Ja\\u0085ne"'],
+   ['Ja\u2028ne', '"Ja\\u2028ne"'],
+   ...['~', 'null', 'Null', 'NULL', 'true', 'True', 'TRUE', 'false', 'False', 'FALSE'].map(quoted),
+   ...['0', '123', '-1', '+1', '007', '08', '99999999999999999999', '0o17', '0x1f', '0x1F'].map(quoted),
+   ...['1.5', '1.', '.5', '-.5', '1e3', '1E3', '1e-3', '1.5e3', '1e999', '.inf', '-.inf', '+.INF', '.nan', '.NaN'].map(
+      quoted,
+   ),
+   ...[
+      '0b11',
+      '-0b11',
+      '017',
+      '1_000',
+      '0_',
+      '-0x1f',
+      '0x1_f',
+      '1:30',
+      '12:30:45',
+      '-1:30',
+      '1_0.5',
+      '1._',
+      '.5_',
+      '1:30.5',
+      '0:30.',
+      '0b_',
+      '0x_',
+   ].map(quoted),
+   ...['<<', '='].map(quoted),
+   quoted(''),
+];
+
+test('a scaffolded name is written plain when it reads back plain, and double-quoted when it does not', () => {
+   for (const [s, scalar] of YAML_NAME_CASES) {
+      const label = JSON.stringify(s);
+      assert.equal(yamlScalar(s), scalar, label);
+      // As a decision record's decider, and as a profile's `name`.
+      const fm = parseFrontmatter(`---\ndeciders:\n  - ${scalar}\nname: ${scalar}\n---\n`);
+      assert.equal(fm.error, undefined, label);
+      assert.deepEqual(fm.data, { deciders: [s], name: s }, label);
+   }
+});
+
 test('joinUnderRoot treats "." and "" as the repo root (no hidden .context/)', () => {
    assert.equal(joinUnderRoot('docs/', 'context/'), 'docs/context/');
    assert.equal(joinUnderRoot('.', 'context/'), 'context/');
    assert.equal(joinUnderRoot('', 'context/'), 'context/');
    assert.equal(joinUnderRoot('.', '.leji/onboarding-brief.md'), '.leji/onboarding-brief.md');
+});
+
+// --- a context root a leji-index entry can name (the Python and Go suites hold the same rows) ---
+
+const admitted = (s: string): [string, boolean] => [s, true];
+const refused = (s: string): [string, boolean] => [s, false];
+
+/** Context roots as init holds them, after the prompt's trim and closing slash, each
+ * with whether init takes it. */
+const INDEX_ROOT_CASES: [string, boolean][] = [
+   // A "#" no space or tab precedes, inner and closing spaces and tabs, characters other
+   // than space and tab that a runtime calls whitespace, and characters YAML or markdown
+   // give a meaning: an entry names each of these.
+   ...['k00/', 'k01 docs/', 'k02\tdocs/', 'k03#1/', 'k04# 1/', '#k05/', '# k06/', 'k07/#x/', 'k08 /', 'k09\t/'].map(
+      admitted,
+   ),
+   ...['k10\u00a0#1/', 'k11\u3000#1/', 'k12\u0085#1/', '\u00a0k13/', '\ufeffk14/'].map(admitted),
+   ...['&k15/', 'k16: 1/', '"k17"/', "it's k18/", '```k19/', '\u6587\u6863k20/'].map(admitted),
+   // A space or a tab immediately before a "#", wherever it falls: the entry's path ends there.
+   ...['k21 #1/', 'k22\t#1/', 'k23 #/', 'k24/b #c/', 'k25  #1/', 'k26 #1 #2/', 'k27 \t#1/', ' #k30/'].map(refused),
+   // Line characters other than a line feed, which the grammar reads as path content.
+   ...['k33\rx/', 'k34\u2028x/', 'k35\u2029x/', 'k36\u000bx/', 'k37\u000cx/', 'k38\u0085x/', 'k39\u001cx/'].map(
+      admitted,
+   ),
+];
+
+/** A carriage return alone, U+2028 and U+2029: the grammar splits lines on a line feed
+ * only, so these are path content and the rule admits them, but the three SDKs' index
+ * readers do not read an entry holding one alike. These rows hold the rule's verdict
+ * and stay out of the reader check. */
+const READERS_PART = new Set(['k33\rx/', 'k34\u2028x/', 'k35\u2029x/']);
+
+test('a context root is refused when no leji-index entry can name a path under it', () => {
+   for (const [root, admits] of INDEX_ROOT_CASES) {
+      const label = JSON.stringify(root);
+      assert.equal(indexCanNameRoot(root), admits, label);
+      if (READERS_PART.has(root)) continue;
+      // The entry init writes under the root, read back by this SDK's own index reader.
+      const entry = joinUnderRoot(root, 'domain/');
+      const parsed = parseIndexFile('```leji-index\n- path: ' + entry + '\n```\n');
+      const readBack = parsed.errors.length === 0 && parsed.entries.length === 1 && parsed.entries[0].path === entry;
+      assert.equal(readBack, admits, label);
+   }
 });
 
 test('status reports unindexed reference, dangling entries, and stale index paths', () => {
@@ -3683,15 +4819,15 @@ test('ci --hooks: managed pre-commit hook is created, idempotent, and never clob
    assert.equal(second.action, 'unchanged');
    const hookPath = path.join(dir, '.git', 'hooks', 'pre-commit');
    assert.ok((fs.statSync(hookPath).mode & 0o111) !== 0, 'hook is executable');
+   assert.equal(fs.readFileSync(hookPath, 'utf8'), hookGolden('hook-fallback.sh'), 'the plain `leji` on PATH');
+   // A hook somebody else wrote keeps every line of its own: the gates go in as one
+   // marked block after its #! line, and nothing else is rewritten.
    fs.writeFileSync(hookPath, '#!/bin/sh\necho custom hook\n');
    const third = ensureLocalHook(dir);
-   assert.equal(third.action, 'manual', 'unmanaged hook is never clobbered');
-   assert.equal(third.reason, 'foreign-hook');
-   // The scalar shim is gone: the hook runs the repository's own runner argv,
-   // each element single-quoted for sh. This repo declares nothing, so it is `leji`.
-   assert.match(third.snippet ?? '', /^'leji' validate \|\| exit 1$/m);
-   assert.doesNotMatch(third.snippet ?? '', /node_modules/);
-   assert.match(fs.readFileSync(hookPath, 'utf8'), /custom hook/, 'foreign hook untouched');
+   assert.equal(third.action, 'updated');
+   assert.equal(third.managed, 'block');
+   assert.equal(fs.readFileSync(hookPath, 'utf8'), `#!/bin/sh\n${BLOCK}\necho custom hook\n`);
+   assert.equal(ensureLocalHook(dir).action, 'unchanged', 'a merged hook is a fixed point');
 });
 
 test('ci --hooks: husky (.husky/_) merges a managed block into .husky/pre-commit, leaving its content', () => {
@@ -3764,9 +4900,12 @@ test('ci --hooks: a core.hooksPath outside the repo is never written, reported m
    execFileSync('git', ['config', 'core.hooksPath', outside], { cwd: dir });
    const r = ensureLocalHook(dir);
    assert.equal(r.action, 'manual', 'an escaping hooks path is never written');
-   assert.equal(r.managed, 'file');
+   assert.equal(r.managed, 'block');
    assert.equal(r.reason, 'outside-root');
    assert.equal(r.path, `${outside}/pre-commit`, 'reports the computed target');
+   // What is printed is the block, to add where the hooks run, never a whole file.
+   assert.ok((r.snippet ?? '').startsWith('# >>> leji hooks (managed) >>>\n'), r.snippet);
+   assert.ok(!(r.snippet ?? '').includes('#!/bin/sh'), 'no #! line in the block');
    assert.match(r.snippet ?? '', /^'leji' validate \|\| exit 1$/m);
    assert.ok(!fs.existsSync(path.join(outside, 'pre-commit')), 'nothing written outside the repo');
    assert.ok(!fs.existsSync(path.join(dir, '.git', 'hooks', 'pre-commit')));
@@ -3795,6 +4934,445 @@ test('ci --hooks: a relative out-of-root core.hooksPath reports a normalized tar
    assert.equal(r.path, expected, 'the reported target is lexically normalized (no ..)');
    assert.ok(!r.path.includes('..'), 'no unnormalized .. in the reported path');
 });
+
+// --- ci --hooks: a pre-commit that already exists -------------------------------
+
+/** A seeded repository whose committed hooks directory (`core.hooksPath githooks`)
+ * already holds a pre-commit of its own, with these bytes and this mode. */
+function committedHook(prefix: string, body: string | Buffer, mode = 0o755): { dir: string; hook: string } {
+   const dir = gitSeedExample(prefix);
+   execFileSync('git', ['config', 'core.hooksPath', 'githooks'], { cwd: dir });
+   const hook = path.join(dir, 'githooks', 'pre-commit');
+   fs.mkdirSync(path.dirname(hook), { recursive: true });
+   fs.writeFileSync(hook, body);
+   fs.chmodSync(hook, mode);
+   return { dir, hook };
+}
+
+/** The permission bits: the part of a hook's mode the merge promises to keep. */
+const permBits = (abs: string): number => fs.statSync(abs).mode & 0o777;
+/** Modes and symlinks are POSIX facts; Windows has neither execute bits nor plain links. */
+const POSIX_ONLY = process.platform === 'win32';
+const HAS_SH = spawnSync('sh', ['-c', 'exit 0']).status === 0;
+
+test("ci --hooks: a committed hooks directory's own pre-commit gets the block after its #! line", () => {
+   const { dir, hook } = committedHook('leji-hook-merge-', '#!/bin/sh\necho mine\n');
+   assert.equal(hookStatus(dir, ['leji']).state, 'foreign');
+   const r = ensureLocalHook(dir, ['leji']);
+   assert.equal(r.action, 'updated');
+   assert.equal(r.managed, 'block');
+   assert.equal(r.path, 'githooks/pre-commit');
+   assert.equal(r.reason, undefined);
+   assert.equal(fs.readFileSync(hook, 'utf8'), `#!/bin/sh\n${BLOCK}\necho mine\n`);
+   const status = hookStatus(dir, ['leji']);
+   assert.equal(status.state, 'current');
+   assert.equal(status.managed, 'block');
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'unchanged');
+});
+
+test('ci --hooks: a hook that runs the gates without the block still gets the block', () => {
+   const own = "'leji' validate || exit 1\n'leji' index --check || exit 1\n";
+   const { dir, hook } = committedHook('leji-hook-gates-', `#!/bin/sh\n${own}`);
+   assert.equal(hookStatus(dir, ['leji']).state, 'foreign', 'the gates without the block are still the gap');
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated');
+   assert.equal(fs.readFileSync(hook, 'utf8'), `#!/bin/sh\n${BLOCK}\n${own}`);
+});
+
+test('ci --hooks: a stale block is replaced where it stands, the lines around it kept', () => {
+   const stale = `#!/bin/sh\necho before\n${hookGolden('husky-pnpm.sh')}echo after\n`;
+   const { dir, hook } = committedHook('leji-hook-stale-', stale);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated');
+   assert.equal(fs.readFileSync(hook, 'utf8'), `#!/bin/sh\necho before\n${BLOCK}echo after\n`);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'unchanged');
+});
+
+test('ci --hooks: a block at the end of a hook is replaced in place, never moved', () => {
+   const { dir, hook } = committedHook('leji-hook-tail-', `#!/bin/sh\necho mine\n\n${hookGolden('husky-pnpm.sh')}`);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated');
+   assert.equal(fs.readFileSync(hook, 'utf8'), `#!/bin/sh\necho mine\n\n${BLOCK}`);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'unchanged');
+});
+
+test("ci --hooks: where the block goes follows the hook's first line, byte for byte", () => {
+   const { dir, hook } = committedHook('leji-hook-shapes-', '');
+   const cases: [string, string, string][] = [
+      ['no final newline', '#!/bin/sh\necho mine', `#!/bin/sh\n${BLOCK}\necho mine`],
+      ['CRLF lines', '#!/bin/sh\r\necho mine\r\n', `#!/bin/sh\r\n${BLOCK}\necho mine\r\n`],
+      ['no #! line', 'echo mine\n', `${BLOCK}\necho mine\n`],
+      ['an empty hook', '', BLOCK],
+      ['a #! line and nothing after it', '#!/bin/sh\n', `#!/bin/sh\n${BLOCK}`],
+      ['a #! line with no line feed', '#!/bin/sh', `#!/bin/sh\n${BLOCK}`],
+      ['a blank line after the #! line', '#!/bin/sh\n\necho mine\n', `#!/bin/sh\n${BLOCK}\n\necho mine\n`],
+   ];
+   for (const [label, before, expected] of cases) {
+      fs.writeFileSync(hook, before);
+      assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated', label);
+      assert.equal(fs.readFileSync(hook, 'utf8'), expected, label);
+      assert.equal(ensureLocalHook(dir, ['leji']).action, 'unchanged', `${label}: a second run`);
+   }
+});
+
+test(
+   'ci --hooks: a merged hook keeps its permission bits and gains execute bits only when it has none',
+   {
+      skip: POSIX_ONLY,
+   },
+   () => {
+      const { dir, hook } = committedHook('leji-hook-mode-', '');
+      for (const [before, expected] of [
+         [0o700, 0o700],
+         [0o750, 0o750],
+         [0o744, 0o744],
+         [0o755, 0o755],
+         [0o644, 0o755],
+         [0o600, 0o700],
+         [0o640, 0o750],
+      ] as const) {
+         fs.writeFileSync(hook, '#!/bin/sh\necho mine\n');
+         fs.chmodSync(hook, before);
+         assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated', before.toString(8));
+         assert.equal(permBits(hook), expected, before.toString(8));
+      }
+      // A merged hook that lost its execute bit is a mode-only correction, reported updated.
+      fs.writeFileSync(hook, `#!/bin/sh\n${BLOCK}\necho mine\n`);
+      fs.chmodSync(hook, 0o644);
+      assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated', 'the mode-only correction');
+      assert.equal(permBits(hook), 0o755);
+      assert.equal(ensureLocalHook(dir, ['leji']).action, 'unchanged');
+   },
+);
+
+test(
+   'ci --hooks: a set-user-id hook merged keeps its permission bits, directly and through a symlink',
+   {
+      skip: POSIX_ONLY,
+   },
+   () => {
+      // Only the permission bits are compared: whether the system clears set-user-id or
+      // set-group-id on a write is its own rule, and differs between kernels.
+      const { dir, hook } = committedHook('leji-hook-setid-', '');
+      const target = path.join(dir, 'scripts', 'pre-commit.sh');
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      for (const [before, expected] of [
+         [0o4644, 0o755],
+         [0o4700, 0o700],
+      ] as const) {
+         const label = before.toString(8);
+         fs.rmSync(hook, { force: true });
+         fs.writeFileSync(hook, '#!/bin/sh\necho mine\n');
+         fs.chmodSync(hook, before);
+         assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated', `${label} directly`);
+         assert.equal(permBits(hook), expected, `${label} directly`);
+         fs.rmSync(hook);
+         fs.writeFileSync(target, '#!/bin/sh\necho mine\n');
+         fs.chmodSync(target, before);
+         fs.symlinkSync('../scripts/pre-commit.sh', hook);
+         assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated', `${label} through a symlink`);
+         assert.ok(fs.lstatSync(hook).isSymbolicLink(), 'the link stays a link');
+         assert.equal(fs.readFileSync(target, 'utf8'), `#!/bin/sh\n${BLOCK}\necho mine\n`);
+         assert.equal(permBits(target), expected, `${label} through a symlink`);
+      }
+   },
+);
+
+test('ci --hooks: a direct .husky hook that is already executable keeps its mode', { skip: POSIX_ONLY }, () => {
+   const dir = gitSeedExample('leji-hook-v8-mode-');
+   execFileSync('git', ['config', 'core.hooksPath', '.husky'], { cwd: dir });
+   const huskyPre = path.join(dir, '.husky', 'pre-commit');
+   fs.mkdirSync(path.dirname(huskyPre), { recursive: true });
+   fs.writeFileSync(huskyPre, '#!/bin/sh\nnpm test\n');
+   fs.chmodSync(huskyPre, 0o700);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated');
+   assert.equal(fs.readFileSync(huskyPre, 'utf8'), `#!/bin/sh\nnpm test\n\n${BLOCK}`, 'husky keeps the append');
+   assert.equal(permBits(huskyPre), 0o700);
+});
+
+test('ci --hooks: a hook byte that is not UTF-8 is kept as it was', () => {
+   const own = Buffer.from('#!/bin/sh\necho caf\xe9\n', 'latin1');
+   const { dir, hook } = committedHook('leji-hook-bytes-', own);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated');
+   const head = Buffer.from(`#!/bin/sh\n${BLOCK}\n`);
+   assert.deepEqual(fs.readFileSync(hook), Buffer.concat([head, own.subarray('#!/bin/sh\n'.length)]));
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'unchanged');
+});
+
+test("ci --hooks: the standalone hook's marker off its second line does not make the hook leji's", () => {
+   const own = 'echo mine\n# leji pre-commit (managed)\necho more\n';
+   const { dir, hook } = committedHook('leji-hook-marker-', `#!/bin/sh\n${own}`);
+   assert.equal(hookStatus(dir, ['leji']).state, 'foreign');
+   const r = ensureLocalHook(dir, ['leji']);
+   assert.equal(r.action, 'updated');
+   assert.equal(r.managed, 'block');
+   assert.equal(fs.readFileSync(hook, 'utf8'), `#!/bin/sh\n${BLOCK}\n${own}`, 'nothing rewritten');
+});
+
+test('ci --hooks: a standalone hook checked out with CRLF is still refreshed whole', () => {
+   const dir = gitSeedExample('leji-hook-crlf-');
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'created');
+   const hook = path.join(dir, '.git', 'hooks', 'pre-commit');
+   fs.writeFileSync(hook, hookGolden('hook-fallback.sh').replace(/\n/g, '\r\n'));
+   assert.equal(hookStatus(dir, ['leji']).state, 'current');
+   const r = ensureLocalHook(dir, ['leji']);
+   assert.equal(r.action, 'updated');
+   assert.equal(r.managed, 'file');
+   assert.equal(fs.readFileSync(hook, 'utf8'), hookGolden('hook-fallback.sh'));
+});
+
+test('ci --hooks: a stale standalone hook at 0644 is rewritten and executable in one run', { skip: POSIX_ONLY }, () => {
+   const dir = gitSeedExample('leji-hook-stale-standalone-');
+   const hook = path.join(dir, '.git', 'hooks', 'pre-commit');
+   fs.mkdirSync(path.dirname(hook), { recursive: true });
+   fs.writeFileSync(hook, '#!/bin/sh\n# leji pre-commit (managed)\necho old gates\n');
+   fs.chmodSync(hook, 0o644);
+   const r = ensureLocalHook(dir, ['leji']);
+   assert.equal(r.action, 'updated');
+   assert.equal(r.managed, 'file');
+   assert.equal(fs.readFileSync(hook, 'utf8'), hookGolden('hook-fallback.sh'));
+   assert.equal(permBits(hook), 0o755);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'unchanged');
+});
+
+test(
+   'ci --hooks: a symlinked hook inside the repository is merged into its target; one outside is manual',
+   {
+      skip: POSIX_ONLY,
+   },
+   () => {
+      const { dir, hook } = committedHook('leji-hook-link-', '');
+      fs.rmSync(hook);
+      const target = path.join(dir, 'scripts', 'pre-commit.sh');
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, '#!/bin/sh\necho mine\n');
+      fs.chmodSync(target, 0o644);
+      fs.symlinkSync('../scripts/pre-commit.sh', hook);
+      const r = ensureLocalHook(dir, ['leji']);
+      assert.equal(r.action, 'updated');
+      assert.equal(r.managed, 'block');
+      assert.ok(fs.lstatSync(hook).isSymbolicLink(), 'the link stays a link');
+      assert.equal(fs.readFileSync(target, 'utf8'), `#!/bin/sh\n${BLOCK}\necho mine\n`);
+      assert.equal(permBits(target), 0o755, 'the target gets the execute bits');
+
+      const outside = path.join(tmpdir('leji-hook-link-out-'), 'pre-commit');
+      fs.writeFileSync(outside, '#!/bin/sh\necho theirs\n');
+      fs.rmSync(hook);
+      fs.symlinkSync(outside, hook);
+      const out = ensureLocalHook(dir, ['leji']);
+      assert.equal(out.action, 'manual');
+      assert.equal(out.reason, 'outside-root');
+      assert.equal(out.managed, 'block');
+      assert.equal(out.snippet, BLOCK);
+      assert.equal(fs.readFileSync(outside, 'utf8'), '#!/bin/sh\necho theirs\n', 'nothing written outside');
+   },
+);
+
+test(
+   'ci --hooks: a Python hook is left byte for byte, manual, with the block and its interpreter',
+   {
+      skip: POSIX_ONLY,
+   },
+   () => {
+      const own = '#!/usr/bin/env python3\nprint("mine")\n';
+      const { dir, hook } = committedHook('leji-hook-python-', own);
+      const modeBefore = fs.statSync(hook).mode;
+      const r = ensureLocalHook(dir, ['leji']);
+      assert.equal(r.action, 'manual');
+      assert.equal(r.reason, 'non-shell-hook');
+      assert.equal(r.interpreter, 'python3');
+      assert.equal(r.managed, 'block');
+      assert.equal(r.path, 'githooks/pre-commit');
+      assert.equal(r.snippet, BLOCK);
+      assert.equal(fs.readFileSync(hook, 'utf8'), own);
+      assert.equal(fs.statSync(hook).mode, modeBefore, 'its mode is not touched');
+      // Through a symlink inside the repository, the target's first line decides.
+      const script = path.join(dir, 'scripts', 'hook.py');
+      fs.mkdirSync(path.dirname(script), { recursive: true });
+      fs.writeFileSync(script, own);
+      fs.rmSync(hook);
+      fs.symlinkSync('../scripts/hook.py', hook);
+      const linked = ensureLocalHook(dir, ['leji']);
+      assert.equal(linked.action, 'manual');
+      assert.equal(linked.reason, 'non-shell-hook');
+      assert.equal(linked.interpreter, 'python3');
+      assert.equal(fs.readFileSync(script, 'utf8'), own);
+   },
+);
+
+test('ci --hooks: a Python hook carrying both markers is still never written', () => {
+   const own = `#!/usr/bin/env python3\n${BLOCK}print("mine")\n`;
+   const { dir, hook } = committedHook('leji-hook-python-block-', own);
+   const r = ensureLocalHook(dir, ['leji']);
+   assert.equal(r.action, 'manual');
+   assert.equal(r.reason, 'non-shell-hook');
+   assert.equal(r.interpreter, 'python3');
+   assert.equal(r.snippet, BLOCK);
+   assert.equal(fs.readFileSync(hook, 'utf8'), own);
+});
+
+test('ci --hooks: a binary hook is manual, its interpreter the empty string', () => {
+   const own = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+   const { dir, hook } = committedHook('leji-hook-binary-', own);
+   const r = ensureLocalHook(dir, ['leji']);
+   assert.equal(r.action, 'manual');
+   assert.equal(r.reason, 'non-shell-hook');
+   assert.equal(r.interpreter, '');
+   assert.equal(r.snippet, BLOCK);
+   assert.deepEqual(fs.readFileSync(hook), own);
+});
+
+test('ci --hooks: which first lines get the block, and the interpreter each refused one reports', () => {
+   // Each hook's bytes, one code unit per byte, and the interpreter reported, or null
+   // where the hook is a shell script and gets the block.
+   const cases: [string, string | null][] = [
+      ['#!/bin/sh\n', null],
+      ['#!/bin/bash\n', null],
+      ['#!/usr/bin/env bash\n', null],
+      ['#!/usr/bin/env -S bash -e\n', 'env -S bash -e'],
+      ['#! /bin/sh\n', null],
+      ['#!/bin/sh -e\n', null],
+      ['#!/usr/local/bin/zsh\n', null],
+      ['#!/bin/dash\n', null],
+      ['#!/bin/ksh\n', null],
+      ['#!/usr/bin/env python3\n', 'python3'],
+      ['#!/usr/bin/env node\n', 'node'],
+      ['#!/usr/bin/python3\n', 'python3'],
+      ['#!/usr/bin/env -i bash\n', null],
+      ['#!/usr/bin/env FOO=1 sh\n', null],
+      ['#!/usr/bin/env -u FOO bash\n', 'env -u FOO bash'],
+      ['#!/usr/bin/env\n', 'env'],
+      ['#!/usr/bin/env -S\n', 'env -S'],
+      ['#!\n', null],
+      ['#!/bin/sh\r\nnpm test\r\n', null],
+      ['#!/usr/bin/env python3\r\n', 'python3'],
+      ['echo hi\n', null],
+      ['', null],
+      ['\x7fELF\x02\x01\x01\x00rest', ''],
+      ['#!/bin/bash5\n', 'bash5'],
+      ['#!/bin/SH\n', 'SH'],
+      ['#!\t/bin/sh\n', null],
+      ['#!/usr/bin/env\tbash\n', null],
+      ['#!/bin/ash\n', 'ash'],
+      ['#!/bin/mksh\n', 'mksh'],
+      ['#!/usr/bin/env pwsh\n', 'pwsh'],
+      ['#!/usr/bin/perl -w\n', 'perl'],
+      ['\xef\xbb\xbf#!/bin/sh\n', null],
+      ['#!/opt/b\xe9/py\xe9\n', 'py?'],
+      ['#!/bin/', '/bin/'],
+      ['#!/bin/sh', null],
+      ['#!/usr/bin/env - sh\n', null],
+      ['#!/usr/bin/env -i - bash\n', null],
+      ['#!/usr/bin/env -i -i zsh\n', null],
+      ['#!/usr/bin/env FOO=1 BAR=2 dash\n', null],
+      ['#!/usr/bin/env -i FOO=1 ksh\n', null],
+      ['#!/usr/bin/env - FOO=1 sh\n', null],
+      ['#!/usr/bin/env /bin/sh\n', null],
+      ['#!/usr/bin/env -i python3\n', 'python3'],
+      ['#!/usr/bin/env FOO=1 -i sh\n', 'env FOO=1 -i sh'],
+      ['#!/usr/bin/env - -i sh\n', 'env - -i sh'],
+      ['#!/usr/bin/env =x sh\n', '=x'],
+      ['#!/usr/bin/env -i\n', 'env -i'],
+      ['#!/usr/bin/env FOO=1\n', 'env FOO=1'],
+      ['#!/usr/bin/env -S b\xe9sh\n', 'env -S b?sh'],
+      ['#!/usr/bin/env -Sbash -e\n', 'env -Sbash -e'],
+   ];
+   // A shell named as the argument of an `env` option is never read as the interpreter:
+   // every such line is refused, reported as `env` and every word after it.
+   const shells = ['sh', 'bash', 'dash', 'ksh', 'zsh'];
+   const options = ['-u', '-C', '-P', '-S', '-a', '--unset', '--chdir', '--split-string', '--argv0'];
+   const optionLines: string[] = [];
+   for (const opt of options) for (const sh of shells) optionLines.push(`#!/usr/bin/env ${opt} ${sh} python3`);
+   for (const sh of shells) {
+      optionLines.push(
+         `#!/usr/bin/env -S -u ${sh} python3`,
+         `#!/usr/bin/env -i -u ${sh} python3`,
+         `#!/usr/bin/env -iu ${sh} python3`,
+         `#!/usr/bin/env -u${sh} python3`,
+         `#!/usr/bin/env --unset=${sh} python3`,
+         `#!/usr/bin/env - -u ${sh} python3`,
+         `#!/usr/bin/env FOO=1 -u ${sh} python3`,
+         `#!/usr/bin/env -v -u ${sh} python3`,
+         `#!/usr/bin/env -- ${sh}`,
+         `#!/usr/bin/env -0 ${sh}`,
+      );
+   }
+   for (const line of optionLines) cases.push([`${line}\n`, `env ${line.slice('#!/usr/bin/env '.length)}`]);
+   assert.equal(cases.length, 145);
+   const { dir, hook } = committedHook('leji-hook-interpreter-', '');
+   for (const [text, interpreter] of cases) {
+      const label = JSON.stringify(text.split('\n')[0]);
+      const bytes = Buffer.from(text, 'latin1');
+      fs.writeFileSync(hook, bytes);
+      const r = ensureLocalHook(dir, ['leji']);
+      if (interpreter === null) {
+         assert.equal(r.action, 'updated', label);
+         assert.equal(r.managed, 'block', label);
+      } else {
+         assert.equal(r.action, 'manual', label);
+         assert.equal(r.reason, 'non-shell-hook', label);
+         assert.equal(r.interpreter, interpreter, label);
+         assert.deepEqual(fs.readFileSync(hook), bytes, `${label} is left byte for byte`);
+      }
+   }
+});
+
+test(
+   'ci --hooks: after the merge the gates run first, and a failing check of the hook still fails it',
+   {
+      skip: !HAS_SH,
+   },
+   () => {
+      // The block runs the plain `leji` on PATH, so that PATH is this test's: a stub ahead
+      // of everything else, logging its arguments and exiting as told. A hook's exit
+      // status is the commit's verdict.
+      const bin = tmpdir('leji-hook-stub-');
+      const log = path.join(bin, 'calls.log');
+      fs.writeFileSync(path.join(bin, 'leji'), '#!/bin/sh\necho "$*" >> "$STUB_LOG"\nexit "$STUB_EXIT"\n', {
+         mode: 0o755,
+      });
+      const { dir, hook } = committedHook('leji-hook-commit-', '');
+      const mergedHook = (own: string): void => {
+         fs.writeFileSync(hook, own);
+         assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated', own);
+      };
+      const runHook = (stubExit: number): { status: number | null; calls: string[] } => {
+         fs.writeFileSync(log, '');
+         const run = spawnSync('sh', [hook], {
+            cwd: dir,
+            encoding: 'utf8',
+            env: {
+               ...process.env,
+               PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
+               STUB_LOG: log,
+               STUB_EXIT: String(stubExit),
+            },
+         });
+         return {
+            status: run.status,
+            calls: fs
+               .readFileSync(log, 'utf8')
+               .split('\n')
+               .filter((l) => l !== ''),
+         };
+      };
+      // Both gates pass, and the hook's own failing check still fails it.
+      mergedHook('#!/bin/sh\nfalse\n');
+      let run = runHook(0);
+      assert.notEqual(run.status, 0, 'a failing check still fails the hook');
+      assert.deepEqual(run.calls, ['validate', 'index --check']);
+      // A hook that ends in `exit 0` does not hide the gates behind it.
+      mergedHook('#!/bin/sh\necho mine\nexit 0\n');
+      run = runHook(1);
+      assert.notEqual(run.status, 0, 'a failing gate fails the hook');
+      assert.deepEqual(run.calls, ['validate'], 'the first failing gate stops it');
+      run = runHook(0);
+      assert.equal(run.status, 0);
+      assert.deepEqual(run.calls, ['validate', 'index --check']);
+      // `exec` hands the process over, so the gates have to have run before it.
+      mergedHook("#!/bin/sh\nexec sh -c 'exit 0'\n");
+      run = runHook(1);
+      assert.notEqual(run.status, 0);
+      assert.deepEqual(run.calls, ['validate']);
+   },
+);
 
 test('ci: local-first CI variant when the repo declares @leji-org/leji', () => {
    const dir = gitSeedExample('leji-ci-local-');
@@ -3854,7 +5432,7 @@ test('ci: npx @1 fallback when no package.json (or an unparseable one) declares 
    assert.match(gl, /- npx -y @leji-org\/leji@1 validate/);
 });
 
-test('ci: package.json parsing — BOM is stripped and detected; an array field is ignored', () => {
+test('ci: package.json parsing: BOM is stripped and detected; an array field is ignored', () => {
    // A BOM-prefixed valid manifest still detects the declared dep (local-first).
    const bomDir = gitSeedExample('leji-ci-bom-');
    fs.writeFileSync(

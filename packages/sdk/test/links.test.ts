@@ -53,12 +53,37 @@ test('valid-links: every spelling, its resolved path, and its line', () => {
    ]);
 });
 
+// The CRLF document's links: the inline link, then one reference definition per form,
+// each read without the carriage return that ends its line.
+const CRLF_TRIPLES: [string, string | null, number][] = [
+   ['overview.md', 'docs/domain/overview.md', 6],
+   ['overview.md', 'docs/domain/overview.md', 16],
+   ['dir/with space.md', 'docs/domain/dir/with space.md', 17],
+   ['../boot-profile.md', 'docs/boot-profile.md', 18],
+   ['dir/README.md', 'docs/domain/dir/README.md', 19],
+   ['/decisions/0001-adopt-leji.md', 'docs/decisions/0001-adopt-leji.md', 20],
+   ['diagram.svg', 'docs/domain/diagram.svg', 21],
+];
+
 test('valid-links: a code span and a fenced block are code, CRLF terminators included', () => {
    const crlf = fs.readFileSync(path.join(fixture('valid-links'), 'docs/domain/crlf.md'), 'utf8');
    assert.ok(crlf.includes('\r\n'), 'the fixture is stored with CRLF line endings');
-   assert.deepEqual(triples(fixture('valid-links'), 'docs/domain/crlf.md'), [
-      ['overview.md', 'docs/domain/overview.md', 6],
-   ]);
+   assert.deepEqual(triples(fixture('valid-links'), 'docs/domain/crlf.md'), CRLF_TRIPLES);
+});
+
+test('valid-links: the CRLF document with LF line endings reads the same links', () => {
+   const crlf = fs.readFileSync(path.join(fixture('valid-links'), 'docs/domain/crlf.md'), 'utf8');
+   assert.deepEqual(
+      scanLinks(crlf.replaceAll('\r\n', '\n')).map((l) => [l.target, l.line]),
+      CRLF_TRIPLES.map(([target, , line]) => [target, line]),
+   );
+});
+
+test('a carriage return ending the text, with no line feed after it, stays in the destination', () => {
+   assert.deepEqual(
+      scanLinks('[x]: a.md\r').map((l) => [l.target, l.line]),
+      [['a.md\r', 1]],
+   );
 });
 
 test('invalid-link-split-line: `](` split across a line break is not a link', () => {

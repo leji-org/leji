@@ -1,13 +1,15 @@
 import * as crypto from 'node:crypto';
-import * as fs from 'node:fs';
+import fs from '../lib/diskfs.js';
 import * as path from 'node:path';
 import { type Finding, finding } from '../lib/findings.js';
 import { guardRoot, isFile, resolvedWithinRoot, verifiedTargetRead, writeFileGuarded } from '../lib/fsx.js';
 import { gitLastModified, gitToplevel } from '../lib/git.js';
+import { readReviewAfter } from '../lib/horizon.js';
 import { duplicateIdFindings, scanCategories } from '../lib/layer.js';
 import { type Manifest, effectiveIndexPath } from '../lib/manifest.js';
 import { SDK_VERSION, SUPPORTED_LINES, schemaErrors } from '../lib/schemas.js';
 import { byteCompare } from '../lib/text.js';
+import { jsonText, shownName } from '../lib/diskname.js';
 
 /** One artifact's entry in the generated context index. */
 export interface IndexEntry {
@@ -70,14 +72,39 @@ function slugify(stem: string): string {
       .replace(/^-+|-+$/g, '');
 }
 
-function firstHeading(body: string): string | null {
-   const m = /^#\s+(.+)$/m.exec(body);
+/** The document's first heading: a line that is `#`, then whitespace, then text, read
+ * to the end of that line and trimmed. Whitespace here is JavaScript's `\s` without
+ * its line terminators, so the match never crosses a line break, and the text must
+ * start on a non-whitespace character, so a `#` line with nothing after it is not a
+ * heading and the next qualifying line decides. What this returns is never empty. */
+export function firstHeading(body: string): string | null {
+   const m = /^#[^\S\n\r\u2028\u2029]+(\S.*)$/m.exec(body);
    return m ? m[1].trim() : null;
 }
 
-function contentHash(root: string, relPath: string): string {
-   const buf = fs.readFileSync(path.join(root, relPath));
+/** A document's bytes as its content hash takes them: each CRLF read as LF. A checkout
+ * that converts line endings hands back with CRLF a document committed with LF, and it
+ * is the same document, so it has to hash the same on every checkout. Only the pair is
+ * read this way: a carriage return with no line feed directly after it stays, and so
+ * does every other byte. The bytes are never decoded, so a file that is not valid
+ * UTF-8 is read by the same rule; latin1 maps each byte to one character and back. */
+function crlfAsLf(buf: Buffer): Buffer {
+   return Buffer.from(buf.toString('latin1').replaceAll('\r\n', '\n'), 'latin1');
+}
+
+function sha16(buf: Buffer): string {
    return 'sha256:' + crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+}
+
+/** The content hash the index stores, and the hash of the bytes exactly as read. The
+ * second is only matched, by the carry across a move: it is the hash earlier releases
+ * stored for a document that had CRLF. The two are one value when the document has no
+ * CRLF. */
+function contentHash(root: string, relPath: string): { hash: string; raw: string } {
+   const buf = fs.readFileSync(path.join(root, relPath));
+   const lf = crlfAsLf(buf);
+   const hash = sha16(lf);
+   return { hash, raw: lf.length === buf.length ? hash : sha16(buf) };
 }
 
 function str(v: unknown): string | undefined {
@@ -98,7 +125,8 @@ function strArray(v: unknown): string[] | undefined {
  * destination again on its own. */
 export function loadStoredIndex(root: string, manifest: Manifest): ContextIndex | null {
    const rel = effectiveIndexPath(manifest);
-   const read = verifiedTargetRead(guardRoot(root), path.join(root, rel), null);
+   const rootReal = guardRoot(root);
+   const read = verifiedTargetRead(rootReal, path.join(rootReal, rel), null);
    if (read.status !== 'regular') return null;
    let data: unknown;
    try {
@@ -112,8 +140,11 @@ export function loadStoredIndex(root: string, manifest: Manifest): ContextIndex 
 
 /**
  * Generate the context index from the tree. Id stability priority: frontmatter
- * `id`, stored id for the same path, stored id for the same contentHash (a pure
- * move), then a filename slug (de-collided with the parent directory).
+ * `id`, stored id for the same path, stored id of the one entry whose path is gone
+ * that this document's content matches, when no other document's content matches
+ * that entry alone (a pure move), then a filename slug, de-collided with the parent
+ * directory and then a number against the ids already given and every id not taken
+ * from a file name.
  */
 export function generateIndex(root: string, manifest: Manifest): IndexResult {
    const findings: Finding[] = [];
@@ -121,42 +152,73 @@ export function generateIndex(root: string, manifest: Manifest): IndexResult {
    findings.push(...scan.findings);
    const docs = scan.docs;
    const stored = loadStoredIndex(root, manifest);
+   const currentPaths = new Set(docs.map((d) => d.relPath));
    const storedByPath = new Map<string, IndexEntry>();
-   // Carry an id by content-hash only when the hash maps to exactly one stored entry:
-   // byte-identical documents share a hash, so a carry would misattribute an id.
-   const hashEntries = new Map<string, IndexEntry[]>();
+   // A document at a new path may take the id of a stored entry whose path is gone, when
+   // it holds that entry's content: a pure move. An entry whose path is still in the
+   // context layer keeps its id there, so it is never a candidate, and a copy gets an id
+   // of its own.
+   const vanishedByHash = new Map<string, IndexEntry[]>();
    for (const entry of stored?.entries ?? []) {
       storedByPath.set(entry.path, entry);
-      if (entry.contentHash) {
-         const arr = hashEntries.get(entry.contentHash) ?? [];
+      if (entry.contentHash && !currentPaths.has(entry.path)) {
+         const arr = vanishedByHash.get(entry.contentHash) ?? [];
          arr.push(entry);
-         hashEntries.set(entry.contentHash, arr);
+         vanishedByHash.set(entry.contentHash, arr);
       }
    }
-   const storedByHash = new Map<string, IndexEntry>();
-   for (const [h, arr] of hashEntries) if (arr.length === 1) storedByHash.set(h, arr[0]);
+   // A document matches a gone entry by its hash, or by the hash of its bytes as read,
+   // the hash earlier releases stored for a document that had CRLF. Neither match wins:
+   // a document whose content matches two gone entries is ambiguous, and so is one gone
+   // entry that two documents would each take, so neither is carried. Every document is
+   // matched before any id is given, so the answer does not depend on the order the
+   // documents come in.
+   const hashes = docs.map((d) => contentHash(root, d.relPath));
+   const movedFrom = docs.map((d, i): IndexEntry | undefined => {
+      if (storedByPath.has(d.relPath)) return undefined;
+      const found = new Set([
+         ...(vanishedByHash.get(hashes[i].hash) ?? []),
+         ...(vanishedByHash.get(hashes[i].raw) ?? []),
+      ]);
+      return found.size === 1 ? [...found][0] : undefined;
+   });
+   const claims = new Map<IndexEntry, number>();
+   for (const e of movedFrom) if (e) claims.set(e, (claims.get(e) ?? 0) + 1);
+   // Every id that is not taken from a file name is known before any id is given: a
+   // frontmatter `id`, the stored id at a document's own path, and the id the carry gives.
+   // They are reserved, so a document that takes its file name's id never takes one another
+   // document holds, whichever of the two comes first.
+   const reserved = new Set<string>();
+   for (const [i, d] of docs.entries()) {
+      const moved = movedFrom[i];
+      const carried = storedByPath.get(d.relPath) ?? (moved && claims.get(moved) === 1 ? moved : undefined);
+      const held = str(d.frontmatter?.id) ?? str(carried?.id);
+      if (held) reserved.add(held);
+   }
 
    const inGit = gitToplevel(root) !== null;
    const today = new Date().toISOString().slice(0, 10);
    const used = new Map<string, string>();
    const entries: IndexEntry[] = [];
 
-   for (const doc of docs) {
+   for (const [i, doc] of docs.entries()) {
       const fm = doc.frontmatter ?? {};
-      const hash = contentHash(root, doc.relPath);
-      const carried = storedByPath.get(doc.relPath) ?? storedByHash.get(hash);
+      const { hash } = hashes[i];
+      const moved = movedFrom[i];
+      const carried = storedByPath.get(doc.relPath) ?? (moved && claims.get(moved) === 1 ? moved : undefined);
 
       let id = str(fm.id) ?? carried?.id;
       if (!id) {
          const stem = path.posix.basename(doc.relPath).replace(/\.md$/, '');
          id = slugify(stem);
-         if (used.has(id)) {
+         // A file-name id gives way to an id already given and to one reserved above.
+         if (used.has(id) || reserved.has(id)) {
             const parent = slugify(path.posix.basename(path.posix.dirname(doc.relPath)));
             id = parent ? `${parent}-${id}` : id;
          }
          let candidate = id;
          let n = 2;
-         while (used.has(candidate)) candidate = `${id}-${n++}`;
+         while (used.has(candidate) || reserved.has(candidate)) candidate = `${id}-${n++}`;
          id = candidate;
       }
       if (!ID_PATTERN.test(id)) {
@@ -172,7 +234,10 @@ export function generateIndex(root: string, manifest: Manifest): IndexResult {
       const entry: IndexEntry = {
          id,
          path: doc.relPath,
-         title: str(fm.title) ?? firstHeading(doc.body) ?? path.posix.basename(doc.relPath).replace(/\.md$/, ''),
+         title:
+            str(fm.title) ??
+            firstHeading(doc.body) ??
+            (path.posix.basename(doc.relPath).replace(/\.md$/, '') || path.posix.basename(doc.relPath)),
          category: doc.category,
          kind: doc.kind,
       };
@@ -190,19 +255,19 @@ export function generateIndex(root: string, manifest: Manifest): IndexResult {
       if (owners) entry.owners = owners;
       entry.lastModified = (inGit ? gitLastModified(root, doc.relPath) : null) ?? today;
       entry.contentHash = hash;
-      const freshness = fm.freshness as { reviewAfter?: unknown } | undefined;
-      const reviewAfter = str(freshness?.reviewAfter);
+      const reviewAfter = readReviewAfter(fm).horizon;
       if (reviewAfter) entry.freshness = { reviewAfter };
       const links = strArray(fm.links);
       if (links) entry.links = links;
       entries.push(entry);
    }
 
-   // Id churn: a stored id whose path is gone and that didn't reappear has vanished
-   // (move + edit in one change set with no frontmatter `id` mints a fresh slug).
-   // Inbound references now dangle; warn. A frontmatter `id` makes ids move-proof.
+   // Id churn: a stored id whose path is gone and that didn't reappear has vanished: its
+   // document was removed, or moved with no frontmatter `id` and not carried, because its
+   // content, as it is and with each CRLF read as LF, matched no gone entry, or more than
+   // one, or another moved document matched that entry alone. Inbound references now
+   // dangle; warn. A frontmatter `id` makes ids move-proof.
    const newIds = new Set(entries.map((e) => e.id));
-   const currentPaths = new Set(docs.map((d) => d.relPath));
    for (const entry of stored?.entries ?? []) {
       if (!currentPaths.has(entry.path) && !newIds.has(entry.id)) {
          findings.push(
@@ -244,16 +309,17 @@ function comparable(entry: IndexEntry): Omit<IndexEntry, 'lastModified'> {
    return rest;
 }
 
-/** Key-order-insensitive serialization, mirrored by the Python SDK. */
+/** Key-order-insensitive serialization, mirrored by the Python SDK. A name read from
+ * disk is serialized as the index writes it. */
 export function stableStringify(value: unknown): string {
    if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
    if (value !== null && typeof value === 'object') {
       const keys = Object.keys(value as Record<string, unknown>).sort();
       return `{${keys
-         .map((k) => `${JSON.stringify(k)}:${stableStringify((value as Record<string, unknown>)[k])}`)
+         .map((k) => `${jsonText(k)}:${stableStringify((value as Record<string, unknown>)[k])}`)
          .join(',')}}`;
    }
-   return JSON.stringify(value);
+   return jsonText(value);
 }
 
 /**
@@ -263,12 +329,14 @@ export function stableStringify(value: unknown): string {
 export function checkIndex(root: string, manifest: Manifest): IndexResult {
    const rel = effectiveIndexPath(manifest);
    const findings: Finding[] = [];
-   if (!isFile(path.join(root, rel))) {
-      findings.push(finding('index-required', 'error', `index ${rel} does not exist; run \`leji index\``, rel));
-      return { index: null, findings, stale: true };
-   }
+   // Containment first: an index linked out of the tree is the escape even when its
+   // target is missing, never an index to regenerate in place.
    if (!resolvedWithinRoot(path.resolve(root), path.join(root, rel))) {
       findings.push(finding('artifact-parse', 'error', `artifact ${rel} resolves outside the layer root`, rel));
+      return { index: null, findings, stale: true };
+   }
+   if (!isFile(path.join(root, rel))) {
+      findings.push(finding('index-required', 'error', `index ${rel} does not exist; run \`leji index\``, rel));
       return { index: null, findings, stale: true };
    }
 
@@ -300,9 +368,13 @@ export function checkIndex(root: string, manifest: Manifest): IndexResult {
       findings.push(...regenErrors);
       return { index: stored, findings, stale: true };
    }
+   // Both sides in the order of the path as the index shows it, stably, so two names
+   // shown alike keep the order they were written in.
    const want = stableStringify({
       rootPath: regen.index!.rootPath,
-      entries: regen.index!.entries.map(comparable),
+      entries: [...regen.index!.entries]
+         .sort((a, b) => byteCompare(shownName(a.path), shownName(b.path)))
+         .map(comparable),
       mounts: regen.index!.mounts ?? [],
    });
    const got = stableStringify({
@@ -399,7 +471,7 @@ export function serializeIndex(index: ContextIndex): string {
       entries: index.entries.map(orderedEntry),
    };
    if (index.mounts && index.mounts.length > 0) out.mounts = index.mounts.map(orderedMount);
-   return JSON.stringify(out, null, 2) + '\n';
+   return jsonText(out, 2) + '\n';
 }
 
 /** Generate and write the index to the effective path. */
@@ -412,7 +484,7 @@ export function writeIndex(root: string, manifest: Manifest): IndexResult {
       return result;
    }
    if (result.index) {
-      const abs = path.join(root, rel);
+      const abs = path.join(guardRoot(root), rel);
       // The write chokepoint judges the RESOLVED destination immediately before the
       // write, catching a symlinked ancestor before anything is created under it.
       if (!writeFileGuarded(guardRoot(root), abs, null, serializeIndex(result.index)).ok) {

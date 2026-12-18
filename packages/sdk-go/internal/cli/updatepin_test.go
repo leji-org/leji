@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -1170,10 +1171,11 @@ func TestUpdatePinHydrateOverThatSourceNamesTheActAndLeavesTheRowUnchanged(t *te
 }
 
 // TestHydrateWitnessThatWillNotPublishEmitsTheSecondWitnessClass is the CLI half of
-// `internal/mounts`' reference-transaction test: the witness act's second frozen
-// failure class, seen as the bytes `mounts hydrate --json` emits. A
-// `reference-transaction` hook lets the tracking ref arrive and then refuses the
-// canonical ref's swap, the way a lock, a permission error or a full disk does.
+// `internal/mounts`' witness test: the witness act's failure to publish a tracking ref
+// that arrived, seen as the bytes `mounts hydrate --json` emits. The tracking ref
+// arrives, and a lock file already standing at the canonical ref refuses its swap, as a
+// lock, a permission error or a full disk does. No hook runs on the resolver's git
+// commands, so the lock is the failure.
 func TestHydrateWitnessThatWillNotPublishEmitsTheSecondWitnessClass(t *testing.T) {
 	dir := t.TempDir()
 	sibling := filepath.Join(dir, "sibling")
@@ -1187,16 +1189,16 @@ func TestHydrateWitnessThatWillNotPublishEmitsTheSecondWitnessClass(t *testing.T
 	buildStore(t, host, sibling, storeSpec{Pin: &pin})
 	store := storePath(t, host)
 	witnessRef := mounts.WitnessRefFor(acmeIdentity(t), "refs/heads/main")
-	hooks := filepath.Join(store, "hooks")
-	if err := os.MkdirAll(hooks, 0o755); err != nil {
+	// Git takes no ref whose lock file is already there; every other ref (the fetched
+	// temporary, the pin ref) is untouched.
+	lock := filepath.Join(store, filepath.FromSlash(witnessRef)+".lock")
+	if err := os.MkdirAll(filepath.Dir(lock), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Each stdin line is "<old> <new> <ref>"; every other ref (the fetched temporary,
-	// the pin ref) passes through untouched.
-	script := "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\ngrep -q \" " + witnessRef + "$\" || exit 0\nexit 1\n"
-	if err := os.WriteFile(filepath.Join(hooks, "reference-transaction"), []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(lock, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	defer os.Remove(lock)
 	var code int
 	var stdout string
 	withSourceRoutedTo(t, sibling, func() {
@@ -1449,5 +1451,129 @@ func TestUpdatePinHelpExitsZeroAndNamesNoNetworkDestination(t *testing.T) {
 		if strings.Contains(lower, banned) {
 			t.Fatalf("help must not mention %q", banned)
 		}
+	}
+}
+
+// --- a mount name holding control characters ----------------------------------
+// Text output writes U+0000 to U+001F, U+007F and U+0080 to U+009F as escapes, in the
+// form `--json` uses; the document itself carries the exact name.
+
+const (
+	// upKinds is a mount name holding one control character of each kind text output
+	// writes.
+	upKinds      = "acme\x1b[2J\tname\nline\x7f\u009bcontext"
+	upKindsShown = `acme\u001b[2J\tname\nline\u007f\u009bcontext`
+)
+
+// upNamedScaffold is the warn-update-pin scaffold pinned at pin, its store's witness at
+// oidB, with its mount renamed to name and the manifest's text then given to edit.
+func upNamedScaffold(t *testing.T, name, pin string, edit func(text string) string) string {
+	t.Helper()
+	dir := t.TempDir()
+	sibling := filepath.Join(dir, "sibling")
+	host := filepath.Join(dir, "host")
+	buildAcmeSibling(t, sibling)
+	copyFixture(t, "warn-update-pin", host)
+	repin(t, host, pin, false)
+	witnessRef, witnessOid := "refs/heads/main", oidB
+	buildStore(t, host, sibling, storeSpec{Pin: &pin, WitnessRef: &witnessRef, WitnessOid: &witnessOid})
+	mp := filepath.Join(host, "leji.json")
+	raw, err := os.ReadFile(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Replace(string(raw), `"name": "product-context"`, `"name": `+jsonString(t, name), 1)
+	if edit != nil {
+		text = edit(text)
+	}
+	if err := os.WriteFile(mp, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return host
+}
+
+// upCaptured is the CLI in process, both streams captured as lines.
+func upCaptured(t *testing.T, argv ...string) (int, []string, []string) {
+	t.Helper()
+	code, stdout, stderr := captureRun(t, argv)
+	lines := func(text string) []string {
+		if text == "" {
+			return nil
+		}
+		return strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	}
+	return code, lines(stdout), lines(stderr)
+}
+
+func TestTheUpdatePinLinesAMountNameHoldingControlCharactersPrintsThemAsEscapes(t *testing.T) {
+	host := upNamedScaffold(t, upKinds, oidA, nil)
+	report := upKindsShown + " @ " + oidA[:12] + " → " + oidB[:12] + " · pin: behind (behind 1, ahead 0) · " +
+		"via managed-store (last observed witness; run with --fetch to observe the source)"
+	code, out, errs := upCaptured(t, "mounts", "update-pin", upKinds, "--dry-run", "--root", host)
+	want := []string{report, "Would update leji.json: " + upKindsShown + " pin " + oidA[:12] + " → " + oidB[:12] + " (dry run)"}
+	if !slices.Equal(out, want) || code != 0 {
+		t.Fatalf("exit %d\ngot  %q\nwant %q", code, out, want)
+	}
+	held := withControl(append(out, errs...))
+	code, out, errs = upCaptured(t, "mounts", "update-pin", upKinds, "--root", host)
+	want = []string{report, "Updated leji.json: " + upKindsShown + " pin " + oidA[:12] + " → " + oidB[:12]}
+	if len(out) < 2 || !slices.Equal(out[:2], want) || code != 0 {
+		t.Fatalf("exit %d\ngot  %q\nwant %q", code, out, want)
+	}
+	held = append(held, withControl(append(out, errs...))...)
+	if len(held) > 0 {
+		t.Fatalf("lines holding a control character: %q", held)
+	}
+	// The document carries the name exactly.
+	code, stdout, _ := captureRun(t, []string{"mounts", "update-pin", upKinds, "--json", "--root", host})
+	var doc struct {
+		Mount struct {
+			Name string `json:"name"`
+		} `json:"mount"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatalf("parse --json: %v\n%s", err, stdout)
+	}
+	if doc.Mount.Name != upKinds || code != 0 {
+		t.Fatalf("exit %d, name %q", code, doc.Mount.Name)
+	}
+}
+
+func TestTheUpdatePinWriteErrorAMountNameHoldingControlCharactersPrintsThemAsEscapes(t *testing.T) {
+	// A repeated `pin` member on the mount: the manifest parses, and the rewrite refuses
+	// the document, naming the mount.
+	pin := `"pin": "` + oidA + `"`
+	host := upNamedScaffold(t, upKinds, oidA, func(text string) string {
+		return strings.Replace(text, pin, pin+",\n        "+pin, 1)
+	})
+	code, out, errs := upCaptured(t, "mounts", "update-pin", upKinds, "--root", host)
+	want := []string{`leji: leji.json: duplicate key "pin" in mount "` + upKindsShown + `"`}
+	if !slices.Equal(errs, want) || len(out) != 0 || code != 2 {
+		t.Fatalf("exit %d\nstdout %q\ngot  %q\nwant %q", code, out, errs, want)
+	}
+}
+
+func TestTheRefusedLineReadsTheSameWhateverTheMountIsNamed(t *testing.T) {
+	// A refusal's sentence and detail are leji's own words: the line holds no name.
+	var lines [][]string
+	for _, name := range []string{"product-context", upKinds} {
+		host := upNamedScaffold(t, name, oidS, nil)
+		code, out, _ := upCaptured(t, "mounts", "update-pin", name, "--root", host)
+		if code != 1 {
+			t.Fatalf("%q: exit %d", name, code)
+		}
+		var refused []string
+		for _, l := range out {
+			if strings.HasPrefix(l, "Refused: ") {
+				refused = append(refused, l)
+			}
+		}
+		lines = append(lines, refused)
+	}
+	if len(lines[0]) != 1 || !slices.Equal(lines[1], lines[0]) {
+		t.Fatalf("%q", lines)
+	}
+	if controlCharacter.MatchString(lines[1][0]) {
+		t.Fatalf("the line holds a control character: %q", lines[1][0])
 	}
 }

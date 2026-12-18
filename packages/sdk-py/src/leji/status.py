@@ -5,10 +5,10 @@ from __future__ import annotations
 import posixpath
 from dataclasses import dataclass, field
 
+from .diskname import name_key
 from .fsx import join_under_root, strip_slash, under_path, walk_tree
 from .indexgen import load_stored_index
 from .layer import resolve_category_assignments_with_skips
-from .mounts import SelfProjection, self_projection
 from .manifest import (
     CATEGORY_IDS,
     Manifest,
@@ -16,6 +16,7 @@ from .manifest import (
     effective_changelog_path,
     effective_index_path,
 )
+from .mounts import SelfProjection, self_projection
 
 
 @dataclass
@@ -82,9 +83,12 @@ def _unindexed_in(root: str, manifest: Manifest, governed: set[str]) -> list[str
     assignments pass them in rather than resolving the tree twice."""
     root_dir = strip_slash(manifest["rootPath"]) or "."
     return sorted(
-        rel
-        for rel in walk_tree(root, root_dir)
-        if rel not in governed and not _is_chrome(manifest, rel)
+        (
+            rel
+            for rel in walk_tree(root, root_dir)
+            if rel not in governed and not _is_chrome(manifest, rel)
+        ),
+        key=name_key,
     )
 
 
@@ -132,7 +136,7 @@ def status_report(root: str, manifest: Manifest) -> StatusReport:
     # The symmetric drift direction: governed on disk, absent from the stored
     # index (all governed paths when the index has never been generated).
     stored_paths = {e.get("path") for e in (stored or {}).get("entries", [])}
-    pending = sorted(p for p in governed if p not in stored_paths)
+    pending = sorted((p for p in governed if p not in stored_paths), key=name_key)
 
     shadowed = sorted(
         (ShadowedSelector(index_file=index_rel, path=path) for index_rel, path in shadowed_pairs),
@@ -141,7 +145,7 @@ def status_report(root: str, manifest: Manifest) -> StatusReport:
 
     skipped_readmes = sorted(
         (ShadowedSelector(index_file=index_rel, path=path) for index_rel, path in skipped_pairs),
-        key=lambda s: (s.index_file, s.path),
+        key=lambda s: (s.index_file, name_key(s.path)),
     )
 
     return StatusReport(

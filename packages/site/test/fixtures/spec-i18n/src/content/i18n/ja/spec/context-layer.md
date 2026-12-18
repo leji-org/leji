@@ -6,10 +6,28 @@ source: 111111111111111111111111111111111111111f
 
 Placeholder body for the context-layer document. Not a translation and not the specification.
 
-## Requirements
+A same-page link to [the requirements](#requirements), which the anchors check resolves.
 
-A heading every document repeats, so the one-page view has to namespace its ids.
+## Placeholder heading 1
 
-### A nested heading
+Placeholder text under it.
 
-Text under it, to give the outline a third level.
+## Placeholder heading 2
+
+Placeholder text under it.
+
+## Placeholder heading 3
+
+Placeholder text under it.
+
+## Placeholder heading 4
+
+Placeholder text under it.
+
+## Placeholder heading 5
+
+Placeholder text under it.
+
+## Placeholder heading 6
+
+Placeholder text under it.

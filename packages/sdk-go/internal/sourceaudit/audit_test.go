@@ -56,6 +56,8 @@ var mutators = map[string]map[string]bool{
 		// The raw gate: a syscall assembled by number can be any of the above, and
 		// nothing below this line can tell which. Each caller is named and reasoned.
 		"Syscall", "Syscall6", "SyscallN", "RawSyscall", "RawSyscall6",
+		// Windows' open, which can create or truncate a file by the flags it is handed.
+		"CreateFile",
 	),
 }
 
@@ -82,7 +84,7 @@ var allowedWrites = map[string]string{
 	"internal/fsx/fsx.go#RenameGuarded":           "the chokepoint itself: the guarded rename, both ends judged",
 	"internal/fsx/fsx.go#ChmodGuarded":            "the chokepoint itself: the guarded mode change",
 	"internal/fsx/fsx.go#OpenWriteGuarded":        "the chokepoint itself: the guarded destination descriptor",
-	"internal/fsx/fsx.go#WriteFileAtomicGuarded":  "the chokepoint itself: temp sibling plus rename, both ends judged",
+	"internal/fsx/fsx.go#WriteFileAtomicGuarded":  "the chokepoint itself: its own temporary file, created exclusively in the destination's directory, then a rename",
 	"internal/mounts/mounts.go#ExtractProjection": "mounts per-entry protocol, under a store root the chokepoint established",
 	"internal/mounts/mounts.go#publishCacheEntry": "mounts per-entry protocol: sidecar, marker, publish-by-rename, staging clear",
 	"internal/mounts/mounts.go#HydrateMounts":     "mounts per-entry protocol: clears its own established staging directory",
@@ -91,12 +93,16 @@ var allowedWrites = map[string]string{
 	"internal/commands/init/init.go#AdoptLayer":   "root bootstrap: creates the selected root before any repository root exists",
 	"internal/cli/tty_darwin.go#fdIsTTY":          "the raw syscall gate, for one read-only terminal ioctl (TIOCGETA); writes nothing",
 	"internal/cli/tty_linux.go#fdIsTTY":           "the raw syscall gate, for one read-only terminal ioctl (TCGETS); writes nothing",
+	"internal/fsx/walk_windows.go#finalNameAt":    "the root's own resolution: CreateFile asking no access (OPEN_EXISTING, backup semantics), then GetFinalPathNameByHandleW through a LazyProc; both read only, writes nothing",
+
+	"internal/mounts/mounts.go#createResolverFileExclusive": "the cache entry's own files: created exclusively, following nothing",
 }
 
 // The subprocess allow-list. A child process is outside every guard this SDK can
 // enforce, so each caller is named with what it runs and what it may write.
 var allowedSubprocesses = map[string]string{
 	"internal/git/git.go#run":                                  "read-only git queries (log, ls-files, status) in the host repository",
+	"internal/git/git.go#Answer":                               "read-only `git rev-parse --show-toplevel`, its standard error captured to read the answer",
 	"internal/mounts/mounts.go#runGitLimited":                  "the federation resolver: git init/fetch write ONLY into a store or cache root the chokepoint established, plus read-only queries",
 	"internal/commands/init/init.go#gitConfig":                 "read-only `git config --get`",
 	"internal/commands/init/init.go#hooksPathConfig":           "read-only `git -C root config core.hooksPath`",

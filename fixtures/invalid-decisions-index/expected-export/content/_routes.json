@@ -1,0 +1,18 @@
+{
+  "routes": [
+    "_404.md",
+    "_decisions.md",
+    "_manifest.md",
+    "_sidebar.md",
+    "boot-profile.md",
+    "context/decisions.md",
+    "context/domain.md",
+    "decisions/0001-adopt-leji.md",
+    "decisions/0002-weekly-review.md",
+    "decisions/0003-single-index-file.md",
+    "decisions/0004-index-file-per-area.md",
+    "decisions/0005-mangled-frontmatter.md",
+    "domain/overview.md",
+    "overview.md"
+  ]
+}

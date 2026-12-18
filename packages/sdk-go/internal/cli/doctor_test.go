@@ -1,12 +1,16 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // `leji doctor` end to end: the report `leji start` prints before it launches, as a
@@ -101,13 +105,15 @@ func TestDoctorJSONIsStartJSONApartFromCommand(t *testing.T) {
 
 func TestDoctorSeveralHostsBothComparisonsHoldAndTheUnresolvedFixIsStarts(t *testing.T) {
 	dir := startFixture(t, "node-declared", map[string]string{"leji": versionStub, "claude": "exit 1", "codex": "exit 1"})
+	// Run from the root itself, as a person in the clone would: the fixes stay bare.
+	chdirTo(t, dir)
 	_, startOut, _ := captureRun(t, []string{"start", "--root", dir})
 	doctorCode, doctorOut, _ := captureRun(t, []string{"doctor", "--root", dir})
 	if doctorCode != 1 {
 		t.Fatalf("doctor exit %d", doctorCode)
 	}
 	assertSameBlock(t, doctorOut, startOut)
-	if !strings.Contains(doctorOut, "\n        $ leji start --agent <name>\n") {
+	if !strings.Contains(doctorOut, "\n        $ leji start\n") {
 		t.Fatalf("unresolved fix:\n%s", doctorOut)
 	}
 
@@ -117,8 +123,69 @@ func TestDoctorSeveralHostsBothComparisonsHoldAndTheUnresolvedFixIsStarts(t *tes
 		t.Fatalf("documents differ beyond `command`:\n%s\n---\n%s", doctorJSON, startJSON)
 	}
 	for _, c := range decodeStart(t, doctorJSON).Checks {
-		if c.ID == "mcp" && (c.Status != "unresolved" || !slices.Equal(c.Fix, []string{"leji start --agent <name>"})) {
+		if c.ID == "mcp" && (c.Status != "unresolved" ||
+			!slices.Equal(c.Fix, []string{"leji start", "leji doctor --agent claude-code", "leji doctor --agent codex"})) {
 			t.Fatalf("mcp = %+v", c)
+		}
+	}
+}
+
+func TestDoctorRootFromAnotherDirectoryPrintsFixesThatNameThatRoot(t *testing.T) {
+	dir := startFixture(t, "node-declared", map[string]string{"leji": versionStub, "claude": "exit 1", "codex": "exit 1"})
+	chdirTo(t, t.TempDir())
+	fixes := []string{
+		"leji start --root " + dir,
+		"leji doctor --agent claude-code --root " + dir,
+		"leji doctor --agent codex --root " + dir,
+	}
+	code, out, _ := captureRun(t, []string{"doctor", "--json", "--root", dir})
+	if code != 1 {
+		t.Fatalf("doctor --json exit %d", code)
+	}
+	for _, c := range decodeStart(t, out).Checks {
+		if c.ID == "mcp" && (c.Status != "unresolved" || !slices.Equal(c.Fix, fixes)) {
+			t.Fatalf("mcp = %+v", c)
+		}
+	}
+	code, out, _ = captureRun(t, []string{"doctor", "--root", dir})
+	if code != 1 {
+		t.Fatalf("doctor exit %d", code)
+	}
+	for _, fix := range fixes {
+		if !strings.Contains(out, "$ "+fix+"\n") {
+			t.Fatalf("%s:\n%s", fix, out)
+		}
+	}
+}
+
+func TestDoctorRootHoldingASpaceIsSingleQuotedSoEachFixRunsAsPrinted(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a b")
+	seeded := startFixture(t, "node-declared", map[string]string{"leji": versionStub, "claude": "exit 1", "codex": "exit 1"})
+	if err := os.Rename(seeded, dir); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	chdirTo(t, t.TempDir())
+	fixes := []string{
+		"leji start --root '" + dir + "'",
+		"leji doctor --agent claude-code --root '" + dir + "'",
+		"leji doctor --agent codex --root '" + dir + "'",
+	}
+	code, out, _ := captureRun(t, []string{"doctor", "--json", "--root", dir})
+	if code != 1 {
+		t.Fatalf("doctor --json exit %d", code)
+	}
+	for _, c := range decodeStart(t, out).Checks {
+		if c.ID == "mcp" && (c.Status != "unresolved" || !slices.Equal(c.Fix, fixes)) {
+			t.Fatalf("mcp = %+v", c)
+		}
+	}
+	code, out, _ = captureRun(t, []string{"doctor", "--root", dir})
+	if code != 1 {
+		t.Fatalf("doctor exit %d", code)
+	}
+	for _, fix := range fixes {
+		if !strings.Contains(out, "$ "+fix+"\n") {
+			t.Fatalf("%s:\n%s", fix, out)
 		}
 	}
 }
@@ -323,9 +390,9 @@ func TestDoctorOnATerminalWithTwoHostsAndNoAgentPromptsForNothing(t *testing.T) 
 	if !strings.Contains(out, "\n  you   MCP server  pick one: Claude Code, Codex\n") {
 		t.Fatalf("mcp row:\n%s", out)
 	}
-	// The only subprocess a stub saw is the version probe: no host was picked, so no
-	// registration was queried, and nothing was registered or launched.
-	if got := recorded(t, log); !slices.Equal(got, []string{"shim --version"}) {
+	// With no host selected, each launchable host's own registration query runs
+	// after the version probe, and nothing is registered or launched.
+	if got := recorded(t, log); !slices.Equal(got, []string{"shim --version", "claude mcp get leji", "codex mcp get leji"}) {
 		t.Fatalf("calls = %q", got)
 	}
 }
@@ -358,5 +425,455 @@ func TestDoctorOnATerminalWithOneHostQueriesAndOffersNothingMore(t *testing.T) {
 	}
 	if after := treeSnapshot(t, dir); !slices.Equal(before, after) {
 		t.Fatal("the tree, .git included, changed")
+	}
+}
+
+// --- a pre-commit the repository already has ---------------------------------------
+// Mirrors the same group in doctor.test.ts.
+
+// withHook is an undeclared root whose committed hooks directory
+// (core.hooksPath=.githooks) holds this pre-commit.
+func withHook(t *testing.T, body string) (string, string) {
+	t.Helper()
+	dir := startFixture(t, "node-undeclared", map[string]string{"leji": versionStub})
+	cmd := exec.Command("git", "config", "core.hooksPath", ".githooks")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git config: %v (%s)", err, out)
+	}
+	hook := filepath.Join(dir, ".githooks", "pre-commit")
+	if err := os.MkdirAll(filepath.Dir(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hook, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir, hook
+}
+
+func readBack(t *testing.T, abs string) string {
+	t.Helper()
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestCIHooksMergesIntoTheRepositorysOwnPreCommitAndDoctorReadsItOK(t *testing.T) {
+	dir, hook := withHook(t, "#!/bin/sh\necho mine\n")
+	block := ciGolden(t, "husky-fallback.sh")
+	code, out, errs := captureRun(t, []string{"ci", "--hooks", "--root", dir})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errs)
+	}
+	want := "Merged leji hook block into .githooks/pre-commit (validate + index --check before every commit; remove the leji block to opt out).\n"
+	if !strings.HasPrefix(out, want) {
+		t.Fatalf("out:\n%s", out)
+	}
+	if got := readBack(t, hook); got != "#!/bin/sh\n"+block+"\necho mine\n" {
+		t.Fatalf("the block first, its own lines after:\n%s", got)
+	}
+	code, out, errs = captureRun(t, []string{"ci", "--hooks", "--root", dir})
+	if code != 0 || !strings.HasPrefix(out, "Hook block already current in .githooks/pre-commit") {
+		t.Fatalf("exit %d: %s\n%s", code, errs, out)
+	}
+	_, out, _ = captureRun(t, []string{"doctor", "--root", dir})
+	if !strings.Contains(out, "\n  ok    Git hook    runs leji checks before each commit: .githooks/pre-commit\n") {
+		t.Fatalf("doctor:\n%s", out)
+	}
+}
+
+func TestCIHooksLeavesAPythonPreCommitAndDoctorPrintsTheBlock(t *testing.T) {
+	own := "#!/usr/bin/env python3\nprint(\"mine\")\n"
+	dir, hook := withHook(t, own)
+	block := ciGolden(t, "husky-fallback.sh")
+	code, out, errs := captureRun(t, []string{"ci", "--hooks", "--root", dir})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errs)
+	}
+	lead := ".githooks/pre-commit was not modified (its #! line runs python3, not a POSIX shell leji recognizes); have the hook run these two checks itself:"
+	if !strings.HasPrefix(out, lead+"\n\n"+block+"\n") {
+		t.Fatalf("out:\n%s", out)
+	}
+	if readBack(t, hook) != own {
+		t.Fatal("the hook was written")
+	}
+	code, out, errs = captureRun(t, []string{"ci", "--hooks", "--root", dir, "--json"})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errs)
+	}
+	keys := regexp.MustCompile(`(?m)^  "([a-z]+)":`).FindAllStringSubmatch(out, -1)
+	var names []string
+	for _, k := range keys {
+		names = append(names, k[1])
+	}
+	if !slices.Equal(names, []string{"command", "ok", "hook", "action", "reason", "interpreter", "snippet", "ecosystem"}) {
+		t.Fatalf("keys %v in:\n%s", names, out)
+	}
+	var doc struct {
+		Action      string `json:"action"`
+		Reason      string `json:"reason"`
+		Interpreter string `json:"interpreter"`
+		Snippet     string `json:"snippet"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Action != "manual" || doc.Reason != "non-shell-hook" || doc.Interpreter != "python3" || doc.Snippet != block {
+		t.Fatalf("doc %+v", doc)
+	}
+	if readBack(t, hook) != own {
+		t.Fatal("the hook was written")
+	}
+	_, out, _ = captureRun(t, []string{"doctor", "--root", dir})
+	if !strings.Contains(out, "\n  team  Git hook    not leji-managed; add the block to .githooks/pre-commit\n") {
+		t.Fatalf("doctor:\n%s", out)
+	}
+	var pasted []string
+	for _, l := range strings.Split(strings.TrimRight(block, "\n"), "\n") {
+		pasted = append(pasted, "        "+l)
+	}
+	if !strings.Contains(out, strings.Join(pasted, "\n")) {
+		t.Fatalf("the row prints the block to paste:\n%s", out)
+	}
+	if strings.Contains(out, "$ leji ci --hooks") {
+		t.Fatal("never the command that declines this hook")
+	}
+}
+
+// --- text from the repository, and the printed commands --------------------------------
+// The boot profile's name and git's report of the hooks path reach the terminal with
+// every control character written as an escape, and each printed command passes each
+// word as one argument to the shell of the platform it runs on.
+
+const (
+	controlBootPrompt = "Read ./docs/boot-profile.md, follow it, and tell me when you're ready."
+	missingBoot       = "docs/boot\u001b[2J\t\u007f\u009bprofile.md"
+	controlHooksPath  = "git\u001b[31mhooks\u007f\u009b"
+	controlHookRow    = `  team  Git hook    no leji block in git\u001b[31mhooks\u007f\u009b/pre-commit`
+	// shellName holds a command substitution, a backtick pair, a double quote and a single quote.
+	shellName = "docs/a$(touch marker)b`touch marker`c\"d'e.md"
+)
+
+// pasteArgs are a trailing backslash, and a single quote, a double quote, a `;` and a
+// command substitution.
+var pasteArgs = []string{"--model", "opus", `x\`, `a'b"c; $(touch marker)`}
+
+// controlButLF is U+0000 to U+001F, U+007F and U+0080 to U+009F, the line feed excepted.
+var controlButLF = regexp.MustCompile("[\u0000-\u0009\u000b-\u001f\u007f-\u009f]")
+
+// bootProfileAt sets the manifest's bootProfilePath to name; present renames the boot
+// profile to it. It returns the rename's error, for a platform that refuses the name.
+func bootProfileAt(t *testing.T, dir, name string, present bool) error {
+	t.Helper()
+	at := filepath.Join(dir, "leji.json")
+	raw, err := os.ReadFile(at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["bootProfilePath"] = name
+	out, _ := json.MarshalIndent(m, "", "  ")
+	if err := os.WriteFile(at, append(out, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !present {
+		return nil
+	}
+	return os.Rename(filepath.Join(dir, "docs", "boot-profile.md"), filepath.Join(dir, name))
+}
+
+// gitConfig sets one key of the repository's own configuration.
+func gitConfig(t *testing.T, dir, key, value string) {
+	t.Helper()
+	cmd := exec.Command(gitBin(t), "config", key, value)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git config %s: %v (%s)", key, err, out)
+	}
+}
+
+// entryCommands is the two entry commands, each printed as shown writes it for its host.
+func entryCommands(shown func(bin string) string) string {
+	return "   " + shown("claude") + "\n   " + shown("codex") + "\n"
+}
+
+func TestTheBootProfileLineAPathHoldingControlCharactersPrintsThemAsEscapes(t *testing.T) {
+	dir := startFixture(t, "node-declared", map[string]string{"leji": versionStub})
+	_ = bootProfileAt(t, dir, missingBoot, false)
+	for _, command := range []string{"start", "doctor"} {
+		code, out, errs := captureRun(t, []string{command, "--root", dir})
+		want := `leji: boot profile docs/boot\u001b[2J\t\u007f\u009bprofile.md is missing or invalid; run leji validate` + "\n"
+		if code != 1 || out != "" || errs != want {
+			t.Fatalf("%s: exit %d\nstdout %q\nstderr %q", command, code, out, errs)
+		}
+	}
+}
+
+func TestTheBootProfileLineJSONIsUnchanged(t *testing.T) {
+	dir := startFixture(t, "node-declared", map[string]string{"leji": versionStub})
+	_ = bootProfileAt(t, dir, missingBoot, false)
+	for _, command := range []string{"start", "doctor"} {
+		code, out, _ := captureRun(t, []string{command, "--root", dir, "--json"})
+		doc := decodeStart(t, out)
+		if code != 1 || doc.Command != command || doc.Error != "boot-missing" || strings.Contains(out, "docs/boot") {
+			t.Fatalf("%s: exit %d\n%s", command, code, out)
+		}
+	}
+}
+
+func TestTheSetupRowsAHooksPathHoldingControlCharactersPrintsThemAsEscapes(t *testing.T) {
+	dir := startFixture(t, "node-declared", map[string]string{"leji": versionStub, "claude": "exit 1"})
+	gitConfig(t, dir, "core.hooksPath", controlHooksPath)
+	doctorCode, doctorOut, _ := captureRun(t, []string{"doctor", "--root", dir})
+	if doctorCode != 1 || !slices.Contains(strings.Split(doctorOut, "\n"), controlHookRow) || controlButLF.MatchString(doctorOut) {
+		t.Fatalf("doctor exit %d:\n%s", doctorCode, doctorOut)
+	}
+	startCode, startOut, startErr := captureRun(t, []string{"start", "--root", dir})
+	if startCode != 0 {
+		t.Fatalf("start exit %d: %s", startCode, startErr)
+	}
+	assertSameBlock(t, doctorOut, startOut)
+	// The fixture's boot profile name is printed in double quotes on every platform.
+	if controlButLF.MatchString(startOut) ||
+		!strings.Contains(startOut, entryCommands(func(bin string) string { return bin + ` "` + controlBootPrompt + `"` })) {
+		t.Fatalf("start:\n%s", startOut)
+	}
+}
+
+func TestTheSetupRowsARootHoldingAControlCharacterPrintsItAsAnEscapeInEachFixLine(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "a\u007fb")
+	seeded := startFixture(t, "node-declared", map[string]string{"leji": versionStub, "claude": "exit 1", "codex": "exit 1"})
+	if err := os.Rename(seeded, root); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	chdirTo(t, t.TempDir())
+	shown := "'" + strings.Replace(root, "\u007f", `\u007f`, 1) + "'"
+	code, out, _ := captureRun(t, []string{"doctor", "--root", root})
+	if code != 1 || controlButLF.MatchString(out) {
+		t.Fatalf("doctor exit %d:\n%s", code, out)
+	}
+	for _, fix := range []string{
+		"leji start --root " + shown,
+		"leji doctor --agent claude-code --root " + shown,
+		"leji doctor --agent codex --root " + shown,
+	} {
+		if !strings.Contains(out, "        $ "+fix+"\n") {
+			t.Fatalf("%s:\n%s", fix, out)
+		}
+	}
+}
+
+func TestTheSetupRowsJSONKeepsTheExactStrings(t *testing.T) {
+	dir := startFixture(t, "node-declared", map[string]string{"leji": versionStub, "claude": "exit 1"})
+	gitConfig(t, dir, "core.hooksPath", controlHooksPath)
+	code, out, _ := captureRun(t, []string{"doctor", "--root", dir, "--json"})
+	if code != 1 || strings.Contains(out, "\u001b") {
+		t.Fatalf("exit %d; the JSON text holds no U+001B itself:\n%s", code, out)
+	}
+	doc := decodeStart(t, out)
+	for _, c := range doc.Checks {
+		if c.ID == "hook" && (c.Detail != "no leji block in "+controlHooksPath+"/pre-commit" || !slices.Equal(c.Fix, []string{"leji ci --hooks"})) {
+			t.Fatalf("hook = %+v", c)
+		}
+	}
+	if doc.Ready {
+		t.Fatal("ready")
+	}
+
+	root := filepath.Join(t.TempDir(), "a\u007fb")
+	seeded := startFixture(t, "node-declared", map[string]string{"leji": versionStub, "claude": "exit 1", "codex": "exit 1"})
+	if err := os.Rename(seeded, root); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	chdirTo(t, t.TempDir())
+	code, out, _ = captureRun(t, []string{"doctor", "--json", "--root", root})
+	if code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	want := []string{
+		"leji start --root '" + root + "'",
+		"leji doctor --agent claude-code --root '" + root + "'",
+		"leji doctor --agent codex --root '" + root + "'",
+	}
+	for _, c := range decodeStart(t, out).Checks {
+		if c.ID == "mcp" && !slices.Equal(c.Fix, want) {
+			t.Fatalf("mcp = %+v", c)
+		}
+	}
+}
+
+func TestTheEntryCommandsABootProfileNamedWithControlCharactersPrintsThemAsEscapes(t *testing.T) {
+	first := startFixture(t, "node-declared", map[string]string{"leji": versionStub})
+	if err := bootProfileAt(t, first, "docs/boot\u007f\u009bprofile.md", true); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := captureRun(t, []string{"start", "--root", first, "--", "x\u007fy"})
+	// Escapes alone keep the double quotes, on Windows as elsewhere.
+	prompt := `"Read ./docs/boot\u007f\u009bprofile.md, follow it, and tell me when you're ready."`
+	if code != 0 || controlButLF.MatchString(out) ||
+		!strings.Contains(out, entryCommands(func(bin string) string { return bin + ` "x\u007fy" ` + prompt })) {
+		t.Fatalf("exit %d: %s\n%s", code, errs, out)
+	}
+
+	second := startFixture(t, "node-declared", map[string]string{"leji": versionStub})
+	if err := bootProfileAt(t, second, "docs/boot\u007f\u009b$x-profile.md", true); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs = captureRun(t, []string{"start", "--root", second})
+	shown := `'Read ./docs/boot\u007f\u009b$x-profile.md, follow it, and tell me when you'\''re ready.'`
+	if runtime.GOOS == "windows" {
+		shown = "\"Read ./docs/boot\\u007f\\u009b`$x-profile.md, follow it, and tell me when you're ready.\""
+	}
+	if code != 0 || controlButLF.MatchString(out) ||
+		!strings.Contains(out, entryCommands(func(bin string) string { return bin + " " + shown })) {
+		t.Fatalf("exit %d: %s\n%s", code, errs, out)
+	}
+}
+
+func TestTheEntryCommandsABootProfileNamedWithU001BPrintsItAsAnEscape(t *testing.T) {
+	dir := startFixture(t, "node-declared", map[string]string{"leji": versionStub})
+	if err := bootProfileAt(t, dir, "docs/boot\u001b[31m\u007f\u009bprofile.md", true); err != nil {
+		// Windows refuses a control character in a file name.
+		t.Skipf("this platform refuses U+001B in a file name: %v", err)
+	}
+	code, out, errs := captureRun(t, []string{"start", "--root", dir})
+	prompt := `"Read ./docs/boot\u001b[31m\u007f\u009bprofile.md, follow it, and tell me when you're ready."`
+	if code != 0 || controlButLF.MatchString(out) ||
+		!strings.Contains(out, entryCommands(func(bin string) string { return bin + " " + prompt })) {
+		t.Fatalf("exit %d: %s\n%s", code, errs, out)
+	}
+}
+
+func TestTheEntryCommandsPastedIntoShEachRunsTheHostWithTheArgumentsGivenAfterDashDashAndThePromptEachAsOneArgument(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("on Windows the printed commands are written for PowerShell")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skipf("no sh: %v", err)
+	}
+	systemPath := os.Getenv("PATH")
+	dir := startFixture(t, "node-declared", map[string]string{"leji": versionStub})
+	if err := bootProfileAt(t, dir, shellName, true); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := captureRun(t, append([]string{"start", "--root", dir, "--"}, pasteArgs...))
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errs)
+	}
+	words := `--model opus 'x'\\'' 'a'\''b"c; $(touch marker)' ` +
+		`'Read ./docs/a$(touch marker)b` + "`touch marker`" + `c"d'\''e.md, follow it, and tell me when you'\''re ready.'`
+	if !strings.Contains(out, entryCommands(func(bin string) string { return bin + " " + words })) {
+		t.Fatalf("printed:\n%s", out)
+	}
+	for _, bin := range []string{"claude", "codex"} {
+		var line string
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, "   "+bin+" ") {
+				line = strings.TrimLeft(l, " ")
+			}
+		}
+		// A stub host that records how many arguments it was given, then each one.
+		log := filepath.Join(t.TempDir(), "args")
+		hosts := t.TempDir()
+		stub := "#!/bin/sh\necho \"$#\" >> '" + log + "'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '" + log + "'; done\n"
+		if err := os.WriteFile(filepath.Join(hosts, bin), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		work := t.TempDir()
+		cmd := exec.Command(sh, "-c", line)
+		cmd.Dir = work
+		cmd.Env = append(os.Environ(), "PATH="+hosts+string(os.PathListSeparator)+systemPath)
+		if b, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", bin, err, b)
+		}
+		got, _ := os.ReadFile(log)
+		want := strings.Join(append(append([]string{"5"}, pasteArgs...), "Read ./"+shellName+", follow it, and tell me when you're ready."), "\n") + "\n"
+		if string(got) != want {
+			t.Fatalf("%s: the host received\n%q\nwant\n%q", bin, got, want)
+		}
+		if entries, _ := os.ReadDir(work); len(entries) != 0 {
+			t.Fatalf("%s: something besides the host ran: %v", bin, entries)
+		}
+	}
+}
+
+func TestTheLaunchLineABootProfileNamedWithControlCharactersPrintsThemAsEscapesAndTheAgentIsGivenTheNameAsItIs(t *testing.T) {
+	name := "docs/boot\u007f\u009b$x-profile.md"
+	log := filepath.Join(t.TempDir(), "launches")
+	// The one host reports the server registered, so nothing is offered, and records how
+	// many arguments each launch was given and the first of them.
+	dir := startFixture(t, "node-declared", map[string]string{
+		"leji":   versionStub,
+		"claude": "[ \"$1\" = mcp ] && exit 0\nprintf '%s|%s\\n' \"$#\" \"$1\" >> '" + log + "'",
+	})
+	// Hooks in a directory of the working tree: a shared gap, never offered.
+	gitConfig(t, dir, "core.hooksPath", "githooks")
+	if err := bootProfileAt(t, dir, name, true); err != nil {
+		t.Fatal(err)
+	}
+	onTerminal(t)
+	code, out, errs := captureRun(t, []string{"start", "--root", dir})
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, errs, out)
+	}
+	shown := `'Read ./docs/boot\u007f\u009b$x-profile.md, follow it, and tell me when you'\''re ready.'`
+	if runtime.GOOS == "windows" {
+		shown = "\"Read ./docs/boot\\u007f\\u009b`$x-profile.md, follow it, and tell me when you're ready.\""
+	}
+	if !slices.Contains(strings.Split(out, "\n"), "Starting Claude Code: claude "+shown) || controlButLF.MatchString(out) {
+		t.Fatalf("launch line:\n%s", out)
+	}
+	if got, _ := os.ReadFile(log); string(got) != "1|Read ./"+name+", follow it, and tell me when you're ready.\n" {
+		t.Fatalf("the host received %q", got)
+	}
+}
+
+func TestTheSetupRowsWithColorOnTheStatusWordsKeepTheirColorAndNothingElseIsStyled(t *testing.T) {
+	dir := startFixture(t, "node-declared", map[string]string{"leji": versionStub})
+	gitConfig(t, dir, "core.hooksPath", controlHooksPath)
+	master, slave, err := openPTY()
+	if err != nil {
+		t.Skipf("no pseudo-terminal: %v", err)
+	}
+	t.Setenv("TERM", "xterm")
+	t.Setenv("NO_COLOR", "")
+	os.Unsetenv("NO_COLOR")
+	read := make(chan string, 1)
+	go func() {
+		var sb strings.Builder
+		buf := make([]byte, 4096)
+		for {
+			n, err := master.Read(buf)
+			sb.Write(buf[:n])
+			if err != nil {
+				break
+			}
+		}
+		read <- sb.String()
+	}()
+	saved := os.Stdout
+	os.Stdout = slave
+	code := Run([]string{"doctor", "--root", dir})
+	os.Stdout = saved
+	slave.Close()
+	var out string
+	select {
+	case out = <-read:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the terminal's output did not end")
+	}
+	master.Close()
+	if code != 1 || !strings.Contains(out, `no leji block in git\u001b[31mhooks\u007f\u009b/pre-commit`) {
+		t.Fatalf("exit %d:\n%q", code, out)
+	}
+	styled := regexp.MustCompile("\u001b\\[(?:32|33|36|2)m(?:ok|you|team|n/a)\u001b\\[0m").FindAllString(out, -1)
+	if len(styled) != 4 || strings.Count(out, "\u001b") != 8 {
+		t.Fatalf("styled %q; the status words hold every U+001B:\n%q", styled, out)
 	}
 }

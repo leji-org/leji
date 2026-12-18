@@ -1,12 +1,12 @@
 import { strict as assert } from 'node:assert';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { defaultHandoffIo } from '../dist/commands/init.js';
-import { checkDocument, colorDecision } from '../dist/commands/preflight.js';
+import { defaultHandoffIo, handoffIoWithProbeGrace, resolveStartHost } from '../dist/commands/init.js';
+import { checkDocument, colorDecision, shellQuote } from '../dist/commands/preflight.js';
 import {
    type Check,
    type PreflightResult,
@@ -22,9 +22,17 @@ import { copyTree } from './helpers/copytree.ts';
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const exampleDir = path.resolve(testDir, '..', '..', '..', 'examples', 'monorepo');
 
+const temps: string[] = [];
+
 function tmpdir(prefix = 'leji-preflight-'): string {
-   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+   temps.push(dir);
+   return dir;
 }
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** The bin shim a Node package manager's install puts in the tree. The probe executes
  * this file directly, so every Node case that expects a version has to have it. */
@@ -163,7 +171,8 @@ test('hookStatus: a hooks path under $HOME is external and reported only', () =>
    assert.equal(s.ownership, 'external');
    const c = byId(preflight(dir, fakeIo().io).checks, 'hook');
    assert.equal(c.status, 'missing');
-   assert.ok(c.fix && c.fix.join('\n').includes('leji pre-commit (managed)'), 'the snippet is the fix');
+   assert.equal(c.fix?.[0], '# >>> leji hooks (managed) >>>', 'the block is the fix');
+   assert.ok(!(c.fix ?? []).join('\n').includes('#!/bin/sh'), 'the block, not a whole hook file');
    assert.equal(fs.existsSync(path.join(outside, 'pre-commit')), false, 'nothing was written there');
 });
 
@@ -186,7 +195,8 @@ test('hookStatus: a linked worktree resolves the shared hooks dir as personal', 
    const row = byId(preflight(wt, fakeIo().io).checks, 'hook');
    assert.equal(row.status, 'missing');
    assert.match(row.detail, /hooks dir is outside this worktree/);
-   assert.ok(row.fix?.join('\n').includes('leji pre-commit (managed)'), 'the snippet is the fix');
+   assert.equal(row.fix?.[0], '# >>> leji hooks (managed) >>>', 'the block is the fix');
+   assert.ok(!(row.fix ?? []).join('\n').includes('#!/bin/sh'), 'the block, not a whole hook file');
 });
 
 test('a linked worktree is never offered the hook, and nothing is written for it', async () => {
@@ -211,6 +221,120 @@ test('hookStatus: a directory that is not a git repository answers no-git', () =
    const s = hookStatus(tmpdir('leji-preflight-nogit-'), ['leji']);
    assert.equal(s.ownership, 'no-git');
    assert.equal(s.path, '');
+});
+
+// --- hookStatus: what stands in a pre-commit that already exists -------------------
+
+/** The block for the plain `leji` on PATH, from its committed golden. */
+const BLOCK = fs.readFileSync(
+   path.resolve(testDir, '..', '..', '..', 'fixtures', 'ci-goldens', 'husky-fallback.sh'),
+   'utf8',
+);
+const PYTHON_HOOK = '#!/usr/bin/env python3\nprint("mine")\n';
+
+/** A layer whose pre-commit at `rel` holds `body`, with `core.hooksPath` set when given. */
+function layerWithHook(prefix: string, rel: string, body: string, hooksPath?: string): string {
+   const dir = gitLayer(prefix);
+   if (hooksPath !== undefined) execFileSync('git', ['config', 'core.hooksPath', hooksPath], { cwd: dir });
+   fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+   fs.writeFileSync(path.join(dir, rel), body, { mode: 0o755 });
+   return dir;
+}
+
+test('hookStatus: a hook carrying the block reads current, in a hooks-path directory and in .git/hooks', () => {
+   for (const [rel, hooksPath] of [
+      ['githooks/pre-commit', 'githooks'],
+      ['.git/hooks/pre-commit', undefined],
+   ] as const) {
+      const dir = layerWithHook('leji-preflight-hook-block-', rel, `#!/bin/sh\n${BLOCK}\necho mine\n`, hooksPath);
+      const s = hookStatus(dir, ['leji']);
+      assert.equal(s.state, 'current', rel);
+      assert.equal(s.managed, 'block', rel);
+      assert.equal(s.nonShell, false, rel);
+      assert.equal(byId(preflight(dir, fakeIo().io).checks, 'hook').status, 'ok', rel);
+   }
+});
+
+test('hookStatus: a hook running the gates without the block reads foreign', () => {
+   const gates = "#!/bin/sh\n'leji' validate || exit 1\n'leji' index --check || exit 1\n";
+   const s = hookStatus(layerWithHook('leji-preflight-hook-gates-', 'githooks/pre-commit', gates, 'githooks'), [
+      'leji',
+   ]);
+   assert.equal(s.state, 'foreign');
+   assert.equal(s.nonShell, false);
+});
+
+test("hookStatus: a personal shell hook of the clone's own names the command that adds the block", () => {
+   const dir = layerWithHook('leji-preflight-hook-own-', '.git/hooks/pre-commit', '#!/bin/sh\necho mine\n');
+   const row = byId(preflight(dir, fakeIo().io).checks, 'hook');
+   assert.equal(row.status, 'missing');
+   assert.equal(row.detail, 'not leji-managed; add the block to .git/hooks/pre-commit');
+   assert.deepEqual(row.fix, ['leji ci --hooks']);
+   assert.equal(row.fixKind, 'command');
+});
+
+test('hookStatus: a personal Python hook is not shell, and its row carries the block to paste', () => {
+   const dir = layerWithHook('leji-preflight-hook-py-', '.git/hooks/pre-commit', PYTHON_HOOK);
+   const s = hookStatus(dir, ['leji']);
+   assert.equal(s.state, 'foreign');
+   assert.equal(s.nonShell, true);
+   assert.equal(s.snippet, BLOCK);
+   const row = byId(preflight(dir, fakeIo().io).checks, 'hook');
+   assert.equal(row.status, 'missing');
+   assert.equal(row.detail, 'not leji-managed; add the block to .git/hooks/pre-commit');
+   assert.deepEqual(row.fix, BLOCK.split('\n'));
+   assert.equal(row.fixKind, 'snippet');
+});
+
+test('hookStatus: a shared Python hook is a shared gap whose fix is the block', () => {
+   const dir = layerWithHook('leji-preflight-hook-shared-py-', 'githooks/pre-commit', PYTHON_HOOK, 'githooks');
+   const row = byId(preflight(dir, fakeIo().io).checks, 'hook');
+   assert.equal(row.status, 'shared-gap');
+   assert.equal(row.detail, 'not leji-managed; add the block to githooks/pre-commit');
+   assert.deepEqual(row.fix, BLOCK.split('\n'));
+   assert.equal(row.fixKind, 'snippet');
+});
+
+test('hookStatus: a shared Python hook carrying both markers is never ok, since leji will not write it', () => {
+   const body = `#!/usr/bin/env python3\n${BLOCK}print("mine")\n`;
+   const dir = layerWithHook('leji-preflight-hook-shared-py-block-', 'githooks/pre-commit', body, 'githooks');
+   const s = hookStatus(dir, ['leji']);
+   assert.equal(s.state, 'foreign');
+   assert.equal(s.nonShell, true);
+   const row = byId(preflight(dir, fakeIo().io).checks, 'hook');
+   assert.equal(row.status, 'shared-gap');
+   assert.equal(row.detail, 'not leji-managed; add the block to githooks/pre-commit');
+   assert.deepEqual(row.fix, BLOCK.split('\n'));
+   assert.equal(row.fixKind, 'snippet');
+});
+
+test("hookStatus: managed is file for leji's standalone hook and block for a merged one", () => {
+   const dir = gitLayer('leji-preflight-hook-managed-');
+   ensureLocalHook(dir, ['leji']);
+   const standalone = hookStatus(dir, ['leji']);
+   assert.equal(standalone.state, 'current');
+   assert.equal(standalone.managed, 'file');
+   fs.writeFileSync(path.join(dir, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\necho mine\n');
+   ensureLocalHook(dir, ['leji']);
+   const merged = hookStatus(dir, ['leji']);
+   assert.equal(merged.state, 'current');
+   assert.equal(merged.managed, 'block');
+});
+
+test('hookStatus: under husky, a start marker with no end marker is not a block', () => {
+   const body = '#!/bin/sh\n# >>> leji hooks (managed) >>>\nnpm test\n';
+   const s = hookStatus(layerWithHook('leji-preflight-hook-husky-stray-', '.husky/pre-commit', body, '.husky/_'), [
+      'leji',
+   ]);
+   assert.equal(s.state, 'foreign');
+});
+
+test('hookStatus: under husky, the #! line is never judged, since husky runs the hook through sh', () => {
+   const s = hookStatus(layerWithHook('leji-preflight-hook-husky-py-', '.husky/pre-commit', PYTHON_HOOK, '.husky/_'), [
+      'leji',
+   ]);
+   assert.equal(s.state, 'foreign');
+   assert.equal(s.nonShell, false);
 });
 
 // --- the version probe --------------------------------------------------------
@@ -380,13 +504,208 @@ test('mcp: Codex registers at user level, its only scope', () => {
    assert.equal(byId(checks, 'mcp-shared').status, 'n/a', 'Codex has no shared form');
 });
 
-test('mcp: several hosts and no pick is unresolved, naming them and the flag', () => {
+/** An IO whose host binaries answer the registration query with the status given for
+ * their bin (an unlisted bin is not registered), and whose every other run is a
+ * version probe answering 1.4.0. The queries are recorded in the order they ran. */
+function queryIo(status: Record<string, number>): { io: never; queried: string[] } {
+   const queried: string[] = [];
+   const io = {
+      async readLine(): Promise<string> {
+         return 'n';
+      },
+      launch(): RunResult {
+         throw new Error('the preflight never launches');
+      },
+      run(bin: string, args: string[]): RunResult {
+         if (args.join(' ') !== 'mcp get leji') return { status: 0, stdout: '1.4.0\n' };
+         queried.push(bin);
+         return { status: status[bin] ?? 1 };
+      },
+   };
+   return { io: io as never, queried };
+}
+
+const TWO_HOSTS = [DETECTED_CLAUDE, DETECTED_CODEX];
+const LEJI_MCP_JSON = '{"mcpServers":{"leji":{"command":"npx","args":["-y","@leji-org/mcp"]}}}\n';
+const rowOf = (c: Check): Pick<Check, 'status' | 'detail' | 'fix'> => ({
+   status: c.status,
+   detail: c.detail,
+   fix: c.fix,
+});
+
+test('mcp: several hosts and none registered is unresolved, naming them and the commands that pick one', () => {
    const dir = gitLayer('leji-preflight-mcp-unresolved-');
-   const { checks } = preflight(dir, fakeIo().io, { detected: [DETECTED_CLAUDE, DETECTED_CODEX] });
-   const row = byId(checks, 'mcp');
-   assert.equal(row.status, 'unresolved');
-   assert.match(row.detail, /Claude Code, Codex/);
-   assert.deepEqual(row.fix, ['leji start --agent <name>']);
+   const { io, queried } = queryIo({});
+   const { checks } = preflight(dir, io, { detected: TWO_HOSTS });
+   // This root is not the working directory, so each command names it.
+   assert.deepEqual(rowOf(byId(checks, 'mcp')), {
+      status: 'unresolved',
+      detail: 'pick one: Claude Code, Codex',
+      fix: [
+         `leji start --root ${dir}`,
+         `leji doctor --agent claude-code --root ${dir}`,
+         `leji doctor --agent codex --root ${dir}`,
+      ],
+   });
+   assert.deepEqual(queried, ['claude', 'codex'], "each host's own query ran, in launch order");
+   assert.deepEqual(rowOf(byId(checks, 'mcp-shared')), { status: 'n/a', detail: 'no host selected', fix: null });
+});
+
+test('shellQuote: a root of safe characters prints bare, any other is single-quoted for a POSIX shell', () => {
+   for (const safe of ['/tmp/leji-x', 'a@b%c_d+e=f:g,h.i/j-k', 'Repo2']) assert.equal(shellQuote(safe), safe);
+   assert.equal(shellQuote('a b'), "'a b'");
+   assert.equal(shellQuote("it's"), "'it'\\''s'");
+   for (const s of ['$HOME', 'a;b', '*', 'a\tb', 'café']) assert.equal(shellQuote(s), `'${s}'`);
+   assert.equal(shellQuote(''), "''");
+});
+
+test('mcp: several hosts and no pick answers for the one registered here', () => {
+   const dir = gitLayer('leji-preflight-mcp-one-');
+   const claude = preflight(dir, queryIo({ claude: 0 }).io, { detected: TWO_HOSTS });
+   assert.deepEqual(rowOf(byId(claude.checks, 'mcp')), {
+      status: 'ok',
+      detail: 'registered for Claude Code',
+      fix: null,
+   });
+   // The shared row answers for the registered host that has a shared form.
+   assert.equal(byId(claude.checks, 'mcp-shared').status, 'shared-gap');
+
+   const codex = preflight(dir, queryIo({ codex: 0 }).io, { detected: TWO_HOSTS });
+   assert.deepEqual(rowOf(byId(codex.checks, 'mcp')), { status: 'ok', detail: 'registered for Codex', fix: null });
+   assert.deepEqual(rowOf(byId(codex.checks, 'mcp-shared')), {
+      status: 'n/a',
+      detail: 'none for this host',
+      fix: null,
+   });
+});
+
+test('mcp: both hosts registered is one ok row naming both, in launch order', () => {
+   const dir = gitLayer('leji-preflight-mcp-both-');
+   const { checks } = preflight(dir, queryIo({ claude: 0, codex: 0 }).io, { detected: TWO_HOSTS });
+   assert.deepEqual(rowOf(byId(checks, 'mcp')), {
+      status: 'ok',
+      detail: 'registered for Claude Code, Codex',
+      fix: null,
+   });
+   assert.deepEqual(
+      checks.map((c) => c.id),
+      ['cli', 'mcp', 'mcp-shared', 'hook'],
+   );
+});
+
+test('mcp: a .mcp.json at the repository root carrying leji registers Claude Code whatever its query answers', () => {
+   const dir = gitLayer('leji-preflight-mcp-file-');
+   fs.writeFileSync(path.join(dir, '.mcp.json'), LEJI_MCP_JSON);
+   const inferred = preflight(dir, queryIo({}).io, { detected: TWO_HOSTS });
+   assert.deepEqual(rowOf(byId(inferred.checks, 'mcp')), {
+      status: 'ok',
+      detail: 'registered for Claude Code',
+      fix: null,
+   });
+   assert.deepEqual(rowOf(byId(inferred.checks, 'mcp-shared')), {
+      status: 'ok',
+      detail: 'found at the repository root: .mcp.json',
+      fix: null,
+   });
+   // The same definition holds when the host was selected.
+   const pinned = preflight(dir, queryIo({}).io, { host: CLAUDE_HOST, detected: [DETECTED_CLAUDE] });
+   assert.deepEqual(rowOf(byId(pinned.checks, 'mcp')), {
+      status: 'ok',
+      detail: 'registered for Claude Code',
+      fix: null,
+   });
+});
+
+test('mcp: a .mcp.json without the leji key, or not JSON at all, registers nothing and adds no finding', () => {
+   const dir = gitLayer('leji-preflight-mcp-keyless-');
+   for (const body of [
+      '{"mcpServers":{}}\n',
+      '{"mcpServers":{"other":{}}}\n',
+      '{"leji":{}}\n',
+      '{"mcpServers":["leji"]}\n',
+      '{ not json\n',
+   ]) {
+      fs.writeFileSync(path.join(dir, '.mcp.json'), body);
+      const inferred = preflight(dir, queryIo({}).io, { detected: TWO_HOSTS });
+      assert.equal(byId(inferred.checks, 'mcp').status, 'unresolved', body);
+      assert.deepEqual(
+         inferred.checks.map((c) => c.id),
+         ['cli', 'mcp', 'mcp-shared', 'hook'],
+         body,
+      );
+      const pinned = preflight(dir, queryIo({}).io, { host: CLAUDE_HOST, detected: [DETECTED_CLAUDE] });
+      assert.deepEqual(
+         rowOf(byId(pinned.checks, 'mcp')),
+         {
+            status: 'missing',
+            detail: 'not registered for Claude Code',
+            fix: ['claude mcp add leji --scope user -- npx -y @leji-org/mcp'],
+         },
+         body,
+      );
+      // The Team MCP row asks only whether the file is present at the root, so it is unchanged.
+      assert.equal(byId(pinned.checks, 'mcp-shared').status, 'ok', body);
+   }
+});
+
+test('mcp: a .mcp.json carrying leji registers only within the size cap and as strict UTF-8', () => {
+   const dir = gitLayer('leji-preflight-mcp-bounds-');
+   const cap = 1024 * 1024;
+   const head = '{"mcpServers":{"leji":{}},"note":"';
+   const tail = '"}\n';
+   const padded = (size: number): Buffer => Buffer.from(head + 'x'.repeat(size - head.length - tail.length) + tail);
+   const cases: [string, Buffer, string][] = [
+      [
+         'an invalid byte in an unrelated string',
+         Buffer.concat([Buffer.from(head), Buffer.from([0xff]), Buffer.from(tail)]),
+         'unresolved',
+      ],
+      ['a leading byte-order mark', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), padded(64)]), 'unresolved'],
+      ['one byte past 1 MiB', padded(cap + 1), 'unresolved'],
+      ['exactly 1 MiB', padded(cap), 'ok'],
+   ];
+   for (const [label, bytes, status] of cases) {
+      fs.writeFileSync(path.join(dir, '.mcp.json'), bytes);
+      const inferred = preflight(dir, queryIo({}).io, { detected: TWO_HOSTS });
+      assert.equal(byId(inferred.checks, 'mcp').status, status, label);
+      assert.deepEqual(
+         inferred.checks.map((c) => c.id),
+         ['cli', 'mcp', 'mcp-shared', 'hook'],
+         label,
+      );
+   }
+});
+
+test('mcp: a .mcp.json symlinked outside the repository is never read', () => {
+   const dir = gitLayer('leji-preflight-mcp-escape-');
+   const outside = path.join(tmpdir('leji-preflight-outside-'), 'mcp.json');
+   fs.writeFileSync(outside, LEJI_MCP_JSON);
+   fs.symlinkSync(outside, path.join(dir, '.mcp.json'));
+   const inferred = preflight(dir, queryIo({}).io, { detected: TWO_HOSTS });
+   assert.equal(byId(inferred.checks, 'mcp').status, 'unresolved');
+   const pinned = preflight(dir, queryIo({}).io, { host: CLAUDE_HOST, detected: [DETECTED_CLAUDE] });
+   assert.equal(byId(pinned.checks, 'mcp').status, 'missing');
+});
+
+test('mcp: --agent still pins the host the rows answer for, and an unknown one is a usage error', async () => {
+   const dir = gitLayer('leji-preflight-mcp-pinned-');
+   fs.writeFileSync(path.join(dir, '.mcp.json'), LEJI_MCP_JSON);
+   const pinned = await resolveStartHost({ detected: TWO_HOSTS, agent: 'codex', interactive: false });
+   assert.deepEqual(pinned, CODEX_HOST);
+   // Claude Code is registered twice over here, and the rows still answer for Codex alone.
+   const { io, queried } = queryIo({ claude: 0 });
+   const { checks } = preflight(dir, io, { host: pinned, detected: TWO_HOSTS });
+   assert.deepEqual(rowOf(byId(checks, 'mcp')), {
+      status: 'missing',
+      detail: 'not registered for Codex',
+      fix: ['codex mcp add leji -- npx -y @leji-org/mcp'],
+   });
+   assert.deepEqual(queried, ['codex'], 'no other host is asked');
+   assert.equal(byId(checks, 'mcp-shared').status, 'n/a');
+   await assert.rejects(
+      resolveStartHost({ detected: TWO_HOSTS, agent: 'nosuchhost', interactive: false }),
+      /--agent must be a launchable host/,
+   );
 });
 
 test('mcp: a host leji cannot register for gets the standard config and its path', () => {
@@ -428,7 +747,7 @@ test('mcp: no detected host at all is skipped and never counts against ready', (
    assert.equal(ready, true);
 });
 
-test('mcp-shared: a committed .mcp.json is ok, its absence a shared gap for a maintainer', () => {
+test('mcp-shared: a .mcp.json at the repository root is ok, its absence a shared gap for a maintainer', () => {
    const dir = gitLayer('leji-preflight-mcp-shared-');
    const absent = preflight(dir, fakeIo([{ status: 0, stdout: '1.4.0\n' }, { status: 0 }]).io, {
       host: CLAUDE_HOST,
@@ -436,6 +755,7 @@ test('mcp-shared: a committed .mcp.json is ok, its absence a shared gap for a ma
    });
    const gap = byId(absent.checks, 'mcp-shared');
    assert.equal(gap.status, 'shared-gap');
+   assert.equal(gap.detail, 'not found at the repository root: .mcp.json');
    assert.deepEqual(gap.fix, ['claude mcp add leji --scope project -- npx -y @leji-org/mcp']);
    assert.equal(absent.ready, false, 'ready is decided by cli, mcp and hook');
 
@@ -445,6 +765,7 @@ test('mcp-shared: a committed .mcp.json is ok, its absence a shared gap for a ma
       detected: [DETECTED_CLAUDE],
    });
    assert.equal(byId(present.checks, 'mcp-shared').status, 'ok');
+   assert.equal(byId(present.checks, 'mcp-shared').detail, 'found at the repository root: .mcp.json');
 });
 
 test('mcp-shared never decides ready on its own', () => {
@@ -507,7 +828,7 @@ const MCP_PROJECT = 'claude mcp add leji --scope project -- npx -y @leji-org/mcp
 const ALL_TEAM: Check[] = [
    checkRow('cli', 'shared-gap', 'not declared in this repository', ['npm i -D @leji-org/leji']),
    checkRow('mcp', 'ok', 'registered for Claude Code'),
-   checkRow('mcp-shared', 'shared-gap', 'no .mcp.json committed', [MCP_PROJECT]),
+   checkRow('mcp-shared', 'shared-gap', 'not found at the repository root: .mcp.json', [MCP_PROJECT]),
    checkRow('hook', 'shared-gap', 'no leji block in .husky/pre-commit', ['leji ci --hooks']),
 ];
 
@@ -515,7 +836,7 @@ const ALL_TEAM: Check[] = [
 const TEAM_CLI_AND_HOOK: Check[] = [
    checkRow('cli', 'shared-gap', 'not declared here (PATH has your own 1.4.0)', ['npm i -D @leji-org/leji']),
    checkRow('mcp', 'ok', 'registered for Claude Code'),
-   checkRow('mcp-shared', 'ok', '.mcp.json committed'),
+   checkRow('mcp-shared', 'ok', 'found at the repository root: .mcp.json'),
    checkRow('hook', 'shared-gap', 'no leji block in .husky/pre-commit', ['leji ci --hooks']),
 ];
 
@@ -523,7 +844,7 @@ const TEAM_CLI_AND_HOOK: Check[] = [
 const PERSONAL_AND_TEAM_MCP: Check[] = [
    checkRow('cli', 'ok', '1.4.0 (node_modules/.bin/leji)'),
    checkRow('mcp', 'missing', 'not registered for Claude Code', [MCP_USER]),
-   checkRow('mcp-shared', 'shared-gap', 'no .mcp.json committed', [MCP_PROJECT]),
+   checkRow('mcp-shared', 'shared-gap', 'not found at the repository root: .mcp.json', [MCP_PROJECT]),
    checkRow('hook', 'ok', 'runs leji checks before each commit: .git/hooks/pre-commit'),
 ];
 
@@ -537,7 +858,7 @@ const SCENARIOS: [string, Check[], string][] = [
          '  team  Leji CLI    not declared in this repository',
          '        $ npm i -D @leji-org/leji',
          '  ok    MCP server  registered for Claude Code',
-         '  team  Team MCP    no .mcp.json committed',
+         '  team  Team MCP    not found at the repository root: .mcp.json',
          `        $ ${MCP_PROJECT}`,
          '  team  Git hook    no leji block in .husky/pre-commit',
          '        $ leji ci --hooks',
@@ -554,7 +875,7 @@ const SCENARIOS: [string, Check[], string][] = [
          '  team  Leji CLI    not declared here (PATH has your own 1.4.0)',
          '        $ npm i -D @leji-org/leji',
          '  ok    MCP server  registered for Claude Code',
-         '  ok    Team MCP    .mcp.json committed',
+         '  ok    Team MCP    found at the repository root: .mcp.json',
          '  team  Git hook    no leji block in .husky/pre-commit',
          '        $ leji ci --hooks',
          '',
@@ -570,7 +891,7 @@ const SCENARIOS: [string, Check[], string][] = [
          '  ok    Leji CLI    1.4.0 (node_modules/.bin/leji)',
          '  you   MCP server  not registered for Claude Code',
          `        $ ${MCP_USER}`,
-         '  team  Team MCP    no .mcp.json committed',
+         '  team  Team MCP    not found at the repository root: .mcp.json',
          `        $ ${MCP_PROJECT}`,
          '  ok    Git hook    runs leji checks before each commit: .git/hooks/pre-commit',
          '',
@@ -583,7 +904,7 @@ for (const [name, checks, expected] of SCENARIOS) {
    test(`renderPreflight: ${name}`, () => {
       const block = renderPreflight(checks);
       assert.equal(block, expected);
-      assert.doesNotMatch(block, /[–—]/, 'no en or em dash reaches the terminal');
+      assert.doesNotMatch(block, /[\u2013\u2014]/, 'no en or em dash reaches the terminal');
    });
 }
 
@@ -591,7 +912,7 @@ for (const [name, checks, expected] of SCENARIOS) {
 const PERSONAL_ONLY: Check[] = [
    checkRow('cli', 'ok', '1.4.0 (node_modules/.bin/leji)'),
    checkRow('mcp', 'missing', 'not registered for Claude Code', [MCP_USER]),
-   checkRow('mcp-shared', 'ok', '.mcp.json committed'),
+   checkRow('mcp-shared', 'ok', 'found at the repository root: .mcp.json'),
    checkRow('hook', 'missing', 'none yet (per clone)', ['leji ci --hooks']),
 ];
 
@@ -599,7 +920,7 @@ const PERSONAL_ONLY: Check[] = [
 const COMPLETE: Check[] = [
    checkRow('cli', 'ok', '1.4.0 (node_modules/.bin/leji)'),
    checkRow('mcp', 'ok', 'registered for Claude Code'),
-   checkRow('mcp-shared', 'ok', '.mcp.json committed'),
+   checkRow('mcp-shared', 'ok', 'found at the repository root: .mcp.json'),
    checkRow('hook', 'ok', 'runs leji checks before each commit: .git/hooks/pre-commit'),
 ];
 
@@ -671,7 +992,7 @@ test('color on wraps the status word only, and the columns do not move', () => {
       [
          checkRow('cli', 'ok', '1.4.0 (node_modules/.bin/leji)'),
          checkRow('mcp', 'missing', 'not registered for Claude Code'),
-         checkRow('mcp-shared', 'shared-gap', 'no .mcp.json committed'),
+         checkRow('mcp-shared', 'shared-gap', 'not found at the repository root: .mcp.json'),
          checkRow('hook', 'n/a', 'not a git repository'),
       ],
       { color: true },
@@ -683,7 +1004,7 @@ test('color on wraps the status word only, and the columns do not move', () => {
          '',
          '  \x1b[32mok\x1b[0m    Leji CLI    1.4.0 (node_modules/.bin/leji)',
          '  \x1b[33myou\x1b[0m   MCP server  not registered for Claude Code',
-         '  \x1b[36mteam\x1b[0m  Team MCP    no .mcp.json committed',
+         '  \x1b[36mteam\x1b[0m  Team MCP    not found at the repository root: .mcp.json',
          '  \x1b[2mn/a\x1b[0m   Git hook    not a git repository',
          '',
          '  1 fix for you, 1 for a maintainer. The agent starts either way.',
@@ -798,6 +1119,50 @@ test('a second run of an all-ok clone reports ok and offers nothing', async () =
    assert.equal(f.questions.length, 0);
 });
 
+/** The clone's hook written under a hooks path holding control characters, the offer
+ * accepted: each line the run prints, and each line it hands to the IO's line printer
+ * when `withPrinter` gives it one. */
+async function acceptHookOffer(withPrinter: boolean): Promise<{ logged: string[]; printed: string[]; hooks: string }> {
+   const hooks = '.git/git\u001b[31mhooks\u007f\u009b';
+   const dir = gitLayer('leji-preflight-hook-line-');
+   execFileSync('git', ['config', 'core.hooksPath', hooks], { cwd: dir });
+   const f = fakeIo([{ status: 0, stdout: '1.4.0\n' }], ['y']);
+   const printed: string[] = [];
+   const io = (
+      withPrinter ? { ...(f.io as object), printLine: (line: string) => void printed.push(line) } : f.io
+   ) as never;
+   const result = preflight(dir, io);
+   const logged: string[] = [];
+   const log = console.log;
+   console.log = (...a: unknown[]) => void logged.push(a.join(' '));
+   try {
+      await offerPreflightFixes({ root: dir, host: null, result, runner: ['leji'], interactive: true, io });
+   } finally {
+      console.log = log;
+   }
+   assert.ok(fs.existsSync(path.join(dir, hooks, 'pre-commit')), 'the clone hook was written');
+   return { logged, printed, hooks };
+}
+
+test('the hook line: a hooks path holding control characters prints them as escapes', async () => {
+   // The library hands the line to the caller's printer, which escapes it, and prints
+   // nothing of it itself.
+   const withPrinter = await acceptHookOffer(true);
+   const line = `Wrote ${withPrinter.hooks}/pre-commit; it runs before every commit in this clone.`;
+   assert.deepEqual(withPrinter.printed, [line]);
+   assert.deepEqual(withPrinter.logged, []);
+   // Without a printer the line is printed as it is.
+   const without = await acceptHookOffer(false);
+   assert.deepEqual(without.logged, [line]);
+});
+
+test("the library's Setup block is unchanged: renderPreflight returns a detail as it is", () => {
+   const dir = gitLayer('leji-preflight-render-');
+   execFileSync('git', ['config', 'core.hooksPath', 'git\u001b[31mhooks\u007f\u009b'], { cwd: dir });
+   const text = renderPreflight(preflight(dir, fakeIo().io).checks);
+   assert.ok(text.includes('no leji block in git\u001b[31mhooks\u007f\u009b/pre-commit'), text);
+});
+
 // --- the capture bounds, against a real child ---------------------------------
 // The probe's two guarantees are about THIS process: nothing of its environment
 // reaches the child, and nothing the child prints can grow past the cap or outlast
@@ -827,9 +1192,9 @@ const OVERFLOW_TIMEOUT_MS = 30_000;
  */
 const PROMPT_MS = 15_000;
 /**
- * The most a capped run can hold beyond its cap. Node reads a child's stdout in chunks
- * of `SyncProcessOutputBuffer::kBufferSize` (65536, `src/spawn_sync.h`) and stops at the
- * read that crossed the cap, so one whole chunk is the worst case.
+ * The most a capped run can hold beyond its cap. Node reads a child's stdout stream in
+ * reads of at most 65536 bytes, libuv's suggested read size, and the capture stops at
+ * the read that crossed the cap, so one whole read is the worst case.
  */
 const PIPE_READ_MAX = 64 * 1024;
 /**
@@ -867,7 +1232,7 @@ test('capture kills a child that streams past the cap', () => {
    const stub = captureStub(
       dir,
       'flood',
-      `i=0\nwhile [ $i -lt 1024 ]; do printf '%1024s' ''; i=$((i+1)); done\n${STUB_HOLD}`,
+      `i=0\nwhile [ $i -lt 1024 ]; do printf '%1024s' ''; i=$((i+1)); done\nexec ${STUB_HOLD}`,
    );
    const res = capture(stub, dir, cap, { PATH: '/usr/bin:/bin' }, OVERFLOW_TIMEOUT_MS);
    // What Node does at the cap: ENOBUFS, the child terminated by signal, and the bytes
@@ -887,7 +1252,7 @@ test('capture ends a sparse overflow promptly', () => {
    // EOF, or the run would sit until the deadline.
    const dir = tmpdir('leji-capture-sparse-');
    const cap = 64;
-   const stub = captureStub(dir, 'trickle', `printf '%${cap + 1}s' ''\n${STUB_HOLD}`);
+   const stub = captureStub(dir, 'trickle', `printf '%${cap + 1}s' ''\nexec ${STUB_HOLD}`);
    const started = Date.now();
    const res = capture(stub, dir, cap, { PATH: '/usr/bin:/bin' }, OVERFLOW_TIMEOUT_MS);
    const elapsed = Date.now() - started;
@@ -921,7 +1286,7 @@ test('capture cap boundary: exactly the cap is not overflow, one past it is', ()
 
 test('capture times out a child that never finishes', () => {
    const dir = tmpdir('leji-capture-timeout-');
-   const stub = captureStub(dir, 'hang', STUB_HOLD);
+   const stub = captureStub(dir, 'hang', `exec ${STUB_HOLD}`);
    const started = Date.now();
    const res = capture(stub, dir, 4096, { PATH: '/usr/bin:/bin' }, 500);
    const elapsed = Date.now() - started;
@@ -929,4 +1294,347 @@ test('capture times out a child that never finishes', () => {
    // Here the deadline IS the mechanism under test; the bound only has to separate it
    // from the child's own 60s, with room for a loaded runner.
    assert.ok(elapsed < PROMPT_MS, `the timeout did not end the run (${elapsed}ms)`);
+});
+
+test('capture ends a child that ignores SIGTERM at the deadline', () => {
+   // A probe may ignore SIGTERM, and the deadline has to hold anyway. The stub replaces
+   // itself with its hold, so it is the only process there is to end.
+   const dir = tmpdir('leji-capture-ignores-term-');
+   const stub = captureStub(dir, 'ignores-term', `trap '' TERM\nexec ${STUB_HOLD}`);
+   const started = Date.now();
+   const res = capture(stub, dir, 4096, { PATH: '/usr/bin:/bin' }, 500);
+   const elapsed = Date.now() - started;
+   assert.equal((res.error as NodeJS.ErrnoException | undefined)?.code, 'ETIMEDOUT', 'the deadline ends the run');
+   assert.equal(res.signal, 'SIGKILL', 'the child is ended by a signal it cannot ignore');
+   assert.ok(elapsed < PROMPT_MS, `the deadline did not hold: ${elapsed}ms, against a 500ms deadline`);
+});
+
+// --- a probe that leaves a process holding its stdout -------------------------
+// The run's result is the direct child's own exit. Once it has exited, the capture
+// reads on for a short grace and then lets go of the pipe, whatever still holds the
+// other end; a bound while the child runs ends it with no grace at all.
+
+/**
+ * The holder a probe leaves behind: it writes a newline a second to the stdout it
+ * inherited. It ignores SIGPIPE, so the first write after leji has let go of the pipe
+ * fails, creates `<stub>.released` beside the stub and ends it, which lets a test see
+ * the release without a process id. The first write comes a second in, past the grace,
+ * so a healthy run captures none of it, and after 30 turns it gives up, so a capture
+ * that never lets go fails an assertion instead of leaving it behind.
+ */
+const HOLDER = `( trap '' PIPE; i=0; while [ $i -lt 30 ] && /bin/sleep 1; do echo 2>/dev/null || { : > "$0.released"; exit 0; }; i=$((i+1)); done ) &`;
+
+/** A stub that runs `body`, starts the holder, and ends with `tail`. */
+function holderStub(dir: string, name: string, body: string, tail: string): string {
+   return captureStub(dir, name, `${body}\n${HOLDER}\n${tail}`);
+}
+
+/** Whether the holder saw the pipe released within `PROMPT_MS`. */
+async function pipeReleased(stub: string): Promise<boolean> {
+   const until = Date.now() + PROMPT_MS;
+   while (Date.now() < until) {
+      if (fs.existsSync(`${stub}.released`)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+   }
+   return false;
+}
+
+/**
+ * A grace far longer than every other time in these tests, so that what ends a run
+ * inside it can only be the deadline or the cap, never the grace.
+ */
+const longGrace = () => handoffIoWithProbeGrace(20_000);
+
+/**
+ * One captured run in a fresh Node process started with `flags`, for what this process
+ * cannot observe: the capture's own thread writes its warnings to stderr, inherits the
+ * process's flags, and is reached by a preload Node gives every thread it starts. The
+ * script loads its modules by `import()`, so it runs as a script and as a module alike.
+ * The run reports what it got back, how long it took, and whether the direct child,
+ * which writes its pid beside the stub, was still alive when the run returned.
+ */
+function freshRun(
+   bin: string,
+   cwd: string,
+   opts: { timeoutMs: number; maxBytes: number },
+   flags: string[] = [],
+): { got: Record<string, unknown>; stderr: string } {
+   const script = `
+const [init, bin, cwd, opts] = process.argv.slice(1);
+Promise.all([import('node:fs'), import('node:url')]).then(async ([fs, url]) => {
+   const { defaultHandoffIo } = await import(url.pathToFileURL(init).href);
+   const started = Date.now();
+   const r = defaultHandoffIo().run(bin, [], cwd, { quiet: true, capture: true, env: { PATH: '/usr/bin:/bin' }, ...JSON.parse(opts) });
+   const elapsed = Date.now() - started;
+   let alive = null;
+   if (fs.existsSync(bin + '.pid')) {
+      try { process.kill(Number(fs.readFileSync(bin + '.pid', 'utf8')), 0); alive = true; } catch { alive = false; }
+   }
+   const { code = null, message = null } = r.error ?? {};
+   console.log(JSON.stringify({ elapsed, code, message, status: r.status, signal: r.signal, stdout: r.stdout, alive }));
+});`;
+   const init = path.resolve(testDir, '..', 'dist', 'commands', 'init.js');
+   const res = spawnSync(process.execPath, [...flags, '-e', script, init, bin, cwd, JSON.stringify(opts)], {
+      encoding: 'utf8',
+      timeout: 30_000,
+   });
+   assert.equal(res.status, 0, `the fresh run failed: ${res.stderr}`);
+   return { got: JSON.parse(res.stdout), stderr: res.stderr };
+}
+
+/**
+ * A preload that puts one fault into the capture's thread, which no input to the run
+ * can raise, after the spawn: `throw` an exception 200 ms in; `kill` every SIGKILL
+ * failing as Node reports a failed delivery; `vanish` the thread ending 200 ms in with
+ * no report, which nothing inside it can catch. `emfile` instead returns, in place of
+ * the spawn, what Node returns on EMFILE: a child with no stdio and no pid, whose spawn
+ * error follows on the next tick. `listen` returns a child with no pid whose `error`
+ * listener cannot be added: the add throws, in the thread's own code after the spawn.
+ * It marks `<preload>.ran` when it acts.
+ */
+function faultPreload(dir: string, fault: 'throw' | 'kill' | 'vanish' | 'emfile' | 'listen'): string {
+   const file = path.join(dir, `${fault}.cjs`);
+   const act = {
+      throw: `setTimeout(() => { throw new Error('injected fault'); }, 200);`,
+      kill: `child.kill = () => { child.emit('error', Object.assign(new Error('kill EPERM'), { code: 'EPERM', errno: -1, syscall: 'kill' })); return false; };`,
+      // In a worker thread process.exit ends the thread, not the process.
+      vanish: `setTimeout(() => process.exit(0), 200);`,
+      emfile: `const bare = new cp.ChildProcess();
+      process.nextTick(() => bare.emit('error', Object.assign(new Error('spawn ' + a[0] + ' EMFILE'), { code: 'EMFILE', errno: -24, syscall: 'spawn ' + a[0], path: a[0], spawnargs: a[1] })));
+      return bare;`,
+      listen: `const bare = new cp.ChildProcess();
+      bare.on = function (event, ...rest) {
+         if (event === 'error') throw new Error('injected fault');
+         return cp.ChildProcess.prototype.on.call(this, event, ...rest);
+      };
+      return bare;`,
+   }[fault];
+   fs.writeFileSync(
+      file,
+      `const { isMainThread } = require('node:worker_threads');
+const cp = require('node:child_process');
+const fs = require('node:fs');
+if (!isMainThread) {
+   const spawn = cp.spawn;
+   cp.spawn = function (...a) {
+      const child = ${fault === 'emfile' || fault === 'listen' ? 'null' : 'spawn.apply(this, a)'};
+      fs.writeFileSync(${JSON.stringify(`${file}.ran`)}, '');
+      ${act}
+      return child;
+   };
+}
+`,
+   );
+   return file;
+}
+
+test('capture: a probe that leaves a holder returns its own exit', async () => {
+   const dir = tmpdir('leji-capture-holder-');
+   const stub = holderStub(dir, 'holder', 'echo 1.4.0', 'exit 0');
+   const started = Date.now();
+   const res = capture(stub, dir, 4096, { PATH: '/usr/bin:/bin' }, OVERFLOW_TIMEOUT_MS);
+   const elapsed = Date.now() - started;
+   assert.equal(res.error, undefined, `the run failed: ${res.error?.message}`);
+   assert.equal(res.status, 0);
+   assert.equal((res.stdout ?? '').split('\n')[0], '1.4.0');
+   assert.ok(elapsed < PROMPT_MS, `the run waited on the holder: ${elapsed}ms`);
+   assert.ok(await pipeReleased(stub), 'the run never let go of the pipe');
+});
+
+test('capture: a failing probe that leaves a holder is its exit', () => {
+   const dir = tmpdir('leji-capture-holder-fails-');
+   const stub = holderStub(dir, 'holder', 'echo 1.4.0', 'exit 3');
+   const started = Date.now();
+   const res = capture(stub, dir, 4096, { PATH: '/usr/bin:/bin' }, OVERFLOW_TIMEOUT_MS);
+   const elapsed = Date.now() - started;
+   assert.equal(res.error, undefined, `the run failed before the exit: ${res.error?.message}`);
+   assert.equal(res.status, 3);
+   assert.ok(elapsed < PROMPT_MS, `the run waited on the holder: ${elapsed}ms`);
+});
+
+test('capture: a deadline inside the grace ends the reading', () => {
+   // The child exits at once and the holder keeps the pipe; the deadline then falls
+   // inside the grace. It ends the reading there, and the result is still the exit.
+   const dir = tmpdir('leji-capture-deadline-in-grace-');
+   const stub = holderStub(dir, 'holder', 'echo 1.4.0', 'exit 0');
+   const started = Date.now();
+   const res = longGrace().run(stub, [], dir, {
+      quiet: true,
+      capture: true,
+      timeoutMs: 2_000,
+      maxBytes: 4096,
+      env: { PATH: '/usr/bin:/bin' },
+   });
+   const elapsed = Date.now() - started;
+   assert.equal(res.error, undefined, `the deadline made the answer a failure: ${res.error?.message}`);
+   assert.equal(res.status, 0);
+   assert.equal((res.stdout ?? '').split('\n')[0], '1.4.0');
+   assert.ok(elapsed < PROMPT_MS, `the grace outlasted the deadline: ${elapsed}ms`);
+});
+
+test('capture: bytes past the cap inside the grace are the cap failure', () => {
+   // The child exits at once; a second later what it left behind writes past the cap.
+   const dir = tmpdir('leji-capture-cap-in-grace-');
+   const cap = 64;
+   const stub = captureStub(dir, 'late-flood', `echo 1.4.0\n( /bin/sleep 1; printf '%${cap * 2}s' '' ) &\nexit 0`);
+   const started = Date.now();
+   const res = longGrace().run(stub, [], dir, {
+      quiet: true,
+      capture: true,
+      timeoutMs: OVERFLOW_TIMEOUT_MS,
+      maxBytes: cap,
+      env: { PATH: '/usr/bin:/bin' },
+   });
+   const elapsed = Date.now() - started;
+   assert.equal((res.error as NodeJS.ErrnoException | undefined)?.code, 'ENOBUFS');
+   assert.ok(elapsed < PROMPT_MS, `the cap was not checked inside the grace: ${elapsed}ms`);
+});
+
+test('capture: a bound with a holder on the pipe returns at the bound', async () => {
+   // The child itself hangs, so the deadline ends it, and no grace follows a bound:
+   // the pipe is let go at once although the holder still has it.
+   const dir = tmpdir('leji-capture-bound-holder-');
+   const stub = holderStub(dir, 'holder', ':', 'exec /bin/sleep 60');
+   const started = Date.now();
+   const res = capture(stub, dir, 4096, { PATH: '/usr/bin:/bin' }, 500);
+   const elapsed = Date.now() - started;
+   assert.equal((res.error as NodeJS.ErrnoException | undefined)?.code, 'ETIMEDOUT');
+   assert.ok(elapsed < PROMPT_MS, `the deadline did not hold: ${elapsed}ms, against a 500ms deadline`);
+   assert.ok(await pipeReleased(stub), 'the run never let go of the pipe');
+});
+
+test('cli: the row for a shim that leaves a holder is its own exit', () => {
+   for (const [exit, status, detail] of [
+      [0, 'ok', '1.4.0 (node_modules/.bin/leji)'],
+      [3, 'missing', 'node_modules/.bin/leji reported no version here'],
+   ] as const) {
+      const dir = gitLayer(`leji-preflight-cli-holder-${exit}-`);
+      fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"app","devDependencies":{"@leji-org/leji":"^1"}}\n');
+      fs.writeFileSync(path.join(dir, 'package-lock.json'), '{"lockfileVersion":3}\n');
+      fs.writeFileSync(installNodeBin(dir), `#!/bin/sh\necho 1.4.0\n${HOLDER}\nexit ${exit}\n`);
+      const cli = byId(preflight(dir, defaultHandoffIo() as never).checks, 'cli');
+      assert.equal(cli.status, status, `exit ${exit}: ${cli.detail}`);
+      assert.equal(cli.detail, detail);
+      if (exit === 0) assert.equal(cli.fix, null);
+   }
+});
+
+test('capture: a deadline longer than a timer can hold is still the deadline', () => {
+   // Node accepts any safe integer here, and a single timer holds at most 2 ** 31 - 1
+   // ms: a longer one fires at once, with a warning on stderr.
+   const dir = tmpdir('leji-capture-long-deadline-');
+   const stub = captureStub(dir, 'plain', 'echo 1.4.0');
+   const { got, stderr } = freshRun(stub, dir, { timeoutMs: 2 ** 31, maxBytes: 4096 });
+   assert.equal(got.code, null, `the run failed: ${String(got.message)}`);
+   assert.equal(got.status, 0);
+   assert.equal(got.stdout, '1.4.0\n');
+   assert.doesNotMatch(stderr, /TimeoutOverflowWarning/);
+});
+
+test('capture: a fault in the capture returns only once the child has exited, or at the deadline', () => {
+   // Neither fault can be raised through the run's inputs, so a preload puts each into
+   // the capture's thread.
+   const dir = tmpdir('leji-capture-fault-');
+   // The stub records its pid and becomes the child to end; it ends itself in 5 s.
+   const pid = `echo $$ > "$0.pid"`;
+
+   // An exception while the child runs: the child is ended and waited on, so the run
+   // returns with it gone, well before the deadline.
+   const throwing = faultPreload(dir, 'throw');
+   const hung = captureStub(dir, 'hung', `${pid}\nexec /bin/sleep 5`);
+   const a = freshRun(hung, dir, { timeoutMs: 3_000, maxBytes: 4096 }, ['--require', throwing]).got;
+   assert.ok(fs.existsSync(`${throwing}.ran`), 'the fault never reached the capture');
+   assert.equal(a.message, 'injected fault');
+   assert.equal(a.signal, 'SIGKILL', 'the child was ended');
+   assert.equal(a.alive, false, 'the run returned with its child running');
+   assert.ok((a.elapsed as number) < 3_000, `the run waited for the deadline: ${a.elapsed}ms`);
+
+   // A kill that fails at the cap: no exit can come, so the run waits for the deadline
+   // and reports the failed kill there, never as the cap is passed.
+   const killing = faultPreload(dir, 'kill');
+   const flood = captureStub(
+      dir,
+      'flood',
+      `${pid}\ni=0\nwhile [ $i -lt 64 ]; do printf '%1024s' ''; i=$((i+1)); done\nexec /bin/sleep 5`,
+   );
+   const b = freshRun(flood, dir, { timeoutMs: 2_000, maxBytes: 4096 }, ['--require', killing]).got;
+   assert.ok(fs.existsSync(`${killing}.ran`), 'the fault never reached the capture');
+   assert.equal(b.code, 'EPERM');
+   // The timer's own granularity is the only slack.
+   assert.ok((b.elapsed as number) >= 1_900, `the run returned before the deadline: ${b.elapsed}ms`);
+});
+
+test('capture: a capture thread that ends without a report is given up past its own bounds', () => {
+   // With the thread gone nothing will ever report, so the run gives up once the
+   // deadline, the grace and the start bound have all passed (500 + 500 + 5,000 ms
+   // here), and the deadline's failure is the result.
+   const dir = tmpdir('leji-capture-vanish-');
+   const vanishing = faultPreload(dir, 'vanish');
+   const hung = captureStub(dir, 'hung', 'exec /bin/sleep 3');
+   const { got } = freshRun(hung, dir, { timeoutMs: 500, maxBytes: 4096 }, ['--require', vanishing]);
+   assert.ok(fs.existsSync(`${vanishing}.ran`), 'the fault never reached the capture');
+   assert.equal(got.code, 'ETIMEDOUT');
+   assert.equal(got.message, `spawn ${hung} ETIMEDOUT`);
+   assert.ok((got.elapsed as number) >= 5_900, `the run gave up before its bounds: ${got.elapsed}ms`);
+   assert.ok((got.elapsed as number) < PROMPT_MS, `the run was not given up: ${got.elapsed}ms`);
+});
+
+test('capture: a child returned with no stdout reports its spawn error at once', () => {
+   // On EMFILE or ENFILE Node returns the child before its stdio exists, and the spawn's
+   // error follows; the run is one that never started, with or without a deadline.
+   const dir = tmpdir('leji-capture-no-stdout-');
+   const emfile = faultPreload(dir, 'emfile');
+   const stub = captureStub(dir, 'plain', 'echo 1.4.0');
+   for (const timeoutMs of [2_000, 0]) {
+      // With no deadline nothing in the run bounds its wait, so the fresh process's own
+      // guard is what turns a run that never reports into a failure here.
+      const { got } = freshRun(stub, dir, { timeoutMs, maxBytes: 4096 }, ['--require', emfile]);
+      assert.equal(got.code, 'EMFILE', `deadline ${timeoutMs}: ${String(got.message)}`);
+      assert.equal(got.message, `spawn ${stub} EMFILE`);
+      assert.equal(got.status, null);
+      assert.ok((got.elapsed as number) < 1_000, `deadline ${timeoutMs}: the error waited ${got.elapsed}ms`);
+   }
+   assert.ok(fs.existsSync(`${emfile}.ran`), 'the fault never reached the capture');
+});
+
+test('capture: a throw after the spawn is the run error under --unhandled-rejections=warn', () => {
+   // The capture's thread runs an async body, so the throw is a rejection there, and
+   // the thread inherits this mode, under which a rejection never becomes an exception.
+   const dir = tmpdir('leji-capture-warn-rejection-');
+   const listen = faultPreload(dir, 'listen');
+   const stub = captureStub(dir, 'plain', 'echo 1.4.0');
+   for (const timeoutMs of [2_000, 0]) {
+      // With no deadline nothing in the run bounds its wait, so the fresh process's own
+      // guard is what turns a run that never reports into a failure here.
+      const flags = ['--unhandled-rejections=warn', '--require', listen];
+      const { got } = freshRun(stub, dir, { timeoutMs, maxBytes: 4096 }, flags);
+      assert.equal(got.message, 'injected fault', `deadline ${timeoutMs}`);
+      assert.equal(got.status, null);
+      assert.ok((got.elapsed as number) < 1_000, `deadline ${timeoutMs}: the error waited ${got.elapsed}ms`);
+   }
+   assert.ok(fs.existsSync(`${listen}.ran`), 'the fault never reached the capture');
+});
+
+// Node accepts a flag such as --max-old-space-size for a thread only by inheritance, and
+// refuses it in a list handed to the thread, so these hosts get the answer only while
+// the capture's thread inherits its flags untouched.
+for (const flags of [['--max-old-space-size=200'], ['--max-old-space-size=200', '--input-type=module']]) {
+   test(`capture: a host started with ${flags.join(' ')} still gets the probe answer`, () => {
+      const dir = tmpdir('leji-capture-flags-host-');
+      const stub = captureStub(dir, 'plain', 'echo 1.4.0');
+      const { got } = freshRun(stub, dir, { timeoutMs: 10_000, maxBytes: 4096 }, flags);
+      assert.equal(got.code, null, `the run failed: ${String(got.message)}`);
+      assert.equal(got.status, 0);
+      assert.equal(got.stdout, '1.4.0\n');
+   });
+}
+
+test('capture: a host started with --input-type=module still gets the probe answer', () => {
+   // The capture's thread inherits that flag, which makes its body a module.
+   const dir = tmpdir('leji-capture-module-host-');
+   const stub = captureStub(dir, 'plain', 'echo 1.4.0');
+   const { got } = freshRun(stub, dir, { timeoutMs: 10_000, maxBytes: 4096 }, ['--input-type=module']);
+   assert.equal(got.code, null, `the run failed: ${String(got.message)}`);
+   assert.equal(got.status, 0);
+   assert.equal(got.stdout, '1.4.0\n');
 });

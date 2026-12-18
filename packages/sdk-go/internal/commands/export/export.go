@@ -99,6 +99,9 @@ type BuildResult struct {
 type Options struct {
 	Strict        bool
 	IgnoreContext *lejiignore.Context
+	// PrintLine writes one line the export reports on standard error, a source it did
+	// not carry. Without it the line is written to standard error as it is.
+	PrintLine func(line string)
 }
 
 // carriedItem is one entry the content walk enumerated: a rootPath-relative POSIX
@@ -117,11 +120,12 @@ var testHookAfterEnumerate func()
 
 // BuildViewer exports a self-contained static viewer into outRel with the same URL
 // contract the local server serves (chrome at the web root, layer markdown under
-// /content/), so any static host serves it as-is. The pipeline is fixed: regenerate
-// the chrome (server flavor, always), run the pre-write checks, and only on a clean
-// result clear and write the target, so a failing check leaves a pre-existing export
-// byte-untouched. The exported index.html carries the protect-your-context warning as
-// a comment.
+// /content/), so any static host serves it as-is. The pipeline is fixed: judge the
+// output path, regenerate the chrome (server flavor, always), run the pre-write
+// checks, and only on a clean result clear and write the target. Every refusal of the
+// output path comes before the chrome is regenerated, so a refused export writes
+// nothing anywhere, and a failing check leaves a pre-existing export byte-untouched.
+// The exported index.html carries the protect-your-context warning as a comment.
 func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options) (BuildResult, error) {
 	// One context for the whole run, whether the caller supplied it or not: this
 	// command establishes two roles (the chrome it regenerates and its own output),
@@ -130,22 +134,12 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	if ignoreContext == nil {
 		ignoreContext = lejiignore.NewContext()
 	}
-	gen, err := viewer.GenerateViewer(root, m, ignoreContext)
-	if err != nil {
-		return BuildResult{}, err
-	}
-	// Every path below is resolved, root included, so the path a check judges is the
-	// path the write lands on: a symlinked component (or a case-variant spelling of a
-	// reserved role on a case-insensitive filesystem) resolves to its real name here,
-	// before the reservation and containment rules are applied to it.
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return BuildResult{}, err
-	}
-	rootAbs := abs
-	if resolved, ok := fsx.ResolvedPath(abs); ok {
-		rootAbs = resolved
-	}
+	// Every path below is resolved by the containment walk from the root, so the path a
+	// check judges is the location the write lands on, and nothing outside the root
+	// decides it: a symlinked component (or a case-variant spelling of a reserved role
+	// on a case-insensitive filesystem) resolves to its real name here, before the
+	// reservation and containment rules are applied to it.
+	rootAbs := fsx.GuardRoot(root)
 	rootDir := fsx.StripSlash(m.RootPath)
 	if rootDir == "" {
 		rootDir = "."
@@ -154,39 +148,66 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	if rootDir != "." {
 		contentAbs = filepath.Join(rootAbs, rootDir)
 	}
+	// contentFound is false when the content root's walk leaves the root or cannot
+	// settle: such a content root carries nothing into the export.
+	contentLoc, contentFound := fsx.ResolvedUnderRoot(rootAbs, contentAbs)
 	distAbs := layout.Abs(rootAbs, layout.DistRel)
-	var requestedOut string
+	// `--out` is read by its text: joined under the root and cleaned, so a `..` cancels
+	// the name before it, whatever stands at that name. A path spelled through the root
+	// as the command received it (an absolute `--out`, or a relative one that climbs out
+	// and back in by the root's own name) is then rebased onto the resolved root, the one
+	// spelling of the root the walk below is handed.
+	received, err := fsx.Absolute(root)
+	if err != nil {
+		return BuildResult{}, err
+	}
+	var requested string
 	switch {
 	case outRel == "":
-		requestedOut = distAbs
-	case filepath.IsAbs(outRel):
-		requestedOut = filepath.Clean(outRel)
+		requested = distAbs
+	case filepath.IsAbs(outRel), os.IsPathSeparator(outRel[0]):
+		requested = rootedOut(rootAbs, outRel)
 	default:
-		requestedOut = filepath.Join(rootAbs, outRel)
+		requested = relativeOut(rootAbs, outRel)
+	}
+	sep := string(filepath.Separator)
+	requestedOut := requested
+	if requested == received || strings.HasPrefix(requested, received+sep) {
+		requestedOut = filepath.Join(rootAbs, requested[len(received):])
 	}
 	ref := outRel
 	if ref == "" {
 		ref = layout.DistRel
 	}
-	// The ORIGINAL entry is judged before resolution, because a dangling symlink is a
-	// standing entry and never an absence: resolved first, `.leji/dist -> missing` hands
-	// every check below the link's MISSING destination, which reads as an unoccupied
-	// target the export then clears and creates: a write through the link. An lstat or
-	// stat that fails for any other reason (permission, I/O, a symlink loop) is not an
-	// absence either; that path is refused by the resolution check just below.
+	outsideRefusal := errors.New(`refusing to build the viewer into "` + ref +
+		`": it resolves outside the repository; every write stays inside the repository root, ` +
+		`so copy the exported folder to your host instead`)
+	// Check-before-act: the output target is walked from the root BEFORE it is judged or
+	// written. A walk that leaves the root or cannot settle has no location, and the
+	// guarded write, handed the same root and the same path, says which of the two it
+	// was; its operation never runs, since the walk refused. An unresolvable path
+	// (permission/I/O error, a loop, not mere absence) fails the check rather than being
+	// rebuilt lexically and written to.
+	outAbs, located := fsx.ResolvedUnderRoot(rootAbs, requestedOut)
+	if !located {
+		verdict, _ := fsx.GuardedWrite(rootAbs, requestedOut, layout.DistRel, func(string) error { return nil })
+		if verdict.OutsideRoot {
+			return BuildResult{}, outsideRefusal
+		}
+		return BuildResult{}, errors.New(`refusing to build the viewer into "` + ref +
+			`": the output path cannot be resolved (permission or I/O error)`)
+	}
+	// The ORIGINAL entry is judged as well as its location, because a dangling symlink is
+	// a standing entry and never an absence: judged by its location alone,
+	// `.leji/dist -> missing` hands every check below the link's MISSING destination,
+	// which reads as an unoccupied target the export then clears and creates: a write
+	// through the link. The walk above judged this path inside the root, so nothing these
+	// two calls follow leaves it.
 	if st, lerr := os.Lstat(requestedOut); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
 		if _, serr := os.Stat(requestedOut); serr != nil && os.IsNotExist(serr) {
 			return BuildResult{}, errors.New(`refusing to build the viewer into "` + ref +
 				`": it is a dangling symlink; remove the symlink or pass --out`)
 		}
-	}
-	// Check-before-act: resolve the output target with the native resolver BEFORE judging or writing
-	// it. An unresolvable path (permission/I/O error, not mere absence) fails the check
-	// rather than being rebuilt lexically and written to.
-	outAbs, resolvable := fsx.ResolvedPathUnder(rootAbs, requestedOut)
-	if !resolvable {
-		return BuildResult{}, errors.New(`refusing to build the viewer into "` + ref +
-			`": the output path cannot be resolved (permission or I/O error)`)
 	}
 	outDisplay, err := filepath.Rel(rootAbs, outAbs)
 	if err != nil {
@@ -197,11 +218,6 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 		displayRef = outDisplay
 	}
 
-	// Never run the destructive export when generation failed (e.g. a symlinked
-	// rootPath escaping the layer): the removal below could delete an escaped path.
-	if findings.HasErrors(gen.Findings) {
-		return BuildResult{Out: outDisplay, Findings: gen.Findings}, nil
-	}
 	// Check-before-act: the output target is validated against the write rule
 	// BEFORE any clean or write, UNCONDITIONALLY: the default `.leji/dist` and a
 	// caller `--out` alike, with no empty-outRel fast path around it. It must resolve
@@ -211,12 +227,9 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	// DIFFERENT private role (`mounts`, `work`, `viewer`, a future one) is refused.
 	// Resolved-vs-resolved, so neither a redirecting symlink nor a `.LEJI/` spelling
 	// reaches a private role by looking like something else.
-	sep := string(filepath.Separator)
 	if outVerdict := layout.WritableTarget(rootAbs, outAbs, layout.DistRel); !outVerdict.OK {
 		if outVerdict.OutsideRoot {
-			return BuildResult{}, errors.New(`refusing to build the viewer into "` + ref +
-				`": it resolves outside the repository; every write stays inside the repository root, ` +
-				`so copy the exported folder to your host instead`)
+			return BuildResult{}, outsideRefusal
 		}
 		return BuildResult{}, errors.New(`refusing to build the viewer into "` + ref + `": it resolves into ` +
 			layout.LejiDir + "/" + outVerdict.Role +
@@ -235,8 +248,14 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	// is answered for both by the write rule. A `--out` must additionally stay clear of
 	// the context root in BOTH directions, so an export never deletes governed content
 	// or the layer that contains it, and it says so as a usage error before work starts.
-	collides := strings.HasPrefix(outAbs, contentAbs+sep) || strings.HasPrefix(contentAbs, outAbs+sep)
-	if outRel != "" && (outAbs == rootAbs || outAbs == contentAbs || !fsx.ResolvedWithinRoot(rootAbs, outAbs) || collides) {
+	// A location is compared with a location: the content root's, or its spelling when
+	// its walk was refused.
+	contentAt := contentAbs
+	if contentFound {
+		contentAt = contentLoc
+	}
+	collides := strings.HasPrefix(outAbs, contentAt+sep) || strings.HasPrefix(contentAt, outAbs+sep)
+	if outRel != "" && (outAbs == rootAbs || outAbs == contentAt || !fsx.ResolvedWithinRoot(rootAbs, outAbs) || collides) {
 		return BuildResult{}, errors.New(`refusing to build the viewer into "` + outRel + `": --out must be a path inside the repository, and must not be the repository root, the context root, inside the context root, or a directory containing the context root`)
 	}
 	// Never remove a directory this command did not write: the export clears a previous
@@ -248,11 +267,23 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	if !clearable {
 		return BuildResult{}, errors.New(`refusing to build the viewer into "` + displayRef + `": the target exists and is neither empty nor a previous viewer export; remove it or pick another --out`)
 	}
-	// The export reads the chrome by name; each file is realpath-checked against the
-	// servable whitelist in copyChrome below, and the generation pass above already
-	// refused a `.leji/viewer/` that does not resolve inside its own role, so the two
-	// vectors a separate identity check guarded are closed at their operations.
-	viewerAbs := layout.Abs(rootAbs, layout.ViewerRel)
+
+	// The output path has passed every check, so the chrome is regenerated only now: a
+	// refused export has written nothing, the viewer included.
+	gen, err := viewer.GenerateViewer(root, m, ignoreContext)
+	if err != nil {
+		return BuildResult{}, err
+	}
+	// Never run the destructive export when generation failed: the viewer was not
+	// written, so there is nothing to export.
+	if findings.HasErrors(gen.Findings) {
+		return BuildResult{Out: outDisplay, Findings: gen.Findings}, nil
+	}
+	// The export reads the chrome by name, at the viewer directory's location; each file
+	// is checked against the servable whitelist in copyChrome below, and the generation
+	// pass above has already refused a `.leji/viewer/` that does not resolve inside its
+	// own role.
+	viewerLoc, viewerFound := fsx.ResolvedUnderRoot(rootAbs, layout.Abs(rootAbs, layout.ViewerRel))
 	outContent := filepath.Join(outAbs, "content")
 
 	// Every destination act below goes through the write chokepoint with the export's
@@ -309,8 +340,13 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 			return
 		}
 		boundarySkipped[childRel] = true
-		fmt.Fprintf(os.Stderr, "skipped %s: resolves into %s/%s (private); not served or exported\n",
+		line := fmt.Sprintf("skipped %s: resolves into %s/%s (private); not served or exported",
 			childRel, layout.LejiDir, layout.LejiRole(rootAbs, real))
+		if opts.PrintLine != nil {
+			opts.PrintLine(line)
+		} else {
+			fmt.Fprintln(os.Stderr, line)
+		}
 	}
 	// Enumerate the content root (every file and directory /content will carry),
 	// skipping ALL dotfiles/dot-dirs and symlinks: an export is a self-contained
@@ -318,14 +354,12 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	// Explicit walk, not a blanket tree copy, so the default output dir under the
 	// content root isn't copied into itself. Enumerating BEFORE the clean below is what
 	// lets the rendering lint read exactly the set the export will carry while the
-	// target is still untouched; the copy then replays this list.
+	// target is still untouched; the copy then replays this list. Each directory is
+	// listed at the location the walk gave it, so a child is that location plus its
+	// name, with no link above it.
 	var carried []carriedItem
-	var walkContent func(rel string) error
-	walkContent = func(rel string) error {
-		srcDir := contentAbs
-		if rel != "" {
-			srcDir = filepath.Join(contentAbs, filepath.FromSlash(rel))
-		}
+	var walkContent func(rel, srcDir string) error
+	walkContent = func(rel, srcDir string) error {
 		entries, err := os.ReadDir(srcDir)
 		if err != nil {
 			return err
@@ -339,12 +373,13 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 			if rel != "" {
 				childRel = rel + "/" + name
 			}
-			childAbs := filepath.Join(contentAbs, filepath.FromSlash(childRel))
+			childAbs := filepath.Join(srcDir, name)
 			// A symlink is never exported (snapshot semantics). An ordinary one is a
 			// routine, silent exclusion; one resolving into a private role is a boundary
-			// skip: a servable-looking source withheld, named once on stderr.
+			// skip: a servable-looking source withheld, named once on stderr. One whose
+			// walk leaves the root has no location and is left out silently.
 			if entry.Type()&os.ModeSymlink != 0 {
-				if real, ok := fsx.ResolvedPathUnder(rootAbs, childAbs); ok && !layout.ServablePath(rootAbs, real) {
+				if real, ok := fsx.ResolvedUnderRoot(rootAbs, childAbs); ok && !layout.ServablePath(rootAbs, real) {
 					boundarySkip(childRel, real)
 				}
 				continue
@@ -359,14 +394,20 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 			// below. Independent of the dot-skip above, which also covers it; a withheld
 			// servable-looking source is named once, exactly as a boundary skip.
 			if !layout.ServablePath(rootAbs, childAbs) {
-				if real, ok := fsx.ResolvedPathUnder(rootAbs, childAbs); ok && !layout.ServablePath(rootAbs, real) {
+				if real, ok := fsx.ResolvedUnderRoot(rootAbs, childAbs); ok && !layout.ServablePath(rootAbs, real) {
 					boundarySkip(childRel, real)
 				}
 				continue
 			}
 			if entry.IsDir() {
+				// Entering a directory follows it, so it is walked before it is listed; one
+				// the walk refuses contributes nothing.
+				childLoc, ok := fsx.ResolvedUnderRoot(rootAbs, childAbs)
+				if !ok {
+					continue
+				}
 				carried = append(carried, carriedItem{rel: childRel, dir: true})
-				if err := walkContent(childRel); err != nil {
+				if err := walkContent(childRel, childLoc); err != nil {
 					return err
 				}
 				continue
@@ -383,8 +424,10 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 		}
 		return nil
 	}
-	if err := walkContent(""); err != nil {
-		return BuildResult{}, err
+	if contentFound {
+		if err := walkContent("", contentLoc); err != nil {
+			return BuildResult{}, err
+		}
 	}
 	if testHookAfterEnumerate != nil {
 		testHookAfterEnumerate()
@@ -393,29 +436,26 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	// A carried source is BOUND to its bytes at the moment it is used, not trusted from
 	// the walk: between enumeration and use, the file (or any directory above it) can
 	// become a symlink, and a read or copy by path then follows it past every check the
-	// walk made. So each source is resolved natively, the RESOLVED path is judged
-	// against the content root and the servable whitelist, and its bytes come from the
-	// descriptor fstat proved a regular file: check and use hold the same inode. A
-	// source that fails is dropped from the export with the same check-before-act semantics the walk
-	// applies: silent for an ordinary redirect or a vanished file, named once on stderr
-	// when it resolves into a private role.
-	contentReal := contentAbs
-	if resolved, ok := fsx.ResolvedPath(contentAbs); ok {
-		contentReal = resolved
-	}
+	// walk made. So each source is resolved by the walk from the root, the RESOLVED path
+	// is judged against the content root's location and the servable whitelist, and its
+	// bytes come from the descriptor fstat proved a regular file: check and use hold the
+	// same inode. A source that fails is dropped from the export with the same
+	// check-before-act semantics the walk applies: silent for an ordinary redirect, a
+	// vanished file or a path whose walk leaves the root, named once on stderr when it
+	// resolves into a private role.
 	carriedSource := func(real string) bool {
-		return layout.ServablePath(rootAbs, real) &&
-			(real == contentReal || strings.HasPrefix(real, contentReal+sep))
+		return contentFound && layout.ServablePath(rootAbs, real) &&
+			(real == contentLoc || strings.HasPrefix(real, contentLoc+sep))
 	}
-	openCarried := func(childRel string) (*os.File, error) {
-		src, err := fsx.OpenVerifiedSource(filepath.Join(contentAbs, filepath.FromSlash(childRel)), carriedSource)
+	openCarried := func(childRel string) (*os.File, string, error) {
+		src, err := fsx.OpenVerifiedSourceUnderRoot(rootAbs, filepath.Join(contentAbs, filepath.FromSlash(childRel)), carriedSource)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if src.File == nil && src.Resolved && !layout.ServablePath(rootAbs, src.Real) {
 			boundarySkip(childRel, src.Real)
 		}
-		return src.File, nil
+		return src.File, src.Real, nil
 	}
 
 	// The rendering lint (`adoption/rendering.md`): every markdown document the export
@@ -425,15 +465,20 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	// generated chrome pages, which no one edits and every run rewrites. Each document
 	// is read EXACTLY ONCE, and the bytes read are the bytes exported below: the lint's
 	// verdict and the exported file are then the same document, with no window in which
-	// one is judged and the other written. Only markdown is held (the set the lint
-	// reads); every other file streams straight through the copy.
+	// one is judged and the other written. Only markdown is held here (the set the lint
+	// reads), with the location it was read from; every other file goes through the
+	// copy.
+	type snapshot struct {
+		bytes []byte
+		real  string
+	}
 	var lint []findings.Finding
-	linted := map[string][]byte{}
+	linted := map[string]snapshot{}
 	for _, item := range carried {
 		if item.dir || strings.ToLower(path.Ext(item.rel)) != ".md" {
 			continue
 		}
-		f, err := openCarried(item.rel)
+		f, real, err := openCarried(item.rel)
 		if err != nil {
 			return BuildResult{}, err
 		}
@@ -445,7 +490,7 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 		if rerr != nil {
 			return BuildResult{}, rerr
 		}
-		linted[item.rel] = bytes
+		linted[item.rel] = snapshot{bytes, real}
 		repoRel := item.rel
 		if rootDir != "." {
 			repoRel = rootDir + "/" + item.rel
@@ -493,6 +538,45 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 		return BuildResult{}, errors.New(`refusing to write "` + layout.LejiIgnoreRel +
 			`": it does not resolve to a regular file inside ` + layout.LejiDir + `/; remove the symlink`)
 	}
+	// Each inheriting profile's resolved page, by its own path under the content root.
+	ownPages := viewer.ResolvedProfilePages(rootAbs, m)
+	ownPage := make(map[string]string, len(ownPages))
+	for _, rp := range ownPages {
+		ownPage[rp.Rel] = rp.Page
+	}
+	judged := func(rel, real string, body []byte) (string, bool) {
+		repoRel := rel
+		if rootDir != "." {
+			repoRel = rootDir + "/" + rel
+		}
+		return viewer.ServedProfilePage(rootAbs, func() *manifest.Manifest { return m }, real, body, repoRel)
+	}
+	// Only a file that opens with `---` can declare `inherits`, so any other streams. One
+	// that does is held, judged like a markdown file, written with its source's mode, and
+	// released before the next file. The three bytes are read at offset 0, which leaves
+	// the descriptor where the stream or the whole read that follows begins.
+	heldBytes := func(rel string, f *os.File, real string) ([]byte, error) {
+		if page, ok := ownPage[rel]; ok {
+			return []byte(page), nil
+		}
+		head := make([]byte, 3)
+		if n, _ := f.ReadAt(head, 0); n < 3 || string(head) != "---" {
+			return nil, nil
+		}
+		body, err := readHeld(f)
+		if err != nil {
+			return nil, err
+		}
+		if page, ok := judged(rel, real, body); ok {
+			return []byte(page), nil
+		}
+		return body, nil
+	}
+	// A carried file that declares `inherits` is written as authored only when it is no
+	// profile of the layer. Otherwise it is written as the page the local server answers
+	// for it: the resolved profile, or its findings. A file at a path a resolved profile
+	// page is written for takes that page. Every other file is judged on the bytes about
+	// to be written, by the function the server calls before it sends a file.
 	for _, item := range carried {
 		dest := filepath.Join(outContent, filepath.FromSlash(item.rel))
 		if item.dir {
@@ -505,13 +589,24 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 		// the lint judged is what the export carries. A document the re-check dropped
 		// has no snapshot and is not exported.
 		//
-		// The overview homepage is the one path whose exported copy is not its source:
-		// the layer map is substituted between its markers here, after the lint has
-		// judged the source bytes, from the entries the generation above already
-		// projected. The layer's own file is not touched, and the map an export carries
-		// is the map the local server renders from the same function.
+		// The overview homepage, when it is no page, is the one path whose exported copy
+		// is not its source: the layer map is substituted between its markers here, after
+		// the lint has judged the source bytes, from the entries the generation above
+		// already projected. The layer's own file is not touched, and the map an export
+		// carries is the map the local server renders from the same function.
 		if strings.ToLower(path.Ext(item.rel)) == ".md" {
-			if bytes, ok := linted[item.rel]; ok {
+			if held, ok := linted[item.rel]; ok {
+				page, isPage := ownPage[item.rel]
+				if !isPage {
+					page, isPage = judged(item.rel, held.real, held.bytes)
+				}
+				if isPage {
+					if err := writeDest(dest, []byte(page)); err != nil {
+						return BuildResult{}, err
+					}
+					continue
+				}
+				bytes := held.bytes
 				if item.rel == viewer.OverviewRel {
 					// Decoded the way Node's Buffer.toString('utf8') decodes, so a source
 					// that is not valid UTF-8 exports as the same bytes in all three SDKs.
@@ -526,67 +621,83 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 			}
 			continue
 		}
-		f, err := openCarried(item.rel)
+		f, real, err := openCarried(item.rel)
 		if err != nil {
 			return BuildResult{}, err
 		}
 		if f == nil {
 			continue
 		}
-		cerr := copyFromDescriptor(rootAbs, f, dest, refusedDest)
+		held, herr := heldBytes(item.rel, f, real)
+		cerr := herr
+		if cerr == nil {
+			cerr = copyFromDescriptor(rootAbs, f, dest, refusedDest, held)
+		}
 		_ = f.Close()
 		if cerr != nil {
 			return BuildResult{}, cerr
 		}
 	}
-	// An inheriting agent profile exports resolved, exactly as the local server renders
-	// it: the copied file is only its own half of the profile.
-	for _, rp := range viewer.ResolvedProfilePages(rootAbs, m) {
-		target := filepath.Join(outContent, filepath.FromSlash(rp.Rel))
-		if !fsx.ResolvedWithinRoot(outContent, target) {
+	// Every inheriting profile's page is also written at its own path, exactly as the
+	// local server renders it, a path the walk does not carry (a link, or one behind a
+	// link) included. Each page is judged as a location under the root and kept only
+	// inside the export's own content directory, itself a location: the output location
+	// plus the directory this run created after clearing it.
+	for _, rp := range ownPages {
+		target, ok := fsx.ResolvedUnderRoot(rootAbs, filepath.Join(outContent, filepath.FromSlash(rp.Rel)))
+		if !ok || !strings.HasPrefix(target, outContent+sep) {
 			continue
 		}
 		if err := writeDest(target, []byte(rp.Page)); err != nil {
 			return BuildResult{}, err
 		}
 	}
-	// One generated chrome file into the export. A symlink is not a generated file:
-	// lstat refuses it without following it, and the bytes come from the same guarded
-	// open the content copy uses (the resolved path judged by the whitelist, the
-	// descriptor proved to be that file), so nothing planted inside the chrome tree can
-	// pull a private role's bytes along, and no copy reopens a checked path.
-	copyChrome := func(srcAbs, destAbs string) error {
-		refuse := func() error {
-			rel, relErr := filepath.Rel(rootAbs, srcAbs)
-			if relErr != nil {
-				rel = srcAbs
-			}
-			return errors.New(`refusing to export "` + fsx.ToPosix(rel) +
-				`": the export carries only generated files from ` + layout.ViewerRel + "/")
+	// One generated chrome file into the export, by its directory's location plus its
+	// name, so no link stands above it; srcRel names it in a refusal, and an empty
+	// srcAbs is a file with no location. A symlink is not a generated file: lstat refuses
+	// it without following it, and the bytes come from the same guarded open the content
+	// copy uses (the location the walk resolves judged by the whitelist, the descriptor
+	// proved to be that file), so nothing planted inside the chrome tree can pull a
+	// private role's bytes along, and no copy reopens a checked path. A file with no
+	// location is refused the same way.
+	copyChrome := func(srcAbs, srcRel, destAbs string) error {
+		refuse := errors.New(`refusing to export "` + srcRel +
+			`": the export carries only generated files from ` + layout.ViewerRel + "/")
+		if srcAbs == "" {
+			return refuse
 		}
 		st, lerr := os.Lstat(srcAbs)
 		if lerr != nil || !st.Mode().IsRegular() {
-			return refuse()
+			return refuse
 		}
-		src, err := fsx.OpenVerifiedSource(srcAbs, func(real string) bool { return layout.ServablePath(rootAbs, real) })
+		src, err := fsx.OpenVerifiedSourceUnderRoot(rootAbs, srcAbs, func(real string) bool { return layout.ServablePath(rootAbs, real) })
 		if err != nil {
 			return err
 		}
 		if src.File == nil {
-			return refuse()
+			return refuse
 		}
-		cerr := copyFromDescriptor(rootAbs, src.File, destAbs, refusedDest)
+		cerr := copyFromDescriptor(rootAbs, src.File, destAbs, refusedDest, nil)
 		_ = src.File.Close()
 		return cerr
 	}
 	// The chrome asset tree, entry by entry rather than a blanket tree copy: dot-entries
-	// and symlinks are skipped exactly as the content walk skips them.
-	var copyChromeTree func(srcAbs, destAbs string) error
-	copyChromeTree = func(srcAbs, destAbs string) error {
+	// and symlinks are skipped exactly as the content walk skips them. Entering a
+	// directory follows it, so each is walked before it is listed and is listed at its
+	// location; one the walk refuses contributes nothing.
+	var copyChromeTree func(srcAbs, srcRel, destAbs string) error
+	copyChromeTree = func(srcAbs, srcRel, destAbs string) error {
+		if srcAbs == "" {
+			return nil
+		}
+		dirLoc, ok := fsx.ResolvedUnderRoot(rootAbs, srcAbs)
+		if !ok {
+			return nil
+		}
 		if err := mkdirDest(destAbs); err != nil {
 			return err
 		}
-		entries, err := os.ReadDir(srcAbs)
+		entries, err := os.ReadDir(dirLoc)
 		if err != nil {
 			return err
 		}
@@ -594,37 +705,54 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 			if strings.HasPrefix(entry.Name(), ".") || entry.Type()&os.ModeSymlink != 0 {
 				continue
 			}
-			childSrc := filepath.Join(srcAbs, entry.Name())
+			childSrc := filepath.Join(dirLoc, entry.Name())
+			childRel := path.Join(srcRel, entry.Name())
 			childDest := filepath.Join(destAbs, entry.Name())
 			if entry.IsDir() {
-				if err := copyChromeTree(childSrc, childDest); err != nil {
+				if err := copyChromeTree(childSrc, childRel, childDest); err != nil {
 					return err
 				}
 			} else if entry.Type().IsRegular() {
-				if err := copyChrome(childSrc, childDest); err != nil {
+				if err := copyChrome(childSrc, childRel, childDest); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	}
+	// chromeFile is a generated file's location, the viewer directory's location plus its
+	// name, or "" when the viewer directory has no location.
+	chromeFile := func(name string) string {
+		if !viewerFound {
+			return ""
+		}
+		return filepath.Join(viewerLoc, filepath.FromSlash(name))
+	}
+	copyNamed := func(name, destAbs string) error {
+		return copyChrome(chromeFile(name), layout.ViewerRel+"/"+name, destAbs)
+	}
 	// The generated sidebar and Manifest page are served as if at the content root.
-	if err := copyChrome(filepath.Join(viewerAbs, "_sidebar.md"), filepath.Join(outContent, "_sidebar.md")); err != nil {
+	if err := copyNamed("_sidebar.md", filepath.Join(outContent, "_sidebar.md")); err != nil {
 		return BuildResult{}, err
 	}
-	if err := copyChrome(filepath.Join(viewerAbs, "_manifest.md"), filepath.Join(outContent, "_manifest.md")); err != nil {
+	if err := copyNamed("_manifest.md", filepath.Join(outContent, "_manifest.md")); err != nil {
 		return BuildResult{}, err
+	}
+	// The route list and the not-found page the boot script reads, frozen with the tree.
+	for _, rel := range []string{viewer.RoutesRel, viewer.NotFoundRel} {
+		if err := copyNamed(rel, filepath.Join(outContent, rel)); err != nil {
+			return BuildResult{}, err
+		}
 	}
 	// The Decisions page exists only where the layer declares a decisions category,
 	// so the copy is conditional on the same predicate the generation used.
 	if viewer.HasDecisionsPage(m) {
-		src := filepath.Join(viewerAbs, viewer.DecisionsRel)
-		if err := copyChrome(src, filepath.Join(outContent, viewer.DecisionsRel)); err != nil {
+		if err := copyNamed(viewer.DecisionsRel, filepath.Join(outContent, viewer.DecisionsRel)); err != nil {
 			return BuildResult{}, err
 		}
 	}
 	// The viewer assets at the web root.
-	if err := copyChromeTree(filepath.Join(viewerAbs, "assets"), filepath.Join(outAbs, "assets")); err != nil {
+	if err := copyChromeTree(chromeFile("assets"), layout.ViewerRel+"/assets", filepath.Join(outAbs, "assets")); err != nil {
 		return BuildResult{}, err
 	}
 	// index.html at the web root, with the protect-your-context warning prepended. The
@@ -646,14 +774,70 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	return BuildResult{Out: outDisplay, Findings: all, Wrote: true}, nil
 }
 
+// rootedOut is a typed --out that has a root, read the way the platform reads it. An
+// absolute one is cleaned. One that starts with a separator and names no volume, which
+// only Windows reads that way, takes the root's volume first, as the Node and Python
+// CLIs read it. Either is then rebased like any absolute --out.
+func rootedOut(rootAbs, outRel string) string {
+	if filepath.IsAbs(outRel) {
+		return filepath.Clean(outRel)
+	}
+	return filepath.Clean(filepath.VolumeName(rootAbs) + outRel)
+}
+
+// relativeOut is a typed --out with no root, read under rootAbs. filepath.Join appends a
+// drive-relative operand (`C:site`) as a name holding a colon; the platform reads it on
+// its drive instead. On the root's drive it is joined under the root, with the drive
+// spelled as typed; on another drive it keeps its own text, which names another volume
+// and is refused as outside the repository by the checks that follow. Off Windows no
+// text has a volume, so every operand takes the plain join.
+func relativeOut(rootAbs, outRel string) string {
+	if len(outRel) >= 2 && outRel[1] == ':' && asciiLetter(outRel[0]) && filepath.VolumeName(outRel) == outRel[:2] {
+		rootVol := filepath.VolumeName(rootAbs)
+		if !strings.EqualFold(outRel[:2], rootVol) {
+			return filepath.Clean(outRel)
+		}
+		return filepath.Join(outRel[:2]+rootAbs[len(rootVol):], outRel[2:])
+	}
+	return filepath.Join(rootAbs, outRel)
+}
+
+// asciiLetter reports whether c is a letter a drive can be named by, as Node reads one.
+func asciiLetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
+
+// readHeld reads f from its offset to its end into one buffer sized from Stat, with a
+// byte to spare so the end is seen without a second buffer; the buffer grows only if
+// the file grew since.
+func readHeld(f *os.File) ([]byte, error) {
+	size := 0
+	if info, err := f.Stat(); err == nil && int64(int(info.Size())) == info.Size() {
+		size = int(info.Size())
+	}
+	body := make([]byte, 0, size+1)
+	for {
+		n, err := f.Read(body[len(body):cap(body)])
+		body = body[:len(body)+n]
+		if err == io.EOF {
+			return body, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(body) == cap(body) {
+			body = append(body, 0)[:len(body)]
+		}
+	}
+}
+
 // copyFromDescriptor streams a source's bytes from the descriptor a check already
 // judged, rather than reopening its path: only the linted markdown is held in
-// memory, and the bytes still come from the checked inode. The destination is judged
-// and opened by the chokepoint, so the copy can never reopen (or redirect to) a
-// path. io.Copy writes each chunk to completion, so a short write on an unusual
-// destination cannot truncate the file (the reference implementation loops its
-// writeSync for the same reason).
-func copyFromDescriptor(rootAbs string, f *os.File, dest string, refused func(string, layout.TargetVerdict) error) error {
+// memory, with one file at a time that opens with `---`, and the bytes still come
+// from the checked inode. held, when not nil, is written in place of the stream. The
+// destination is judged and opened by the chokepoint, so the copy can never reopen (or
+// redirect to) a path. io.Copy and Write write each chunk to completion, so a short
+// write on an unusual destination cannot truncate the file (the reference
+// implementation loops its writeSync for the same reason).
+func copyFromDescriptor(rootAbs string, f *os.File, dest string, refused func(string, layout.TargetVerdict) error, held []byte) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -665,9 +849,15 @@ func copyFromDescriptor(rootAbs string, f *os.File, dest string, refused func(st
 	if opened.File == nil {
 		return refused(dest, opened.Verdict)
 	}
-	if _, err := io.Copy(opened.File, f); err != nil {
+	var cerr error
+	if held != nil {
+		_, cerr = opened.File.Write(held)
+	} else {
+		_, cerr = io.Copy(opened.File, f)
+	}
+	if cerr != nil {
 		_ = opened.File.Close()
-		return err
+		return cerr
 	}
 	return opened.File.Close()
 }

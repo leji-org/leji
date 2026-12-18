@@ -1,0 +1,49 @@
+---
+// Japanese translation of src/pages/adopters.astro. The English page is the page of
+// record; `source` is its git blob sha at the revision this translation follows.
+import Doc from '../../layouts/Doc.astro';
+import TranslationNote from '../../components/TranslationNote.astro';
+import { translationStrings } from '../../data/i18n';
+import { adopters } from '../../data/adopters';
+
+const source = 'fee29a281296f5ea7a8a18d7d4eef65c2b163321';
+const strings = translationStrings('ja');
+---
+
+<Doc
+   lang="ja"
+   kind="guide"
+   title="導入者 · Leji"
+   description="Leji のコンテキストレイヤーを持つ公開リポジトリの一覧と、自分のリポジトリを追加する方法を説明します。一覧は Leji のリポジトリ自身から始まります。"
+>
+   <h1>導入者</h1>
+   <TranslationNote strings={strings.note} href="/adopters/" />
+   <p>
+      ルートに <code>leji.json</code> を置いた公開リポジトリの一覧です。どれも、開いて読めるコンテキストレイヤーです。一覧は
+      Leji のリポジトリ自身から始まり、プルリクエストによって増えていきます。一覧に載っていることが示すのは、そのリポジトリがコンテキストレイヤーを持っているということです。そのコンテキストレイヤーが何に適合しているかはリポジトリ自身の宣言であり、その宣言は<a
+         href="/ja/spec/conformance/">適合性</a
+      >で説明されている方法で行われます。
+   </p>
+   <ul>
+      {
+         adopters.map((adopter) => (
+            <li>
+               <a href={adopter.repository} target="_blank" rel="noopener">
+                  {adopter.name}
+               </a>
+            </li>
+         ))
+      }
+   </ul>
+
+   <h2>一覧への追加方法</h2>
+   <p>条件は 2 つです。リポジトリが公開されていること、そしてルートに <code>leji.json</code> があることです。</p>
+   <p>
+      そのうえで、<code>packages/site/src/data/adopters.ts</code> に 1 行を追加するプルリクエストを 1 つ開いてください。この一覧は、このファイルから生成されています。<a
+         href="https://github.com/leji-org/leji/edit/main/packages/site/src/data/adopters.ts"
+         target="_blank"
+         rel="noopener">GitHub でファイルを編集</a
+      >し、名前とリポジトリの URL
+      を書いた行を追加して、プルリクエストを開きます。プルリクエストはほかの変更と同じようにレビューされ、マージされると、次のリリースでその行がここに表示されます。
+   </p>
+</Doc>

@@ -120,8 +120,8 @@ const sdkLd = {
                   <div class="step-text">
                      <h2><span class="step-num">01</span>Install the tooling</h2>
                      <p>
-                        All three pass the same fixture suite, so flags, JSON output and exit codes are identical
-                        whichever one your CI installs.
+                        All three are tested against one shared fixture suite. They give the same results on every case
+                        that suite checks, whichever one your CI installs.
                      </p>
                      <p>
                         Declaring it as a dev dependency is what makes CI, the pre-commit hook and every contributor run
@@ -131,7 +131,7 @@ const sdkLd = {
                         <code>npm</code>, <code>pnpm</code>, <code>yarn</code> and <code>bun</code>;{' '}
                         <code>uv</code>, <code>poetry</code>, <code>pdm</code> and <code>pipenv</code>; and{' '}
                         <code>go get -tool</code>, which needs Go 1.24 or newer, while building the Go CLI itself needs
-                        Go 1.26.6 or newer. With pip, leji prints the line to add instead of running anything. A global
+                        Go 1.26.12 or newer. With pip, leji prints the line to add instead of running anything. A global
                         install stays out of the way: inside a repository that pins its own copy, the Node and Python
                         CLIs run that copy for every invocation (<a href="/cli/#pinned-cli">the CLI a repository pins</a
                         >).
@@ -162,9 +162,9 @@ const sdkLd = {
                         you approve becomes context, and the raw material stays in the gitignored workspace at the repository-root{
                            ' '
                         }
-                        <code>.leji/</code>: <code>init</code> and <code>adopt</code> write that ignore rule, and both refuse
-                        to run at all while anything under it is tracked. The agent deletes the artifacts once the context
-                        layer is populated.
+                        <code>.leji/</code>: <code>init</code> and <code>adopt</code> write that ignore rule, and a run of
+                        either that scaffolds the context layer refuses while anything under <code>.leji/</code> is tracked.
+                        The agent deletes the artifacts once the context layer is populated.
                      </p>
                      <aside class="map-note">
                         <strong>Already have a <code>docs/</code> tree?</strong>{' '}

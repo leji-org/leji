@@ -10,14 +10,19 @@ package viewer
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"io/fs"
 	"math"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -141,49 +146,65 @@ func resolveThemeColor(m *manifest.Manifest, fnds *[]findings.Finding) string {
 	return defaultThemeColor
 }
 
-// linkGround is the ground the link tone is measured against: the inline-code
-// background (`--leji-code-bg` in assets/vue.css). Body links land on white and
-// inline code on this, and this is the narrower of the two: the fixed tone is
-// 5.15:1 on white but 4.56:1 here, so a color clearing AA here clears white too,
-// and one check covers both. Mirrors the Node SDK's LINK_GROUND.
+// linkGround is the inline-code ground of a context layer that sets no primary
+// (`--leji-code-bg` in assets/vue.css), and with the page and the striped row one of
+// the three light grounds an authored link is measured on. It is the narrowest of
+// them: the fixed tone is 5.15:1 on white but 4.56:1 here. A context layer that sets a
+// primary paints the tint that primary derives instead, and the link is measured on
+// that. Mirrors the Node SDK's LINK_GROUND.
 const linkGround = "#E8F4EE"
+
+// lightPage and stripedRow are the light grounds a link lands on besides the
+// inline-code ground: the page, and the striped table row (`tr:nth-child(2n)` in
+// assets/vue.css).
+const (
+	lightPage  = "#FFFFFF"
+	stripedRow = "#F8F8F8"
+)
 
 // linkContrastFloor is WCAG AA for normal-size text.
 const linkContrastFloor = 4.5
 
-// resolveThemeLink returns the viewer's body-link tone: viewer.theme.link when it is
-// a hex color that stays readable on the ground above, else the empty string: the
-// stylesheet's fixed accessible tone stands and nothing is emitted, so the layer
-// renders exactly as it did without the field. Either refusal warns, naming the value
-// the author wrote. Mirrors the Node SDK's resolveThemeLink, rule name and messages
-// included.
+// resolveThemeLink returns the viewer's light body-link tone: viewer.theme.link when
+// it is a hex color that stays readable on every light ground it lands on, else the
+// empty string: the tone below it stands (the one the primary derives, or the
+// stylesheet's fixed accessible tone when there is no primary) and no link of the
+// author's is emitted. Either refusal warns, naming the value the author wrote and
+// the tone that stands. codeGround is the derived code ground when a primary is set,
+// else the empty string for the fixed one. Mirrors the Node SDK's resolveThemeLink,
+// rule name and messages included.
 //
 // Only a MISSING key is absent, hence the pointer on manifest.Theme.Link. The schema
 // accepts `link: ""` and `link: "   "` as strings, so they are present-but-not-a-color:
 // they take the predicate like any other unusable value and warn, rather than passing
 // silently as an unset field.
-func resolveThemeLink(theme *manifest.Theme, fnds *[]findings.Finding) string {
+func resolveThemeLink(theme *manifest.Theme, codeGround string, fnds *[]findings.Finding) string {
 	if theme == nil || theme.Link == nil {
 		return ""
 	}
 	configured := *theme.Link
+	stands := "the tone the primary derives"
+	if codeGround == "" {
+		stands = "the fixed accessible tone"
+		codeGround = linkGround
+	}
 	if !safeCSSColor.MatchString(configured) {
 		*fnds = append(*fnds, findings.NewNoPath("viewer-theme-link-contrast", findings.Warning,
-			`viewer.theme.link "`+configured+`" is not a hex color; body links keep the fixed accessible tone`))
+			`viewer.theme.link "`+configured+`" is not a hex color; body links keep `+stands))
 		return ""
 	}
 	// safeCSSColor admits exactly the hex lengths parseAccentColor resolves, so
-	// neither parse can fail here; the guard is the type's, not a second policy.
+	// the parse cannot fail here; the guard is the type's, not a second policy.
 	c, ok := parseAccentColor(configured)
-	ground, groundOK := parseAccentColor(linkGround)
-	if !ok || !groundOK {
+	if !ok {
 		return ""
 	}
-	ratio := contrastRatio(relativeLuminance(c), relativeLuminance(ground))
+	ratio, index := narrowest(c, []string{codeGround, lightPage, stripedRow})
 	if ratio < linkContrastFloor {
+		ground := []string{"the inline-code ground", "the page", "the striped table row"}[index]
 		*fnds = append(*fnds, findings.NewNoPath("viewer-theme-link-contrast", findings.Warning,
 			`viewer.theme.link "`+configured+`" reaches `+strconv.FormatFloat(ratio, 'f', 2, 64)+
-				`:1 against the inline-code ground; body links keep the fixed accessible tone`))
+				`:1 against `+ground+`; body links keep `+stands))
 		return ""
 	}
 	return configured
@@ -223,6 +244,8 @@ type srgb struct{ r, g, b int }
 // its authored alpha everywhere it is used: this composite decides text color,
 // nothing that renders).
 func parseAccentColor(value string) (srgb, bool) {
+	// strings.TrimSpace stays: safeCSSColor admits no whitespace, so no value the two
+	// trims disagree on reaches here.
 	raw := strings.ToLower(strings.TrimSpace(value))
 	hex, ok := strings.CutPrefix(raw, "#")
 	if !ok || !hexDigits.MatchString(hex) {
@@ -273,6 +296,97 @@ func contrastRatio(a, b float64) float64 {
 	return (math.Max(a, b) + 0.05) / (math.Min(a, b) + 0.05)
 }
 
+// shade is the color n steps toward black, one step being one percent. Integer
+// arithmetic that rounds half up, so the three SDKs agree on every channel. Mirrors
+// the Node SDK's shade.
+func shade(c srgb, n int) srgb {
+	step := func(v int) int { return (v*(100-n) + 50) / 100 }
+	return srgb{step(c.r), step(c.g), step(c.b)}
+}
+
+// tint is the color n steps toward white, in the same integer arithmetic as shade.
+// Mirrors the Node SDK's tint.
+func tint(c srgb, n int) srgb {
+	step := func(v int) int { return v + ((255-v)*n+50)/100 }
+	return srgb{step(c.r), step(c.g), step(c.b)}
+}
+
+// toHex writes the color as lowercase #rrggbb.
+func toHex(c srgb) string {
+	var b strings.Builder
+	b.WriteByte('#')
+	for _, v := range []int{c.r, c.g, c.b} {
+		if v < 0x10 {
+			b.WriteByte('0')
+		}
+		b.WriteString(strconv.FormatInt(int64(v), 16))
+	}
+	return b.String()
+}
+
+// darkGrounds are the dark grounds `--leji-link` lands on, which the dark scheme
+// keeps fixed: the code ground and the sidebar, where the chrome's hover and active
+// states ride the token (assets/vue-dark.css). The page is darker than both.
+var darkGrounds = []string{"#161E1D", "#1B2422"}
+
+// narrowest returns the lowest ratio c reaches on grounds, and the index of the
+// ground it reaches it on (the first, on a tie).
+func narrowest(c srgb, grounds []string) (float64, int) {
+	own := relativeLuminance(c)
+	best, at := math.Inf(1), 0
+	for index, ground := range grounds {
+		// Every ground is a constant or a derived #rrggbb, so the parse cannot fail.
+		g, _ := parseAccentColor(ground)
+		if ratio := contrastRatio(own, relativeLuminance(g)); ratio < best {
+			best, at = ratio, index
+		}
+	}
+	return best, at
+}
+
+// firstClearing returns the first of step(c, 0..100) that reaches the floor on
+// every ground. Step 100 is black or white, which clears every ground the viewer
+// paints, so the search always ends inside the range.
+func firstClearing(c srgb, step func(srgb, int) srgb, grounds []string) srgb {
+	for n := 0; n < 100; n++ {
+		candidate := step(c, n)
+		if ratio, _ := narrowest(candidate, grounds); ratio >= linkContrastFloor {
+			return candidate
+		}
+	}
+	return step(c, 100)
+}
+
+// themeTones are the text tones a primary derives, as the config block carries
+// them: the light link tone and code ground, and the dark link tone. The heading
+// tone in each scheme is the link tone. Mirrors the Node SDK's ThemeTones.
+type themeTones struct {
+	lightLink, lightCodeBg, darkLink string
+}
+
+// deriveTones returns the tones a context layer's primary derives, reporting false for a
+// value that names no color.
+//
+// The code ground is the primary tinted 90 steps toward white. The light tone is
+// the primary shaded toward black at the smallest step that reaches 4.5:1 on that
+// tint, the page and the striped row; the dark tone is the primary tinted toward
+// white at the smallest step that reaches it on both dark grounds. A primary that
+// already clears is used as it is. Both operations keep the hue, up to per-channel
+// rounding, and the primary is read as parseAccentColor reads it, alpha composited
+// over white. Mirrors the Node SDK's deriveTones.
+func deriveTones(primary string) (themeTones, bool) {
+	c, ok := parseAccentColor(primary)
+	if !ok {
+		return themeTones{}, false
+	}
+	codeBg := toHex(tint(c, 90))
+	return themeTones{
+		lightLink:   toHex(firstClearing(c, shade, []string{codeBg, lightPage, stripedRow})),
+		lightCodeBg: codeBg,
+		darkLink:    toHex(firstClearing(c, tint, darkGrounds)),
+	}, true
+}
+
 // mermaidTextColor is the mermaid node-text color for an accent, computed here
 // rather than in the browser: the viewer's boot script sees only what the config
 // block carries, while this side can resolve every color form viewer.theme.primary
@@ -307,7 +421,8 @@ var placeholderRe = regexp.MustCompile(`\{\{([A-Z_]+)\}\}`)
 // rel. The canonical form is rootPath-relative, but a repository-root-relative
 // path under the context root is accepted too (`docs/README.md` for `README.md`):
 // the manifest's pins are repo-relative, so authors mix the forms. Returns
-// ok=false when neither form names an existing file.
+// ok=false when neither form names an existing file inside the root: each is walked
+// from the root before it is tested, so a link that leaves the root names nothing.
 func resolveViewerRel(root, rootPath, value string) (string, bool) {
 	clean := strings.TrimPrefix(fsx.StripSlash(value), "./")
 	base := fsx.StripSlash(rootPath)
@@ -315,10 +430,11 @@ func resolveViewerRel(root, rootPath, value string) (string, bool) {
 	if base != "" && base != "." {
 		joined = filepath.Join(root, base, clean)
 	}
-	if fsx.IsFile(joined) {
+	if fsx.ResolvedWithinRoot(root, joined) && fsx.IsFile(joined) {
 		return clean, true
 	}
-	if stripped, ok := RelativeToRoot(clean, rootPath); ok && fsx.IsFile(filepath.Join(root, clean)) {
+	asRepoRel := filepath.Join(root, clean)
+	if stripped, ok := RelativeToRoot(clean, rootPath); ok && fsx.ResolvedWithinRoot(root, asRepoRel) && fsx.IsFile(asRepoRel) {
 		return stripped, true
 	}
 	return "", false
@@ -442,7 +558,7 @@ var dirSepRe = regexp.MustCompile(`[-_]+`)
 // `\b\p{Ll}` upper-casing: the boundary uses JS word chars ([A-Za-z0-9_]) while
 // the cased char is any Unicode lowercase letter.
 func prettifyDirName(name string) string {
-	s := strings.TrimSpace(dirSepRe.ReplaceAllString(name, " "))
+	s := jsTrim(dirSepRe.ReplaceAllString(name, " "))
 	isWord := func(r rune) bool {
 		return r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
 	}
@@ -680,7 +796,7 @@ func buildGroupTree(entries []SidebarEntry, label string) []string {
 	// redundant "Business" level while outlier members stay as siblings. Dropping
 	// the segment as each member streams in IS the hoist: same tree, and the
 	// promoted content keeps the place its first member had.
-	labelKey := strings.ToLower(strings.TrimSpace(labelKeyRe.ReplaceAllString(label, "")))
+	labelKey := strings.ToLower(jsTrim(labelKeyRe.ReplaceAllString(label, "")))
 
 	rootNode := newGroupDir()
 	for _, e := range entries {
@@ -725,12 +841,17 @@ func buildGroupTree(entries []SidebarEntry, label string) []string {
 // file declared. Index files that share the same H1 label MERGE into one group:
 // a topical group (a product area, a program) spans categories by splitting into
 // per-category index files under one shared label. Documents outside rootPath
-// are not servable and are skipped.
+// are not servable and are skipped. An agent profile is labeled by its
+// frontmatter `name` in whichever group lists it.
 func BuildSidebarGroups(root string, m *manifest.Manifest, entries []indexgen.IndexEntry) []SidebarGroup {
 	res := layer.ResolveCategoryAssignments(root, m, false)
 	byPath := map[string]bool{}
 	for _, e := range entries {
 		byPath[e.Path] = true
+	}
+	profiles := map[string]map[string]any{}
+	for _, p := range servableProfileSet(root, m) {
+		profiles[p.RelPath] = p.Frontmatter
 	}
 	paths := make([]string, 0, len(res.Assignments))
 	for p := range res.Assignments {
@@ -771,8 +892,11 @@ func BuildSidebarGroups(root string, m *manifest.Manifest, entries []indexgen.In
 				if !ok {
 					continue
 				}
+				// A profile the `agents` map binds from outside the profiles directory
+				// is category content, governed through an index; it takes its `name`
+				// here as the Agents group's members do.
 				claimed = append(claimed, claimedEntry{
-					entry: SidebarEntry{Rel: rel, Title: sidebarLabel(root, relPath, rel, category == "decisions")},
+					entry: SidebarEntry{Rel: rel, Title: profileLabel(profiles[relPath], root, relPath, rel, category == "decisions")},
 					order: a.Order,
 				})
 			}
@@ -811,16 +935,7 @@ func BuildSidebarGroups(root string, m *manifest.Manifest, entries []indexgen.In
 		if !servableSource(root, p.RelPath) {
 			continue
 		}
-		title := ""
-		if p.Frontmatter != nil {
-			if n, isStr := p.Frontmatter["name"].(string); isStr && strings.TrimSpace(n) != "" {
-				title = strings.TrimSpace(n)
-			}
-		}
-		if title == "" {
-			title = sidebarLabel(root, p.RelPath, rel, false)
-		}
-		agentMembers = append(agentMembers, SidebarEntry{Rel: rel, Title: title})
+		agentMembers = append(agentMembers, SidebarEntry{Rel: rel, Title: profileLabel(p.Frontmatter, root, p.RelPath, rel, false)})
 	}
 	if len(agentMembers) > 0 {
 		label := defaultAgentsLabel
@@ -893,23 +1008,29 @@ func BuildSidebarGroups(root string, m *manifest.Manifest, entries []indexgen.In
 }
 
 // docTitle is a reference doc's title: frontmatter title, else first body heading,
-// else a prettified filename.
+// else a prettified filename, or the filename itself where prettifying leaves nothing.
+// The text is decoded as the reference reads the file, because the YAML reader refuses a
+// block holding bytes that are not UTF-8 and the title would fall back to the heading.
 func docTitle(root, relPath string) string {
 	text, _ := fsx.ReadText(filepath.Join(root, relPath))
-	fm := frontmatter.Parse(text)
+	fm := frontmatter.Parse(DecodeUTF8([]byte(text)))
 	if fm.Data != nil {
-		if t, ok := fm.Data["title"].(string); ok && strings.TrimSpace(t) != "" {
-			return strings.TrimSpace(t)
+		if t, ok := fm.Data["title"].(string); ok && jsTrim(t) != "" {
+			return jsTrim(t)
 		}
 	}
-	if m := firstBodyHeadingRe.FindStringSubmatch(fm.Body); m != nil {
-		return strings.TrimSpace(m[1])
+	if heading := indexgen.FirstHeading(fm.Body); heading != "" {
+		return heading
 	}
-	base := strings.TrimSuffix(path.Base(relPath), ".md")
-	return strings.TrimSpace(dirSepRe.ReplaceAllString(base, " "))
+	stem := strings.TrimSuffix(path.Base(relPath), ".md")
+	if stem == "" {
+		stem = path.Base(relPath)
+	}
+	if pretty := jsTrim(dirSepRe.ReplaceAllString(stem, " ")); pretty != "" {
+		return pretty
+	}
+	return stem
 }
-
-var firstBodyHeadingRe = regexp.MustCompile(`(?m)^#\s+(.+)$`)
 
 var allCapsStemRe = regexp.MustCompile(`^[A-Z0-9]+([-_][A-Z0-9]+)*$`)
 var hasUpperRe = regexp.MustCompile(`[A-Z]`)
@@ -940,21 +1061,36 @@ func filenameLabel(rootRel string) string {
 //
 // A decision record's title is prefixed with its number (`0001. Title`), so a
 // reader holding the number finds the record in the sidebar. The filename label
-// already carries the number, so it takes no prefix.
+// already carries the number, so it takes no prefix. The text is decoded as the reference
+// reads the file, because the YAML reader refuses a block holding bytes that are not UTF-8
+// and the label would fall back to the file name.
 func sidebarLabel(root, relPath, rootRel string, decision bool) string {
 	text, _ := fsx.ReadText(filepath.Join(root, relPath))
-	fm := frontmatter.Parse(text)
+	fm := frontmatter.Parse(DecodeUTF8([]byte(text)))
 	if fm.Data != nil {
-		if t, ok := fm.Data["title"].(string); ok && strings.TrimSpace(t) != "" {
+		if t, ok := fm.Data["title"].(string); ok && jsTrim(t) != "" {
 			if decision {
 				if number := decisionNumber(relPath); number != "" {
-					return number + ". " + strings.TrimSpace(t)
+					return number + ". " + jsTrim(t)
 				}
 			}
-			return strings.TrimSpace(t)
+			return jsTrim(t)
 		}
 	}
 	return filenameLabel(rootRel)
+}
+
+// profileLabel is the sidebar label for a document that may be an agent profile:
+// one function labels a profile wherever the sidebar lists it. A profile's
+// frontmatter `name`, when it is a non-blank string, wins (the profile schema has
+// no `title` to curate); anything else, a non-profile included (a nil frontmatter),
+// takes sidebarLabel. The trim is jsTrim, not strings.TrimSpace: the reference trims
+// with JS `.trim()`, whose whitespace set differs (it strips U+FEFF).
+func profileLabel(frontmatter map[string]any, root, relPath, rootRel string, decision bool) string {
+	if n, ok := frontmatter["name"].(string); ok && jsTrim(n) != "" {
+		return jsTrim(n)
+	}
+	return sidebarLabel(root, relPath, rootRel, decision)
 }
 
 // OverviewRel is the overview homepage, named relative to the context root: the one
@@ -966,6 +1102,20 @@ const OverviewRel = "overview.md"
 // the same reserved-underscore convention: written into the viewer dir, served
 // under the content root, copied into an export.
 const DecisionsRel = "_decisions.md"
+
+// RoutesRel is the generated route list, under the same reserved-underscore
+// convention: every markdown path the content root serves, which the boot script
+// reads before each document fetch. Written into the viewer dir, served under the
+// content root from the sidebar's live generation, copied into an export.
+const RoutesRel = "_routes.json"
+
+// NotFoundRel is the generated not-found page, beside the route list: what the
+// viewer renders for a route the list does not name. Served and exported like
+// `_manifest.md`.
+const NotFoundRel = "_404.md"
+
+// notFoundPage is the not-found page's bytes, fixed and identical in every SDK.
+const notFoundPage = "# Not found\n\nThis context layer has no page at this address. The sidebar lists the pages this context layer has, and the search box finds one by its text.\n\n[Back to the start page](/)\n"
 
 // HasDecisionsPage reports whether the layer declares a decisions category. The
 // page, its sidebar entry, and its copy into an export exist for exactly those
@@ -1211,18 +1361,8 @@ var (
 	shortPinRe      = regexp.MustCompile(`^[0-9a-fA-F]{7,}$`)
 )
 
-// jsIsSpace reports whether r is stripped by JS String.prototype.trim (WhiteSpace +
-// LineTerminator). Matched exactly so the trimming stays byte-identical with Node.
-func jsIsSpace(r rune) bool {
-	switch r {
-	case '\t', '\n', '\v', '\f', '\r', ' ', 0x00A0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
-		return true
-	}
-	return r >= 0x2000 && r <= 0x200A
-}
-
-// jsTrim mirrors JS .trim().
-func jsTrim(s string) string { return strings.TrimFunc(s, jsIsSpace) }
+// jsTrim mirrors JS .trim() (indexgen.JSTrim).
+func jsTrim(s string) string { return indexgen.JSTrim(s) }
 
 // manifestNormalize collapses control chars and whitespace to single spaces, then
 // trims (the shared prefix of esc, codeSpan, and mermaidLabel).
@@ -1567,8 +1707,8 @@ func decisionCell(value any) string {
 func supersessionCell(value any, routeByID map[string]string) string {
 	s, ok := value.(string)
 	// jsTrim, not strings.TrimSpace: the reference blank-checks with JS `.trim()`,
-	// whose whitespace set includes U+FEFF and the U+2000 block that Go's
-	// unicode.IsSpace leaves alone. A BOM-only pointer is blank to the reference.
+	// whose whitespace set includes U+FEFF, which Go's unicode.IsSpace leaves alone.
+	// A BOM-only pointer is blank to the reference.
 	if !ok || jsTrim(s) == "" {
 		return ""
 	}
@@ -1794,25 +1934,40 @@ func stringifyEntry(v any) string {
 	return string(encoded)
 }
 
+// DeclaresInheritsBytes reports whether b declares `inherits`: read as this SDK reads
+// a file's text, it opens a frontmatter block whose `inherits` is a string. The one
+// classifier behind DeclaresInherits and the serve path, so the two cannot disagree.
+// Bytes that do not begin with `---` open no frontmatter block, so they are answered
+// without parsing. Total, and silent.
+func DeclaresInheritsBytes(b []byte) bool {
+	if !bytes.HasPrefix(b, []byte("---")) {
+		return false
+	}
+	_, ok := frontmatter.Parse(string(b)).Data["inherits"].(string)
+	return ok
+}
+
 // DeclaresInherits reports whether the file at repoRel declares `inherits`, so it
 // is one half of a profile and must never reach a reader as the effective one.
-// Manifest-free and total, so the serve path can still classify when nothing else
-// is readable.
+// Manifest-free and total. Nothing the servable-roots whitelist refuses is read: a
+// path that resolves into a private `.leji/` role is false, however it is spelled.
 func DeclaresInherits(root, repoRel string) bool {
-	rootAbs, err := filepath.Abs(root)
+	if !servableSource(root, repoRel) {
+		return false
+	}
+	rootAbs, err := fsx.Absolute(root)
 	if err != nil {
 		return false
 	}
 	abs := filepath.Join(root, repoRel)
-	if !fsx.IsFile(abs) || !fsx.ResolvedWithinRoot(rootAbs, abs) {
+	if !fsx.ResolvedWithinRoot(rootAbs, abs) || !fsx.IsFile(abs) {
 		return false
 	}
-	text, err := fsx.ReadText(abs)
+	body, err := os.ReadFile(abs)
 	if err != nil {
 		return false
 	}
-	_, ok := frontmatter.Parse(text).Data["inherits"].(string)
-	return ok
+	return DeclaresInheritsBytes(body)
 }
 
 // servableSource reports whether the layer file at repoRel may be read into
@@ -1821,19 +1976,12 @@ func DeclaresInherits(root, repoRel string) bool {
 // response. A path that resolves into a private `.leji/` role fails, however it was
 // spelled.
 func servableSource(root, repoRel string) bool {
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return false
-	}
-	rootAbs, ok := fsx.ResolvedPath(abs)
-	if !ok {
-		return false
-	}
+	rootAbs := fsx.GuardRoot(root)
 	target := filepath.Join(rootAbs, filepath.FromSlash(repoRel))
 	if !layout.ServablePath(rootAbs, target) {
 		return false
 	}
-	real, ok := fsx.ResolvedPathUnder(rootAbs, target)
+	real, ok := fsx.ResolvedUnderRoot(rootAbs, target)
 	return ok && layout.ServablePath(rootAbs, real)
 }
 
@@ -1848,7 +1996,7 @@ func servableProfileText(rootAbs, repoRel string) (string, bool) {
 	if !layout.ServablePath(rootAbs, abs) {
 		return "", false
 	}
-	src, err := fsx.OpenVerifiedSource(abs, func(real string) bool {
+	src, err := fsx.OpenVerifiedSourceUnderRoot(rootAbs, abs, func(real string) bool {
 		return layout.ServablePath(rootAbs, real) &&
 			(real == rootAbs || strings.HasPrefix(real, rootAbs+string(filepath.Separator)))
 	})
@@ -1870,14 +2018,7 @@ func servableProfileText(rootAbs, repoRel string) (string, bool) {
 // the content walk drops unservable content; the scan itself stays total, so
 // validation still reports on those files.
 func servableProfileSet(root string, m *manifest.Manifest) []layer.ScannedProfile {
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return nil
-	}
-	rootAbs, ok := fsx.ResolvedPath(abs)
-	if !ok {
-		return nil
-	}
+	rootAbs := fsx.GuardRoot(root)
 	return layer.ScanProfileSetWith(root, m, func(relPath string) (string, bool) {
 		return servableProfileText(rootAbs, relPath)
 	})
@@ -1885,7 +2026,10 @@ func servableProfileSet(root string, m *manifest.Manifest) []layer.ScannedProfil
 
 // ResolvedProfilePage is the page for repoRel when it is an agent profile that
 // declares `inherits`, else ok=false (every other document is served from disk as
-// authored).
+// authored). A spelling is judged only when the manifest claims it: an `agents` value,
+// or a path under the profiles directory. Its page is the page of the member of the
+// profile set whose path it is, or else of the first member whose file stands where
+// its file stands.
 //
 // Fails closed. Once the file is known to be an inheriting profile, this function
 // owns the response: any failure below that point returns a findings page, never
@@ -1893,34 +2037,53 @@ func servableProfileSet(root string, m *manifest.Manifest) []layer.ScannedProfil
 // and serving half a profile as if it were the whole one is the exact outcome the
 // spec forbids.
 func ResolvedProfilePage(root string, m *manifest.Manifest, repoRel string) (string, bool) {
-	// Cheap rejects before the profile scan: the viewer calls this per markdown
-	// fetch. Path first (an ordinary document is never a profile), then the file's
-	// own frontmatter (a profile that inherits nothing is served as-is).
-	bound := false
+	// Cheap rejects before the profile scan. Path first (an ordinary document is never
+	// a profile), then the file's own frontmatter (a profile that inherits nothing is
+	// served as-is), read only where the servable-roots whitelist allows.
+	if !claimedProfile(m, repoRel) || !DeclaresInherits(root, repoRel) {
+		return "", false
+	}
+	rootAbs := fsx.GuardRoot(root)
+	location, placed := fsx.ResolvedUnderRoot(rootAbs, filepath.Join(rootAbs, filepath.FromSlash(repoRel)))
+	page, _ := profilePageAt(root, m, location, placed, repoRel, true)
+	return page, true
+}
+
+// claimedProfile reports whether the manifest claims repoRel as an agent profile: an
+// `agents` value, or a path under the effective profiles directory.
+func claimedProfile(m *manifest.Manifest, repoRel string) bool {
 	for _, rel := range m.Agents {
 		if rel == repoRel {
-			bound = true
-			break
+			return true
 		}
 	}
-	if !bound && !fsx.UnderPath(repoRel, manifest.EffectiveAgentProfilesPath(m)) {
-		return "", false
-	}
-	// The whitelist, judged before this file is read into a page: a profile that
-	// resolves into a private `.leji/` role is not the viewer's to render. Falling
-	// through hands the request back to the content walk, which refuses it the same
-	// way it refuses any unservable file. This branch never becomes the way in.
-	if !servableSource(root, repoRel) {
-		return "", false
-	}
-	if !DeclaresInherits(root, repoRel) {
-		return "", false
-	}
+	return fsx.UnderPath(repoRel, manifest.EffectiveAgentProfilesPath(m))
+}
+
+// profilePageAt is the page for a file known to declare `inherits`, served as repoRel
+// from location (placed false when it has none): the page of the member of the
+// profile set whose path is repoRel, or else of the first member, in the set's order,
+// whose path the walk from the root places at location. Byte for byte the page that
+// member's own path resolves to. With no member there, a findings page when claimed,
+// or when a document of the profile set stands at location; otherwise ok=false, since
+// the file is no profile of the layer and is served as authored.
+func profilePageAt(root string, m *manifest.Manifest, location string, placed bool, repoRel string, claimed bool) (string, bool) {
+	rootAbs := fsx.GuardRoot(root)
 	profiles := servableProfileSet(root, m)
 	for _, p := range profiles {
 		if p.RelPath == repoRel {
 			return renderResolvedProfile(profiles, p), true
 		}
+	}
+	if placed {
+		for _, p := range profiles {
+			if loc, ok := fsx.ResolvedUnderRoot(rootAbs, filepath.Join(rootAbs, filepath.FromSlash(p.RelPath))); ok && loc == location {
+				return renderResolvedProfile(profiles, p), true
+			}
+		}
+	}
+	if !claimed && placed && !standsInProfileSet(rootAbs, m, location) {
+		return "", false
 	}
 	return UnresolvedProfilePage(repoRel, []findings.Finding{
 		findings.New("artifact-parse", findings.Error, "the profile scan did not reach this file", repoRel),
@@ -1939,6 +2102,23 @@ type ResolvedPage struct {
 func ResolvedProfilePages(root string, m *manifest.Manifest) []ResolvedPage {
 	profiles := servableProfileSet(root, m)
 	var out []ResolvedPage
+	for _, ip := range inheritingProfiles(profiles, m) {
+		out = append(out, ResolvedPage{Rel: ip.rel, Page: renderResolvedProfile(profiles, ip.profile)})
+	}
+	return out
+}
+
+// inheritingProfile is one inheriting profile with its rootPath-relative viewer path.
+type inheritingProfile struct {
+	rel     string
+	profile layer.ScannedProfile
+}
+
+// inheritingProfiles is the inheriting profiles of a servable profile set, each
+// with its rootPath-relative viewer path: the one selection behind both the
+// resolved pages an export writes and the route list, so the two cannot disagree.
+func inheritingProfiles(profiles []layer.ScannedProfile, m *manifest.Manifest) []inheritingProfile {
+	var out []inheritingProfile
 	for _, p := range profiles {
 		if _, ok := p.Frontmatter["inherits"].(string); !ok {
 			continue
@@ -1947,9 +2127,428 @@ func ResolvedProfilePages(root string, m *manifest.Manifest) []ResolvedPage {
 		if !ok {
 			continue // outside the context root: not servable
 		}
-		out = append(out, ResolvedPage{Rel: rel, Page: renderResolvedProfile(profiles, p)})
+		out = append(out, inheritingProfile{rel: rel, profile: p})
 	}
 	return out
+}
+
+// ResolvedProfileRels is the rootPath-relative viewer path of every page
+// ResolvedProfilePages writes.
+func ResolvedProfileRels(root string, m *manifest.Manifest) []string {
+	var out []string
+	for _, ip := range inheritingProfiles(servableProfileSet(root, m), m) {
+		out = append(out, ip.rel)
+	}
+	return out
+}
+
+// ServedLocation is where the local server serves candidate from under a mount whose
+// own location is mount (mountFound false when the mount has none), with status 0, or
+// the status that refuses it: 403 when the containment walk cannot place it inside the
+// root or its location is neither the mount nor under it, then 404 when that location
+// is not servable. The server's content mount and the live route walk both judge a
+// name by this one function, so the list and the server cannot disagree about a link.
+// The statuses are plain numbers: this package carries no network import.
+func ServedLocation(rootAbs, mount string, mountFound bool, candidate string) (string, int) {
+	loc, ok := fsx.ResolvedUnderRoot(rootAbs, candidate)
+	if !ok || !mountFound || (loc != mount && !strings.HasPrefix(loc, mount+string(filepath.Separator))) {
+		return "", 403
+	}
+	if !layout.ServablePath(rootAbs, loc) {
+		return "", 404
+	}
+	return loc, 0
+}
+
+// ServedProfilePage is the page the local server sends in place of a file's bytes,
+// or ok=false to send the bytes as authored: the last step before a file's bytes are
+// written, on every route that sends one. location is where body was read, and repoRel
+// is the request's repository spelling. A file that declares `inherits` is never sent
+// as authored unless it is no profile of the layer. In order:
+//
+//  1. Bytes that do not declare `inherits` are sent as authored, and nothing is loaded.
+//  2. From here on the answer is a page, unless step 5 shows the file is no profile.
+//  3. A manifest that cannot be read gives a findings page.
+//  4. A member of the profile set at repoRel or at location gives its own page.
+//  5. Otherwise a findings page when the manifest claims repoRel or a document of the
+//     profile set stands at location, and ok=false when neither holds.
+//
+// No step after the first fails: the manifest is typed and the membership test is
+// total.
+func ServedProfilePage(root string, load func() *manifest.Manifest, location string, body []byte, repoRel string) (string, bool) {
+	if !DeclaresInheritsBytes(body) {
+		return "", false
+	}
+	m := load()
+	if m == nil {
+		return UnresolvedProfilePage(repoRel, []findings.Finding{
+			findings.New("artifact-parse", findings.Error, "the layer manifest could not be read", "leji.json"),
+		}), true
+	}
+	return profilePageAt(root, m, location, true, repoRel, claimedProfile(m, repoRel))
+}
+
+// ProfileMembershipBudget is how many entries the profile set's membership walk
+// examines in all before it stops and counts the location as standing in the set. The
+// same in the three SDKs.
+const ProfileMembershipBudget = 1000
+
+// standsInProfileSet reports whether a document of the profile set stands at location,
+// checked in this order: the location an `agents` value walks to, whatever its name; a
+// location under the profiles directory; one a link under that directory reaches,
+// itself or under a directory it names. The walk lists each directory once, by
+// location, from the profiles directory down through real subdirectories and links to
+// directories, and examines every entry whatever its name; a link or a junction that
+// leaves the root, that loops or runs past the hop budget, or at whose location nothing
+// stands, is skipped. A directory is read one entry at a time, and the walk stops
+// reading at the budget: once ProfileMembershipBudget entries are examined it reads no
+// further. A bound path that leaves the root, loops or runs past the hop budget matches
+// nothing; a profiles directory that is absent, is not a directory, leaves the root,
+// loops or runs past the hop budget holds nothing. At the budget, or when a bound path,
+// the profiles directory or a link under it meets a step or a listing that fails, or a
+// directory that stands cannot be listed, membership cannot be established and the
+// answer is true. Reads names and link targets only; opens no file. Total.
+func standsInProfileSet(rootAbs string, m *manifest.Manifest, location string) bool {
+	sep := string(filepath.Separator)
+	for _, bound := range m.Agents {
+		placed := fsx.PlacedUnderRoot(rootAbs, filepath.Join(rootAbs, filepath.FromSlash(bound)))
+		if placed.Outcome == fsx.PlacedUnsettled || placed.Outcome == fsx.PlacedInside && placed.Location == location {
+			return true
+		}
+	}
+	profilesRel := fsx.StripSlash(manifest.EffectiveAgentProfilesPath(m))
+	placed := fsx.PlacedUnderRoot(rootAbs, filepath.Join(rootAbs, filepath.FromSlash(profilesRel)))
+	switch placed.Outcome {
+	case fsx.PlacedUnsettled:
+		return true
+	case fsx.PlacedEscapes, fsx.PlacedUnplaceable:
+		return false
+	}
+	profilesDir := placed.Location
+	absent := func(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) }
+	info, err := os.Lstat(profilesDir)
+	if err != nil {
+		return !absent(err)
+	}
+	if !info.IsDir() {
+		return false
+	}
+	if strings.HasPrefix(location, profilesDir+sep) {
+		return true
+	}
+	listed := map[string]bool{}
+	pending := []string{profilesDir}
+	examined := 0
+	// stands lists dir one entry at a time, queueing what it names, and reports whether
+	// the location stands in the set or membership cannot be established.
+	stands := func(dir string) bool {
+		f, err := os.Open(dir)
+		if err != nil {
+			return true
+		}
+		defer f.Close()
+		for {
+			if examined == ProfileMembershipBudget {
+				return true
+			}
+			batch, err := f.ReadDir(1)
+			if len(batch) == 0 {
+				return !errors.Is(err, io.EOF)
+			}
+			entry := batch[0]
+			examined++
+			child := filepath.Join(dir, entry.Name())
+			if entry.IsDir() {
+				pending = append(pending, child)
+				continue
+			}
+			// A junction lists as an irregular entry, and the containment walk follows it
+			// as a link.
+			if entry.Type()&(fs.ModeSymlink|fs.ModeIrregular) == 0 {
+				continue
+			}
+			reached := fsx.PlacedUnderRoot(rootAbs, child)
+			switch reached.Outcome {
+			case fsx.PlacedUnsettled:
+				return true
+			case fsx.PlacedEscapes, fsx.PlacedUnplaceable:
+				continue
+			}
+			loc := reached.Location
+			st, err := os.Lstat(loc)
+			if err != nil {
+				if absent(err) {
+					continue
+				}
+				return true
+			}
+			if loc == location {
+				return true
+			}
+			if !st.IsDir() {
+				continue
+			}
+			if strings.HasPrefix(location, loc+sep) {
+				return true
+			}
+			pending = append(pending, loc)
+		}
+	}
+	for len(pending) > 0 {
+		dir := pending[0]
+		pending = pending[1:]
+		if listed[dir] {
+			continue
+		}
+		listed[dir] = true
+		if stands(dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// LiveRouteAliasCap is how many entries the live route walk examines under links to
+// directories, in all, before it stops and reports itself capped. The same in the
+// three SDKs.
+const LiveRouteAliasCap = 1000
+
+// RouteEntry is one name the route walk lists: its rootPath-relative POSIX spelling,
+// the location it is served from, and, for a name that is itself a link, the link's
+// own location (empty for a plain file).
+type RouteEntry struct {
+	Rel, Loc, Link string
+}
+
+// routeWalk is every markdown file the content root serves, rootPath-relative POSIX,
+// sorted. Dot entries are skipped; `node_modules` and any letter case of the `.md`
+// extension are kept, as the export keeps them. The content root is the location the
+// containment walk gives it from the root, and a content root whose walk leaves the
+// root lists nothing. Each directory is listed at its location, and a directory child
+// is walked before it is listed, since entering it follows it: one the walk refuses,
+// or that resolves outside the content root or into a private `.leji/` role,
+// contributes nothing. A file child is its directory's location plus its listed name,
+// kept by the listing's type with no call, since nothing is followed to reach it; any
+// other kind of entry is skipped. A file child whose name Win32 reads as a device is
+// walked too, and left out when the walk refuses it. What is left is a regular
+// markdown file, kept, or a directory, walked in turn.
+//
+// The two scopes differ at a link entry. The export scope (live false) skips it and
+// never follows it, as the export walk skips it. The live scope places it with
+// ServedLocation, as the local server does, and reads what stands there without
+// following anything: a regular file under a markdown name is listed under its own
+// spelling, and a directory is walked under it unless its location is already one of
+// the directories from the content root down, which ends every cycle. A link that
+// cannot be placed or read is left out on its own. Under a directory reached through a
+// link, every name the walk lists or enters is placed by its whole spelling from the
+// content root, as the server places a request for it, so each refusal the server
+// makes on that spelling (the link budget among them) is made here too. The live scope
+// also lists the content root's `overview.md` only when the homepage route serves it.
+// Every entry examined inside a directory reached through a link counts against
+// LiveRouteAliasCap; an entry past the cap is not examined, and from then on the walk
+// enters no further link to a directory, lists nothing further under one, still places
+// and lists a link to a file, so it stays in the server's cache key, finishes the
+// rest, and reports itself capped. So the walk is capped exactly when more entries
+// than the cap stand under link descents, whatever order the directories list in.
+// Names and metadata only; no file is opened.
+func routeWalk(root string, m *manifest.Manifest, live bool) ([]RouteEntry, bool) {
+	rootReal := fsx.GuardRoot(root)
+	rootDir := fsx.StripSlash(m.RootPath)
+	contentAbs := rootReal
+	if rootDir != "" && rootDir != "." {
+		contentAbs = filepath.Join(rootReal, filepath.FromSlash(rootDir))
+	}
+	contentReal, ok := fsx.ResolvedUnderRoot(rootReal, contentAbs)
+	if !ok {
+		return nil, false
+	}
+	var out []RouteEntry
+	examined := 0
+	capped := false
+	isMarkdown := func(name string) bool { return strings.ToLower(filepath.Ext(name)) == ".md" }
+	served := func(rel, loc string) bool {
+		return !live || rel != OverviewRel || layout.WritableTarget(rootReal, loc, "").OK
+	}
+	// placed is where the server would serve the spelling rel from, judged as it judges
+	// a request.
+	placed := func(rel string) (string, int) {
+		return ServedLocation(rootReal, contentReal, true, filepath.Join(contentReal, filepath.FromSlash(rel)))
+	}
+	// aliased marks a directory reached through a link, and ancestors holds the
+	// location of each directory from the content root down to the one above dir.
+	var walk func(rel, dir string, aliased bool, ancestors []string)
+	walk = func(rel, dir string, aliased bool, ancestors []string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return // a directory that cannot be listed contributes no names
+		}
+		descent := slices.Concat(ancestors, []string{dir})
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			if aliased {
+				if examined == LiveRouteAliasCap {
+					capped = true
+					return
+				}
+				examined++
+			}
+			childRel := entry.Name()
+			if rel != "" {
+				childRel = rel + "/" + entry.Name()
+			}
+			childAbs := filepath.Join(dir, entry.Name())
+			// A junction lists as an irregular entry; it is followed as a link, as the walk above follows it.
+			// A directory is checked first, as there: it is walked as a directory whatever else it lists as.
+			if !entry.IsDir() && entry.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+				if !live {
+					continue
+				}
+				// A link that cannot be placed or read, such as a dangling one, is left out.
+				loc, refused := placed(childRel)
+				if refused != 0 {
+					continue
+				}
+				info, err := os.Lstat(loc)
+				if err != nil {
+					continue
+				}
+				if info.Mode().IsRegular() {
+					if isMarkdown(entry.Name()) && served(childRel, loc) {
+						out = append(out, RouteEntry{Rel: childRel, Loc: loc, Link: childAbs})
+					}
+				} else if info.IsDir() && !capped && !slices.Contains(descent, loc) {
+					walk(childRel, loc, true, descent)
+				}
+			} else if aliased {
+				// Under a link descent, a plain entry is placed by its whole spelling too.
+				if !entry.IsDir() && !(entry.Type().IsRegular() && isMarkdown(entry.Name())) {
+					continue
+				}
+				loc, refused := placed(childRel)
+				if refused != 0 {
+					continue
+				}
+				if entry.IsDir() {
+					walk(childRel, loc, true, descent)
+				} else {
+					out = append(out, RouteEntry{Rel: childRel, Loc: loc})
+				}
+			} else if entry.IsDir() {
+				loc, ok := fsx.ResolvedUnderRoot(rootReal, childAbs)
+				if !ok || !strings.HasPrefix(loc, contentReal+string(filepath.Separator)) || !layout.ServablePath(rootReal, loc) {
+					continue
+				}
+				walk(childRel, loc, false, descent)
+			} else if entry.Type().IsRegular() && isMarkdown(entry.Name()) {
+				// A plain entry can carry a name the walk refuses on Windows, one Win32 reads as a
+				// device. Only such a name is walked, and the walk decides, so the list holds no
+				// such name the server refuses. The name is read on its own, as a child of the
+				// root: off Windows a directory above it may carry such a name too.
+				if fsx.ReservedBeforeNormalizing(rootReal, filepath.Join(rootReal, entry.Name())) {
+					if _, ok := fsx.ResolvedUnderRoot(rootReal, childAbs); !ok {
+						continue
+					}
+				}
+				if layout.ServablePath(rootReal, childAbs) && served(childRel, childAbs) {
+					out = append(out, RouteEntry{Rel: childRel, Loc: childAbs})
+				}
+			}
+		}
+	}
+	walk("", contentReal, false, nil)
+	sort.Slice(out, func(i, j int) bool { return out[i].Rel < out[j].Rel })
+	return out, capped
+}
+
+// routeRels is the spellings of a walk's entries, in the walk's order.
+func routeRels(entries []RouteEntry) []string {
+	var out []string
+	for _, e := range entries {
+		out = append(out, e.Rel)
+	}
+	return out
+}
+
+// WalkRouteFiles is the export's file set: the route walk with every link skipped,
+// as the export walk skips it. The file set of the generated route list.
+func WalkRouteFiles(root string, m *manifest.Manifest) []string {
+	entries, _ := routeWalk(root, m, false)
+	return routeRels(entries)
+}
+
+// WalkLiveRoutes is the local server's file set: the route walk with each link judged
+// as the server judges it, and whether the walk reached LiveRouteAliasCap. The file
+// set of the live route list and of the server's cache key.
+func WalkLiveRoutes(root string, m *manifest.Manifest) ([]RouteEntry, bool) {
+	return routeWalk(root, m, true)
+}
+
+// EnumerateRoutes is the route list an export carries and generation writes.
+func EnumerateRoutes(root string, m *manifest.Manifest) []string {
+	return withProfilesAndChrome(root, m, WalkRouteFiles(root, m))
+}
+
+// EnumerateLiveRoutes is the route list the local server answers, and false when the
+// live walk reached LiveRouteAliasCap: a list cut short would refuse pages the server
+// serves.
+func EnumerateLiveRoutes(root string, m *manifest.Manifest) ([]string, bool) {
+	entries, capped := WalkLiveRoutes(root, m)
+	if capped {
+		return nil, false
+	}
+	return withProfilesAndChrome(root, m, routeRels(entries)), true
+}
+
+// withProfilesAndChrome is a walked file set with the resolved profile pages the
+// export writes after its walk (a bound profile reached through a symlink that leaves
+// the content root is one) and the generated chrome pages served under the content
+// root. Deduplicated and byte-ordered, so the three SDKs write the same list for the
+// same tree.
+func withProfilesAndChrome(root string, m *manifest.Manifest, walked []string) []string {
+	chrome := []string{"_sidebar.md", "_manifest.md", NotFoundRel}
+	if HasDecisionsPage(m) {
+		chrome = append(chrome, DecisionsRel)
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, group := range [][]string{walked, ResolvedProfileRels(root, m), chrome} {
+		for _, rel := range group {
+			if !seen[rel] {
+				seen[rel] = true
+				out = append(out, rel)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// BuildRoutesJSON is the route list's bytes: `{"routes": [...]}`, two-space indent,
+// trailing newline, each string through jsonenc so the escaping is Node's (never
+// encoding/json, which escapes <, > and &). The layout is the one the index's
+// ordered writer gives a string array.
+func BuildRoutesJSON(routes []string) string {
+	var b strings.Builder
+	b.WriteString("{\n  \"routes\": ")
+	if len(routes) == 0 {
+		b.WriteString("[]")
+	} else {
+		b.WriteString("[\n")
+		for i, rel := range routes {
+			enc, _ := jsonenc.Marshal(rel)
+			b.WriteString("    ")
+			b.Write(enc)
+			if i < len(routes)-1 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('\n')
+		}
+		b.WriteString("  ]")
+	}
+	b.WriteString("\n}\n")
+	return b.String()
 }
 
 // scriptSafeJSON makes a JSON blob safe inside an HTML <script> by neutralizing a
@@ -1968,8 +2567,8 @@ func scriptSafeJSON(b []byte) string {
 // docsifyConfigJSON serializes the Docsify config blob in the Node SDK's exact
 // key order (JSON.stringify of the object literal), then script-escapes it.
 // Appends the homepage viewer-path-missing warning to fnds when the configured
-// homepage does not resolve.
-func docsifyConfigJSON(root string, m *manifest.Manifest, nameHTML, base string, fnds *[]findings.Finding) (string, error) {
+// homepage does not resolve. tones are the ones the context layer's primary derives, or nil.
+func docsifyConfigJSON(root string, m *manifest.Manifest, nameHTML, base string, tones *themeTones, fnds *[]findings.Finding) (string, error) {
 	var b bytes.Buffer
 	writeStr := func(s string) error {
 		enc, err := jsonenc.Marshal(s)
@@ -2066,6 +2665,22 @@ func docsifyConfigJSON(root string, m *manifest.Manifest, nameHTML, base string,
 	if err := writeStr(mermaidTextColor(theme)); err != nil {
 		return "", err
 	}
+	// The derived tones the boot script's mermaid palette reads, present only when a
+	// primary is set; the heading tone reaches the page through its CSS declaration
+	// alone. Keys in the Node SDK's order.
+	if tones != nil {
+		for _, part := range []struct{ key, value string }{
+			{`,"lejiTones":{"light":{"link":`, tones.lightLink},
+			{`,"codeBg":`, tones.lightCodeBg},
+			{`},"dark":{"link":`, tones.darkLink},
+		} {
+			b.WriteString(part.key)
+			if err := writeStr(part.value); err != nil {
+				return "", err
+			}
+		}
+		b.WriteString("}}")
+	}
 	// Read by the boot script's powered-by plugin; false removes the mark.
 	powered := !(m.Viewer != nil && m.Viewer.PoweredBy != nil && !*m.Viewer.PoweredBy)
 	b.WriteString(`,"lejiPoweredBy":`)
@@ -2097,17 +2712,23 @@ func AssembleSidebar(root string, m *manifest.Manifest, entries []indexgen.Index
 			pinPath := pin.Path
 			// Pins are repo-relative canonically; a rootPath-relative pin under the
 			// context root is accepted too (same tolerance as homepage/logo/favicon).
-			// repoRel tracks where the file actually lives for reads and comparisons.
+			// repoRel tracks where the file actually lives for reads and comparisons. Each
+			// form is walked from the root before it is tested, so a pin linked out of the
+			// root names no file.
+			fileInside := func(repoPath string) bool {
+				abs := filepath.Join(root, repoPath)
+				return fsx.ResolvedWithinRoot(root, abs) && fsx.IsFile(abs)
+			}
 			rel, ok := RelativeToRoot(pinPath, m.RootPath)
 			repoRel := pinPath
-			if !ok || !fsx.IsFile(filepath.Join(root, pinPath)) {
+			if !ok || !fileInside(pinPath) {
 				base := fsx.StripSlash(m.RootPath)
 				alt := strings.TrimPrefix(fsx.StripSlash(pinPath), "./")
 				altRepo := alt
 				if base != "" && base != "." {
 					altRepo = base + "/" + alt
 				}
-				if fsx.IsFile(filepath.Join(root, altRepo)) {
+				if fileInside(altRepo) {
 					rel = alt
 					ok = true
 					repoRel = altRepo
@@ -2206,38 +2827,91 @@ func BuildIndexHTML(root string, m *manifest.Manifest, base string, fnds *[]find
 		}
 		faviconURL = htmlEscape(base + "content/" + rel)
 	}
-	config, err := docsifyConfigJSON(root, m, nameHTML, base, fnds)
-	if err != nil {
-		return "", err
-	}
-	// The body-link override, or nothing at all: a layer without viewer.theme.link,
-	// and one whose value the guard refuses, both substitute the empty string, so
-	// their page declares no link tone of its own. The declaration lands inside the
-	// page's own <style>, which loads after assets/vue.css and therefore wins the
-	// cascade against the fixed tone declared there. The guard runs whatever scheme
-	// the page carries, so its finding is raised even where the value it judges is
-	// then emitted nowhere. Resolved after the config so the homepage, accent, and
-	// link warnings keep their shared order.
 	var theme *manifest.Theme
 	if m.Viewer != nil {
 		theme = m.Viewer.Theme
 	}
-	link := resolveThemeLink(theme, fnds)
-	// The scheme the layer names, which decides three of the substitutions below and
-	// the shape of the link declaration.
-	appearance := resolveAppearance(theme)
-	// Scoped to the light scheme on a page that follows the system, because the dark
-	// scheme's link tone is fixed and the guard measures the authored color against
-	// the light grounds only. A page stamped light needs no scope, having no other
-	// scheme to leak into; a page stamped dark declares nothing, the tone there never
-	// being the layer's to move.
-	linkStyle := ""
-	if link != "" && appearance != "dark" {
-		if appearance == "light" {
-			linkStyle = ":root { --leji-link: " + link + "; }"
-		} else {
-			linkStyle = "@media (prefers-color-scheme: light) { :root { --leji-link: " + link + "; } }"
+	// The tones a valid primary derives, or nil. The test is the accent resolver's
+	// own (the Node SDK derives exactly when the resolved accent is the configured
+	// value), so a primary it refuses derives nothing and the context layer keeps the
+	// stylesheets' fixed tones. Computed here, ahead of the config that carries them,
+	// because it raises no finding: the warnings below keep their shared order.
+	var tones *themeTones
+	if theme != nil && theme.Primary != nil && safeCSSColor.MatchString(*theme.Primary) {
+		if t, ok := deriveTones(*theme.Primary); ok {
+			tones = &t
 		}
+	}
+	config, err := docsifyConfigJSON(root, m, nameHTML, base, tones, fnds)
+	if err != nil {
+		return "", err
+	}
+	// The authored link, measured on the light grounds this page paints, or the empty
+	// string. The guard runs whatever scheme the page carries, so its finding is
+	// raised even where the value it judges is then emitted nowhere. Resolved after
+	// the config so the homepage, accent, and link warnings keep their shared order.
+	var derived themeTones
+	if tones != nil {
+		derived = *tones
+	}
+	link := resolveThemeLink(theme, derived.lightCodeBg, fnds)
+	// The scheme the layer names, which decides three of the substitutions below and
+	// the shape of the tone declarations.
+	appearance := resolveAppearance(theme)
+	// Each scheme's declarations in one fixed order, single-spaced: the light link is
+	// the authored one where it passed, else the derived one; the heading tone and the
+	// code ground follow the primary either way. The authored link never reaches dark.
+	// A context layer with no primary and no passing link declares nothing.
+	declarations := func(entries ...[2]string) string {
+		var parts []string
+		for _, e := range entries {
+			if e[1] != "" {
+				parts = append(parts, e[0]+": "+e[1]+";")
+			}
+		}
+		return strings.Join(parts, " ")
+	}
+	lightLink := link
+	if lightLink == "" {
+		lightLink = derived.lightLink
+	}
+	lightTones := declarations(
+		[2]string{"--leji-link", lightLink},
+		[2]string{"--leji-heading", derived.lightLink},
+		[2]string{"--leji-code-bg", derived.lightCodeBg},
+	)
+	darkTones := declarations(
+		[2]string{"--leji-link", derived.darkLink},
+		[2]string{"--leji-heading", derived.darkLink},
+	)
+	toneBlock := func(scheme, body string) string {
+		switch {
+		case body == "":
+			return ""
+		case scheme == "":
+			return ":root { " + body + " }"
+		default:
+			return "@media (prefers-color-scheme: " + scheme + ") { :root { " + body + " } }"
+		}
+	}
+	// One block per scheme the page carries: both, each behind its media query, on a
+	// page that follows the system; the one it names, unscoped, on a page stamped
+	// light or dark. The page's own <style> loads after both stylesheets, so these
+	// declarations win the cascade against the tokens declared there.
+	var linkStyle string
+	switch appearance {
+	case "":
+		var blocks []string
+		for _, block := range []string{toneBlock("light", lightTones), toneBlock("dark", darkTones)} {
+			if block != "" {
+				blocks = append(blocks, block)
+			}
+		}
+		linkStyle = strings.Join(blocks, " ")
+	case "light":
+		linkStyle = toneBlock("", lightTones)
+	default:
+		linkStyle = toneBlock("", darkTones)
 	}
 	// The stamp the boot script and the dark sheet read. An absent or `system` value
 	// stamps nothing on the root element, so the page follows the reader's system.
@@ -2342,7 +3016,7 @@ func GenerateViewer(root string, m *manifest.Manifest, ignoreContext ...*lejiign
 	if rootDir == "" {
 		rootDir = "."
 	}
-	rootAbs, err := filepath.Abs(root)
+	rootAbs, err := fsx.Absolute(root)
 	if err != nil {
 		return Result{}, err
 	}
@@ -2388,26 +3062,29 @@ func GenerateViewer(root string, m *manifest.Manifest, ignoreContext ...*lejiign
 	// future role), or out of the repository altogether, is refused here, so a symlinked
 	// viewer can never be written through into the trust domain or out of the tree; only
 	// its own directory passes. Unresolvable (permission/I/O error, not mere absence)
-	// fails the check rather than being rebuilt lexically.
-	resolvedRoot, ok := fsx.ResolvedPath(rootAbs)
-	if !ok {
-		resolvedRoot = rootAbs
-	}
-	viewerTarget, resolvable := fsx.ResolvedPathUnder(resolvedRoot, layout.Abs(resolvedRoot, layout.ViewerRel))
-	verdict := layout.TargetVerdict{Unresolvable: true}
-	if resolvable {
+	// fails the check rather than being rebuilt lexically. The target is walked from the
+	// resolved root; a walk that leaves the root or cannot settle has no location, and
+	// the guarded write, handed the same root and the same path, says which of the two it
+	// was, its operation never running.
+	resolvedRoot := fsx.GuardRoot(rootAbs)
+	viewerCandidate := layout.Abs(resolvedRoot, layout.ViewerRel)
+	viewerTarget, located := fsx.ResolvedUnderRoot(resolvedRoot, viewerCandidate)
+	var verdict layout.TargetVerdict
+	if located {
 		verdict = layout.WritableTarget(resolvedRoot, viewerTarget, layout.ViewerRel)
+	} else {
+		verdict, _ = fsx.GuardedWrite(resolvedRoot, viewerCandidate, layout.ViewerRel, func(string) error { return nil })
 	}
-	if !verdict.OK {
+	if !located || !verdict.OK {
 		message := "refusing to generate the viewer: " + layout.ViewerRel + "/ resolves into " +
 			layout.LejiDir + "/" + verdict.Role + " (private); remove the symlink"
 		switch {
-		case verdict.Unresolvable:
-			message = "refusing to generate the viewer: " + layout.ViewerRel +
-				"/ cannot be resolved (permission or I/O error); remove the symlink"
 		case verdict.OutsideRoot:
 			message = "refusing to generate the viewer: " + layout.ViewerRel +
 				"/ resolves outside the repository; remove the symlink"
+		case !located || verdict.OK:
+			message = "refusing to generate the viewer: " + layout.ViewerRel +
+				"/ cannot be resolved (permission or I/O error); remove the symlink"
 		}
 		findingList = append(findingList, findings.New("viewer-target-refused", findings.Error, message, layout.ViewerRel))
 		return Result{Written: written, Findings: findingList, Entries: 0,
@@ -2422,7 +3099,7 @@ func GenerateViewer(root string, m *manifest.Manifest, ignoreContext ...*lejiign
 	// keeps a symlink planted inside the tree from redirecting a single file elsewhere.
 	viewerDir := layout.ViewerRel
 	writeViewerFile := func(rel string, content []byte) error {
-		abs := filepath.Join(root, filepath.FromSlash(rel))
+		abs := filepath.Join(resolvedRoot, filepath.FromSlash(rel))
 		verdict, err := fsx.WriteFileGuarded(resolvedRoot, abs, layout.ViewerRel, content, fsx.WriteOptions{})
 		if err != nil {
 			return err
@@ -2470,10 +3147,9 @@ func GenerateViewer(root string, m *manifest.Manifest, ignoreContext ...*lejiign
 	if rootDir != "." {
 		overviewRel = rootDir + "/" + OverviewRel
 	}
-	overviewAbs := filepath.Join(root, overviewRel)
-	overviewResolved, overviewResolvable := fsx.ResolvedPathUnder(resolvedRoot, overviewAbs)
+	overviewAbs := filepath.Join(resolvedRoot, overviewRel)
+	overviewResolved, contained := fsx.ResolvedUnderRoot(resolvedRoot, overviewAbs)
 	overviewVerdict := layout.TargetVerdict{}
-	contained := overviewResolvable && fsx.ResolvedWithinRoot(rootAbs, overviewAbs)
 	if contained {
 		overviewVerdict = layout.WritableTarget(resolvedRoot, overviewResolved, "")
 	}
@@ -2532,6 +3208,15 @@ func GenerateViewer(root string, m *manifest.Manifest, ignoreContext ...*lejiign
 		if err := writeViewerFile(viewerDir+"/"+DecisionsRel, []byte(page)); err != nil {
 			return Result{}, err
 		}
+	}
+
+	// The route list and the not-found page: the same generated chrome, written last
+	// so the walk sees the overview this run may have just seeded.
+	if err := writeViewerFile(viewerDir+"/"+RoutesRel, []byte(BuildRoutesJSON(EnumerateRoutes(root, m)))); err != nil {
+		return Result{}, err
+	}
+	if err := writeViewerFile(viewerDir+"/"+NotFoundRel, []byte(notFoundPage)); err != nil {
+		return Result{}, err
 	}
 
 	return Result{Written: written, Findings: findingList, Entries: len(entries), IndexEntries: entries}, nil

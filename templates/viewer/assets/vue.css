@@ -304,7 +304,7 @@ main.hidden {
   transition: all 0.3s;
 }
 .anchor span {
-  color: var(--leji-text);
+  color: var(--leji-heading);
 }
 .anchor:hover {
   text-decoration: underline;
@@ -731,7 +731,10 @@ body {
 .markdown-section h1,
 .markdown-section h2,
 .markdown-section h3,
-.markdown-section h4,
+.markdown-section h4 {
+  color: var(--leji-heading);
+  font-weight: 600;
+}
 .markdown-section strong {
   color: var(--leji-text);
   font-weight: 600;
@@ -760,7 +763,7 @@ body {
   font-size: 1rem;
 }
 .markdown-section h6 {
-  color: var(--leji-text);
+  color: var(--leji-heading);
   font-size: 1rem;
 }
 .markdown-section figure,
@@ -975,15 +978,16 @@ code .token {
 /* Every text color in this file and in the viewer shell belongs to exactly one of
    four classes, and a new one has to be placed in a class before it is written:
 
-   i.   typography: the three tones below and nothing else. Headings and emphasis
-        take --leji-text, all normal-size copy --leji-text-body, and
-        --leji-text-muted the code-language label in the dark scheme, where its
-        value clears AA at that label's size. The light value is a large-text tone
+   i.   typography: the four tones below and nothing else. Headings take
+        --leji-heading, emphasis --leji-text, all normal-size copy
+        --leji-text-body, and --leji-text-muted the code-language label in the
+        dark scheme, where its value clears AA at that label's size. The light value is a large-text tone
         (3.99:1 on white, below AA at normal size) and the light theme gives it no
         consumer: the label there keeps the stock neutral.
-   ii.  links and active chrome: --leji-link (the fixed AA body-link tone),
+   ii.  links and active chrome: --leji-link (the AA body-link tone),
         --theme-color (the layer's accent, viewer.theme.primary), --leji-deep,
-        --leji-brand.
+        --leji-brand, and --leji-mark (the powered-by link, Leji's own in both
+        schemes).
    iii. inverse text on dark or accent grounds: the literal #fff on a colored
         ground, which is not a typography tone.
    iv.  code and syntax: the fenced-code text, the Prism .token.* colors, and the
@@ -992,11 +996,15 @@ code .token {
    Surfaces (--leji-page, --leji-paper, --leji-line, --leji-code-bg) and icons
    (--leji-caret, the group triangles) are not text and belong to none of the four.
 
-   In the dark scheme --leji-link is a fixed mint and the accent leaves text: every
-   class-ii tone that rides --theme-color is re-pointed to --leji-link, and the
-   accent keeps only the surfaces it fills. Class i and class iv re-value through
-   the same tokens; class iii is unchanged, being inverse text on a ground that
-   carries its own color in both schemes.
+   A context layer that sets viewer.theme.primary gets --leji-link, --leji-heading and
+   --leji-code-bg derived from it, declared in the page's own <style>; the values
+   below are the tones of a context layer that sets none.
+
+   In the dark scheme the accent leaves text: every class-ii tone that rides
+   --theme-color is re-pointed to --leji-link, a fixed mint unless the context layer's
+   primary derives one, and the accent keeps only the surfaces it fills. Class i
+   and class iv re-value through the same tokens; class iii is unchanged, being
+   inverse text on a ground that carries its own color in both schemes.
 
    The legacy neutrals the stock docsify theme shipped are denied outright, in a
    unit test over this directory (packages/sdk/test/viewer-tones.test.ts). */
@@ -1004,11 +1012,13 @@ code .token {
   --theme-color: #009f71; /* recolors every var(--theme-color) rule above */
   --leji-brand: #009f71; /* the Leji mark green: brand moments, never small text */
   --leji-link: #007d59; /* the accessible green for links and small text */
+  --leji-mark: #007d59; /* the powered-by link: Leji's green whatever the context layer's tones */
   --leji-deep: #164e42;
   --leji-accent: #78d7b5;
   --leji-page: #ffffff; /* the content ground the shell and the stock theme paint */
   --leji-paper: #f7f8f5; /* the brand's light canvas: sidebar, chips, panels */
-  --leji-text: #183b32; /* headings and emphasis */
+  --leji-heading: #183b32; /* headings */
+  --leji-text: #183b32; /* emphasis and the chrome's strong labels */
   --leji-text-body: #4d5b56; /* every normal-size run of copy */
   --leji-text-muted: #76827d; /* large text only: 3.99:1 on white */
   --leji-line: #cde5d9; /* the brand's border tone, not a neutral gray */
@@ -1169,7 +1179,7 @@ body {
   background-color: var(--leji-paper) !important;
 }
 .leji-powered a {
-  color: var(--leji-link) !important;
+  color: var(--leji-mark) !important;
   text-decoration: none;
 }
 .leji-powered a:hover {
@@ -1182,18 +1192,19 @@ body {
   font-weight: 600;
 }
 
-/* h3, h4, h6 and strong take the heading tone from the rules above; h1, h2 and h5
-   say it here rather than inheriting, so every heading level carries one tone by
+/* h3, h4 and h6 take the heading tone from the rules above; h1, h2 and h5 say it
+   here rather than inheriting, so every heading level carries one tone by
    declaration and a stock-theme change cannot quietly split them. */
 .markdown-section h1,
 .markdown-section h2,
 .markdown-section h5 {
-  color: var(--leji-text);
+  color: var(--leji-heading);
 }
 
-/* Body links take the fixed accessible tone, never the layer's accent: AA on the
-   content ground holds for every value of viewer.theme.primary. The chrome above
-   keeps --theme-color, so a custom accent still colors the viewer. */
+/* Body links take the accessible link tone the generator chose: an authored
+   viewer.theme.link that clears AA on its grounds, else the tone derived from
+   viewer.theme.primary (the primary itself where it already clears, else its shade),
+   else the fixed green. The chrome above keeps --theme-color either way. */
 .markdown-section a {
   color: var(--leji-link);
 }

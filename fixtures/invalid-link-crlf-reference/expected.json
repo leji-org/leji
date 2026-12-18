@@ -1,0 +1,43 @@
+{
+  "validate": {
+    "exit": 1,
+    "findings": [
+      {
+        "rule": "link-unresolved",
+        "severity": "error",
+        "path": "docs/domain/overview.md",
+        "message": "link target \"missing-bare.md\" does not resolve"
+      },
+      {
+        "rule": "link-unresolved",
+        "severity": "error",
+        "path": "docs/domain/overview.md",
+        "message": "link target \"missing-angle.md\" does not resolve"
+      },
+      {
+        "rule": "link-unresolved",
+        "severity": "error",
+        "path": "docs/domain/overview.md",
+        "message": "link target \"missing-double.md\" does not resolve"
+      },
+      {
+        "rule": "link-unresolved",
+        "severity": "error",
+        "path": "docs/domain/overview.md",
+        "message": "link target \"missing-single.md\" does not resolve"
+      },
+      {
+        "rule": "link-unresolved",
+        "severity": "error",
+        "path": "docs/domain/overview.md",
+        "message": "link target \"missing-paren.md\" does not resolve"
+      },
+      {
+        "rule": "link-unresolved",
+        "severity": "error",
+        "path": "docs/domain/overview.md",
+        "message": "link target \"missing-spaces.md\" does not resolve"
+      }
+    ]
+  }
+}

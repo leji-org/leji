@@ -1,0 +1,31 @@
+{
+  "validate": {
+    "exit": 0,
+    "findings": [
+      {
+        "rule": "profile-read-missing",
+        "severity": "warning",
+        "path": "docs/agents/core.md",
+        "message": "requiredRead entry \"docs/domain/overview.md/\" is not a directory"
+      },
+      {
+        "rule": "profile-read-missing",
+        "severity": "warning",
+        "path": "docs/agents/core.md",
+        "message": "requiredRead entry \"docs/missing-dir/\" does not exist"
+      },
+      {
+        "rule": "profile-read-missing",
+        "severity": "warning",
+        "path": "docs/agents/core.md",
+        "message": "requiredRead entry \"docs/missing-file.md\" does not exist"
+      },
+      {
+        "rule": "profile-read-missing",
+        "severity": "warning",
+        "path": "docs/agents/reviewer.md",
+        "message": "requiredRead entry \"docs/missing-review-guide.md\" does not exist"
+      }
+    ]
+  }
+}

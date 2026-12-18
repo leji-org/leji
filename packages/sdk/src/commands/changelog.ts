@@ -108,7 +108,7 @@ function today(): string {
 export function seedChangelogIfMissing(root: string, manifest: Manifest): string | null {
    if (!levelAtLeast(claimedLevel(manifest), 'indexed')) return null;
    const rel = effectiveChangelogPath(manifest);
-   const abs = path.join(root, rel);
+   const abs = path.join(guardRoot(root), rel);
    const log: Changelog = {
       $schema: 'https://leji.org/schemas/v1.0/context-changelog.schema.json',
       schemaVersion: '1.0',
@@ -162,7 +162,7 @@ export function compactChangelog(root: string, manifest: Manifest, opts: Compact
    // (outside the layer root, a private role, an entry that is not a regular file) is
    // reported exactly as an unreadable artifact, and nothing is written.
    const rootReal = guardRoot(root);
-   const read = verifiedTargetRead(rootReal, path.join(root, rel), null);
+   const read = verifiedTargetRead(rootReal, path.join(rootReal, rel), null);
    if (read.status === 'refused') {
       return {
          findings: [finding('artifact-parse', 'error', `artifact ${rel} resolves outside the layer root`, rel)],
@@ -241,7 +241,7 @@ export function compactChangelog(root: string, manifest: Manifest, opts: Compact
 
    const next: Changelog = { ...log, entries: [...survivors, compaction] };
 
-   const abs = path.join(root, rel);
+   const abs = path.join(guardRoot(root), rel);
    if (!writeFileGuarded(guardRoot(root), abs, null, serializeChangelog(next)).ok) {
       return {
          findings: [finding('artifact-parse', 'error', `changelog path ${rel} resolves outside the layer root`, rel)],

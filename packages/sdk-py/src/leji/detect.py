@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
 
 from .ecosystem import EcosystemReport, detect_ecosystem, render_ecosystem_line
 
@@ -28,25 +28,25 @@ class HostSpec:
     bins: list[str]
     repo_files: list[str]
     user_dirs: list[str]
-    adapter: Optional[str]
+    adapter: str | None
     # Argv (after the host bin) that registers the local Leji MCP server, or None
     # for a host with no known `mcp add` command. Run from the layer root so a
     # project-scoped write (Claude's `.mcp.json`) lands in the right repository.
     # Defaulted so existing keyword constructions stay valid and no positional call
     # breaks when the field is added (parity with the Node/Go registries).
-    mcp_add: Optional[list[str]] = None
+    mcp_add: list[str] | None = None
     # Argv that reports whether the Leji MCP server is already registered (exit 0 =
     # present); used to skip the install offer when it's already there.
-    mcp_check: Optional[list[str]] = None
+    mcp_check: list[str] | None = None
     # Argv that registers the server for THIS USER, across every project. None when
     # ``mcp_add`` is already the user-level form (Codex has no other scope).
-    mcp_add_user: Optional[list[str]] = None
+    mcp_add_user: list[str] | None = None
     # The committed file a shared (project-scope) registration writes, repository
     # root relative. Only a host whose ``mcp_add`` writes into the repository has one.
-    mcp_shared_file: Optional[str] = None
+    mcp_shared_file: str | None = None
     # Where a host with no registration command reads its MCP configuration, for a
     # host Leji can only tell the user about, and which shape that file takes.
-    mcp_config: Optional[McpConfigLocation] = None
+    mcp_config: McpConfigLocation | None = None
 
 
 @dataclass(frozen=True)
@@ -85,12 +85,12 @@ def mcp_json_config(shape: str) -> str:
 MCP_JSON_CONFIG = mcp_json_config("mcpServers")
 
 
-def mcp_command(spec: "HostSpec", argv: list[str]) -> str:
+def mcp_command(spec: HostSpec, argv: list[str]) -> str:
     """One host command line as a user would type it: the host binary, then the argv."""
     return f"{spec.bins[0]} {' '.join(argv)}"
 
 
-def spec_by_id(host_id: str) -> "Optional[HostSpec]":
+def spec_by_id(host_id: str) -> HostSpec | None:
     """The host spec with this id, or None."""
     return next((s for s in HOST_SPECS if s.id == host_id), None)
 
@@ -208,7 +208,7 @@ _HOST_ALIASES: dict[str, str] = {
 }
 
 
-def resolve_host_id(name: str) -> Optional[str]:
+def resolve_host_id(name: str) -> str | None:
     return _HOST_ALIASES.get(name.lower())
 
 
@@ -225,7 +225,7 @@ class DetectedHost:
     on_path: bool
     in_repo: bool
     user_config: bool
-    adapter: Optional[str]
+    adapter: str | None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -263,10 +263,10 @@ def _on_path_factory(env: dict[str, str], platform: str) -> Callable[[str], bool
 
 def detect_hosts(
     root: str,
-    env: Optional[dict[str, str]] = None,
-    homedir: Optional[str] = None,
-    platform: Optional[str] = None,
-    has_binary: Optional[Callable[[str], bool]] = None,
+    env: dict[str, str] | None = None,
+    homedir: str | None = None,
+    platform: str | None = None,
+    has_binary: Callable[[str], bool] | None = None,
 ) -> list[DetectedHost]:
     """Detect the coding-agent hosts available to this user, ranked by signal
     strength. Never launches anything and never writes; purely informs the
@@ -302,11 +302,39 @@ def detect_hosts(
     return out
 
 
+RESUME_SECTION = "Resuming from a summary"
+"""The boot profile section a session reads again when it continues from a summary."""
+
+
 def adapter_content(boot_profile_path: str) -> str:
-    """The one-line vendor redirect Leji writes for a file-style host."""
+    """The one-line vendor redirect Leji writes for a file-style host, to a boot profile
+    that carries the ``RESUME_SECTION`` section: its second sentence sends a session
+    that continues from a summary of earlier work to that section."""
+    return (
+        f"Read ./{boot_profile_path} first. "
+        "It is the canonical context entrypoint for this repository. "
+        "If this conversation begins with a summary of earlier work, "
+        f"read that file's '{RESUME_SECTION}' section before any other step.\n"
+    )
+
+
+def short_adapter_content(boot_profile_path: str) -> str:
+    """The redirect to a boot profile that does not carry that section: the first
+    sentence alone."""
     return (
         f"Read ./{boot_profile_path} first. "
         "It is the canonical context entrypoint for this repository.\n"
+    )
+
+
+def is_leji_redirect(content: str, boot_profile_path: str) -> bool:
+    """Whether a vendor file's content is Leji's own redirect to ``boot_profile_path``,
+    in either form. Stripped content is compared, so this establishes the content and
+    not who wrote it: a file that holds exactly that line carries the same pointer."""
+    t = content.strip()
+    return t in (
+        adapter_content(boot_profile_path).strip(),
+        short_adapter_content(boot_profile_path).strip(),
     )
 
 
@@ -356,7 +384,7 @@ def render_detect(hosts: list[DetectedHost], ecosystem: EcosystemReport) -> str:
         [
             "",
             "--agent takes a launchable host, claude-code or codex: "
-            "leji init --agent claude-code, leji start --agent codex.",
+            + "leji init --agent claude-code, leji start --agent codex.",
             "Any other host above enters the layer through its vendor-file redirect.",
         ]
     )

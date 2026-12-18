@@ -1,0 +1,12 @@
+{
+  "validate": {
+    "exit": 0,
+    "findings": [
+      {
+        "rule": "index-entry-empty",
+        "severity": "warning",
+        "path": "docs/context/domain.md"
+      }
+    ]
+  }
+}

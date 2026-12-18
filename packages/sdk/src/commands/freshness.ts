@@ -1,4 +1,5 @@
 import { type Finding, finding, sortFindings } from '../lib/findings.js';
+import { readReviewAfter } from '../lib/horizon.js';
 import { scanAgentProfiles, scanCategories } from '../lib/layer.js';
 import { type Manifest } from '../lib/manifest.js';
 import { byteCompare } from '../lib/text.js';
@@ -19,12 +20,6 @@ export interface FreshnessReport {
    findings: Finding[];
 }
 
-function reviewAfterOf(fm: Record<string, unknown> | null): string | null {
-   const freshness = fm?.freshness as { reviewAfter?: unknown } | undefined;
-   const v = freshness?.reviewAfter;
-   return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null;
-}
-
 /** Report-only by default (warnings); --strict raises expired horizons to errors.
  * Scans documents directly so it works at any conformance level. */
 export function freshnessReport(root: string, manifest: Manifest, strict = false): FreshnessReport {
@@ -36,11 +31,11 @@ export function freshnessReport(root: string, manifest: Manifest, strict = false
       // Freshness is an intent mechanism: records are dated evidence and carry
       // no review horizon (a horizon on a record is a validation error).
       if (doc.kind === 'record') continue;
-      const reviewAfter = reviewAfterOf(doc.frontmatter);
+      const reviewAfter = readReviewAfter(doc.frontmatter).horizon;
       if (reviewAfter) items.push({ path: doc.relPath, reviewAfter });
    }
    for (const profile of scanAgentProfiles(root, manifest)) {
-      const reviewAfter = reviewAfterOf(profile.frontmatter);
+      const reviewAfter = readReviewAfter(profile.frontmatter).horizon;
       if (reviewAfter) items.push({ path: profile.relPath, reviewAfter });
    }
    // Date first, then the path in byte order: the tiebreak the Python tuple key and

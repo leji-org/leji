@@ -5,6 +5,7 @@
 package frontmatter_test
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -96,5 +97,63 @@ func TestLFDocumentsParseIdenticallyWithLFTerminators(t *testing.T) {
 	}
 	if fm.Body != "\nBody.\n" {
 		t.Fatalf("body not preserved: %q", fm.Body)
+	}
+}
+
+// A carriage return with no line feed after it. The same table is in the TypeScript and
+// Python suites. A line that ends in a carriage return alone ends no fence. The last
+// row's title is each SDK's own: inside a double-quoted value, yaml.v3 reads a carriage
+// return as a line break and folds it into a space, where the TypeScript SDK's library
+// keeps it as a character.
+
+// declared is six lines with no blank line between them, so no terminator pairs with a
+// neighbour.
+var declared = []string{"---", "id: declared", "title: Declared title", "---", "# Heading", "Text."}
+
+// ended ends each of lines with ending, except the lines (counted from 1) that at names.
+func ended(ending string, at map[int]string, lines []string) string {
+	var b strings.Builder
+	for i, line := range lines {
+		b.WriteString(line)
+		if end, ok := at[i+1]; ok {
+			b.WriteString(end)
+		} else {
+			b.WriteString(ending)
+		}
+	}
+	return b.String()
+}
+
+func TestALineEndingInACarriageReturnAloneEndsNoFence(t *testing.T) {
+	loneCR := ended("\r", nil, declared)
+	read := map[string]any{"id": "declared", "title": "Declared title"}
+	const unterminated = "unterminated frontmatter block"
+	quoted := []string{"---", "id: declared", "title: \"one\r  two\"", "---", "# Heading", "Text."}
+	cases := []struct {
+		name  string
+		text  string
+		data  map[string]any
+		err   string
+		body  string
+		whole bool
+	}{
+		{name: "LF on every line", text: ended("\n", nil, declared), data: read},
+		{name: "CRLF on every line", text: ended("\r\n", nil, declared), data: read},
+		{name: "a carriage return alone on every line", text: loneCR, body: loneCR, whole: true},
+		{name: "a carriage return alone on line 1, LF on the rest", text: ended("\n", map[int]string{1: "\r"}, declared)},
+		{name: "a carriage return alone on line 4, LF on the rest", text: ended("\n", map[int]string{4: "\r"}, declared), err: unterminated},
+		{name: "a carriage return alone on line 3, LF on the rest", text: ended("\n", map[int]string{3: "\r"}, declared), err: unterminated},
+		{name: "CR CR LF on every line", text: ended("\r\r\n", nil, declared)},
+		{
+			name: "LF on every line, a carriage return alone inside a double-quoted value",
+			text: ended("\n", nil, quoted),
+			data: map[string]any{"id": "declared", "title": "one two"},
+		},
+	}
+	for _, c := range cases {
+		fm := frontmatter.Parse(c.text)
+		if !reflect.DeepEqual(fm.Data, c.data) || fm.Error != c.err || (c.whole && fm.Body != c.body) {
+			t.Errorf("%s: got data %#v, error %q, body %q", c.name, fm.Data, fm.Error, fm.Body)
+		}
 	}
 }

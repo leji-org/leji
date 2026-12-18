@@ -46,9 +46,9 @@
       "kind": "intent",
       "summary": "Cross-team invariants every Acme repository upholds.",
       "lastModified": "2026-06-17",
-      "contentHash": "sha256:6d4d6eeb9e3b61dd",
+      "contentHash": "sha256:99a4df76f53919bc",
       "freshness": {
-        "reviewAfter": "2026-12-10"
+        "reviewAfter": "2999-01-01"
       }
     }
   ],

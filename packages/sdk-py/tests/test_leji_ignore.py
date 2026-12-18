@@ -17,8 +17,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from helpers.copytree import copy_tree
+from helpers.seeds import assert_seedable_fixture
+
 from leji import (
     LEJI_IGNORE_CONTENT,
     LEJI_IGNORE_NOTICE,
@@ -82,7 +83,11 @@ def _git(directory: Path, *args: str) -> str:
 def _git_fixture(directory: Path, name: str, seeds: list[dict]) -> Path:
     """A pristine working copy of the fixture with every declared seed materialized,
     committed to its own git repository: ``git status --porcelain`` is one half of what
-    these scenarios assert, and it answers nothing useful over an uncommitted tree."""
+    these scenarios assert, and it answers nothing useful over an uncommitted tree. A
+    fixture that declares seeds is refused before anything is copied if it carries a
+    link or a root ``.git``, for the reasons ``helpers/seeds.py`` gives."""
+    if seeds:
+        assert_seedable_fixture(FIXTURES / name)
     copy_tree(FIXTURES / name, directory, dirs_exist_ok=True)
     for seed in seeds:
         to = _fixture_rel(seed["to"], "seed.to")
@@ -225,6 +230,33 @@ def test_the_notice_is_frozen_and_one_context_says_it_exactly_once(capsys, tmp_p
     )
 
 
+# Mirrors leji-ignore.test.ts "a .leji/.gitignore holding * with CRLF is present, and
+# draws no notice". The file is read with each CRLF as LF, and only that: a lone CR, CR CR
+# LF or any other byte is somebody else's file, and draws the notice. Nothing is
+# rewritten either way.
+@pytest.mark.parametrize(
+    ("before", "outcome"),
+    [
+        pytest.param(b"*\r\n", "present", id="* then CRLF"),
+        pytest.param(b"*\n", "present", id="* then LF"),
+        pytest.param(b"*\r", "left-as-is", id="* then a lone CR"),
+        pytest.param(b"*\r\r\n", "left-as-is", id="* then CR CR LF"),
+        pytest.param(b"*\r\n!keep\r\n", "left-as-is", id="* and !keep, CRLF"),
+    ],
+)
+def test_a_leji_gitignore_holding_star_with_crlf_is_present_and_draws_no_notice(
+    capsys, tmp_path, before: bytes, outcome: str
+) -> None:
+    directory = _fresh_copy(tmp_path / "repo")
+    Path(role_abs(str(directory), LEJI_DIR)).mkdir(parents=True, exist_ok=True)
+    ignore_file = Path(role_abs(str(directory), LEJI_IGNORE_REL))
+    ignore_file.write_bytes(before)
+    assert ensure_leji_ignore_file(str(directory), new_leji_ignore_context()) == outcome
+    notice = "" if outcome == "present" else LEJI_IGNORE_NOTICE + "\n"
+    assert capsys.readouterr().err == notice
+    assert ignore_file.read_bytes() == before, "bytes untouched"
+
+
 def test_a_context_is_per_invocation_never_per_process(capsys, tmp_path) -> None:
     first = _with_foreign_ignore(_fresh_copy(tmp_path / "first"))
     second = _with_foreign_ignore(_fresh_copy(tmp_path / "second"))
@@ -324,3 +356,18 @@ def test_the_ignore_file_is_never_created_by_a_read_only_command(capsys, tmp_pat
     directory = _fresh_copy(tmp_path / "repo")
     assert main(["validate", "--root", str(directory)]) == 0, capsys.readouterr().err
     assert not Path(role_abs(str(directory), LEJI_DIR)).exists()
+
+
+def test_git_fixture_refuses_a_seed_carrying_a_symbolic_link(tmp_path: Path) -> None:
+    fixture = tmp_path / "fixture"
+    (fixture / ".leji-seed").mkdir(parents=True)
+    (fixture / ".leji-seed" / "s.md").write_text("s\n", encoding="utf-8")
+    # Dangling: a copy made before the refusal fails on it with shutil.Error instead.
+    (fixture / ".leji-seed" / "link").symlink_to("missing.md")
+    with pytest.raises(AssertionError) as raised:
+        _git_fixture(tmp_path / "repo", str(fixture), [{"from": ".leji-seed", "to": ".leji"}])
+    assert str(raised.value) == (
+        "a fixture that declares seeds carries regular files and directories only, "
+        "and no .git at its root; refused: .leji-seed/link"
+    )
+    assert not (tmp_path / "repo").exists(), "no working copy is made before the refusal"

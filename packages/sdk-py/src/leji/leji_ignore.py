@@ -18,14 +18,15 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Literal
 
 from .fsx import guard_root, verified_target_read, write_file_guarded
 from .layout import LEJI_IGNORE_REL, role_abs
 
 #: The whole file: ignore everything under ``.leji/``, this file included. Nothing in
 #: that tree is committed by design, so the rule needs no exceptions and never grows
-#: any. A byte contract shared with the Node and Go SDKs.
+#: any. A byte contract shared with the Node and Go SDKs: written as these bytes, and
+#: recognized in a standing file with CRLF read as LF.
 LEJI_IGNORE_CONTENT = "*\n"
 
 #: What a run says, once, when it left an existing file alone. Frozen text, on stderr
@@ -64,7 +65,7 @@ def new_leji_ignore_context() -> LejiIgnoreContext:
 #: What one :func:`ensure_leji_ignore_file` call did:
 #:
 #: - ``created``: nothing stood there and the file was created exclusively;
-#: - ``present``: a regular file already holds exactly these bytes;
+#: - ``present``: a regular file already holds these bytes, with CRLF read as LF;
 #: - ``left-as-is``: a regular file holds something else; it is untouched and the
 #:   notice was emitted (once per context);
 #: - ``exists``: an entry appeared between the read and the exclusive create, so the
@@ -74,9 +75,7 @@ def new_leji_ignore_context() -> LejiIgnoreContext:
 LejiIgnoreOutcome = Literal["created", "present", "left-as-is", "exists", "refused"]
 
 
-def ensure_leji_ignore_file(
-    root: str, ctx: Optional[LejiIgnoreContext] = None
-) -> LejiIgnoreOutcome:
+def ensure_leji_ignore_file(root: str, ctx: LejiIgnoreContext | None = None) -> LejiIgnoreOutcome:
     """Ensure ``.leji/.gitignore`` exists, at the one exception the write rule declares.
 
     Idempotent, and safe to call from every role establisher: the decision comes from
@@ -105,7 +104,9 @@ def ensure_leji_ignore_file(
                 continue
             return "refused"
         if standing.status == "regular":
-            if standing.data == LEJI_IGNORE_CONTENT.encode("utf-8"):
+            # Read with each CRLF as LF: `*` then CRLF is still this file, and git reads it
+            # as `*`. A CR with no LF after it, and every other byte, is compared as it is.
+            if standing.data.replace(b"\r\n", b"\n") == LEJI_IGNORE_CONTENT.encode("utf-8"):
                 return "present"
             # An empty file is the other half of that concurrent create: the winner has
             # opened it exclusively and not yet written its two bytes. Looking again

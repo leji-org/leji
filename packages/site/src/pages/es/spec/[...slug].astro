@@ -6,24 +6,28 @@
 // specification itself.
 import {
    buildSpecI18nFull,
+   FULL_SLUG,
    parseSpecI18nId,
    renderSpecI18nEntry,
    getSpecI18nStaticPaths,
+   specI18nPath,
    type SpecI18nPageProps,
 } from '../../../spec-i18n';
 import { specPath } from '../../../data/spec-docs';
-import Base from '../../../layouts/Base.astro';
-import SiteHeader from '../../../components/SiteHeader.astro';
-import SiteFooter from '../../../components/SiteFooter.astro';
-import SectionNav from '../../../components/SectionNav.astro';
-import PageHeader from '../../../components/PageHeader.astro';
+import Doc from '../../../layouts/Doc.astro';
 import SpecTranslationBanner from '../../../components/SpecTranslationBanner.astro';
 import { specBannerStrings, translationStrings } from '../../../data/i18n';
 import { correctionLinks } from '../../../i18n';
 
-export const getStaticPaths = () => getSpecI18nStaticPaths('es');
+export async function getStaticPaths() {
+   const paths = await getSpecI18nStaticPaths('es');
+   // The one-page view is generated only once every document is translated, so the
+   // overview links it only when it is actually there.
+   const hasFull = paths.some((path) => path.params.slug === FULL_SLUG);
+   return paths.map((path) => ({ ...path, props: { ...path.props, hasFull } }));
+}
 
-const { locale, entry, entries } = Astro.props as SpecI18nPageProps;
+const { locale, entry, entries, hasFull } = Astro.props as SpecI18nPageProps & { hasFull: boolean };
 const strings = specBannerStrings(locale);
 const note = translationStrings(locale).note;
 // The one-page view is composed from ten files rather than one, so its invitation to
@@ -48,7 +52,8 @@ const TITLES: Record<string, string> = {
 
 const doc = entry ? parseSpecI18nId(entry.id).doc : null;
 const sections = entries ? await buildSpecI18nFull(locale, entries) : null;
-const Content = entry ? (await renderSpecI18nEntry(entry)).Content : null;
+const rendered = entry ? await renderSpecI18nEntry(entry) : null;
+const Content = rendered?.Content ?? null;
 
 const heading = doc ? TITLES[doc] : 'La especificación Leji (una sola página)';
 const title = `${heading} · Leji`;
@@ -57,48 +62,102 @@ const description = entries
    : doc === 'readme'
      ? 'La especificación Leji: una especificación abierta para la capa de contexto compartida de los equipos nativos de IA, traducida al español con carácter informativo.'
      : `${heading}, parte de la especificación Leji, traducida al español con carácter informativo; el texto normativo es el inglés.`;
-const current = doc ? specPath(doc) : '/spec/full/';
+
+// The same contents list the English document page builds: a view over the anchors the
+// headings already carry, worth showing from three sections up.
+interface TocEntry {
+   slug: string;
+   text: string;
+   children: { slug: string; text: string }[];
+}
+const label = (text: string) => text.replace(/#$/, '').trimEnd();
+const contents: TocEntry[] = [];
+for (const h of rendered?.headings ?? []) {
+   if (h.depth === 2) contents.push({ slug: h.slug, text: label(h.text), children: [] });
+   else if (h.depth === 3) contents.at(-1)?.children.push({ slug: h.slug, text: label(h.text) });
+}
+const showContents = contents.length >= 3;
 ---
 
-<Base lang="es" title={title} description={description}>
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current={current} />
-         <main id="content" class="prose">
-            <PageHeader kind="normative" />
-            {
-               entries && sections ? (
-                  <div class="spec-full">
-                     <SpecTranslationBanner strings={strings} note={note} href="/spec/full/" />
-                     <h1>La especificación Leji</h1>
-                     {sections.map((section) => (
-                        <section class="spec-section" id={`sec-${section.id}`}>
-                           <p class="sec-edit">
-                              <a href={editHrefs[section.id]}>{note.editLinkText}</a>
-                           </p>
-                           <Fragment set:html={section.html} />
-                        </section>
-                     ))}
-                  </div>
-               ) : (
-                  entry &&
-                  doc &&
-                  Content && (
-                     <>
-                        <SpecTranslationBanner strings={strings} note={note} href={specPath(doc)} />
-                        <Content />
-                     </>
-                  )
-               )
-            }
-         </main>
-      </div>
-   </div>
-   <SiteFooter />
-</Base>
+<Doc lang="es" kind="normative" title={title} description={description}>
+   {
+      entries && sections ? (
+         <div class="spec-full">
+            <SpecTranslationBanner strings={strings} note={note} href="/spec/full/" />
+            <h1>La especificación Leji</h1>
+
+            <nav class="doc-toc onepage-toc" aria-label="Contenido">
+               <p class="toc-title">Contenido</p>
+               <ol>
+                  {sections.map((section) => (
+                     <li>
+                        <a href={`#sec-${section.id}`}>{TITLES[section.id]}</a>
+                     </li>
+                  ))}
+               </ol>
+            </nav>
+
+            {sections.map((section) => (
+               <section class="spec-section" id={`sec-${section.id}`}>
+                  <p class="sec-edit">
+                     <a href={editHrefs[section.id]}>{note.editLinkText}</a>
+                  </p>
+                  <Fragment set:html={section.html} />
+               </section>
+            ))}
+         </div>
+      ) : (
+         entry &&
+         doc &&
+         Content && (
+            <>
+               <SpecTranslationBanner strings={strings} note={note} href={specPath(doc)} />
+               {doc === 'readme' && hasFull && (
+                  <p class="spec-find">
+                     Para buscar en la especificación, abra la{' '}
+                     <a href={specI18nPath(locale, FULL_SLUG)}>versión en una sola página</a> y use la búsqueda de su
+                     navegador.
+                  </p>
+               )}
+               {showContents && (
+                  <nav class="doc-toc" aria-label="Contenido">
+                     <p class="toc-title">Contenido</p>
+                     <ol>
+                        {contents.map((h) => (
+                           <li>
+                              <a href={`#${h.slug}`}>{h.text}</a>
+                              {h.children.length > 0 && (
+                                 <ol>
+                                    {h.children.map((c) => (
+                                       <li>
+                                          <a href={`#${c.slug}`}>{c.text}</a>
+                                       </li>
+                                    ))}
+                                 </ol>
+                              )}
+                           </li>
+                        ))}
+                     </ol>
+                  </nav>
+               )}
+               <Content />
+            </>
+         )
+      )
+   }
+</Doc>
 
 <style>
+   .spec-find {
+      margin: 0.4rem 0 0;
+      font-size: 0.9rem;
+      color: var(--leji-text-body);
+   }
+   /* box chrome comes from the shared `.doc-toc`; ten sections read better in two */
+   .onepage-toc ol {
+      columns: 2;
+      column-gap: 2rem;
+   }
    /* The one-page view's section rhythm, as on the English page: ten documents
       separated by a rule, each anchored by its own section id. */
    .spec-section {

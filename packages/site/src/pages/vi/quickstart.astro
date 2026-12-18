@@ -14,7 +14,7 @@ import TranslationNote from '../../components/TranslationNote.astro';
 import { translationStrings } from '../../data/i18n';
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 
-const source = 'b0b0cac2e8a7af68d6ece52a9b80e8a7c07b2702';
+const source = 'd1bc691c891a44628c0c6b97202c6dbd08cb719a';
 const strings = translationStrings('vi');
 
 // Commands and code tokens stay in the source language; explanatory comments are translated.
@@ -90,8 +90,8 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                   <div class="step-text">
                      <h2><span class="step-num">01</span>Cài công cụ</h2>
                      <p>
-                        Cả ba bản đều vượt qua cùng một bộ fixture, nên cờ dòng lệnh, đầu ra JSON và mã thoát đều giống
-                        nhau, bất kể CI của bạn cài bản nào.
+                        Cả ba bản đều được kiểm thử với cùng một bộ fixture dùng chung. Chúng cho cùng kết quả ở mọi
+                        trường hợp mà bộ đó kiểm tra, bất kể CI của bạn cài bản nào.
                      </p>
                      <p>
                         Hãy khai báo công cụ dưới dạng dev dependency để CI, hook pre-commit và mọi người đóng góp cùng
@@ -100,7 +100,7 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                         sự đang dùng và đề nghị chạy lệnh thêm gói của chính nó, chỉ khi bạn đồng ý rõ ràng:{' '}
                         <code>npm</code>, <code>pnpm</code>, <code>yarn</code> và <code>bun</code>;{' '}
                         <code>uv</code>, <code>poetry</code>, <code>pdm</code> và <code>pipenv</code>; cùng{' '}
-                        <code>go get -tool</code>, vốn cần Go 1.24 trở lên, trong khi tự build CLI Go thì cần Go 1.26.6
+                        <code>go get -tool</code>, vốn cần Go 1.24 trở lên, trong khi tự build CLI Go thì cần Go 1.26.12
                         trở lên. Với pip, leji in ra dòng cần thêm thay vì chạy bất cứ thứ gì. Bản cài toàn cục không
                         cản đường: bên trong một kho mã nguồn đã ghim bản riêng, CLI Node và Python chạy đúng bản đó ở
                         mọi lần gọi (<a href="/vi/cli/#pinned-cli">CLI mà một kho mã nguồn ghim</a>).
@@ -135,8 +135,9 @@ codex mcp add leji -- npx -y @leji-org/mcp`;
                         mục. Chỉ bản tổng hợp mà bạn phê duyệt mới trở thành ngữ cảnh, còn nguyên liệu thô thì nằm lại trong
                         vùng làm việc được git bỏ qua tại <code>.leji/</code> ở gốc kho mã nguồn:{' '}
                         <code>init</code> và{' '}
-                        <code>adopt</code> ghi ra chính quy tắc bỏ qua đó, và cả hai đều từ chối chạy chừng nào còn bất cứ
-                        thứ gì dưới đó đang được git theo dõi. Agent xoá các tệp đó một khi lớp ngữ cảnh đã có nội dung.
+                        <code>adopt</code> ghi ra chính quy tắc bỏ qua đó, và khi dựng khung lớp ngữ cảnh, lệnh nào trong
+                        hai lệnh cũng từ chối chạy tiếp chừng nào còn bất cứ thứ gì dưới đó đang được git theo dõi. Agent
+                        xoá các tệp đó một khi lớp ngữ cảnh đã có nội dung.
                      </p>
                      <aside class="map-note">
                         <strong>Đã có sẵn thư mục <code>docs/</code>?</strong>{' '}

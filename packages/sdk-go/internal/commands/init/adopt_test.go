@@ -66,7 +66,7 @@ func TestAdoptWritesPortableAgentsPointerWhenAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(body) != "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository.\n" {
+	if string(body) != "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\n" {
 		t.Fatalf("AGENTS.md content = %q", body)
 	}
 }
@@ -169,6 +169,47 @@ func TestAdoptReusesDocsRootAndMigrates(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected a vendor-adapter-redirect error, got %+v", v.Findings)
+	}
+}
+
+// Mirrors onboarding.test.ts "adopt: the owner's name from git is written the same way in
+// both decision records".
+func TestAdoptTheOwnersNameFromGitIsWrittenTheSameWayInBothDecisionRecords(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not on PATH")
+	}
+	// Written plain, `- @jane` does not parse: `@` cannot start a plain YAML scalar.
+	dir := t.TempDir()
+	gitInit(t, dir)
+	config := exec.Command("git", "config", "user.name", "@jane")
+	config.Dir = dir
+	if err := config.Run(); err != nil {
+		t.Fatalf("git config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "CLAUDE.md"), []byte("Always run tests. Use 3-space indent.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCommitAll(t, dir)
+
+	// The owner's name is read from git where the command runs, so it runs in the repository.
+	t.Chdir(dir)
+	if _, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true}); err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+
+	for _, record := range []string{"0001-adopt-leji.md", "0002-adopt-existing-agent-context.md"} {
+		body, err := os.ReadFile(filepath.Join(dir, "docs", "decisions", record))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(body), "\ndeciders:\n  - \"@jane\"\n---\n") {
+			t.Fatalf("%s:\n%s", record, body)
+		}
+	}
+	for _, f := range validateLayer(t, dir, false).Findings {
+		if f.Rule == "decision-frontmatter" {
+			t.Fatalf("decision-frontmatter: %+v", f)
+		}
 	}
 }
 
@@ -362,7 +403,7 @@ func TestAdoptThenPrintedWireAdaptersReachesCleanLayer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(body) != "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository.\n" {
+	if string(body) != "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\n" {
 		t.Fatalf("CLAUDE.md = %q", body)
 	}
 	if n := validateErrCount(t, dir); n != 0 {
@@ -424,6 +465,89 @@ func TestWireAdaptersArchivesVendorFileEditedSinceAdoption(t *testing.T) {
 	}
 }
 
+// Mirrors onboarding.test.ts "adopt --wire-adapters skips an archive that differs from
+// the vendor file only in CRLF line endings". A checkout that converts line endings
+// gives both the vendor file and its archive CRLF. The two are compared with each CRLF
+// read as LF on both sides, and nothing else, so any other difference still archives
+// the vendor file again.
+func TestWireAdaptersSkipsAnArchiveThatDiffersOnlyInCRLFLineEndings(t *testing.T) {
+	toCRLF := func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
+	same := func(s string) string { return s }
+	one := []string{"imported-claude.md"}
+	two := []string{"imported-claude-2.md", "imported-claude.md"}
+	const vendor = "first rule\nsecond rule\n"
+	for _, row := range []struct {
+		name                string
+		claudeAs, archiveAs func(string) string
+		archives            []string
+	}{
+		{"both CRLF on every line", toCRLF, toCRLF, one},
+		{"CLAUDE.md CRLF, the archive LF", toCRLF, same, one},
+		{"CLAUDE.md LF, the archive CRLF", same, toCRLF, one},
+		{"both CRLF, the archive with one line added", toCRLF, func(a string) string { return toCRLF(a + "a line added\n") }, two},
+		{"both CRLF, a CR inside a line of the archive content", toCRLF, func(a string) string {
+			return toCRLF(strings.Replace(a, "first rule", "first\r rule", 1))
+		}, two},
+		{"both CR CR LF on every line", func(c string) string { return strings.ReplaceAll(c, "\n", "\r\r\n") },
+			func(a string) string { return strings.ReplaceAll(a, "\n", "\r\r\n") }, two},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := t.TempDir()
+			gitInit(t, dir)
+			claude := filepath.Join(dir, "CLAUDE.md")
+			if err := os.WriteFile(claude, []byte(vendor), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gitCommitAll(t, dir)
+			if _, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true}); err != nil {
+				t.Fatalf("adopt: %v", err)
+			}
+			gov := filepath.Join(dir, "docs", "governance")
+			archive := filepath.Join(gov, "imported-claude.md")
+			written, err := os.ReadFile(archive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(claude, []byte(row.claudeAs(vendor)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(archive, []byte(row.archiveAs(string(written))), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			wired, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true, WireAdapters: true})
+			if err != nil {
+				t.Fatalf("adopt --wire-adapters: %v", err)
+			}
+			entries, err := os.ReadDir(gov)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var archives []string
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), "imported-") {
+					archives = append(archives, e.Name())
+				}
+			}
+			if strings.Join(archives, ",") != strings.Join(row.archives, ",") {
+				t.Fatalf("archives %v, want %v", archives, row.archives)
+			}
+			redirect := "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\n"
+			if got, _ := os.ReadFile(claude); string(got) != redirect {
+				t.Fatalf("CLAUDE.md = %q, want the redirect", got)
+			}
+			// The command's exit status is its error findings: a skipped archive leaves none.
+			if len(row.archives) == 1 {
+				for _, f := range wired.Findings {
+					if f.Severity == findings.Error {
+						t.Fatalf("an error finding: %+v", f)
+					}
+				}
+			}
+		})
+	}
+}
+
 // adopt refuses an existing layer unless --wire-adapters asked for the wiring.
 func TestAdoptRefusesExistingLayerWithoutWireAdapters(t *testing.T) {
 	dir := t.TempDir()
@@ -438,6 +562,163 @@ func TestAdoptRefusesExistingLayerWithoutWireAdapters(t *testing.T) {
 	_, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true})
 	if err == nil || !strings.Contains(err.Error(), "already has a Leji layer") {
 		t.Fatalf("err = %v, want the existing-layer refusal", err)
+	}
+}
+
+// --- scaffolded files name the paths the layer declares -----------------------
+// The helpers sit with the agent cases in onboarding_test.go.
+
+// Mirrors onboarding.test.ts "adopt: over a taken boot-profile name, the core profile
+// lists the boot profile the manifest declares".
+func TestAdoptOverATakenBootProfileNameCoreProfileListsTheDeclaredBootProfile(t *testing.T) {
+	dir := committedTree(t, takenNames())
+
+	res, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true})
+	if err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+
+	if res.Manifest.BootProfilePath != "docs/leji-boot-profile.md" {
+		t.Fatalf("bootProfilePath = %q", res.Manifest.BootProfilePath)
+	}
+	if got := machineOf(res.Manifest).AgentProfilesPath; got != "docs/agent-profiles/" {
+		t.Fatalf("agentProfilesPath = %q", got)
+	}
+	wantEntries(t, requiredReadOf(t, filepath.Join(dir, "docs", "agent-profiles", "core.md")),
+		"docs/leji-boot-profile.md", "docs/decisions/")
+	if got := readText(t, filepath.Join(dir, "docs", "boot-profile.md")); got != olderBoot {
+		t.Fatalf("the older boot document changed: %q", got)
+	}
+}
+
+// Mirrors onboarding.test.ts "adopt: over taken profiles-directory and index names, the
+// boot profile names the paths the manifest declares".
+func TestAdoptOverTakenProfilesDirectoryAndIndexNamesBootProfileNamesTheDeclaredPaths(t *testing.T) {
+	team := takenNames()
+	team["docs/context/notes.md"] = "# Context notes\n"
+	team["docs/context-index.json"] = "{}\n"
+	team["docs/context-changelog.json"] = "{}\n"
+	dir := committedTree(t, team)
+
+	res, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true})
+	if err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+
+	machine := machineOf(res.Manifest)
+	if machine.AgentProfilesPath != "docs/agent-profiles/" || machine.IndexPath != "docs/leji-context-index.json" {
+		t.Fatalf("machine = %+v", machine)
+	}
+	boot := readText(t, filepath.Join(dir, filepath.FromSlash(res.Manifest.BootProfilePath)))
+	for span, want := range map[string]int{
+		"`docs/agent-profiles/`":         1,
+		"`docs/leji-context-index.json`": 3,
+		"`docs/agents/`":                 0,
+		"`docs/context-index.json`":      0,
+	} {
+		if got := strings.Count(boot, span); got != want {
+			t.Fatalf("the boot profile names %s %d times, want %d", span, got, want)
+		}
+	}
+	for rel, body := range team {
+		if got := readText(t, filepath.Join(dir, filepath.FromSlash(rel))); got != body {
+			t.Fatalf("%s changed: %q", rel, got)
+		}
+	}
+}
+
+// Mirrors onboarding.test.ts "adopt: on free names, the boot profile is the one it always wrote".
+func TestAdoptOnFreeNamesBootProfileIsTheOneItAlwaysWrote(t *testing.T) {
+	dir := committedTree(t, map[string]string{"docs/README.md": "# Docs\n"})
+
+	if _, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true}); err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+
+	if got := sha256Of(t, filepath.Join(dir, "docs", "boot-profile.md")); got != "ef962f80748dd48728860000d28fdd4200dacbe41667152ac717ef5df7160d65" {
+		t.Fatalf("boot profile sha256 = %s", got)
+	}
+	wantEntries(t, requiredReadOf(t, agentsFile(dir, "core.md")), "docs/boot-profile.md", "docs/decisions/")
+}
+
+// Mirrors onboarding.test.ts "adopt --wire-adapters: a vendor file that redirects to the
+// older boot file is migrated and rewired to the chosen one".
+func TestAdoptWireAdaptersMigratesAndRewiresARedirectToTheOlderBootFile(t *testing.T) {
+	older := detect.AdapterContent("docs/boot-profile.md")
+	dir := committedTree(t, map[string]string{"docs/boot-profile.md": olderBoot, "CLAUDE.md": older})
+
+	res, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true, WireAdapters: true})
+	if err != nil {
+		t.Fatalf("adopt --wire-adapters: %v", err)
+	}
+
+	if len(res.Migrated) != 1 || res.Migrated[0] != "CLAUDE.md" {
+		t.Fatalf("Migrated = %v, want [CLAUDE.md]", res.Migrated)
+	}
+	if imported := readText(t, filepath.Join(dir, "docs", "governance", "imported-claude.md")); !strings.Contains(imported, strings.TrimSpace(older)) {
+		t.Fatalf("the archive does not hold the old redirect: %q", imported)
+	}
+	if got := readText(t, filepath.Join(dir, "CLAUDE.md")); got != detect.AdapterContent("docs/leji-boot-profile.md") {
+		t.Fatalf("CLAUDE.md = %q", got)
+	}
+	if got := manifest.LoadManifest(dir).Manifest.VendorAdapters; len(got) != 1 || got[0] != "CLAUDE.md" {
+		t.Fatalf("vendorAdapters = %v, want [CLAUDE.md]", got)
+	}
+	if n := validateErrCount(t, dir); n != 0 {
+		t.Fatalf("expected no error, got %d", n)
+	}
+}
+
+// Mirrors onboarding.test.ts "adopt --yes: a vendor file that redirects to the older boot
+// file makes an adoption draft".
+func TestAdoptYesARedirectToTheOlderBootFileMakesAnAdoptionDraft(t *testing.T) {
+	older := detect.AdapterContent("docs/boot-profile.md")
+	dir := committedTree(t, map[string]string{"docs/boot-profile.md": olderBoot, "CLAUDE.md": older})
+
+	res, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true})
+	if err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+
+	if !res.Draft {
+		t.Fatal("Draft = false, want true")
+	}
+	if len(res.Migrated) != 1 || res.Migrated[0] != "CLAUDE.md" {
+		t.Fatalf("Migrated = %v, want [CLAUDE.md]", res.Migrated)
+	}
+	if got := readText(t, filepath.Join(dir, "CLAUDE.md")); got != older {
+		t.Fatalf("CLAUDE.md changed: %q", got)
+	}
+}
+
+// Mirrors onboarding.test.ts "adopt: a vendor file that already redirects to the chosen
+// boot profile is left alone".
+func TestAdoptLeavesAVendorFileAlreadyRedirectingToTheChosenBootProfileAlone(t *testing.T) {
+	chosen := detect.AdapterContent("docs/leji-boot-profile.md")
+	for _, wireAdapters := range []bool{false, true} {
+		dir := committedTree(t, map[string]string{"docs/boot-profile.md": olderBoot, "CLAUDE.md": chosen})
+
+		res, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true, WireAdapters: wireAdapters})
+		if err != nil {
+			t.Fatalf("adopt (wireAdapters: %v): %v", wireAdapters, err)
+		}
+
+		if len(res.Migrated) != 0 {
+			t.Fatalf("wireAdapters: %v: Migrated = %v, want none", wireAdapters, res.Migrated)
+		}
+		if _, serr := os.Lstat(filepath.Join(dir, "docs", "governance", "imported-claude.md")); serr == nil {
+			t.Fatalf("wireAdapters: %v: nothing should be archived", wireAdapters)
+		}
+		if got := readText(t, filepath.Join(dir, "CLAUDE.md")); got != chosen {
+			t.Fatalf("wireAdapters: %v: CLAUDE.md changed: %q", wireAdapters, got)
+		}
+		if wireAdapters {
+			if got := manifest.LoadManifest(dir).Manifest.VendorAdapters; len(got) != 0 {
+				t.Fatalf("vendorAdapters = %v, want none", got)
+			}
+		} else if res.Draft {
+			t.Fatal("Draft = true, want false")
+		}
 	}
 }
 

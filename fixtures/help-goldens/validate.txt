@@ -6,14 +6,17 @@ Usage: leji validate [--content] [--federation <available|required> [--paths
 
 Loads leji.json and checks it against the schemas and the lint rules: declared
 files exist, categories are populated, vendor entrypoints redirect to the boot
-profile, frontmatter is valid, every markdown link in a governed document
-resolves inside the layer, and (per the claimed conformance level) the index is
-current and the changelog is append-only. One of the two gates the generated CI
-runs, beside `leji index --check`. With --content it also runs a warning-only
-content lint (placeholder text, generic boot identity, thin categories) that
-never errors and never affects a conformance level. A `.leji/` directory under
-the context root other than the repository's own is the tool tree's location
-before Leji 1.4.0, reported as the warning `legacy-leji-dir`: delete it.
+profile, frontmatter is valid, every markdown link in a governed document whose
+target is a path names an existing file, or a directory holding a `README.md`,
+inside the repository root (a URL scheme, a bare fragment or an empty target is
+not judged, and a path's fragment and query are not checked), and (per the
+claimed conformance level) the index is current and the changelog is
+append-only. One of the two gates the generated CI runs, beside `leji index
+--check`. With --content it also runs a warning-only content lint (placeholder
+text, generic boot identity, thin categories) that never errors and never
+affects a conformance level. A `.leji/` directory under the context root other
+than the repository's own is the tool tree's location before Leji 1.4.0,
+reported as the warning `legacy-leji-dir`: delete it.
 
 Options:
    --content             Also run the warning-only content lint (placeholders,

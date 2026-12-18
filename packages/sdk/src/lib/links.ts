@@ -28,6 +28,9 @@ import { ESCAPABLE, proseRegions } from './renderlint.js';
  * title is read only to find the closing `)` and is then discarded, and autolinks
  * and raw HTML are not links at all: `<a href>` is outside the rendering subset,
  * and an autolink is a URL, which this rule never judges.
+ *
+ * A line ends at a newline, and a carriage return directly before that newline
+ * belongs to the line ending; a carriage return anywhere else is a character.
  */
 
 /** The one rule this scan produces. */
@@ -60,6 +63,11 @@ const REFERENCE_INDENT = /^ {0,3}$/;
 
 function isSpace(c: string | undefined): boolean {
    return c === ' ' || c === '\t';
+}
+
+/** Whether a carriage return at `i` is the first half of a CRLF line ending. */
+function isCrlf(text: string, i: number): boolean {
+   return text[i] === '\r' && text[i + 1] === '\n';
 }
 
 /** The offset just past the run of spaces and tabs at `i`. */
@@ -97,7 +105,7 @@ function destinationAt(text: string, i: number): { target: string; end: number }
          j += 2;
          continue;
       }
-      if (c === '\n' || isSpace(c)) break;
+      if (c === '\n' || isSpace(c) || isCrlf(text, j)) break;
       if (c === '(') {
          if (depth === 1) return null;
          depth++;
@@ -171,7 +179,8 @@ function inlineLinkAt(text: string, i: number): { target: string; end: number } 
  * must be empty or one title: `[^1]: a footnote's prose` is neither, and is prose. */
 function referenceDefinitionAt(text: string, i: number): { target: string; end: number } | null {
    const newline = text.indexOf('\n', i);
-   const line = text.slice(i, newline === -1 ? text.length : newline);
+   const lineEnd = newline === -1 ? text.length : isCrlf(text, newline - 1) ? newline - 1 : newline;
+   const line = text.slice(i, lineEnd);
    const open = REFERENCE_OPEN.exec(line);
    if (open === null) return null;
    const dest = destinationAt(text, i + open[0].length);

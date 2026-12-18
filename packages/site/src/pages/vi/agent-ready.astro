@@ -18,7 +18,7 @@ import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 // It carries its own role="img", <title> and aria-label, so it needs no wrapper.
 import badgeSvg from '../../../../../fixtures/badge/governed.svg?raw';
 
-const source = '5c8c494965adf111b26a09a4971295b119166e0a';
+const source = '21c72ef17a7325687499be3caccfef2a7d2eeb9c';
 const strings = translationStrings('vi');
 
 // The badge markdown exactly as `leji badge` prints it, for one level, so the
@@ -85,8 +85,8 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
                      Trước khi khởi chạy, <code>leji start</code> in một khối Setup cho bản clone này: hệ thống có tìm được
                      CLI Leji mà kho mã nguồn khai báo, đúng phiên bản nhánh đặc tả của lớp ngữ cảnh yêu cầu hay không; liệu
                      MCP server đã được đăng ký cho host mà nó chọn hay chưa, liệu một tệp <code>.mcp.json</code> dùng chung
-                     đã được commit hay chưa, và liệu hook pre-commit đã được cài hay chưa. Mỗi chỗ thiếu đều được báo kèm
-                     câu lệnh khắc phục, và không chỗ nào trong số đó chặn bạn bước vào.
+                     có nằm ở thư mục gốc của kho mã nguồn hay không, và liệu hook pre-commit đã được cài hay chưa. Mỗi chỗ
+                     thiếu đều được báo kèm câu lệnh khắc phục, và không chỗ nào trong số đó chặn bạn bước vào.
                   </li>
                   <li>
                      Việc kiểm chính lớp ngữ cảnh thì tách riêng: <code>leji validate</code> cho schema và các quy tắc lint,{

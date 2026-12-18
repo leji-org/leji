@@ -1,10 +1,11 @@
-import * as fs from 'node:fs';
+import fs from '../lib/diskfs.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { type Manifest } from '../lib/manifest.js';
-import { type DetectedHost, hostSpec, mcpCommand, mcpJsonConfig } from '../lib/detect.js';
+import { type DetectedHost, MCP_SERVER_NAME, hostSpec, mcpCommand, mcpJsonConfig } from '../lib/detect.js';
 import { type EcosystemReport, managerInstallArgv, runnerArgv } from '../lib/ecosystem.js';
-import { resolvedWithinRoot } from '../lib/fsx.js';
+import { guardRoot, isFile, resolvedWithinRoot } from '../lib/fsx.js';
+import { GIT_NO_ANSWER, gitAnswer } from '../lib/git.js';
 import { type HandoffIo, type HookStatus, type PromptHost, ensureLocalHook, hookStatus, startHosts } from './init.js';
 
 /**
@@ -75,6 +76,14 @@ const FIX_INDENT = '        ';
  * support is added or dropped. */
 export const MIN_SDK_FOR_SPEC_LINE: Record<string, string> = { '1.0': '1.0.0' };
 
+const SHELL_SAFE = /^[A-Za-z0-9@%_+=:,./-]+$/;
+
+/** `s` as one word for a POSIX shell: bare when every character is safe there, else
+ * single-quoted, each `'` inside written `'\''`. */
+export function shellQuote(s: string): string {
+   return SHELL_SAFE.test(s) ? s : `'${s.replaceAll("'", "'\\''")}'`;
+}
+
 const START_TEXT = {
    heading: 'Setup for this clone',
    /** The word that names WHO owns the row. The `CheckStatus` enum stays the contract;
@@ -114,11 +123,19 @@ const START_TEXT = {
       /** The first line of that snippet: where the block goes, and at which scope. */
       manualPath: (config: string, scope: string): string => `${config} (${scope} scope)`,
       unresolved: (hosts: string[]): string => `pick one: ${hosts.join(', ')}`,
+      /** The unresolved row's fixes: `leji start` asks which on a terminal, and each
+       * `doctor --agent` form answers for one host. `root` is the inspected root when it
+       * is not the working directory: every line then names it, quoted for the shell, so
+       * each works from where the reader stands. */
+      pick: (ids: string[], root: string | null): string[] =>
+         ['leji start', ...ids.map((id) => `leji doctor --agent ${id}`)].map((l) =>
+            root === null ? l : `${l} --root ${shellQuote(root)}`,
+         ),
       none: 'no coding agent detected',
    },
    mcpShared: {
-      present: (file: string): string => `${file} committed`,
-      absent: (file: string): string => `no ${file} committed`,
+      present: (file: string): string => `found at the repository root: ${file}`,
+      absent: (file: string): string => `not found at the repository root: ${file}`,
       other: 'none for this host',
       noHost: 'no host selected',
    },
@@ -130,6 +147,7 @@ const START_TEXT = {
       outsideRoot: (target: string): string => `hooks dir is outside this worktree: ${target}`,
       external: (target: string): string => `add it yourself; hooks run from ${target}`,
       noGit: 'not a git repository',
+      noAnswer: GIT_NO_ANSWER,
    },
    /** The closing line: who owes how many fixes, and, when the run goes on to launch,
     * that neither answer blocks entry. */
@@ -148,7 +166,7 @@ const START_TEXT = {
       hook: 'Install the pre-commit hook for this clone (validate + index --check)?',
       hookDone: (target: string): string => `Wrote ${target}; it runs before every commit in this clone.`,
       hookFailed: 'The hook could not be written here; add it yourself:',
-      prompt: 'Y/n',
+      prompt: 'y/N',
    },
 };
 
@@ -412,13 +430,76 @@ function personalMcpAdd(hostId: string): { bin: string; argv: string[] } | null 
    return spec === undefined || argv === undefined ? null : { bin: spec.bins[0], argv };
 }
 
-function mcpCheck(root: string, host: PromptHost | null, detected: DetectedHost[], io: HandoffIo): Check {
+/** The largest shared file read as a registration. A host writes a few hundred bytes. */
+const SHARED_FILE_MAX_BYTES = 1024 * 1024;
+
+/** True when a project-scope file at the repository root names the server: by the host's
+ * own contract that file IS a registration, whatever its query answers. Read containment-first,
+ * so a link out of the root is never read; a file that is unreadable, over the size cap,
+ * not strict UTF-8, not JSON, or without the key registers nothing and is no finding of
+ * its own. The bytes are read here rather than through `readTextWithin`, whose decode
+ * replaces an invalid sequence: the two bounds are what keep the three implementations'
+ * readers agreeing on the same file. */
+function sharedFileRegisters(root: string, rel: string): boolean {
+   const abs = path.join(root, rel);
+   let doc: unknown;
+   try {
+      if (!resolvedWithinRoot(root, abs) || !isFile(abs)) return false;
+      const bytes = fs.readFileSync(abs);
+      if (bytes.length > SHARED_FILE_MAX_BYTES) return false;
+      // `ignoreBOM` keeps a leading byte-order mark in the text, so JSON.parse refuses
+      // it as the other implementations' parsers do.
+      doc = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+   } catch {
+      return false;
+   }
+   const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+   return isMap(doc) && isMap(doc.mcpServers) && Object.hasOwn(doc.mcpServers, MCP_SERVER_NAME);
+}
+
+/** Whether the server is registered for `host`: its own query exits 0, or, failing that,
+ * its shared file at the repository root names the server. */
+function isRegistered(root: string, host: PromptHost, io: HandoffIo): boolean {
+   const spec = hostSpec(host.id);
+   if (spec?.mcpCheck !== undefined) {
+      const res = io.run(host.bin, spec.mcpCheck, root, { quiet: true });
+      if (!res.error && res.signal == null && res.status === 0) return true;
+   }
+   return spec?.mcpSharedFile !== undefined && sharedFileRegisters(root, spec.mcpSharedFile);
+}
+
+/** With no host selected and several launchable, the hosts this machine shows registered,
+ * in launch order: the MCP rows answer for them instead of asking which. Empty in every
+ * other case. It feeds the report only; nothing is offered or launched from it. */
+function registeredHosts(root: string, host: PromptHost | null, detected: DetectedHost[], io: HandoffIo): PromptHost[] {
+   if (host !== null) return [];
+   const launchable = startHosts(detected);
+   return launchable.length > 1 ? launchable.filter((h) => isRegistered(root, h, io)) : [];
+}
+
+function mcpCheck(
+   root: string,
+   host: PromptHost | null,
+   detected: DetectedHost[],
+   registered: PromptHost[],
+   io: HandoffIo,
+   fixRoot: string | null,
+): Check {
    if (host === null) {
       const launchable = startHosts(detected);
       if (launchable.length > 1) {
-         return check('mcp', 'unresolved', START_TEXT.mcp.unresolved(launchable.map((h) => h.name)), [
-            'leji start --agent <name>',
-         ]);
+         if (registered.length > 0) {
+            return check('mcp', 'ok', START_TEXT.mcp.registered(registered.map((h) => h.name).join(', ')), null);
+         }
+         return check(
+            'mcp',
+            'unresolved',
+            START_TEXT.mcp.unresolved(launchable.map((h) => h.name)),
+            START_TEXT.mcp.pick(
+               launchable.map((h) => h.id),
+               fixRoot,
+            ),
+         );
       }
       // A host Leji cannot register for is still worth a row: the person can add the
       // standard configuration by hand, which is the only fix that exists for it.
@@ -438,13 +519,7 @@ function mcpCheck(root: string, host: PromptHost | null, detected: DetectedHost[
       }
       return check('mcp', 'skipped', START_TEXT.mcp.none, null);
    }
-   const spec = hostSpec(host.id);
-   if (spec?.mcpCheck !== undefined) {
-      const res = io.run(host.bin, spec.mcpCheck, root, { quiet: true });
-      if (!res.error && res.signal == null && res.status === 0) {
-         return check('mcp', 'ok', START_TEXT.mcp.registered(host.name), null);
-      }
-   }
+   if (isRegistered(root, host, io)) return check('mcp', 'ok', START_TEXT.mcp.registered(host.name), null);
    const personal = personalMcpAdd(host.id);
    return check(
       'mcp',
@@ -457,16 +532,21 @@ function mcpCheck(root: string, host: PromptHost | null, detected: DetectedHost[
 /** True when a regular file stands at `rel` directly inside the repository root. */
 function committedFile(root: string, rel: string): boolean {
    const abs = path.join(root, rel);
+   if (!resolvedWithinRoot(root, abs)) return false;
    try {
-      if (!fs.statSync(abs).isFile()) return false;
+      return fs.statSync(abs).isFile();
    } catch {
       return false;
    }
-   return resolvedWithinRoot(root, abs);
 }
 
-function mcpSharedCheck(root: string, host: PromptHost | null): Check {
-   if (host === null) return check('mcp-shared', 'n/a', START_TEXT.mcpShared.noHost, null);
+function mcpSharedCheck(root: string, selected: PromptHost | null, registered: PromptHost[]): Check {
+   // With no host selected, the first registered host that has a shared form answers.
+   const host = selected ?? registered.find((h) => hostSpec(h.id)?.mcpSharedFile !== undefined) ?? null;
+   if (host === null) {
+      const detail = registered.length > 0 ? START_TEXT.mcpShared.other : START_TEXT.mcpShared.noHost;
+      return check('mcp-shared', 'n/a', detail, null);
+   }
    const spec = hostSpec(host.id);
    const file = spec?.mcpSharedFile;
    if (spec === undefined || file === undefined || spec.mcpAdd === undefined) {
@@ -480,24 +560,35 @@ function mcpSharedCheck(root: string, host: PromptHost | null): Check {
 
 const HOOK_FIX = ['leji ci --hooks'];
 
-function hookCheck(status: HookStatus): Check {
-   if (status.ownership === 'no-git') return check('hook', 'missing', START_TEXT.hook.noGit, null);
+/** The Git hook row. Where git names no hooks directory, the row says there is no
+ * repository only when `root` has none; otherwise git gave no answer. */
+function hookCheck(status: HookStatus, root: string): Check {
+   if (status.ownership === 'no-git') {
+      const detail = gitAnswer(root) === 'no-repository' ? START_TEXT.hook.noGit : START_TEXT.hook.noAnswer;
+      return check('hook', 'missing', detail, null);
+   }
    if (status.state === 'current') return check('hook', 'ok', START_TEXT.hook.current(status.path), null);
+   // `leji ci --hooks` adds the block to a shell hook of the repository's own; a hook
+   // it refuses to write (not a POSIX shell script) gets the block to paste instead,
+   // so the row never names a command that would decline.
    if (status.ownership === 'personal') {
-      return status.state === 'absent'
-         ? check('hook', 'missing', START_TEXT.hook.absentPersonal, HOOK_FIX)
-         : check('hook', 'missing', START_TEXT.hook.foreign(status.path), status.snippet.split('\n'), 'snippet');
+      if (status.state === 'absent') return check('hook', 'missing', START_TEXT.hook.absentPersonal, HOOK_FIX);
+      return status.nonShell
+         ? check('hook', 'missing', START_TEXT.hook.foreign(status.path), status.snippet.split('\n'), 'snippet')
+         : check('hook', 'missing', START_TEXT.hook.foreign(status.path), HOOK_FIX);
    }
    if (status.ownership === 'shared') {
-      return check('hook', 'shared-gap', START_TEXT.hook.absentShared(status.path), HOOK_FIX);
+      return status.nonShell
+         ? check('hook', 'shared-gap', START_TEXT.hook.foreign(status.path), status.snippet.split('\n'), 'snippet')
+         : check('hook', 'shared-gap', START_TEXT.hook.absentShared(status.path), HOOK_FIX);
    }
    if (status.ownership === 'outside-root') {
       // A linked worktree's hooks live in the common git directory, outside this
       // working tree. It is still per-clone state, but the writer refuses anything
-      // outside the repository root, so the only honest answer is the snippet.
+      // outside the repository root, so the only honest answer is the block.
       return check('hook', 'missing', START_TEXT.hook.outsideRoot(status.path), status.snippet.split('\n'), 'snippet');
    }
-   // Outside the repository entirely: reported with the snippet, never written.
+   // Outside the repository entirely: reported with the block, never written.
    return check('hook', 'missing', START_TEXT.hook.external(status.path), status.snippet.split('\n'), 'snippet');
 }
 
@@ -521,17 +612,25 @@ const READY_STATUSES: CheckStatus[] = ['ok', 'skipped', 'n/a'];
 
 /**
  * Run every check, in the fixed order, writing nothing. The only child processes are
- * the bounded version probe and the host's own registration query, both through the
+ * the bounded version probe and the hosts' own registration queries (the selected
+ * host's, or each launchable host's when none was selected), all through the
  * injectable IO.
  */
 export function runPreflight(opts: PreflightOptions): PreflightResult {
    const root = path.resolve(opts.root);
+   // A printed command names the root as it was given, unless that root is the working
+   // directory itself (compared resolved, so another spelling of it still is).
+   const fixRoot = guardRoot(root) === guardRoot(process.cwd()) ? null : opts.root;
    const hook = hookStatus(root, runnerArgv(opts.report));
+   // The version probe runs first and the registration queries after it, in that fixed
+   // order; both MCP rows then read the one answer.
+   const cli = cliCheck(root, opts.manifest, opts.report, opts.io);
+   const registered = registeredHosts(root, opts.host, opts.detected, opts.io);
    const checks: Check[] = [
-      cliCheck(root, opts.manifest, opts.report, opts.io),
-      mcpCheck(root, opts.host, opts.detected, opts.io),
-      mcpSharedCheck(root, opts.host),
-      hookCheck(hook),
+      cli,
+      mcpCheck(root, opts.host, opts.detected, registered, opts.io, fixRoot),
+      mcpSharedCheck(root, opts.host, registered),
+      hookCheck(hook, root),
    ];
    const ready = checks.every((c) => !READY_IDS.includes(c.id) || READY_STATUSES.includes(c.status));
    return { ready, checks, hook };
@@ -636,7 +735,9 @@ export async function offerPreflightFixes(opts: PreflightOfferOptions): Promise<
    const byId = (id: CheckId): Check | undefined => opts.result.checks.find((c) => c.id === id);
    const yes = async (question: string): Promise<boolean> => {
       const a = (await opts.io.readLine(question, START_TEXT.offer.prompt)).toLowerCase();
-      return a === '' || a === 'y' || a === 'yes';
+      // A repair writes this user's or this clone's state, so it takes a typed yes: an
+      // empty line and the end of input both decline.
+      return a === 'y' || a === 'yes';
    };
 
    const mcp = byId('mcp');
@@ -660,7 +761,9 @@ export async function offerPreflightFixes(opts: PreflightOfferOptions): Promise<
          console.log(START_TEXT.offer.hookFailed);
          console.log(`\n${written.snippet ?? ''}`);
       } else {
-         console.log(START_TEXT.offer.hookDone(written.path));
+         const done = START_TEXT.offer.hookDone(written.path);
+         if (opts.io.printLine) opts.io.printLine(done);
+         else console.log(done);
       }
    }
 }

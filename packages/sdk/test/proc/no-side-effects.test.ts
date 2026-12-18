@@ -9,7 +9,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { run } from '../../dist/index.js';
 import { displayVersion } from '../../dist/lib/schemas.js';
@@ -19,6 +19,12 @@ const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..',
 const repoRoot = path.resolve(pkgRoot, '..', '..');
 const cli = path.join(pkgRoot, 'dist', 'cli.js');
 const exampleDir = path.join(repoRoot, 'examples', 'monorepo');
+
+const temps: string[] = [];
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 interface CliResult {
    code: number;
@@ -82,12 +88,14 @@ function snapshot(dir: string): [string, string][] {
 
 function sandboxWithLayer(): string {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-nowrite-'));
+   temps.push(dir);
    copyTree(exampleDir, dir);
    return dir;
 }
 
 function sandboxEmpty(): string {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-empty-'));
+   temps.push(dir);
    fs.writeFileSync(path.join(dir, 'README.md'), '# sandbox\n');
    return dir;
 }

@@ -18,7 +18,7 @@ import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 // It carries its own role="img", <title> and aria-label, so it needs no wrapper.
 import badgeSvg from '../../../../../fixtures/badge/governed.svg?raw';
 
-const source = '5c8c494965adf111b26a09a4971295b119166e0a';
+const source = '21c72ef17a7325687499be3caccfef2a7d2eeb9c';
 const strings = translationStrings('zh-hans');
 
 // The badge markdown exactly as `leji badge` prints it, for one level, so the
@@ -49,7 +49,9 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
             </section>
 
             <p class="fine">
-               <code>leji start</code> 打开的是一个已经存在的上下文层，因此还没有上下文层的仓库要先接入。第 02 步做的就是这件事；已经有
+               <code>leji start</code> 打开的是一个已经存在的上下文层，因此还没有上下文层的仓库要先接入。第 02 步做的就是这件事；已经有{
+                  ' '
+               }
                <code>leji.json</code> 的仓库可以直接跳到第 03 步。<a href="/zh-hans/quickstart/">快速上手</a
                >提供了更完整的流程，从接入现有仓库，到评估其所声明的一致性级别。
             </p>
@@ -80,8 +82,8 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
                   </li>
                   <li>
                      在启动之前，<code>leji start</code> 为这份克隆打印了一段 Setup 信息：这个仓库所声明的 Leji CLI 在这里是否解析到了该层规范版本系列所需的版本、MCP
-                     服务器是否已为选定的宿主注册、共享的
-                     <code>.mcp.json</code> 是否已提交，以及 pre-commit 钩子是否已安装。每一处缺口都会随相应的修复命令一起报告，但都不会阻止你进入上下文层。
+                     服务器是否已为选定的宿主注册、共享的{' '}
+                     <code>.mcp.json</code> 是否作为文件存在于仓库根目录，以及 pre-commit 钩子是否已安装。每一处缺口都会随相应的修复命令一起报告，但都不会阻止你进入上下文层。
                   </li>
                   <li>
                      检查这个层本身是另一回事：<code>leji validate</code> 负责 schema 与 lint 规则，<code
@@ -90,7 +92,9 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
                      >。两者都由你刚安装的那个包在你自己的机器上运行，中间没有任何服务。
                   </li>
                   <li>
-                     工具本身不会打开任何连接，背后也没有账号、注册表或托管服务。会触及网络的部分，都由你自己调用：联邦相关的抓取只与你所指明的那个仓库通信，而
+                     工具本身不会打开任何连接，背后也没有账号、注册表或托管服务。会触及网络的部分，都由你自己调用：联邦相关的抓取只与你所指明的那个仓库通信，而{
+                        ' '
+                     }
                      <code>leji init</code> 与 <code>leji adopt</code> 中的依赖步骤，只在你明确同意时才运行你自己的包管理器。leji
                      所启动的智能体，就是你本来就在用的那个，它的网络行为归它自己。
                   </li>
@@ -100,7 +104,7 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
             <section class="badge" id="badge">
                <h2>这枚徽章声明了什么</h2>
                <p>
-                  徽章是在本地生成的：<code>leji badge</code> 用 <code>leji conformance</code>
+                  徽章是在本地生成的：<code>leji badge</code> 用 <code>leji conformance</code>{' '}
                   评估仓库，为该次离线运行验证到的级别生成 SVG，并输出一行用于嵌入徽章的 markdown。
                </p>
                <CopyableCode code="leji badge" lang="bash" label="复制 badge 命令" />

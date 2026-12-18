@@ -6,11 +6,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/leji-org/leji/packages/sdk-go/internal/commands/conformance"
 	"github.com/leji-org/leji/packages/sdk-go/internal/findings"
+	"github.com/leji-org/leji/packages/sdk-go/internal/frontmatter"
 	"github.com/leji-org/leji/packages/sdk-go/internal/manifest"
 )
 
@@ -108,6 +110,238 @@ func TestInitLayerInteractiveAnswers(t *testing.T) {
 	}
 }
 
+// --- --level as the default answer to the level question ---
+
+// initLevel runs `leji init --name pin` with opts, every answer empty but last, the
+// level question's, and returns the new directory, the claimed level and what the run
+// showed.
+func initLevel(t *testing.T, opts Options, last string) (string, string, string) {
+	t.Helper()
+	blanks := 9
+	if opts.StdinTTY {
+		blanks = 10 // the mode question, asked on a terminal
+	}
+	var out bytes.Buffer
+	opts.Dir, opts.Name, opts.Out = t.TempDir(), "pin", &out
+	opts.In = strings.NewReader(strings.Repeat("\n", blanks) + last + "\n")
+	res, err := InitLayer(opts)
+	if err != nil {
+		t.Fatalf("init %+v: %v", opts, err)
+	}
+	return opts.Dir, manifest.ClaimedLevel(res.Manifest), out.String()
+}
+
+// levelQuestions is the questions the run shows, in order, the level question ending
+// in marker. The owner's two defaults come from the machine's git configuration.
+func levelQuestions(tty bool, marker string) string {
+	d := defaultAnswers(".", Options{Name: "pin"})
+	contact := "Primary owner (contact): "
+	if d.ownerContact != "" {
+		contact = "Primary owner (contact) (" + d.ownerContact + "): "
+	}
+	mode := ""
+	if tty {
+		mode = "Working mode (team/solo) (team): "
+	}
+	return "Layer name (pin): One-line description (Shared context layer for this repository.): " +
+		"Context root (docs/): Primary owner (name) (" + d.ownerName + "): " + contact + mode +
+		"Map domain (business language, product semantics)? [Y/n]: Map system (architecture, invariants)? [Y/n]: " +
+		"Map practice (conventions, proven patterns)? [y/N]: " +
+		"Map governance (agent guardrails, operating rules)? [y/N]: " +
+		"Claim the indexed level (adds the machine changelog)? [" + marker + "]: "
+}
+
+// The level question's marker is checked where marker is set; a typed answer decides.
+func TestInitLevelSetsTheDefaultAnswerToTheLevelQuestion(t *testing.T) {
+	for _, c := range []struct {
+		name, level, last, marker, claimed string
+		tty                                bool
+	}{
+		{"indexed makes indexed the default", "indexed", "", "Y/n", "indexed", false},
+		{"indexed, an answer of n claims core", "indexed", "n", "", "core", false},
+		{"core keeps no as the default", "core", "", "y/N", "core", false},
+		{"indexed makes indexed the default on a terminal", "indexed", "", "Y/n", "indexed", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir, claimed, out := initLevel(t, Options{Level: c.level, StdinTTY: c.tty}, c.last)
+			if claimed != c.claimed {
+				t.Fatalf("claimed level = %q, want %q", claimed, c.claimed)
+			}
+			_, err := os.Stat(filepath.Join(dir, "docs", "context-changelog.json"))
+			if (err == nil) != (c.claimed == "indexed") {
+				t.Fatalf("the machine changelog is written only at indexed: %v", err)
+			}
+			if want := levelQuestions(c.tty, c.marker); c.marker != "" && !strings.HasPrefix(out, want) {
+				t.Fatalf("the run showed\n%q\nwant it to begin\n%q", out, want)
+			}
+		})
+	}
+}
+
+// --- the context root given at the prompt, as the core profile lists it ---
+
+// initWithRoot runs `leji init` in a new directory, the context root answered at the
+// prompt: domain and system mapped, practice not, governance as asked, the core level.
+func initWithRoot(t *testing.T, root string, governance bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	mapGovernance := "n"
+	if governance {
+		mapGovernance = "y"
+	}
+	answers := []string{"demo-context", "A demo layer.", root, "Jo", "jo@acme.example", "y", "y", "n", mapGovernance, "n"}
+	in := strings.NewReader(strings.Join(answers, "\n") + "\n")
+	if _, err := InitLayer(Options{Dir: dir, In: in, Out: io.Discard}); err != nil {
+		t.Fatalf("init with the root %q: %v", root, err)
+	}
+	return dir
+}
+
+// coreProfileReads is the core profile's `requiredRead` block, as written.
+func coreProfileReads(t *testing.T, dir, root string) string {
+	t.Helper()
+	block := requiredReadBlockRe.FindStringSubmatch(readText(t, filepath.Join(dir, root, "agents", "core.md")))
+	if block == nil {
+		t.Fatalf("the core profile under %q has no requiredRead block", root)
+	}
+	return block[1]
+}
+
+// assertPlainIndexLines checks that each category index names its directory plain: the
+// index grammar has no quoted form.
+func assertPlainIndexLines(t *testing.T, dir, root string) {
+	t.Helper()
+	for category, mapping := range manifest.LoadManifest(dir).Manifest.Categories {
+		text := readText(t, filepath.Join(dir, filepath.FromSlash(mapping.Indexes[0])))
+		if line := "- path: " + root + "/" + category + "/"; !slices.Contains(strings.Split(text, "\n"), line) {
+			t.Fatalf("no line %q in:\n%s", line, text)
+		}
+	}
+}
+
+// Mirrors cli.test.ts "init: a context root YAML cannot carry plain is written
+// double-quoted in the core profile, and the layer validates".
+func TestInitARootYAMLCannotCarryPlainIsDoubleQuotedAndTheLayerValidates(t *testing.T) {
+	// Written plain, `&ctx/...` opens an anchor, and the profile's frontmatter fails.
+	for _, c := range []struct {
+		governance bool
+		second     string
+	}{{true, "governance/"}, {false, "decisions/"}} {
+		dir := initWithRoot(t, "&ctx", c.governance)
+		if got, want := coreProfileReads(t, dir, "&ctx"), "  - \"&ctx/boot-profile.md\"\n  - \"&ctx/"+c.second+"\"\n"; got != want {
+			t.Fatalf("requiredRead block = %q, want %q", got, want)
+		}
+		assertPlainIndexLines(t, dir, "&ctx")
+		for _, f := range validateLayer(t, dir, false).Findings {
+			if f.Severity == findings.Error {
+				t.Fatalf("validate error: %+v", f)
+			}
+		}
+	}
+}
+
+// Mirrors cli.test.ts "init: the core profile's entries are the root as given, whatever
+// replacement patterns it holds".
+func TestInitTheCoreProfileEntriesAreTheRootAsGivenWhateverPatternsItHolds(t *testing.T) {
+	for _, root := range []string{"my$docs", "a$$b"} {
+		dir := initWithRoot(t, root, false)
+		if got, want := coreProfileReads(t, dir, root), "  - "+root+"/boot-profile.md\n  - "+root+"/decisions/\n"; got != want {
+			t.Fatalf("requiredRead block = %q, want %q", got, want)
+		}
+	}
+}
+
+// Mirrors cli.test.ts "init: a root that reads back plain and holds no $ is written plain".
+func TestInitARootThatReadsBackPlainAndHoldsNoDollarIsWrittenPlain(t *testing.T) {
+	for _, root := range []string{"my docs", "it's ctx"} {
+		dir := initWithRoot(t, root, true)
+		if got, want := coreProfileReads(t, dir, root), "  - "+root+"/boot-profile.md\n  - "+root+"/governance/\n"; got != want {
+			t.Fatalf("requiredRead block = %q, want %q", got, want)
+		}
+		assertPlainIndexLines(t, dir, root)
+	}
+}
+
+// --- the owner's name given at the prompt, as the first decision record lists it ---
+
+// initWithOwner runs `leji init` in a new directory, the owner's name answered at the
+// prompt: domain and system mapped, practice and governance not, the core level.
+func initWithOwner(t *testing.T, owner string) string {
+	t.Helper()
+	dir := t.TempDir()
+	answers := []string{"demo-context", "A demo layer.", "docs", owner, "jane@example.invalid", "y", "y", "n", "n", "n"}
+	in := strings.NewReader(strings.Join(answers, "\n") + "\n")
+	if _, err := InitLayer(Options{Dir: dir, In: in, Out: io.Discard}); err != nil {
+		t.Fatalf("init with the owner %q: %v", owner, err)
+	}
+	return dir
+}
+
+func firstDecision(t *testing.T, dir string) string {
+	t.Helper()
+	return readText(t, filepath.Join(dir, "docs", "decisions", "0001-adopt-leji.md"))
+}
+
+func assertValidates(t *testing.T, dir string) {
+	t.Helper()
+	for _, f := range validateLayer(t, dir, false).Findings {
+		if f.Severity == findings.Error {
+			t.Fatalf("validate error: %+v", f)
+		}
+	}
+}
+
+// Mirrors cli.test.ts "init: an owner name YAML cannot carry plain is written
+// double-quoted in the first decision record, and the layer validates".
+func TestInitAnOwnerNameYAMLCannotCarryPlainIsDoubleQuotedAndTheLayerValidates(t *testing.T) {
+	// Written plain, `@jane` cannot start a scalar, so the record does not parse, and
+	// `Jane Doe #1` reads back as `Jane Doe`, since a space before `#` opens a comment.
+	for _, owner := range []string{"@jane", "Jane Doe #1"} {
+		dir := initWithOwner(t, owner)
+		record := firstDecision(t, dir)
+		if !strings.Contains(record, "\ndeciders:\n  - \""+owner+"\"\n---\n") {
+			t.Fatalf("the first decision record for %q:\n%s", owner, record)
+		}
+		fm := frontmatter.Parse(record)
+		if deciders, _ := fm.Data["deciders"].([]any); fm.Error != "" || len(deciders) != 1 || deciders[0] != owner {
+			t.Fatalf("the record's deciders read back as %#v (%s)", fm.Data["deciders"], fm.Error)
+		}
+		if !strings.Contains(record, "and "+owner+" owns the layer") {
+			t.Fatalf("the record's body does not name %q:\n%s", owner, record)
+		}
+		if got := manifest.LoadManifest(dir).Manifest.Owners.Primary.Name; got != owner {
+			t.Fatalf("leji.json owner name = %q, want %q", got, owner)
+		}
+		assertValidates(t, dir)
+	}
+}
+
+// Mirrors cli.test.ts "a name that reads back plain is written plain".
+func TestANameThatReadsBackPlainIsWrittenPlain(t *testing.T) {
+	var layers []string
+	for _, owner := range []string{"Jane Doe", "yes", "O'Brien"} {
+		dir := initWithOwner(t, owner)
+		if record := firstDecision(t, dir); !strings.Contains(record, "\ndeciders:\n  - "+owner+"\n---\n") {
+			t.Fatalf("the first decision record for %q:\n%s", owner, record)
+		}
+		assertValidates(t, dir)
+		layers = append(layers, dir)
+	}
+	dir := layers[0]
+	for _, c := range []struct{ name, role, head string }{
+		{"yes", "", "id: yes\nname: yes\nrole: reviewer\n"},
+		{"porter", "advisor", "id: porter\nname: porter\nrole: advisor\n"},
+	} {
+		if _, err := AddAgent(dir, manifest.LoadManifest(dir).Manifest, AgentOptions{Name: c.name, Role: c.role}); err != nil {
+			t.Fatalf("AddAgent %s: %v", c.name, err)
+		}
+		if profile := readText(t, filepath.Join(dir, "docs", "agents", c.name+".md")); !strings.HasPrefix(profile, "---\n"+c.head+"inherits: core\n") {
+			t.Fatalf("the profile for %q opens:\n%s", c.name, profile)
+		}
+	}
+	assertValidates(t, dir)
+}
+
 func hasMachineKey(t *testing.T, dir string) bool {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(dir, "leji.json"))
@@ -184,6 +418,70 @@ func TestIndexedInitNoMachineKeyButFilesAtDefaults(t *testing.T) {
 	}
 	if got := report.VerifiedLevel; got != "indexed" {
 		t.Fatalf("conformance verifiedLevel = %q, want indexed", got)
+	}
+}
+
+// Mirrors units.test.ts "init: a .gitignore that is not UTF-8 keeps its bytes".
+func TestInitKeepsTheBytesOfAGitignoreThatIsNotUTF8(t *testing.T) {
+	for _, row := range []struct{ name, before, after string }{
+		{"a trailing line feed", "node_modules/\n# caf\xe9 \xff\n", "node_modules/\n# caf\xe9 \xff\n.leji/\n"},
+		{"no trailing line feed", "node_modules/\n# caf\xe9", "node_modules/\n# caf\xe9\n.leji/\n"},
+		{"already ignoring .leji/", "node_modules/\n# caf\xe9\n.leji/\n", "node_modules/\n# caf\xe9\n.leji/\n"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := t.TempDir()
+			gitignore := filepath.Join(dir, ".gitignore")
+			if err := os.WriteFile(gitignore, []byte(row.before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := InitLayer(Options{Dir: dir, Yes: true, Name: "demo-context"}); err != nil {
+				t.Fatalf("InitLayer: %v", err)
+			}
+			data, err := os.ReadFile(gitignore)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != row.after {
+				t.Fatalf("bytes %q, want %q", data, row.after)
+			}
+		})
+	}
+}
+
+// Mirrors units.test.ts "init: a .gitignore whose .leji/ line ends in CRLF gets no
+// second line". A checkout that converts line endings hands the line back as `.leji/`
+// then CRLF, and it is still the line. Only a CR directly before a line feed is read
+// that way: a lone CR, or CR CR LF, leaves a line that is not `.leji/`, so one is
+// appended.
+func TestInitAGitignoreWhoseLejiLineEndsInCRLFGetsNoSecondLine(t *testing.T) {
+	for _, row := range []struct{ name, before, after string }{
+		{"CRLF on every line", "node_modules/\r\n.leji/\r\n", "node_modules/\r\n.leji/\r\n"},
+		{"CRLF on the .leji/ line only", "node_modules/\n.leji/\r\n", "node_modules/\n.leji/\r\n"},
+		{".leji/ first, then a comment, CRLF", ".leji/\r\n# mine\r\n", ".leji/\r\n# mine\r\n"},
+		{"LF on every line", "node_modules/\n.leji/\n", "node_modules/\n.leji/\n"},
+		{"CRLF, then .leji/ with no final line break", "node_modules/\r\n.leji/", "node_modules/\r\n.leji/"},
+		{"a lone CR after .leji/ at the end", "node_modules/\n.leji/\r", "node_modules/\n.leji/\r\n.leji/\n"},
+		{"a lone CR inside the line", "node_modules/\n.l\reji/\n", "node_modules/\n.l\reji/\n.leji/\n"},
+		{"CR CR LF on every line", "node_modules/\r\r\n.leji/\r\r\n", "node_modules/\r\r\n.leji/\r\r\n.leji/\n"},
+		{"CRLF, and only docs/.leji/", "node_modules/\r\ndocs/.leji/\r\n", "node_modules/\r\ndocs/.leji/\r\n.leji/\n"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := t.TempDir()
+			gitignore := filepath.Join(dir, ".gitignore")
+			if err := os.WriteFile(gitignore, []byte(row.before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := InitLayer(Options{Dir: dir, Yes: true, Name: "demo-context"}); err != nil {
+				t.Fatalf("InitLayer: %v", err)
+			}
+			data, err := os.ReadFile(gitignore)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != row.after {
+				t.Fatalf("bytes %q, want %q", data, row.after)
+			}
+		})
 	}
 }
 

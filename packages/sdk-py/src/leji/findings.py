@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Literal
+
+from .diskname import name_key
 
 Severity = Literal["error", "warning"]
 
@@ -13,19 +15,19 @@ class Finding:
     rule: str
     severity: Severity
     message: str
-    path: Optional[str] = None
+    path: str | None = None
     #: 1-based line within ``path`` when the rule locates one (the rendering
     #: lint); None when it does not, and then omitted from the JSON.
-    line: Optional[int] = None
+    line: int | None = None
     #: The closed-token construct a rule names, when it carries one: what the
     #: three SDKs compare on for ``render-unsupported``, message text being
     #: outside the contract. None when the rule names none, and then omitted.
-    construct: Optional[str] = None
+    construct: str | None = None
     #: Which act a rule with more than one failed at, and the resolver's own
     #: reason for it: ``"<act>: <reason>"``. Serialized immediately after
     #: ``message``, so the three SDKs emit the same bytes; None for every rule
     #: that names no act, and then omitted.
-    detail: Optional[str] = None
+    detail: str | None = None
 
     def to_dict(self) -> dict:
         out: dict = {"rule": self.rule, "severity": self.severity}
@@ -48,7 +50,7 @@ def sort_findings(findings: list[Finding]) -> list[Finding]:
     three SDKs) and change nothing for a rule that locates neither."""
     return sorted(
         findings,
-        key=lambda f: (f.path or "", f.line or 0, f.rule, f.construct or "", f.message),
+        key=lambda f: (name_key(f.path or ""), f.line or 0, f.rule, f.construct or "", f.message),
     )
 
 

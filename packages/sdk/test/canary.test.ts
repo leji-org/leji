@@ -6,11 +6,12 @@ import * as Module from 'node:module';
 import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildViewer, generateViewer, loadManifest, serveViewer } from '../dist/index.js';
 import { snapshotTree } from './helpers/snapshot.ts';
 import { copyTree } from './helpers/copytree.ts';
+import { assertSeedableFixture } from './helpers/seeds.ts';
 
 // The trust-domain boundary, driven from the shared fixtures: nothing under `.leji/`
 // except `viewer/` is servable, and no export carries a byte of it. The fixtures own
@@ -97,10 +98,21 @@ function copySeed(from: string, to: string): void {
    }
 }
 
-/** A pristine working copy of the fixture with every declared seed materialized. */
+const temps: string[] = [];
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+/** A pristine working copy of the fixture with every declared seed materialized. A
+ * fixture that declares seeds is refused before anything is copied if it carries a
+ * link or a root `.git`, for the reasons `helpers/seeds.ts` gives. */
 function materialize(name: string, seeds: Seed[]): string {
+   const source = path.join(fixturesDir, name);
+   if (seeds.length > 0) assertSeedableFixture(source);
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-canary-'));
-   copyTree(path.join(fixturesDir, name), dir);
+   temps.push(dir);
+   copyTree(source, dir);
    const targets: string[] = [];
    for (const seed of seeds) {
       const from = fixtureRel(seed.from, 'seed.from');
@@ -177,6 +189,34 @@ function capture(): { restore: () => void; text: () => string } {
          (process.stderr as unknown as { write: unknown }).write = orig;
       },
       text: () => chunks.join(''),
+   };
+}
+
+/** Tells the export's check-before-act canaries when generation is over: armed once the
+ * export walks to the viewer location to read the chrome, the first thing the pipeline
+ * does after generating. Generation walks to `viewerDir` as well, but each of its walks
+ * goes on to a file below it, and an `lstat` of a path below the viewer location
+ * disarms again. It patches the CJS `lstatSync`; the caller resyncs the builtin ESM
+ * bindings around it. */
+function armAfterGeneration(
+   nodeFs: Record<string, unknown>,
+   viewerDir: string,
+): { armed: () => boolean; restore: () => void } {
+   const lstatSync = nodeFs.lstatSync as (...args: unknown[]) => unknown;
+   let armed = false;
+   nodeFs.lstatSync = (...args: unknown[]): unknown => {
+      if (typeof args[0] === 'string') {
+         const p = path.resolve(args[0]);
+         if (p === viewerDir) armed = true;
+         else if (p.startsWith(viewerDir + path.sep)) armed = false;
+      }
+      return lstatSync(...args);
+   };
+   return {
+      armed: () => armed,
+      restore: () => {
+         nodeFs.lstatSync = lstatSync;
+      },
    };
 }
 
@@ -276,6 +316,16 @@ for (const name of LAYOUT_FIXTURES) {
                `${name}: exported bytes differ from the golden for content/${rel}`,
             );
          }
+         // The route list the boot script reads names exactly the markdown the content
+         // tree carries, so live and exported cannot disagree about what exists.
+         const listed = JSON.parse(fs.readFileSync(path.join(contentDir, '_routes.json'), 'utf8')) as {
+            routes: string[];
+         };
+         assert.deepEqual(
+            [...listed.routes].sort(),
+            filesUnder(contentDir).filter((rel) => path.extname(rel).toLowerCase() === '.md'),
+            `${name}: content/_routes.json lists exactly the markdown under content/`,
+         );
 
          // Everything else (chrome, vendored assets, fonts) by digest and size. The
          // two sets are disjoint by construction and exhaustive by this comparison.
@@ -319,7 +369,7 @@ for (const name of LAYOUT_FIXTURES) {
          try {
             for (const want of canary.serve.requests) {
                const res = await request(port, want.path);
-               assert.equal(res.status, want.status, `${want.path}${want.note ? ` — ${want.note}` : ''}`);
+               assert.equal(res.status, want.status, `${want.path}${want.note ? `: ${want.note}` : ''}`);
                if (res.status === 200 && canary.serve.routeScan?.assertNoTokenIn200Bodies !== false) {
                   assert.ok(!res.body.includes(TOKEN), `no canary byte in the 200 body of ${want.path}`);
                }
@@ -342,7 +392,6 @@ for (const name of LAYOUT_FIXTURES) {
       for (const [rel, before] of plantedBefore) {
          assert.equal(fs.readFileSync(path.join(dir, ...rel.split('/')), 'utf8'), before, `untouched: ${rel}`);
       }
-      fs.rmSync(dir, { recursive: true, force: true });
    });
 }
 
@@ -379,7 +428,6 @@ test('the servable-roots whitelist refuses a content symlink into a private role
    // is outside the enumerated roots).
    assert.equal(countToken(path.join(dir, '.leji', 'dist')).count, 0, 'no canary byte in the export');
    assert.ok(!fs.existsSync(path.join(dir, '.leji', 'dist', 'content', 'leak.md')), 'the symlink is not exported');
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 // The vectors below share the reason the test above lives here rather than in a
@@ -455,7 +503,6 @@ test('the whitelist refuses a bound agent profile that resolves into a private r
    const found = countToken(path.join(dir, '.leji', 'dist'));
    assert.equal(found.count, 0, `no canary byte in the export: ${found.where.join(', ')}`);
    assert.ok(!fs.existsSync(path.join(dir, '.leji', 'dist', 'content', 'leak.md')), 'and no page written for it');
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('the sidebar lifts no label out of a profiles directory that is a private role', async () => {
@@ -500,7 +547,6 @@ test('the sidebar lifts no label out of a profiles directory that is a private r
    } finally {
       server.close();
    }
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 // --- The check-before-act invariant on WRITE/CLEAR targets ----------------------------------
@@ -540,7 +586,6 @@ test('check-before-act: generation refuses a .leji/viewer aliased into a private
    );
    assert.deepEqual(snapshotTree(aliased, { repoRoot: dir }), before, 'still untouched after buildViewer');
    assert.ok(!fs.existsSync(path.join(dir, '.leji', 'dist')), 'no export was written');
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('check-before-act: a DEFAULT-output build refuses when .leji/dist resolves into a private role', () => {
@@ -566,7 +611,6 @@ test('check-before-act: a DEFAULT-output build refuses when .leji/dist resolves 
       'nothing was cleared or written in the private role',
    );
    assert.equal(fs.readFileSync(path.join(planted, 'planted'), 'utf8'), `${TOKEN}\n`, 'the planted bytes are intact');
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('check-before-act: an out-of-repository .leji/viewer or .leji/dist alias is REFUSED, and nothing is written outside', () => {
@@ -576,6 +620,7 @@ test('check-before-act: an out-of-repository .leji/viewer or .leji/dist alias is
    // hard refusal now, with nothing written through it. A user who wants the export
    // elsewhere copies the finished folder there.
    const chromeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-chrome-'));
+   temps.push(chromeHome);
    const relocated = canaryLayer();
    fs.symlinkSync(chromeHome, path.join(relocated, '.leji', 'viewer'));
    const { manifest } = loadManifest(relocated);
@@ -589,6 +634,7 @@ test('check-before-act: an out-of-repository .leji/viewer or .leji/dist alias is
    assert.deepEqual(fs.readdirSync(chromeHome), [], 'nothing was written into the out-of-tree viewer home');
 
    const publish = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-publish-'));
+   temps.push(publish);
    const published = canaryLayer();
    fs.symlinkSync(publish, path.join(published, '.leji', 'dist'));
    const { manifest: m2 } = loadManifest(published);
@@ -599,11 +645,6 @@ test('check-before-act: an out-of-repository .leji/viewer or .leji/dist alias is
       'the out-of-tree publish target is refused, not written',
    );
    assert.deepEqual(fs.readdirSync(publish), [], 'nothing was written into the out-of-tree publish root');
-
-   fs.rmSync(relocated, { recursive: true, force: true });
-   fs.rmSync(published, { recursive: true, force: true });
-   fs.rmSync(chromeHome, { recursive: true, force: true });
-   fs.rmSync(publish, { recursive: true, force: true });
 });
 
 test('check-before-act level-2: the boundary skip warns once on stderr, and a clean build is silent', () => {
@@ -627,7 +668,6 @@ test('check-before-act level-2: the boundary skip warns once on stderr, and a cl
    assert.equal(warnings.length, 1, `the withheld source is named exactly once: ${JSON.stringify(cap.text())}`);
    assert.match(warnings[0], /resolves into \.leji\/work \(private\); not served or exported/);
    assert.equal(countToken(path.join(dir, '.leji', 'dist')).count, 0, 'and no canary byte reached the export');
-   fs.rmSync(dir, { recursive: true, force: true });
 
    // A clean layer (no cross-role source) says nothing on stderr.
    const clean = canaryLayer();
@@ -647,7 +687,6 @@ test('check-before-act level-2: the boundary skip warns once on stderr, and a cl
       0,
       'a clean build emits no boundary-skip warning',
    );
-   fs.rmSync(clean, { recursive: true, force: true });
 });
 
 test('check-before-act: an ancestor swapped to a symlink AFTER enumeration is never followed at use', () => {
@@ -671,26 +710,20 @@ test('check-before-act: an ancestor swapped to a symlink AFTER enumeration is ne
 
    // The swap, at the one moment that matters: after the export walk has read
    // `domain/`'s entries and before it uses any of them. Generation runs first and
-   // walks the same tree, so the hook arms only once the export resolves its own
-   // output target, the first thing the pipeline does after generating. Builtin ESM
-   // bindings are snapshotted at link time, hence the CJS patch plus the resync (the
-   // idiom the export suite's subprocess spy uses).
+   // walks the same tree, so the hook arms only once the export walks to the viewer
+   // location to read the chrome, the first thing the pipeline does after generating.
+   // Builtin ESM bindings are snapshotted at link time, hence the CJS patch plus the
+   // resync (the idiom the export suite's subprocess spy uses).
    const require = createRequire(import.meta.url);
    const nodeFs = require('node:fs') as Record<string, unknown>;
    const readdirSync = nodeFs.readdirSync as (...args: unknown[]) => unknown;
-   const realpathSync = nodeFs.realpathSync as { native: (p: string) => string };
-   const nativeRealpath = realpathSync.native;
    const domainDir = path.join(dir, 'domain');
    const distDir = path.join(dir, '.leji', 'dist');
-   let armed = false;
+   const generated = armAfterGeneration(nodeFs, path.join(dir, '.leji', 'viewer'));
    let swapped = false;
-   realpathSync.native = (p: string): string => {
-      if (typeof p === 'string' && path.resolve(p) === distDir) armed = true;
-      return nativeRealpath(p);
-   };
    nodeFs.readdirSync = (...args: unknown[]): unknown => {
       const entries = readdirSync(...args);
-      if (armed && !swapped && typeof args[0] === 'string' && path.resolve(args[0]) === domainDir) {
+      if (generated.armed() && !swapped && typeof args[0] === 'string' && path.resolve(args[0]) === domainDir) {
          swapped = true;
          fs.renameSync(domainDir, path.join(dir, 'domain-real'));
          fs.symlinkSync(path.join('.leji', 'work', 'swapped'), domainDir);
@@ -704,7 +737,7 @@ test('check-before-act: an ancestor swapped to a symlink AFTER enumeration is ne
    } finally {
       cap.restore();
       nodeFs.readdirSync = readdirSync;
-      realpathSync.native = nativeRealpath;
+      generated.restore();
       Module.syncBuiltinESMExports();
    }
 
@@ -728,18 +761,16 @@ test('check-before-act: an ancestor swapped to a symlink AFTER enumeration is ne
    for (const line of warnings) {
       assert.match(line, /resolves into \.leji\/work \(private\); not served or exported/);
    }
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('check-before-act: an ancestor swapped between the check and the open is caught by the post-open recheck', () => {
-   // The residual the descriptor pinning left: the swap lands AFTER the realpath that
-   // authorized the source and BEFORE the open on it, so the open follows the new link
-   // and the descriptor holds planted bytes while every check has already passed on the
-   // authorized path. `fstat` cannot see it: the decoy is a perfectly ordinary regular
-   // file. The recheck after the open resolves the source once more and requires the
-   // same location AND the same inode, so the bytes about to be read are proved to be
-   // the ones the check judged. Mutation that reddens: drop the recheck and trust
-   // `fstat` alone: the planted bytes below land in the export.
+   // The swap lands AFTER the walk that authorized the source and BEFORE the open on it,
+   // so the open follows the new link and the descriptor holds planted bytes while every
+   // check has already passed on the authorized path. `fstat` cannot see it: the decoy
+   // is a perfectly ordinary regular file. The recheck after the open resolves the source
+   // once more and requires the same location AND the same inode, so the bytes about to
+   // be read are proved to be the ones the check judged. The test proves the recheck
+   // drops the source: none of the planted bytes below lands in the export.
    const dir = fs.realpathSync(canaryLayer());
    const decoy = path.join(dir, '.leji', 'work', 'swapped');
    fs.mkdirSync(decoy, { recursive: true });
@@ -749,29 +780,31 @@ test('check-before-act: an ancestor swapped between the check and the open is ca
    const { manifest } = loadManifest(dir);
    assert.ok(manifest);
 
-   // The swap, at the one moment the recheck exists for: the source's realpath has
-   // just been resolved and authorized, and the ancestor becomes a symlink before the
-   // open on that path. Deterministic, not a race: the patched resolver performs it
-   // inline, so the window is exercised on every run. Generation runs first over the
+   // The swap, at the one moment the recheck exists for: the source's location has
+   // just been walked and authorized, and the ancestor becomes a symlink as the open
+   // on that location begins, so the open follows the new link. The patched open
+   // performs the swap inline, so every run exercises it. Generation runs first over the
    // same tree, so (as in the enumeration canary) the hook arms only once the export
-   // resolves its own output target.
+   // walks to the viewer location.
    const require = createRequire(import.meta.url);
    const nodeFs = require('node:fs') as Record<string, unknown>;
-   const realpathSync = nodeFs.realpathSync as { native: (p: string) => string };
-   const nativeRealpath = realpathSync.native;
+   const openSync = nodeFs.openSync as (...args: unknown[]) => unknown;
    const domainDir = path.join(dir, 'domain');
    const distDir = path.join(dir, '.leji', 'dist');
-   let armed = false;
+   const generated = armAfterGeneration(nodeFs, path.join(dir, '.leji', 'viewer'));
    let swapped = false;
-   realpathSync.native = (p: string): string => {
-      if (typeof p === 'string' && path.resolve(p) === distDir) armed = true;
-      const real = nativeRealpath(p);
-      if (armed && !swapped && path.dirname(real) === domainDir) {
+   nodeFs.openSync = (...args: unknown[]): unknown => {
+      if (
+         generated.armed() &&
+         !swapped &&
+         typeof args[0] === 'string' &&
+         path.dirname(path.resolve(args[0])) === domainDir
+      ) {
          swapped = true;
          fs.renameSync(domainDir, path.join(dir, 'domain-real'));
          fs.symlinkSync(path.join('.leji', 'work', 'swapped'), domainDir);
       }
-      return real;
+      return openSync(...args);
    };
    Module.syncBuiltinESMExports();
    const cap = capture();
@@ -779,7 +812,8 @@ test('check-before-act: an ancestor swapped between the check and the open is ca
       buildViewer(dir, manifest, undefined);
    } finally {
       cap.restore();
-      realpathSync.native = nativeRealpath;
+      nodeFs.openSync = openSync;
+      generated.restore();
       Module.syncBuiltinESMExports();
    }
 
@@ -801,7 +835,6 @@ test('check-before-act: an ancestor swapped between the check and the open is ca
    for (const line of warnings) {
       assert.match(line, /resolves into \.leji\/work \(private\); not served or exported/);
    }
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('the export refuses an --out that resolves into a private role', () => {
@@ -826,7 +859,6 @@ test('the export refuses an --out that resolves into a private role', () => {
    // The refusal is not destructive either: the planted bytes are as planted.
    const plantedRel = path.join('.leji', 'mounts', 'store', 'x', 'planted');
    assert.ok(fs.readFileSync(path.join(dir, plantedRel), 'utf8').includes(TOKEN), 'the private role is intact');
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 // --- Check-before-act completeness: the overview.md write sites and the resolver's dangling paths.
@@ -879,7 +911,6 @@ test('check-before-act: generation refuses an overview.md SEED aliased into a pr
       assert.ok(!gen.written.includes('overview.md'), 'overview.md is not reported written');
       assert.ok(!fs.existsSync(path.join(roleDir, 'new.md')), 'nothing was written through the alias');
       assert.deepEqual(snapshotTree(roleDir, { repoRoot: dir }), before, `the aliased .leji/${role} is byte-identical`);
-      fs.rmSync(dir, { recursive: true, force: true });
    }
 
    // Generation-side case variant: a `.LEJI/` spelling of a role folds to the role on
@@ -897,7 +928,6 @@ test('check-before-act: generation refuses an overview.md SEED aliased into a pr
       );
       assert.ok(!fs.existsSync(path.join(dir, '.leji', 'work', 'case.md')), 'nothing written through the case variant');
    }
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('check-before-act: the overview.md REFRESH refuses an alias into a private role before reading or writing it', () => {
@@ -931,7 +961,6 @@ test('check-before-act: the overview.md REFRESH refuses an alias into a private 
       original,
       'the private file was neither read-then-rewritten nor touched',
    );
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('the export refuses a NESTED dangling --out whose intermediate component redirects into a private role', () => {
@@ -972,7 +1001,6 @@ test('the export refuses a NESTED dangling --out whose intermediate component re
       /reserved for the tool's own roles/,
       'and refused again once the target is a real directory',
    );
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('the export refuses a CHAINED dangling --out that ends in a private role', () => {
@@ -996,7 +1024,6 @@ test('the export refuses a CHAINED dangling --out that ends in a private role', 
       workBefore,
       'nothing was cleared or written in the private role',
    );
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('the export treats an UNRESOLVABLE --out (permission/I/O) as a failure, not as absent', (t) => {
@@ -1023,7 +1050,6 @@ test('the export treats an UNRESOLVABLE --out (permission/I/O) as a failure, not
    } finally {
       fs.chmodSync(noperm, 0o755);
    }
-   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('the export refuses a DANGLING output entry, default or --out, and creates nothing', () => {
@@ -1060,5 +1086,20 @@ test('the export refuses a DANGLING output entry, default or --out, and creates 
    assert.ok(!fs.existsSync(path.join(dir, 'site')), 'the default link destination was never created');
    assert.ok(!fs.existsSync(path.join(dir, 'elsewhere')), 'the --out link destination was never created');
    assert.deepEqual(snapshotTree(dir, { repoRoot: dir }), before, 'and the tree is byte-identical');
-   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('materialize refuses a seed carrying a symbolic link, before any copy', () => {
+   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-canary-refusal-'));
+   temps.push(root);
+   fs.mkdirSync(path.join(root, '.leji-seed'));
+   fs.writeFileSync(path.join(root, '.leji-seed', 's.md'), 's\n');
+   // Dangling: in the Python and Go suites a copy made before the refusal fails on it instead.
+   fs.symlinkSync('missing.md', path.join(root, '.leji-seed', 'link'));
+   const made = temps.length;
+   assert.throws(() => materialize(path.relative(fixturesDir, root), [{ from: '.leji-seed', to: '.leji' }]), {
+      name: 'AssertionError',
+      message:
+         'a fixture that declares seeds carries regular files and directories only, and no .git at its root; refused: .leji-seed/link',
+   });
+   assert.equal(temps.length, made, 'no working copy is made before the refusal');
 });

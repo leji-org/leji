@@ -1,4 +1,5 @@
 {
+  "$comment-spacing": "One half-width space (U+0020) separates Chinese text from a Latin term wherever the two touch: a word of ASCII letters or digits (CI, 2, leji.json), a code span, or a link or emphasis whose text begins or ends with one. No space goes beside full-width punctuation, inside a code span, or beside an ideographic space (U+3000). Where emphasis ends on a full-width mark and a Latin word follows, the mark goes after the closing delimiter, with no space after it, because Markdown would otherwise need a space there to close the emphasis. In a page template a line break beside a tag renders nothing, so a space at the end of a line is written {' '}. test/cjk-spacing.test.ts checks the pages and the translated specification.",
   "note": {
     "template": "如有出入，以{link}为准。",
     "linkText": "英文页面",
@@ -23,6 +24,7 @@
     "spec": "规范",
     "adopt": "接入",
     "adoptionGuide": "接入指南",
+    "adopters": "接入方",
     "federation": "联邦",
     "reference": "参考",
     "manifest": "清单",
@@ -115,6 +117,8 @@
     "manifest": "清单",
     "index": "索引",
     "index file": "索引文件",
+    "$comment-schema": "schema keeps the loanword: the pages already use it throughout, and the JSON Schema files and their $id URLs are English. 模式 is not used for it, because the pages already use 模式 for mode and for pattern (降级模式, 工作流模式). Kubernetes zh-cn renders schema as 模式, and this glossary keeps the loanword for the reasons above. https://kubernetes.io/zh-cn/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/",
+    "schema": "schema",
     "$comment-surface": "surface has no single Chinese equivalent, so it renders by sense and 表面 is no longer used for any of them: the machine-readable surface is 机器可读接口, and every sentence naming that referent uses 接口; derived surfaces, generated views and agent output alike, are 派生产物; a broader-audience or less-restricted surface is 内容载体; a read surface is 可读输入来源; and where surface names what an artifact does, the sentence says it instead (变更日志用于呈现近期变更, 记录以其日期标示时效, 用于声明新近程度的信息载体).",
     "surface": "按义项翻译：机器可读接口 / 派生产物 / 内容载体 / 可读输入来源（不用「表面」）",
     "$comment-nav-versioning": "nav.specDocs.versioning stays 版本管理 against semver zh-CN's 版本控制, which reads as version control; the chapter is version policy. https://semver.org/lang/zh-CN/",
@@ -157,6 +161,7 @@
     "$comment-freshness": "Kept as 时效性 against MDN zh-CN's 新鲜度, which is HTTP-cache jargon and reads oddly of a document. https://developer.mozilla.org/zh-CN/docs/Web/HTTP/Guides/Caching",
     "freshness": "时效性",
     "freshness horizon / review horizon": "复核期限",
+    "$comment-stale": "stale stays 过期 in its existing sense (过期固定版本, 过期的索引). A deprecated record that still binds while being outdated is 过时 instead (仍然生效，但已经过时), because 过期 beside 生效 reads as expired yet in force.",
     "stale": "过期",
     "drift": "漂移",
     "distribution": "分发",
@@ -191,6 +196,10 @@
     "context repository": "上下文仓库",
     "submodule": "子模块",
     "$comment-escalation": "Kept as 上报, the organizational sense \"raise to a person who decides\"; never k8s zh's 提级, which renders privilege escalation. https://kubernetes.io/zh-cn/docs/concepts/security/rbac-good-practices/",
-    "escalation": "上报"
+    "escalation": "上报",
+    "$comment-prose": "prose renders by sense and 散文 is not used, because it names literary prose: the markdown body of a document, or the body of a layer's content, is 正文 (正文保持自由形式, 条目或正文, 与它的正文一样敏感); free-form text beside a structure, around a block or beside frontmatter, is 文字 or 自由文本 (块周围的文字, markdown 正文是自由文本); to describe something in prose is 用文字说明.",
+    "prose": "按义项翻译：正文 / 文字 / 自由文本 / 用文字说明（不用「散文」）",
+    "$comment-witness": "witness renders by what the reference does, and 见证 is not used, because it is the verb to bear witness: the witness ref is 参照 ref, the ref a pin is compared against, and the commit a run observed on it is 参照提交 (实际观测到的最后一个参照提交).",
+    "witness ref": "参照 ref（运行实际观测到的提交为「参照提交」；不用「见证」）"
   }
 }

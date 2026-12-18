@@ -447,6 +447,13 @@ export function serverPlan() {
    ];
 }
 
+/** Copy `src` into `dest`, leaving out every entry named `.leji`. A local `leji view`
+ * or `leji export` leaves its gitignored build in the fixture's working tree, and a
+ * copy that carried it would change what the servers and the specs see. */
+export function copyLayer(src, dest) {
+   fs.cpSync(src, dest, { recursive: true, filter: (from) => path.basename(from) !== '.leji' });
+}
+
 /** Write one prepared copy's context index.
  *
  * A real layer has one on disk, and every flavor reads it: without it the exported
@@ -483,8 +490,11 @@ async function prepare() {
    // orchestrator left behind is removed here, before anything is copied.
    removeWork();
    fs.mkdirSync(work, { recursive: true });
-   fs.cpSync(source, fixture, { recursive: true });
-   fs.cpSync(source, accentFixture, { recursive: true });
+   copyLayer(source, fixture);
+   // A page reached through a link inside the content root, in this copy only: the
+   // served viewer lists and renders it, and the export leaves it out.
+   fs.symlinkSync('lists.md', path.join(fixture, 'docs', 'render', 'linked-lists.md'));
+   copyLayer(source, accentFixture);
    declareTheme(accentFixture, { primary: ACCENT });
    await build('default', fixture);
    await build('accent', accentFixture);
@@ -492,7 +502,7 @@ async function prepare() {
       ['light', lightFixture],
       ['dark', darkFixture],
    ]) {
-      fs.cpSync(source, root, { recursive: true });
+      copyLayer(source, root);
       declareTheme(root, { appearance });
       // Indexed only: `leji viewer serve` generates the chrome it serves, and these
       // two copies are never exported, so nothing else is owed here.

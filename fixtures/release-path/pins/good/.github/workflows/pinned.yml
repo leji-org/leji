@@ -14,10 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26.6"
-      - run: npm install -g npm@12.1.0 && npm --version
+          go-version: "1.26.12"
+      - run: npm install -g npm@12.2.3 && npm --version
       # The same install written the other accepted way: the version comes from
       # the tuple itself, so there is no literal here that could drift from it.
       - name: Install the publish npm from the tuple
@@ -25,21 +25,21 @@ jobs:
           . scripts/lib/release-pins.sh
           load_release_pins scripts/release-pins.env
           npm install -g "npm@${NPM_VERSION}"
-      - run: npx --yes jsr@0.14.3 publish --dry-run
+      - run: npx --yes jsr@0.16.1 publish --dry-run
       - name: Install
         working-directory: packages/sdk-py
         run: |
           # A comment may say pip install build or npm install -g npm@latest:
           # it installs nothing, so it is not a violation.
-          python -m pip install pip==26.2.1
+          python -m pip install pip==26.3.1
           pip install -e ".[dev]"
           pip install build==1.6.1 # the same build the workflow pins
       - name: Build binaries
-        uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
-          version: "v2.18.2"
+          version: "v2.20.6"
           args: release --clean
       - name: Publish
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: packages/sdk-py/dist

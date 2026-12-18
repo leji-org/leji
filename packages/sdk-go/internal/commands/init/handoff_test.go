@@ -96,7 +96,7 @@ func TestHandoffOfferNoPromptCapableHost(t *testing.T) {
 }
 
 func TestHandoffOfferSingleHost(t *testing.T) {
-	for _, ans := range []string{"", "y", "yes", "Y"} {
+	for _, ans := range []string{"y", "yes", "Y"} {
 		hio, launches := fakeIO(ans, cleanExit)
 		ok, err := HandoffOffer(mfst(), []detect.DetectedHost{claudeHost}, true, hio, &strings.Builder{}, "", "", McpOfferOutcome{})
 		if err != nil {
@@ -109,16 +109,18 @@ func TestHandoffOfferSingleHost(t *testing.T) {
 			t.Fatalf("answer %q: unexpected launches %v", ans, *launches)
 		}
 	}
-	hio, launches := fakeIO("n", cleanExit)
-	ok, err := HandoffOffer(mfst(), []detect.DetectedHost{claudeHost}, true, hio, &strings.Builder{}, "", "", McpOfferOutcome{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if ok {
-		t.Fatal("'n' should decline")
-	}
-	if len(*launches) != 0 {
-		t.Fatalf("decline should not launch, got %v", *launches)
+	for _, ans := range []string{"n", ""} {
+		hio, launches := fakeIO(ans, cleanExit)
+		ok, err := HandoffOffer(mfst(), []detect.DetectedHost{claudeHost}, true, hio, &strings.Builder{}, "", "", McpOfferOutcome{})
+		if err != nil {
+			t.Fatalf("answer %q: unexpected error: %v", ans, err)
+		}
+		if ok {
+			t.Fatalf("answer %q should decline", ans)
+		}
+		if len(*launches) != 0 {
+			t.Fatalf("answer %q: decline should not launch, got %v", ans, *launches)
+		}
 	}
 }
 
@@ -280,8 +282,8 @@ func TestOfferMcpInstallNoLaunchableHost(t *testing.T) {
 }
 
 func TestOfferMcpInstallRegistersOnAccept(t *testing.T) {
-	// Empty answer = Y default.
-	hio, questions, runs := fakeMcpIO("", absentThenOK())
+	// A typed yes; an empty answer declines.
+	hio, questions, runs := fakeMcpIO("y", absentThenOK())
 	OfferMcpInstall(McpOfferOptions{Root: "/repo", Detected: []detect.DetectedHost{claudeHost}, Interactive: true}, hio, &strings.Builder{})
 	if len(*questions) != 1 {
 		t.Fatalf("expected exactly one prompt, got %v", *questions)

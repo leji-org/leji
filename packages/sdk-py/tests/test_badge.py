@@ -15,12 +15,11 @@ import socket
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Optional
 
 import pytest
-
 from helpers.copytree import copy_tree
 from helpers.snapshot import snapshot_tree
+
 from leji import badge_markdown, badge_run, render_badge
 from leji.cli import main
 
@@ -224,6 +223,70 @@ def test_the_target_file_decides_the_action_by_its_bytes_and_nothing_else() -> N
         shutil.rmtree(directory, ignore_errors=True)
 
 
+# Mirrors badge.test.ts "a canonical badge with CRLF line endings is recognized, and any
+# other byte is still refused". A checkout that converts line endings hands the badge
+# back with CRLF, and it is still that badge: each CRLF is read as LF, and nothing else is.
+_OWN_BADGE = render_badge("governed").encode("utf-8")
+_AT = _OWN_BADGE.index(b"\n") + 3
+
+
+@pytest.mark.parametrize(
+    ("before", "outcome"),
+    [
+        pytest.param(
+            _OWN_BADGE.replace(b"\n", b"\r\n"), "unchanged", id="this level, CRLF on every line"
+        ),
+        pytest.param(
+            _OWN_BADGE.replace(b"\n", b"\r\n", 1),
+            "unchanged",
+            id="this level, CRLF on the first line only",
+        ),
+        pytest.param(
+            render_badge("indexed").encode("utf-8").replace(b"\n", b"\r\n"),
+            "overwrote",
+            id="another level, CRLF on every line",
+        ),
+        pytest.param(
+            _OWN_BADGE[:_AT] + b"\r" + _OWN_BADGE[_AT:],
+            "refused",
+            id="this level, a CR inside the second line",
+        ),
+        pytest.param(
+            _OWN_BADGE[:-1] + b"\r", "refused", id="this level, a CR in place of the last LF"
+        ),
+        pytest.param(
+            _OWN_BADGE.replace(b"\n", b"\r\r\n"), "refused", id="this level, CR CR LF on every line"
+        ),
+        pytest.param(
+            (_OWN_BADGE + b"<!-- mine -->\n").replace(b"\n", b"\r\n"),
+            "refused",
+            id="this level, CRLF on every line, one line added",
+        ),
+        pytest.param(b"not a badge\r\n", "refused", id="not a badge, CRLF"),
+    ],
+)
+def test_a_canonical_badge_with_crlf_line_endings_is_recognized_and_any_other_byte_is_refused(
+    before: bytes, outcome: str
+) -> None:
+    directory = _committed_fixture("valid-badge-governed")
+    target = directory / "leji-badge.svg"
+    try:
+        target.write_bytes(before)
+        r = badge_run(str(directory))
+        if outcome == "refused":
+            assert r.refusal == "leji-badge.svg exists and is not a leji badge; remove or rename it"
+            assert any(
+                f.rule == "badge-target-foreign" and f.severity == "error" for f in r.findings
+            )
+            assert r.action is None
+        else:
+            assert r.refusal is None
+            assert r.action == outcome
+        assert target.read_bytes() == (_OWN_BADGE if outcome == "overwrote" else before)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 def test_a_nested_out_creates_its_parent_directories_only_when_the_write_happens() -> None:
     directory = _committed_fixture("valid-records")  # claims core, verifies core
     try:
@@ -368,7 +431,7 @@ def test_an_out_that_is_a_dangling_symlink_inside_the_repository_is_refused() ->
 def test_an_out_that_is_a_unix_socket_is_refused_as_a_document_not_as_a_crash(capsys) -> None:
     directory = _committed_fixture("valid-badge-governed")
     target = directory / "leji-badge.svg"
-    server: Optional[socket.socket] = None
+    server: socket.socket | None = None
     try:
         # A socket is the non-regular entry that no earlier check rejects: it is not a
         # directory, and opening it fails with something other than ENOENT. Binding one is
@@ -413,7 +476,7 @@ def test_an_out_that_is_a_unix_socket_is_refused_as_a_document_not_as_a_crash(ca
 def test_an_out_symlinked_to_a_unix_socket_is_refused_as_a_document_too(capsys) -> None:
     directory = _committed_fixture("valid-badge-governed")
     target = directory / "leji-badge.svg"
-    server: Optional[socket.socket] = None
+    server: socket.socket | None = None
     try:
         # The link passes an entry-kind check that stops at the link itself, and the
         # verified open then follows it to the socket and fails before it can fstat. So

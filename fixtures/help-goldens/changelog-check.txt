@@ -13,8 +13,12 @@ that arrives already committed. Reviewing the diff covers that. Without git the
 discipline is unverifiable and reported as a warning.
 
 Options:
-   --strict            Treat an unverifiable append-only check (no git baseline)
-                       as an error.
+   --strict            Make the append-only check an error when git reports no
+                       repository for the root, whatever the reason: the
+                       directory is outside any repository, git is not
+                       installed, or git fails or times out. A changelog not yet
+                       in HEAD, or a HEAD copy that does not parse, is reported
+                       unverified with no finding, with or without this flag.
 
 Global options: see leji --help.
 

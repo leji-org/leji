@@ -11,6 +11,7 @@ import {
    loadCliSpec,
 } from './lib/schemas.js';
 import { HELP_WIDTH, exitCodeColumn, helpRow, nameColumn, optionColumn, wrap } from './lib/text.js';
+import { jsonText } from './lib/diskname.js';
 import { checkIndex, generateIndex, writeIndex } from './commands/indexgen.js';
 import { checkChangelogAppendOnly, validateLayer } from './commands/validate.js';
 import { compactChangelog, seedChangelogIfMissing } from './commands/changelog.js';
@@ -43,11 +44,14 @@ import {
    bootProfileReady,
    defaultHandoffIo,
    resolveStartHost,
+   type AdoptResult,
    type HandoffIo,
    type PromptHost,
 } from './commands/init.js';
 import {
+   type Check,
    type PreflightResult,
+   type RenderPreflightOptions,
    checkDocument,
    colorDecision,
    offerPreflightFixes,
@@ -65,9 +69,10 @@ import {
 } from './lib/ecosystem.js';
 import { gitOriginUrl } from './lib/git.js';
 import { renderWritePlan } from './lib/writeplan.js';
+import { escapeControls } from './lib/escape.js';
 import { CATEGORY_IDS, type CategoryId } from './lib/manifest.js';
 import { route } from './lib/route.js';
-import { federationEnforcement, hydrateMounts, locateMount, mountStatus } from './lib/mounts.js';
+import { federationEnforcement, hydrateMounts, locateMount, mountStatus, trackedMountsRefusal } from './lib/mounts.js';
 import {
    type UpdatePinResult,
    MOUNT_UPDATE_PIN_REASONS,
@@ -679,13 +684,43 @@ function allowedFlagsFor(command: string, sub: string | undefined): Set<string> 
    return allowed;
 }
 
+/** One "leji: <message>" line on standard error. The message can hold text taken from a
+ * file, a file name or leji.json, so the whole line is written with its control
+ * characters as escapes. */
+function errorLine(message: string): void {
+   console.error(escapeControls('leji: ' + message));
+}
+
+/** The adoption result as text output shows it: each path and each manifest value with
+ * its control characters written as escapes. The --json document is built from the
+ * result as it is. */
+function adoptedForDisplay(result: AdoptResult): AdoptResult {
+   const { bootProfilePath, rootPath } = result.manifest;
+   return {
+      ...result,
+      manifest: {
+         ...result.manifest,
+         bootProfilePath: escapeControls(bootProfilePath),
+         rootPath: escapeControls(rootPath),
+      },
+      plan: result.plan.map((e) => ({ ...e, rel: escapeControls(e.rel) })),
+      wired: result.wired.map(escapeControls),
+      recorded: result.recorded?.map(escapeControls),
+      migrated: result.migrated.map(escapeControls),
+      governanceIndex: result.governanceIndex === undefined ? undefined : escapeControls(result.governanceIndex),
+      archivesOutsideLayer: result.archivesOutsideLayer?.map(escapeControls),
+   };
+}
+
 function printFindings(findings: Finding[]): void {
    for (const f of sortFindings(findings)) {
       // A rule that locates a line says so, so a reader can go to it.
       const where = f.path ? ` ${f.path}${f.line === undefined ? '' : `:${f.line}`}` : '';
       // A rule that names the act it failed at says which one, on the same line.
       const detail = f.detail === undefined ? '' : ` (detail: ${f.detail})`;
-      console.log(`${f.severity === 'error' ? 'error  ' : 'warning'} ${f.rule}${where}: ${f.message}${detail}`);
+      console.log(
+         escapeControls(`${f.severity === 'error' ? 'error  ' : 'warning'} ${f.rule}${where}: ${f.message}${detail}`),
+      );
    }
 }
 
@@ -779,8 +814,9 @@ function isCalendarDate(v: string): boolean {
 /**
  * The one `--json` document `init` and `adopt` emit: a single object, like every
  * other command's, carrying what the run wrote and the repository's dependency
- * ecosystem. `--json` is non-interactive by construction, so nothing here can have
- * prompted or run a package manager; the report is what a consumer acts on.
+ * ecosystem. The run returns here before any offer, so no package manager has run,
+ * and `init` without `--yes` has already asked its questions on standard output; the
+ * report is what a consumer acts on.
  */
 function emitScaffold(
    command: 'init' | 'adopt',
@@ -793,11 +829,7 @@ function emitScaffold(
    const summary = summarize(sorted);
    const ok = summary.errors === 0;
    console.log(
-      JSON.stringify(
-         { command, ok, findings: sorted, summary, ...(dryRun ? { dryRun } : {}), written, ecosystem },
-         null,
-         2,
-      ),
+      jsonText({ command, ok, findings: sorted, summary, ...(dryRun ? { dryRun } : {}), written, ecosystem }, 2),
    );
    return ok ? 0 : 1;
 }
@@ -838,7 +870,14 @@ function runExport(flags: Flags, ignoreContext: LejiIgnoreContext): number {
    // command's OWN document, never the generic one: a `--json` consumer parses one
    // shape under every outcome and either name.
    if (!manifest) return reportExport(flags, { out: flags.out ?? DIST_REL, findings, wrote: false });
-   return reportExport(flags, buildViewer(flags.root, manifest, flags.out, { strict: flags.strict, ignoreContext }));
+   return reportExport(
+      flags,
+      buildViewer(flags.root, manifest, flags.out, {
+         strict: flags.strict,
+         ignoreContext,
+         printLine: (line) => console.error(escapeControls(line)),
+      }),
+   );
 }
 
 /** The one export report, for every outcome the pipeline can reach. */
@@ -847,11 +886,7 @@ function reportExport(flags: Flags, r: BuildResult): number {
    if (flags.json) {
       // The canonical JSON document for this command, under either name.
       console.log(
-         JSON.stringify(
-            { command: 'export', ok: r.wrote, out: r.out, findings: sorted, warning: PROTECT_WARNING },
-            null,
-            2,
-         ),
+         jsonText({ command: 'export', ok: r.wrote, out: r.out, findings: sorted, warning: PROTECT_WARNING }, 2),
       );
       return r.wrote ? 0 : 1;
    }
@@ -859,13 +894,13 @@ function reportExport(flags: Flags, r: BuildResult): number {
       const s = summarize(sorted);
       printFindings(sorted);
       console.log(
-         `failed (${s.errors} error${s.errors === 1 ? '' : 's'}, ${s.warnings} warning${s.warnings === 1 ? '' : 's'}${flags.strict ? '; strict, nothing written' : ''})`,
+         `failed (${s.errors} error${s.errors === 1 ? '' : 's'}, ${s.warnings} warning${s.warnings === 1 ? '' : 's'}${flags.strict ? '; strict, the export is not written' : ''})`,
       );
       return 1;
    }
    // Human mode says where the export went and repeats the protect-your-context
    // warning, which is the part a person must act on before hosting it.
-   console.log(`Exported the static viewer to ${r.out}/`);
+   console.log(escapeControls(`Exported the static viewer to ${r.out}/`));
    console.log(`\n${PROTECT_WARNING}`);
    return 0;
 }
@@ -888,7 +923,7 @@ function reportBadge(flags: Flags, r: BadgeResult): number {
    const code = r.refusal !== undefined ? 2 : ok ? 0 : 1;
    if (flags.json) {
       console.log(
-         JSON.stringify(
+         jsonText(
             {
                command: 'badge',
                ok,
@@ -901,15 +936,14 @@ function reportBadge(flags: Flags, r: BadgeResult): number {
                markdown: r.markdown,
                action: r.action,
             },
-            null,
             2,
          ),
       );
-      if (r.refusal !== undefined) console.error(`leji: ${r.refusal}`);
+      if (r.refusal !== undefined) errorLine(r.refusal);
       return code;
    }
    if (r.refusal !== undefined) {
-      console.error(`leji: ${r.refusal}`);
+      errorLine(r.refusal);
       return 2;
    }
    if (!ok) {
@@ -940,7 +974,7 @@ function reportUpdatePin(flags: Flags, r: UpdatePinResult): number {
    // An internal refusal after validation carries no document at all: there is no
    // outcome to report, only the act this run would not perform.
    if (r.writeError !== undefined) {
-      console.error(`leji: ${r.writeError}`);
+      errorLine(r.writeError);
       return 2;
    }
    const findings = sortFindings(r.findings);
@@ -948,7 +982,7 @@ function reportUpdatePin(flags: Flags, r: UpdatePinResult): number {
    const ok = summary.errors === 0;
    if (flags.json) {
       console.log(
-         JSON.stringify(
+         jsonText(
             {
                command: 'mounts update-pin',
                ok,
@@ -960,7 +994,6 @@ function reportUpdatePin(flags: Flags, r: UpdatePinResult): number {
                override: r.override,
                ...(r.reason === undefined ? {} : { reason: r.reason }),
             },
-            null,
             2,
          ),
       );
@@ -972,8 +1005,10 @@ function reportUpdatePin(flags: Flags, r: UpdatePinResult): number {
       // that the source was looked at during this run.
       const observed = flags.fetch ? '' : ' (last observed witness; run with --fetch to observe the source)';
       console.log(
-         `${r.mount.name} @ ${shortOid(r.mount.from)} → ${shortOid(r.mount.to)} · pin: ${rep.state} ` +
-            `(behind ${rep.behind}, ahead ${rep.ahead}) · via ${rep.comparisonRepository}${observed}`,
+         escapeControls(
+            `${r.mount.name} @ ${shortOid(r.mount.from)} → ${shortOid(r.mount.to)} · pin: ${rep.state} ` +
+               `(behind ${rep.behind}, ahead ${rep.ahead}) · via ${rep.comparisonRepository}${observed}`,
+         ),
       );
    }
    const overridden = r.override ? ' (non-fast-forward, overridden)' : '';
@@ -981,15 +1016,17 @@ function reportUpdatePin(flags: Flags, r: UpdatePinResult): number {
    const to12 = r.mount.to === null ? '' : shortOid(r.mount.to);
    switch (r.action) {
       case 'updated':
-         console.log(`Updated leji.json: ${r.mount.name} pin ${from12} → ${to12}${overridden}`);
+         console.log(escapeControls(`Updated leji.json: ${r.mount.name} pin ${from12} → ${to12}${overridden}`));
          // Moving the pin is one act; materializing the new projection is another.
          console.log(`Run leji mounts hydrate${flags.fetch ? '' : ' --fetch'} to hydrate the new pin.`);
          break;
       case 'unchanged':
-         console.log(`Unchanged: ${r.mount.name} pin ${from12} is already the target`);
+         console.log(escapeControls(`Unchanged: ${r.mount.name} pin ${from12} is already the target`));
          break;
       case 'dry-run':
-         console.log(`Would update leji.json: ${r.mount.name} pin ${from12} → ${to12} (dry run)${overridden}`);
+         console.log(
+            escapeControls(`Would update leji.json: ${r.mount.name} pin ${from12} → ${to12} (dry run)${overridden}`),
+         );
          break;
       case 'refused': {
          // The refusal's own finding is what the document carries, so the human line
@@ -997,7 +1034,9 @@ function reportUpdatePin(flags: Flags, r: UpdatePinResult): number {
          // act it failed at when the rule names one.
          const refusal = findings.find((f) => f.severity === 'error');
          const message = refusal?.message ?? MOUNT_UPDATE_PIN_REASONS[r.reason ?? ''] ?? r.reason;
-         console.log(`Refused: ${message}${refusal?.detail === undefined ? '' : ` (detail: ${refusal.detail})`}`);
+         console.log(
+            escapeControls(`Refused: ${message}${refusal?.detail === undefined ? '' : ` (detail: ${refusal.detail})`}`),
+         );
          break;
       }
    }
@@ -1009,7 +1048,7 @@ function emit(command: string, findings: Finding[], json: boolean, extra: Record
    const summary = summarize(sorted);
    const ok = summary.errors === 0;
    if (json) {
-      console.log(JSON.stringify({ command, ok, findings: sorted, summary, ...extra }, null, 2));
+      console.log(jsonText({ command, ok, findings: sorted, summary, ...extra }, 2));
    } else {
       printFindings(sorted);
       const extras = Object.entries(extra)
@@ -1017,7 +1056,9 @@ function emit(command: string, findings: Finding[], json: boolean, extra: Record
          .map(([k, v]) => `${k}: ${v}`)
          .join(', ');
       console.log(
-         `${ok ? 'ok' : 'failed'} (${summary.errors} error${summary.errors === 1 ? '' : 's'}, ${summary.warnings} warning${summary.warnings === 1 ? '' : 's'}${extras ? `; ${extras}` : ''})`,
+         escapeControls(
+            `${ok ? 'ok' : 'failed'} (${summary.errors} error${summary.errors === 1 ? '' : 's'}, ${summary.warnings} warning${summary.warnings === 1 ? '' : 's'}${extras ? `; ${extras}` : ''})`,
+         ),
       );
    }
    return ok ? 0 : 1;
@@ -1054,11 +1095,11 @@ async function setupReport(
    // whose entrypoint is missing has nothing to enter.
    if (!bootProfileReady(flags.root, manifest)) {
       if (flags.json) {
-         console.log(
-            JSON.stringify({ command, ok: false, ready: false, error: 'boot-missing', checks: [], ecosystem }, null, 2),
-         );
+         console.log(jsonText({ command, ok: false, ready: false, error: 'boot-missing', checks: [], ecosystem }, 2));
       } else {
-         console.error(`leji: boot profile ${manifest.bootProfilePath} is missing or invalid; run leji validate`);
+         console.error(
+            escapeControls(`leji: boot profile ${manifest.bootProfilePath} is missing or invalid; run leji validate`),
+         );
       }
       return 1;
    }
@@ -1066,6 +1107,7 @@ async function setupReport(
    // host this run actually targets. An --agent naming no launchable host
    // throws here, exactly as it did inside enterLayer: a usage error.
    const io = defaultHandoffIo();
+   io.printLine = (line) => console.log(escapeControls(line));
    const host = await resolveStartHost({ detected, agent: flags.agent, interactive, io });
    const preflight = runPreflight({
       root: flags.root,
@@ -1076,6 +1118,18 @@ async function setupReport(
       io,
    });
    return { manifest, detected, ecosystem, io, host, preflight };
+}
+
+/** The Setup block as a terminal shows it: each detail and each fix line with its
+ * control characters written as escapes. The --json document is built from the checks
+ * as they are. */
+function printSetup(checks: Check[], options: RenderPreflightOptions): void {
+   const shown = checks.map((c) => ({
+      ...c,
+      detail: escapeControls(c.detail),
+      fix: c.fix && c.fix.map(escapeControls),
+   }));
+   console.log('\n' + renderPreflight(shown, options));
 }
 
 /** Run the CLI; returns the process exit code. */
@@ -1248,7 +1302,7 @@ export async function run(argv: string[]): Promise<number> {
             const report = freshnessReport(flags.root, manifest, flags.strict);
             if (!flags.json) {
                for (const item of report.upcoming) {
-                  console.log(`upcoming ${item.path}: review after ${item.reviewAfter}`);
+                  console.log(escapeControls(`upcoming ${item.path}: review after ${item.reviewAfter}`));
                }
             }
             return emit('freshness', [...findings, ...report.findings], flags.json, {
@@ -1265,30 +1319,31 @@ export async function run(argv: string[]): Promise<number> {
                report.unindexed.length + report.dangling.length + report.stale.length + report.pending.length;
             const exit = flags.strict && flagged > 0 ? 1 : 0;
             if (flags.json) {
-               console.log(
-                  JSON.stringify({ command: 'status', ok: exit === 0, strict: flags.strict, ...report }, null, 2),
-               );
+               console.log(jsonText({ command: 'status', ok: exit === 0, strict: flags.strict, ...report }, 2));
                return exit;
             }
             console.log(`Unindexed (present, in no category index; reference): ${report.unindexed.length}`);
-            for (const p of report.unindexed) console.log(`  ${p}`);
+            // A file's path under the root path, from the disk.
+            for (const p of report.unindexed) console.log(escapeControls(`  ${p}`));
             console.log(`Dangling index entries (listed but unresolved): ${report.dangling.length}`);
-            for (const d of report.dangling) console.log(`  ${d.indexFile}: ${d.detail}`);
+            // The index file's path, from leji.json, and a finding's message, which quotes the entry.
+            for (const d of report.dangling) console.log(escapeControls(`  ${d.indexFile}: ${d.detail}`));
             console.log(`Stale index entries (in stored index, no longer resolved): ${report.stale.length}`);
-            for (const p of report.stale) console.log(`  ${p}`);
+            for (const p of report.stale) console.log(escapeControls(`  ${p}`));
             console.log(
                `Pending index entries (governed, not yet in the stored index; run \`leji index\`): ${report.pending.length}`,
             );
-            for (const p of report.pending) console.log(`  ${p}`);
+            // A governed file's path, from the disk.
+            for (const p of report.pending) console.log(escapeControls(`  ${p}`));
             // Informational only: shadowed selectors never count toward strict.
             console.log(`Shadowed selectors (fully displaced by more-specific ones): ${report.shadowed.length}`);
-            for (const s of report.shadowed) console.log(`  ${s.indexFile}: ${s.path}`);
+            for (const s of report.shadowed) console.log(escapeControls(`  ${s.indexFile}: ${s.path}`));
             // Informational only: directory expansion skips READMEs by rule; this
             // surfaces each skip so governing one is a decision, not an accident.
             console.log(
                `READMEs skipped by directory expansion (govern with an explicit entry, or leave as reference): ${report.skippedReadmes.length}`,
             );
-            for (const s of report.skippedReadmes) console.log(`  ${s.indexFile}: ${s.path}`);
+            for (const s of report.skippedReadmes) console.log(escapeControls(`  ${s.indexFile}: ${s.path}`));
             // Report-only: judged against HEAD's object store, so it sees what a
             // host's hydrate would see, including untracked-but-bound files.
             const proj = report.projection;
@@ -1299,7 +1354,11 @@ export async function run(argv: string[]): Promise<number> {
                   `Projection (as a mounted sibling, at ${proj.commit.slice(0, 12)}): closure enumerates completely (${proj.files} file${proj.files === 1 ? '' : 's'})`,
                );
             } else {
-               console.log(`Projection (as a mounted sibling, at ${proj.commit.slice(0, 12)}): FAILS: ${proj.detail}`);
+               console.log(
+                  escapeControls(
+                     `Projection (as a mounted sibling, at ${proj.commit.slice(0, 12)}): FAILS: ${proj.detail}`,
+                  ),
+               );
             }
             console.log(
                `${exit === 0 ? 'ok' : 'flagged'} (${flagged} item${flagged === 1 ? '' : 's'}${flags.strict ? ', strict' : ''})`,
@@ -1354,7 +1413,7 @@ export async function run(argv: string[]): Promise<number> {
                asOf,
             });
             if (flags.json) {
-               console.log(JSON.stringify({ command: 'route', ok: true, asOf, ...result }, null, 2));
+               console.log(jsonText({ command: 'route', ok: true, asOf, ...result }, 2));
                return 0;
             }
             console.log(`Task routing as of ${asOf}`);
@@ -1362,17 +1421,22 @@ export async function run(argv: string[]): Promise<number> {
             console.log(`Documents (${result.documents.length}):`);
             for (const d of result.documents) {
                const fr = d.reviewAfter ? ` (review after ${d.reviewAfter}${d.expired ? ', EXPIRED' : ''})` : '';
-               console.log(`   ${d.path} [${d.category}]${fr}`);
+               console.log(escapeControls(`   ${d.path} [${d.category}]${fr}`));
             }
             console.log(`Records (${result.records.length}; dated candidates, never current intent):`);
             for (const r of result.records) {
                const dated = r.date ? `dated ${r.date}` : 'undated';
-               console.log(`   ${r.path} [${r.category}] (${dated}${r.required ? ', required by task path' : ''})`);
+               console.log(
+                  escapeControls(
+                     `   ${r.path} [${r.category}] (${dated}${r.required ? ', required by task path' : ''})`,
+                  ),
+               );
             }
             console.log(`Decisions (${result.decisions.length}):`);
-            for (const dec of result.decisions) console.log(`   ${dec.id} [${dec.status}] (${dec.matchedBy})`);
+            for (const dec of result.decisions)
+               console.log(escapeControls(`   ${dec.id} [${dec.status}] (${dec.matchedBy})`));
             console.log(`Mounts (${result.mounts.length}):`);
-            for (const m of result.mounts) console.log(`   ${m.name} @ ${m.pin}`);
+            for (const m of result.mounts) console.log(escapeControls(`   ${m.name} @ ${m.pin}`));
             if (!result.pathScoped) console.log('Note: no task paths given; path-scoped routing was not evaluated.');
             return 0;
          }
@@ -1398,10 +1462,19 @@ export async function run(argv: string[]): Promise<number> {
                             : item.status === 'not-applicable'
                               ? 'n/a    '
                               : 'manual ';
-                  console.log(`${mark} [${item.level}] ${item.description}${item.detail ? `: ${item.detail}` : ''}`);
+                  // An item's detail: a finding's message, or a sentence quoting a name or a path from leji.json.
+                  console.log(
+                     escapeControls(
+                        `${mark} [${item.level}] ${item.description}${item.detail ? `: ${item.detail}` : ''}`,
+                     ),
+                  );
                }
                console.log('');
-               if (flags.explain) console.log(renderExplain(result) + '\n');
+               if (flags.explain) {
+                  // Every item's detail is escaped before the text is built: the text's own line feeds are leji's.
+                  const items = result.items.map((i) => (i.detail ? { ...i, detail: escapeControls(i.detail) } : i));
+                  console.log(renderExplain({ ...result, items }) + '\n');
+               }
             }
             return emit('conformance', result.findings, flags.json, {
                claimedLevel: result.claimedLevel ?? 'none',
@@ -1441,7 +1514,15 @@ export async function run(argv: string[]): Promise<number> {
             }
             const { manifest, findings } = loadManifest(flags.root);
             if (!manifest) return emit(`mounts ${sub}`, findings, flags.json);
+            // A store or cache the repository tracks, or whose tracking git cannot list,
+            // is refused as `hydrate` refuses it, before any of these reads it.
+            const refused = (): boolean => {
+               const refusal = trackedMountsRefusal(flags.root);
+               if (refusal !== null) errorLine(refusal);
+               return refusal !== null;
+            };
             if (sub === 'update-pin') {
+               if (refused()) return 1;
                return reportUpdatePin(
                   flags,
                   updatePinRun(flags.root, manifest, {
@@ -1457,22 +1538,18 @@ export async function run(argv: string[]): Promise<number> {
             if (sub === 'hydrate') {
                const r = hydrateMounts(flags.root, manifest, { fetch: flags.fetch, ignoreContext });
                if (r.fatal) {
-                  console.error(`leji: ${r.fatal}`);
+                  errorLine(r.fatal);
                   return 1;
                }
                const issues = mountFindings(r.outcomes, r.reasons);
                const hadError = r.outcomes.some((o) => o.status === 'error');
                if (flags.json) {
                   console.log(
-                     JSON.stringify(
-                        { command: 'mounts hydrate', ok: !hadError, outcomes: r.outcomes, findings: issues },
-                        null,
-                        2,
-                     ),
+                     jsonText({ command: 'mounts hydrate', ok: !hadError, outcomes: r.outcomes, findings: issues }, 2),
                   );
                } else {
                   for (const o of r.outcomes) {
-                     console.log(`${o.status.padEnd(11)} ${o.name}${o.detail ? `: ${o.detail}` : ''}`);
+                     console.log(escapeControls(`${o.status.padEnd(11)} ${o.name}${o.detail ? `: ${o.detail}` : ''}`));
                   }
                   printFindings(issues);
                   const n = r.outcomes.filter((o) => o.status === 'hydrated' || o.status === 'cached').length;
@@ -1491,24 +1568,26 @@ export async function run(argv: string[]): Promise<number> {
                   console.error('leji: usage: leji mounts locate <name>\n');
                   return 2;
                }
+               if (refused()) return 1;
                const r = locateMount(flags.root, manifest, name);
                if (flags.json) {
-                  console.log(JSON.stringify({ command: 'mounts locate', ...r }, null, 2));
+                  console.log(jsonText({ command: 'mounts locate', ...r }, 2));
                } else {
-                  console.log(`name: ${r.name}`);
-                  console.log(`pin: ${r.pin ?? '(undeclared)'}`);
+                  console.log(escapeControls(`name: ${r.name}`));
+                  console.log(escapeControls(`pin: ${r.pin ?? '(undeclared)'}`));
                   console.log(`present: ${r.present} · verified: ${r.verified}`);
-                  console.log(`path: ${r.path ?? '(not hydrated)'}`);
-                  if (r.detail) console.log(`note: ${r.detail}`);
+                  console.log(escapeControls(`path: ${r.path ?? '(not hydrated)'}`));
+                  if (r.detail) console.log(escapeControls(`note: ${r.detail}`));
                }
                return r.present ? 0 : 1;
             }
+            if (refused()) return 1;
             const rows = mountStatus(flags.root, manifest, { checkIntegrity: flags.checkIntegrity });
             // No per-row findings here: `status` never fetches, so it has nothing of
             // its own to report.
             const issues = mountFindings([]);
             if (flags.json) {
-               console.log(JSON.stringify({ command: 'mounts status', mounts: rows, findings: issues }, null, 2));
+               console.log(jsonText({ command: 'mounts status', mounts: rows, findings: issues }, 2));
             } else {
                for (const row of rows) {
                   const rep = row.pinReport;
@@ -1521,8 +1600,11 @@ export async function run(argv: string[]): Promise<number> {
                             ? `ahead ${rep.ahead} (vs ${rep.comparedRef})`
                             : rep.state;
                   const ver = row.verified === null ? '' : ` · verified: ${row.verified}`;
+                  // A mount's name, from leji.json, and in three states the ref its pin is compared with.
                   console.log(
-                     `${row.name} @ ${row.pin.slice(0, 12)} · present: ${row.present}${ver} · pin: ${pinLine}`,
+                     escapeControls(
+                        `${row.name} @ ${row.pin.slice(0, 12)} \u00b7 present: ${row.present}${ver} \u00b7 pin: ${pinLine}`,
+                     ),
                   );
                   if (rep.reason) console.log(`   ${MOUNT_REASONS[rep.reason] ?? rep.reason}`);
                }
@@ -1596,7 +1678,9 @@ export async function run(argv: string[]): Promise<number> {
             // to 127.0.0.1. Viewer is served at the web root, so the URL is just `/`.
             const url = `http://localhost:${port}/`;
             const title = manifest.viewer?.title ?? manifest.name;
-            console.log(`${title} viewer → ${url}   (Ctrl+C to stop)`);
+            // Under --json this run's standard output is its document alone, so the serving
+            // line, the one report of a port picked by --port 0, goes to standard error.
+            (flags.json ? console.error : console.log)(escapeControls(`${title} viewer → ${url}   (Ctrl+C to stop)`));
             if (wantOpen) openBrowser(url);
             // Keep the process alive until the server closes (Ctrl+C).
             await new Promise<void>((resolve) => server.on('close', resolve));
@@ -1614,16 +1698,22 @@ export async function run(argv: string[]): Promise<number> {
                   const out: Record<string, unknown> = { command: 'ci', ok: true, hook: h.path, action: h.action };
                   if (h.action === 'manual') {
                      out.reason = h.reason;
+                     if (h.reason === 'non-shell-hook') out.interpreter = h.interpreter;
                      out.snippet = h.snippet;
                   }
                   out.ecosystem = ecosystem;
-                  console.log(JSON.stringify(out, null, 2));
+                  console.log(jsonText(out, 2));
                } else if (h.action === 'manual') {
+                  // A hooks dir outside the repository, or a hook that is not a POSIX
+                  // shell script (a binary one names no interpreter): the block is
+                  // printed for the hook to run itself.
                   const lead =
                      h.reason === 'outside-root'
                         ? `${h.path} resolves outside the repository (core.hooksPath); add this yourself where your hooks run:`
-                        : `${h.path} was not modified (not leji-managed); add this yourself:`;
-                  console.log(`${lead}\n\n${h.snippet}`);
+                        : h.interpreter
+                          ? `${h.path} was not modified (its #! line runs ${h.interpreter}, not a POSIX shell leji recognizes); have the hook run these two checks itself:`
+                          : `${h.path} was not modified (it is a binary file, not a shell script); have the hook run these two checks itself:`;
+                  console.log(`${escapeControls(lead)}\n\n${h.snippet}`);
                } else if (h.managed === 'block') {
                   const lead =
                      h.action === 'unchanged'
@@ -1632,11 +1722,15 @@ export async function run(argv: string[]): Promise<number> {
                           ? `Wrote leji hook block to ${h.path}`
                           : `Merged leji hook block into ${h.path}`;
                   console.log(
-                     `${lead} (validate + index --check before every commit; remove the leji block to opt out).`,
+                     escapeControls(
+                        `${lead} (validate + index --check before every commit; remove the leji block to opt out).`,
+                     ),
                   );
                } else {
                   console.log(
-                     `${h.action === 'unchanged' ? 'Hook already current' : 'Wrote'} ${h.path} (validate + index --check before every commit; per-clone, delete to opt out).`,
+                     escapeControls(
+                        `${h.action === 'unchanged' ? 'Hook already current' : 'Wrote'} ${h.path} (validate + index --check before every commit; per-clone, delete to opt out).`,
+                     ),
                   );
                }
                if (!flags.json) console.log(renderEcosystemLine(ecosystem));
@@ -1652,7 +1746,7 @@ export async function run(argv: string[]): Promise<number> {
                if (!flags.json) {
                   console.log(
                      inferred
-                        ? `No --provider given; origin remote (${origin}) → ${inferred}.`
+                        ? escapeControls(`No --provider given; origin remote (${origin}) → ${inferred}.`)
                         : 'No --provider given and no recognizable origin remote; defaulting to github.',
                   );
                }
@@ -1673,10 +1767,13 @@ export async function run(argv: string[]): Promise<number> {
                   action: r.action,
                   created: r.action === 'created',
                };
-               if (r.action === 'manual') out.snippet = r.snippet;
+               if (r.action === 'manual') {
+                  out.reason = r.reason;
+                  out.snippet = r.snippet;
+               }
                if (r.note) out.note = r.note;
                out.ecosystem = ecosystem;
-               console.log(JSON.stringify(out, null, 2));
+               console.log(jsonText(out, 2));
             } else {
                switch (r.action) {
                   case 'created':
@@ -1688,13 +1785,17 @@ export async function run(argv: string[]): Promise<number> {
                   case 'unchanged':
                      console.log(`${r.path} already present; nothing to do.`);
                      break;
-                  case 'manual':
-                     // Not leji's file: it was written by hand, or a generated one was
-                     // edited. Either way the edit is the opt-out, and it is honored.
-                     console.log(
-                        `${r.path} already exists and was not generated by leji; not modifying it. Add this yourself:\n\n${r.snippet}`,
-                     );
+                  case 'manual': {
+                     // Not leji's to replace: a generated file was edited, or it was
+                     // written by hand. Either way it is left alone, and the sentence
+                     // says which one it is.
+                     const lead =
+                        r.reason === 'edited'
+                           ? `${r.path} was generated by leji and edited since; not modifying it. Merge this yourself:`
+                           : `${r.path} already exists and was not generated by leji; not modifying it. Add this yourself:`;
+                     console.log(`${lead}\n\n${r.snippet}`);
                      break;
+                  }
                }
                if (r.note) console.log(r.note);
                console.log(renderEcosystemLine(ecosystem));
@@ -1721,7 +1822,7 @@ export async function run(argv: string[]): Promise<number> {
                   created: { profile: r.profileCreated, manifest: r.manifestChanged },
                };
                if (r.note) out.note = r.note;
-               console.log(JSON.stringify(out, null, 2));
+               console.log(jsonText(out, 2));
             } else {
                const lines: string[] = [];
                lines.push(r.profileCreated ? `Wrote ${r.profilePath}` : `${r.profilePath} already present`);
@@ -1732,23 +1833,23 @@ export async function run(argv: string[]): Promise<number> {
                      : `agent "${r.name}" already bound in leji.json; nothing to do.`,
                );
                if (r.note) lines.push(r.note);
-               console.log(lines.join('\n'));
+               console.log(lines.map(escapeControls).join('\n'));
             }
             return 0;
          }
          case 'start': {
-            // --json is a single-document mode, so it is never interactive: nothing
-            // prompts, nothing launches, and no repair can run under it.
+            // Under --json this run is not interactive: it prompts for nothing, launches
+            // nothing, and runs no repair.
             const interactive = !flags.yes && !flags.json && Boolean(process.stdin.isTTY);
             const report = await setupReport('start', flags, interactive);
             if (typeof report === 'number') return report;
             const { manifest, detected, ecosystem, io, host, preflight } = report;
             if (flags.json) {
-               // Report only: the launch-selection arguments are accepted and have no
-               // effect, and a gap is reported rather than blocking (`ready` is the
-               // scriptable signal).
+               // Report only: nothing launches, and a gap is reported rather than
+               // blocking (`ready` is the scriptable signal). `--agent` chooses the host
+               // the MCP checks report on.
                console.log(
-                  JSON.stringify(
+                  jsonText(
                      {
                         command: 'start',
                         ok: true,
@@ -1758,7 +1859,6 @@ export async function run(argv: string[]): Promise<number> {
                         checks: preflight.checks.map(checkDocument),
                         ecosystem,
                      },
-                     null,
                      2,
                   ),
                );
@@ -1767,7 +1867,7 @@ export async function run(argv: string[]): Promise<number> {
             // The one place color is decided: a terminal question, asked at the boundary and
             // injected, so the block itself never consults the process.
             const color = colorDecision(Boolean(process.stdout.isTTY), process.env);
-            console.log('\n' + renderPreflight(preflight.checks, { color }));
+            printSetup(preflight.checks, { color });
             await offerPreflightFixes({
                root: flags.root,
                host,
@@ -1786,7 +1886,10 @@ export async function run(argv: string[]): Promise<number> {
                hostArgs: flags.hostArgs,
                io,
             });
-            if (outcome === 'fallback') console.log(enteringViaBoot(manifest, flags.hostArgs));
+            if (outcome === 'fallback') {
+               const bootProfilePath = escapeControls(manifest.bootProfilePath);
+               console.log(enteringViaBoot({ ...manifest, bootProfilePath }, flags.hostArgs?.map(escapeControls)));
+            }
             return 0;
          }
          case 'doctor': {
@@ -1799,7 +1902,7 @@ export async function run(argv: string[]): Promise<number> {
                // The document `start --json` prints, apart from `command`: `ok` says the
                // report was produced, and `ready` (with the exit status) is the verdict.
                console.log(
-                  JSON.stringify(
+                  jsonText(
                      {
                         command: 'doctor',
                         ok: true,
@@ -1807,13 +1910,12 @@ export async function run(argv: string[]): Promise<number> {
                         checks: preflight.checks.map(checkDocument),
                         ecosystem,
                      },
-                     null,
                      2,
                   ),
                );
             } else {
                const color = colorDecision(Boolean(process.stdout.isTTY), process.env);
-               console.log('\n' + renderPreflight(preflight.checks, { color, launch: false }));
+               printSetup(preflight.checks, { color, launch: false });
             }
             return preflight.ready ? 0 : 1;
          }
@@ -1821,11 +1923,7 @@ export async function run(argv: string[]): Promise<number> {
             const result = detectLayer(flags.root);
             if (flags.json) {
                console.log(
-                  JSON.stringify(
-                     { command: 'detect', ok: true, hosts: result.hosts, ecosystem: result.ecosystem },
-                     null,
-                     2,
-                  ),
+                  jsonText({ command: 'detect', ok: true, hosts: result.hosts, ecosystem: result.ecosystem }, 2),
                );
             } else {
                console.log(renderDetect(result));
@@ -1847,27 +1945,33 @@ export async function run(argv: string[]): Promise<number> {
             // The repository's own dependency ecosystem, read once and reported by
             // every output mode: the human block, the JSON document, and the offer.
             const ecosystem = detectEcosystem(result.root);
+            const shown = adoptedForDisplay(result);
             if (result.dryRun) {
                if (flags.json) return emitScaffold('adopt', result.findings, [], ecosystem, true);
                // A wire-only run scaffolds nothing, so "Adopting the existing
                // repository" misnames it: the layer is already there and the plan
                // beneath is entrypoint conversions.
                console.log(
-                  result.wiredOnly
-                     ? `\nWiring vendor entrypoints into the existing layer (context root: ${result.detectedRoot}).`
-                     : `\nAdopting the existing repository (context root: ${result.detectedRoot}).`,
+                  '\n' +
+                     escapeControls(
+                        result.wiredOnly
+                           ? `Wiring vendor entrypoints into the existing layer (context root: ${result.detectedRoot}).`
+                           : `Adopting the existing repository (context root: ${result.detectedRoot}).`,
+                     ),
                );
-               console.log('\n' + renderWritePlan(result.plan));
+               console.log('\n' + renderWritePlan(shown.plan));
                console.log('\nNo files written (--dry-run). Re-run without --dry-run to apply.');
                console.log('\n' + renderEcosystemBlock(ecosystem));
                return 0;
             }
             if (flags.json) return emitScaffold('adopt', result.findings, result.written, ecosystem);
-            console.log(`\nWrote ${result.written.length} files (context root: ${result.detectedRoot}):`);
-            for (const rel of result.written) console.log(`   ${rel}`);
+            console.log(
+               '\n' + escapeControls(`Wrote ${result.written.length} files (context root: ${result.detectedRoot}):`),
+            );
+            for (const rel of result.written) console.log(escapeControls(`   ${rel}`));
             const indexFailed = reportScaffoldIndex(result.findings);
-            // --json is a single-document mode, so it is never interactive: nothing
-            // prompts, and no package manager can run under it.
+            // Under --json this run returned above, so the offers below never run in it:
+            // none prompts, and no package manager runs.
             const interactive = !flags.yes && !flags.json && Boolean(process.stdin.isTTY);
             // A wire-only run scaffolds no layer, so it makes no declaration offer.
             const dependency = result.wiredOnly
@@ -1898,7 +2002,7 @@ export async function run(argv: string[]): Promise<number> {
                   mcp,
                ))
             ) {
-               console.log(enteringAdopted(result));
+               console.log(enteringAdopted(shown));
             }
             // The layer is written either way; a consented add that failed means the
             // durable setup this run promised was not reached, and the exit says so.
@@ -1915,6 +2019,7 @@ export async function run(argv: string[]): Promise<number> {
                noAgents: flags.noAgents,
                agent: flags.agent,
                mode: flags.mode,
+               questionText: escapeControls,
             });
             const ecosystem = detectEcosystem(result.root);
             if (result.dryRun) {
@@ -1968,7 +2073,7 @@ export async function run(argv: string[]): Promise<number> {
             return 2;
       }
    } catch (e) {
-      console.error(`leji: ${(e as Error).message}`);
+      errorLine((e as Error).message);
       return 2;
    }
 }

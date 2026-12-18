@@ -30,6 +30,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +39,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/leji-org/leji/packages/sdk-go/internal/fsx"
+	"github.com/leji-org/leji/packages/sdk-go/internal/git"
 	"github.com/leji-org/leji/packages/sdk-go/internal/layout"
 	"github.com/leji-org/leji/packages/sdk-go/internal/lejiignore"
 	"github.com/leji-org/leji/packages/sdk-go/internal/manifest"
@@ -261,7 +263,16 @@ func MountsDir(root string) string {
 // happens under a root this function checked and returned, never under a path
 // re-joined from root.
 func establishMountsDir(root, dirAbs string, ignoreContext *lejiignore.Context) (string, bool, error) {
-	verdict, real, err := fsx.MkdirpGuarded(fsx.GuardRoot(root), dirAbs, layout.MountsRel)
+	// Every caller builds dirAbs under the root it hands here, so it is spelled under the
+	// resolved root the chokepoint is handed, which is the one it holds.
+	rootReal := fsx.GuardRoot(root)
+	handed := dirAbs
+	base, berr := fsx.Absolute(root)
+	candidate, cerr := fsx.Absolute(dirAbs)
+	if rel, rerr := filepath.Rel(base, candidate); berr == nil && cerr == nil && rerr == nil {
+		handed = filepath.Join(rootReal, rel)
+	}
+	verdict, real, err := fsx.MkdirpGuarded(rootReal, handed, layout.MountsRel)
 	if err != nil {
 		return "", false, err
 	}
@@ -319,6 +330,9 @@ type GitResult struct {
 	// caller has to recognize a transport failure by its message (Node reports the
 	// same condition as an ENOBUFS errno).
 	Overflowed bool
+	// Missing reports that no git program could be found: the one failure a caller
+	// may read as "no git here".
+	Missing bool
 }
 
 // cappedBuffer accumulates output up to a byte cap and records its own overflow.
@@ -352,6 +366,197 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 // read grow without bound where the other two SDKs report an operational failure.
 const DefaultMaxBuffer int64 = 64 * 1024 * 1024
 
+// gitOverrides is the configuration every git process the resolver starts runs
+// under. A command-line value is read after every configuration file, so these win
+// over the repository's own.
+//
+// A store, a hint and a submodule are repositories this code did not write every
+// byte of, and git runs a repository's hooks on ordinary commands. No hook is ever
+// wanted here, so the hooks path names a place no file can stand under on any
+// platform: below a device on POSIX, and through a name Windows does not allow on
+// Windows, where `/dev/null` alone is an ordinary path any user can create. The two
+// event switches stop hooks that configuration defines, on the git versions that
+// honour them. No declared source is reached through the `ext` transport, whose
+// address is a command line. This is a short list and not a sandbox: git still reads
+// the rest of a repository's configuration.
+var gitOverrides = []string{
+	"-c", "core.hooksPath=/dev/null/?",
+	"-c", "protocol.ext.allow=never",
+	"-c", "hook.reference-transaction.enabled=false",
+	"-c", "hook.pre-auto-gc.enabled=false",
+}
+
+// pathspecVariables are not passed on: the resolver writes each pathspec's magic
+// itself and asks git to read it as written, and these change how git reads every
+// pathspec.
+var pathspecVariables = []string{
+	"GIT_LITERAL_PATHSPECS",
+	"GIT_GLOB_PATHSPECS",
+	"GIT_NOGLOB_PATHSPECS",
+	"GIT_ICASE_PATHSPECS",
+}
+
+// WithoutPathspecVariables is env without the pathspec variables. Windows reads an
+// environment name without regard to case, so there a name in any case is removed.
+func WithoutPathspecVariables(env []string, goos string) []string {
+	fold := goos == "windows"
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if fold {
+			name = strings.ToUpper(name)
+		}
+		if !contains(pathspecVariables, name) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// WithoutExtTransport is env with the entry `ext` taken out of an inherited
+// GIT_ALLOW_PROTOCOL. Git reads that list in place of the `protocol.*.allow`
+// configuration, so an `ext` entry there would reopen the transport the overrides
+// close. Every other entry stays, in order, and a list that held only `ext` becomes
+// empty, which allows nothing: the user's restriction is never widened. The name is
+// matched as the pathspec variables are.
+func WithoutExtTransport(env []string, goos string) []string {
+	fold := goos == "windows"
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, value, ok := strings.Cut(kv, "=")
+		matched := name
+		if fold {
+			matched = strings.ToUpper(name)
+		}
+		if ok && matched == "GIT_ALLOW_PROTOCOL" {
+			entries := strings.Split(value, ":")
+			kept := make([]string, 0, len(entries))
+			for _, entry := range entries {
+				if entry != "ext" {
+					kept = append(kept, entry)
+				}
+			}
+			kv = name + "=" + strings.Join(kept, ":")
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// mountsKeptGitEnv holds the inherited names that begin GIT_ and still reach the git
+// processes the resolver starts. None of them says where a repository, an object store, a
+// ref store, an index or a work tree is.
+var mountsKeptGitEnv = map[string]bool{
+	// The bounds of git's upward search for a repository.
+	"GIT_CEILING_DIRECTORIES":         true,
+	"GIT_DISCOVERY_ACROSS_FILESYSTEM": true,
+	// Where git's own programs are installed.
+	"GIT_EXEC_PATH": true,
+	// The program fetch runs in place of ssh, and how its arguments are spelled.
+	"GIT_SSH":         true,
+	"GIT_SSH_COMMAND": true,
+	"GIT_SSH_VARIANT": true,
+	// The program git asks for a password.
+	"GIT_ASKPASS": true,
+	// The proxy for the git protocol.
+	"GIT_PROXY_COMMAND": true,
+	// Which protocols may be used: each can only refuse a transport.
+	"GIT_ALLOW_PROTOCOL":     true,
+	"GIT_PROTOCOL_FROM_USER": true,
+	// TLS to the server.
+	"GIT_SSL_NO_VERIFY":               true,
+	"GIT_SSL_CAINFO":                  true,
+	"GIT_SSL_CAPATH":                  true,
+	"GIT_SSL_CERT":                    true,
+	"GIT_SSL_KEY":                     true,
+	"GIT_SSL_CERT_PASSWORD_PROTECTED": true,
+	"GIT_SSL_CERT_TYPE":               true,
+	"GIT_SSL_KEY_TYPE":                true,
+	"GIT_SSL_VERSION":                 true,
+	"GIT_SSL_CIPHER_LIST":             true,
+	// An HTTPS proxy.
+	"GIT_HTTP_PROXY_AUTHMETHOD":             true,
+	"GIT_PROXY_SSL_CAINFO":                  true,
+	"GIT_PROXY_SSL_CERT":                    true,
+	"GIT_PROXY_SSL_KEY":                     true,
+	"GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED": true,
+	// HTTP behaviour.
+	"GIT_HTTP_USER_AGENT":         true,
+	"GIT_HTTP_LOW_SPEED_LIMIT":    true,
+	"GIT_HTTP_LOW_SPEED_TIME":     true,
+	"GIT_HTTP_MAX_REQUESTS":       true,
+	"GIT_HTTP_KEEPALIVE_IDLE":     true,
+	"GIT_HTTP_KEEPALIVE_INTERVAL": true,
+	"GIT_HTTP_KEEPALIVE_COUNT":    true,
+	"GIT_HTTP_RETRY_AFTER":        true,
+	"GIT_HTTP_MAX_RETRIES":        true,
+	"GIT_HTTP_MAX_RETRY_TIME":     true,
+	"GIT_CURL_FTP_NO_EPSV":        true,
+	// Where the user's git configuration comes from, with the numbered pairs below.
+	"GIT_CONFIG_GLOBAL":   true,
+	"GIT_CONFIG_SYSTEM":   true,
+	"GIT_CONFIG_NOSYSTEM": true,
+	"GIT_CONFIG_COUNT":    true,
+	// Git's switch that makes every repository look owned by another user: it can only make
+	// git refuse a repository.
+	"GIT_TEST_ASSUME_DIFFERENT_OWNER": true,
+}
+
+// mountsKeptGitEnvIndexed matches the numbered configuration pairs GIT_CONFIG_COUNT counts.
+var mountsKeptGitEnvIndexed = regexp.MustCompile(`^GIT_CONFIG_(KEY|VALUE)_[0-9]+$`)
+
+// inheritedEnvForGit is the inherited part of a resolver git process's environment:
+// environ without the names that begin GIT_, except the kept ones. Every command here
+// names the repository it acts on, but git reads the repository, its object store, its
+// ref store, its index and its work tree from the environment before it looks at -C, and
+// the names that can do that grow with git, so the list is of what is kept: the bounds of
+// git's search, the place of git's own programs, the variables git documents for its
+// transport settings, since --fetch is where the resolver reaches a remote, the sources of
+// the user's git configuration, and one switch that can only make git refuse a repository.
+// Every name that does not begin GIT_ passes with its own spelling and value. An entry's
+// name is the text before its first "=" that is not its first character, so Windows' own
+// "=C:=..." entries pass as given.
+//
+// Windows looks a name up without regard to case, so there a kept name is handed on once,
+// spelled in upper case, with the value lookup returns for that name: git and every reader
+// of the environment in this process see one value. Elsewhere lookup is not called.
+// Computed at each call, since the environment can change between calls; environ is not
+// changed.
+func inheritedEnvForGit(environ []string, lookup func(string) (string, bool), windows bool) []string {
+	out := make([]string, 0, len(environ))
+	emitted := map[string]bool{}
+	for _, kv := range environ {
+		if kv == "" {
+			continue
+		}
+		name := kv
+		if i := strings.IndexByte(kv[1:], '='); i >= 0 {
+			name = kv[:i+1]
+		}
+		if windows {
+			name = strings.Map(func(r rune) rune {
+				if r >= 'a' && r <= 'z' {
+					return r - 'a' + 'A'
+				}
+				return r
+			}, name)
+		}
+		switch {
+		case !strings.HasPrefix(name, "GIT_"):
+			out = append(out, kv)
+		case !mountsKeptGitEnv[name] && !mountsKeptGitEnvIndexed.MatchString(name):
+		case !windows:
+			out = append(out, kv)
+		case !emitted[name]:
+			emitted[name] = true
+			if value, ok := lookup(name); ok {
+				out = append(out, name+"="+value)
+			}
+		}
+	}
+	return out
+}
+
 // RunGit runs git with a fixed, non-interactive environment; argv-array only,
 // never a shell. cwd "" runs in the current directory. Callers that legitimately
 // read more (the tree listing, a blob) pass their own cap.
@@ -362,9 +567,10 @@ func RunGit(args []string, cwd string) GitResult {
 // runGitLimited is RunGit with a stdout byte cap (0 = uncapped). Exceeding it is
 // an operational failure with Overflowed set, never a truncated success.
 func runGitLimited(args []string, cwd string, maxBuffer int64) GitResult {
-	cmd := exec.Command("git", append([]string{"--no-replace-objects"}, args...)...)
+	argv := append(append([]string{"--no-replace-objects"}, gitOverrides...), args...)
+	cmd := exec.Command("git", argv...)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(WithoutExtTransport(WithoutPathspecVariables(inheritedEnvForGit(os.Environ(), os.LookupEnv, runtime.GOOS == "windows"), runtime.GOOS), runtime.GOOS),
 		"LC_ALL=C",
 		"GIT_PAGER=cat",
 		"GIT_TERMINAL_PROMPT=0",
@@ -394,7 +600,7 @@ func runGitLimited(args []string, cwd string, maxBuffer int64) GitResult {
 		if errors.As(err, &exitErr) {
 			code = exitErr.ExitCode()
 		}
-		return GitResult{OK: false, Stdout: []byte{}, Code: code, Error: msg, Overflowed: stdout.overflowed}
+		return GitResult{OK: false, Stdout: []byte{}, Code: code, Error: msg, Overflowed: stdout.overflowed, Missing: errors.Is(err, exec.ErrNotFound)}
 	}
 	return GitResult{OK: true, Stdout: stdout.buf.Bytes(), Code: 0}
 }
@@ -406,13 +612,123 @@ func isGitRepo(dir string) bool {
 	return RunGit([]string{"-C", dir, "rev-parse", "--git-dir"}, "").OK
 }
 
-func hasCommit(repo, pin string) bool {
-	return RunGit([]string{"-C", repo, "cat-file", "-e", pin + "^{commit}"}, "").OK
+// GitRepoArgs is the leading arguments of a git command on repo, a new slice each call.
+// With safe.bareRepository set to explicit, git refuses a bare repository it finds by
+// searching from a directory, and the managed store is one. The resolver made the store
+// and owns it, so its own commands on the store lift that policy for themselves alone;
+// every other repository, a hint's and the one that holds the context layer included,
+// keeps git's policy.
+func GitRepoArgs(repo string, managedStore bool) []string {
+	if managedStore {
+		return []string{"-C", repo, "-c", "safe.bareRepository=all"}
+	}
+	return []string{"-C", repo}
+}
+
+// gitAnswer is git's output as the bytes it printed, less one trailing line feed and a
+// carriage return directly before it. Nothing else is removed: a path git prints may
+// begin or end with a space, and an inherited GIT_DIR is printed as given.
+func gitAnswer(out []byte) string {
+	text := string(out)
+	if strings.HasSuffix(text, "\n") {
+		text = text[:len(text)-1]
+		if strings.HasSuffix(text, "\r") {
+			text = text[:len(text)-1]
+		}
+	}
+	return text
+}
+
+// isStoreRepo is true when dir is a repository of its own. Git searches upward, so for
+// a store directory that is not a repository it answers with the repository whose work
+// tree the store sits in, and every `git -C <store>` after that would read and write
+// there. Only git's `.` says the search ended at the store. That question lifts git's
+// bare-repository policy, and lifted from a directory that is not a repository, the
+// search would be answered by a bare repository around it. So git is first asked,
+// without opening any repository, whether this directory is one.
+func isStoreRepo(dir string) bool {
+	if !fsx.IsDir(dir) {
+		return false
+	}
+	shape := RunGit([]string{"-C", dir, "rev-parse", "--resolve-git-dir", "."}, "")
+	if !shape.OK || gitAnswer(shape.Stdout) != "." {
+		return false
+	}
+	r := RunGit(append(GitRepoArgs(dir, true), "rev-parse", "--git-dir"), "")
+	return r.OK && gitAnswer(r.Stdout) == "."
+}
+
+// ensureStoreRepo makes the store a repository of its own when it is not one, and says
+// whether it now is. The init is trusted only by a second test: `git init` exits 0 on a
+// directory it could not make a repository, and with a GIT_DIR in the environment the
+// commands that follow would act on another repository.
+func ensureStoreRepo(store string) bool {
+	if isStoreRepo(store) {
+		return true
+	}
+	if !RunGit([]string{"init", "--bare", "-q", store}, "").OK {
+		return false
+	}
+	return isStoreRepo(store)
+}
+
+// commonGitDir is git's common directory for dir as an absolute path, or false when git
+// gives none. A git before 2.31 does not know --path-format, prints it back and exits 0,
+// so only one line that is an absolute path counts as an answer.
+func commonGitDir(dir string) (string, bool) {
+	r := RunGit([]string{"-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"}, "")
+	if !r.OK {
+		return "", false
+	}
+	answer := gitAnswer(r.Stdout)
+	if answer == "" || strings.Contains(answer, "\n") || !filepath.IsAbs(answer) {
+		return "", false
+	}
+	return answer, true
+}
+
+// isOwnWorkTree is true when a submodule path is a repository of its own, apart from the
+// one that holds the context layer. A submodule that is not initialized is an empty
+// directory, which git answers for with the repository around it. Git answers for the
+// context layer's own repository, and for a worktree of it, exactly as for a submodule,
+// so the common directories git gives are compared. Where git gives the root none, a
+// ceiling in the environment may be what hides the root's repository, so no path counts
+// then.
+func isOwnWorkTree(dir, root string) bool {
+	if !fsx.IsDir(dir) {
+		return false
+	}
+	top := RunGit([]string{"-C", dir, "rev-parse", "--is-inside-work-tree", "--show-prefix"}, "")
+	if !top.OK {
+		return false
+	}
+	// Git ends each line with a line feed, and only a carriage return directly before one
+	// is part of that ending, so the raw text is two lines and nothing after the last.
+	parts := strings.Split(string(top.Stdout), "\n")
+	if len(parts) != 3 || parts[2] != "" {
+		return false
+	}
+	if strings.TrimSuffix(parts[0], "\r") != "true" || strings.TrimSuffix(parts[1], "\r") != "" {
+		return false
+	}
+	own, ok := commonGitDir(dir)
+	if !ok {
+		return false
+	}
+	layers, ok := commonGitDir(root)
+	if !ok {
+		return os.Getenv("GIT_CEILING_DIRECTORIES") == ""
+	}
+	return own != layers
+}
+
+func hasCommit(repo, pin string, managedStore bool) bool {
+	return RunGit(append(GitRepoArgs(repo, managedStore), "cat-file", "-e", pin+"^{commit}"), "").OK
 }
 
 // revOid resolves a revision to a commit id in repo; "" when it does not resolve.
-func revOid(repo, rev string) string {
-	r := RunGit([]string{"-C", repo, "rev-parse", "--verify", "--quiet", rev + "^{commit}"}, "")
+func revOid(repo, rev string, managedStore bool) string {
+	r := RunGit(append(GitRepoArgs(repo, managedStore), "rev-parse", "--verify", "--quiet", rev+"^{commit}"), "")
 	if !r.OK {
 		return ""
 	}
@@ -420,8 +736,8 @@ func revOid(repo, rev string) string {
 }
 
 // refOid is the raw object a ref points at, unpeeled; "" when the ref does not exist.
-func refOid(repo, ref string) string {
-	r := RunGit([]string{"-C", repo, "rev-parse", "--verify", "--quiet", ref}, "")
+func refOid(repo, ref string, managedStore bool) string {
+	r := RunGit(append(GitRepoArgs(repo, managedStore), "rev-parse", "--verify", "--quiet", ref), "")
 	if !r.OK {
 		return ""
 	}
@@ -431,6 +747,14 @@ func refOid(repo, ref string) string {
 // storeDir is the resolver-managed bare store for a source identity.
 func storeDir(root, sourceIdentity string) string {
 	return filepath.Join(MountsDir(root), "store", Sha256Hex(sourceIdentity))
+}
+
+// storeLocation is the managed store's location by the walk from the root, and false
+// when the walk refuses it. Every read of the store and every git command run in it
+// takes this location: a link at `.leji` or below it would otherwise carry them out of
+// the repository.
+func storeLocation(root, sourceIdentity string) (string, bool) {
+	return fsx.ResolvedUnderRoot(root, storeDir(root, sourceIdentity))
 }
 
 // Control characters, space, and the glob and revision metacharacters git forbids.
@@ -510,10 +834,12 @@ func submoduleCandidates(root, sourceIdentity string) []string {
 			}
 		}
 	}
+	// Each path is walked from the root, and git runs on the location: a submodule path
+	// that leads out of the root is no candidate.
 	var repos []string
 	for _, p := range out {
-		if isGitRepo(p) {
-			repos = append(repos, p)
+		if loc, ok := fsx.ResolvedUnderRoot(root, p); ok && isOwnWorkTree(loc, root) {
+			repos = append(repos, loc)
 		}
 	}
 	return repos
@@ -533,24 +859,26 @@ type ObjectSource struct {
 // reported, never ordered around: the flag is about the submodules alone, because
 // a caller that walks past the other candidates ends up with repositories it never
 // consulted either way. Callers needing a second operand (a witness ref) walk the
-// list; callers needing only the pin take the first.
-func ObjectSourceCandidates(root string, mount MountDecl, sourceIdentity string) (candidates []ObjectSource, ambiguous bool) {
+// list; callers needing only the pin take the first. tracked is the guard's answer
+// when the caller already asked.
+func ObjectSourceCandidates(root string, mount MountDecl, sourceIdentity string, tracked ...bool) (candidates []ObjectSource, ambiguous bool) {
 	hints := ReadHints(root)
 	if hint := hints[mount.Name]; hint != "" {
 		abs := hint
 		if !filepath.IsAbs(hint) {
 			abs = filepath.Join(root, hint)
 		}
-		if isGitRepo(abs) && hasCommit(abs, mount.Pin) {
+		if isGitRepo(abs) && hasCommit(abs, mount.Pin, false) {
 			candidates = append(candidates, ObjectSource{Repo: abs, Kind: "hint"})
 		}
 	}
-	store := storeDir(root, sourceIdentity)
-	if isGitRepo(store) && hasCommit(store, mount.Pin) {
-		candidates = append(candidates, ObjectSource{Repo: store, Kind: "store"})
+	if !mountsTracked(root, tracked...) {
+		if store, ok := storeLocation(root, sourceIdentity); ok && isStoreRepo(store) && hasCommit(store, mount.Pin, true) {
+			candidates = append(candidates, ObjectSource{Repo: store, Kind: "store"})
+		}
 	}
 	subs := submoduleCandidates(root, sourceIdentity)
-	if len(subs) == 1 && hasCommit(subs[0], mount.Pin) {
+	if len(subs) == 1 && hasCommit(subs[0], mount.Pin, false) {
 		candidates = append(candidates, ObjectSource{Repo: subs[0], Kind: "submodule"})
 	}
 	return candidates, len(subs) > 1
@@ -558,8 +886,8 @@ func ObjectSourceCandidates(root string, mount MountDecl, sourceIdentity string)
 
 // FindObjectSource is the first object source holding the pin: what hydration
 // projects from.
-func FindObjectSource(root string, mount MountDecl, sourceIdentity string) ObjectSource {
-	candidates, ambiguous := ObjectSourceCandidates(root, mount, sourceIdentity)
+func FindObjectSource(root string, mount MountDecl, sourceIdentity string, tracked ...bool) ObjectSource {
+	candidates, ambiguous := ObjectSourceCandidates(root, mount, sourceIdentity, tracked...)
 	if len(candidates) > 0 {
 		return candidates[0]
 	}
@@ -594,6 +922,9 @@ func RetainPinInStore(root string, mount MountDecl, sourceIdentity, oid string, 
 	if strings.HasPrefix(mount.Source, "-") {
 		return failed(`the source locator may not begin with "-"`)
 	}
+	if mountsTracked(root) {
+		return failed("the managed store could not be initialized")
+	}
 	store, ok, err := establishMountsDir(root, storeDir(root, sourceIdentity), lejiignore.From(ignoreContext...))
 	if err != nil {
 		return "", "", err
@@ -601,33 +932,30 @@ func RetainPinInStore(root string, mount MountDecl, sourceIdentity, oid string, 
 	if !ok {
 		return failed("the managed store could not be initialized")
 	}
-	if !isGitRepo(store) {
-		if !RunGit([]string{"init", "--bare", "-q", store}, "").OK {
-			return failed("the managed store could not be initialized")
-		}
+	if !ensureStoreRepo(store) {
+		return failed("the managed store could not be initialized")
 	}
 	// A commit id is immutable: a store that already holds it needs no round trip.
 	// The id is resolved directly, never read back out of FETCH_HEAD, so the fetch
 	// has no reason to write one and races with a concurrent fetch.
-	if !hasCommit(store, oid) {
-		fetch := RunGit([]string{
-			"-C", store,
+	if !hasCommit(store, oid, true) {
+		fetch := RunGit(append(GitRepoArgs(store, true),
 			"-c", "fetch.recurseSubmodules=no",
 			"fetch", "-q", "--no-write-fetch-head",
 			mount.Source, oid,
-		}, "")
+		), "")
 		if !fetch.OK {
 			return failed("the pin could not be fetched from the source")
 		}
 	}
 	// Retain it by a ref of our own: without it, git maintenance may prune the
 	// version of record.
-	pinOid := revOid(store, oid)
+	pinOid := revOid(store, oid, true)
 	if pinOid == "" {
 		return failed("fetched, but the pin is not reachable")
 	}
 	if retentionInjectedFailure(pinOid) ||
-		!RunGit([]string{"-C", store, "update-ref", PinRefFor(sourceIdentity, pinOid), pinOid}, "").OK {
+		!RunGit(append(GitRepoArgs(store, true), "update-ref", PinRefFor(sourceIdentity, pinOid), pinOid), "").OK {
 		return failed("the pin could not be retained by a ref in the managed store")
 	}
 	return store, "", nil
@@ -673,21 +1001,20 @@ func RefreshWitness(store string, mount MountDecl, sourceIdentity string) (ok bo
 	// `--no-write-fetch-head` for the same reason retention passes it: the ref this
 	// fetch cares about is the temporary one in the refspec, and a FETCH_HEAD left
 	// behind is a per-run path recorded inside the managed store.
-	fetch := RunGit([]string{
-		"-C", store,
+	fetch := RunGit(append(GitRepoArgs(store, true),
 		"-c", "fetch.recurseSubmodules=no",
 		"fetch", "-q", "--no-write-fetch-head",
 		mount.Source, spec,
-	}, "")
+	), "")
 	tip := ""
 	if fetch.OK {
-		tip = refOid(store, tempRef)
+		tip = refOid(store, tempRef, true)
 	}
 	// An empty <oldvalue> is git's "must not exist yet".
-	expected := refOid(store, witnessRef)
+	expected := refOid(store, witnessRef, true)
 	published := false
 	if tip != "" {
-		if RunGit([]string{"-C", store, "update-ref", witnessRef, tip, expected}, "").OK {
+		if RunGit(append(GitRepoArgs(store, true), "update-ref", witnessRef, tip, expected), "").OK {
 			published = true
 		} else {
 			// A lost compare-and-swap is only a confirmed mismatch on <oldvalue>: another
@@ -695,12 +1022,12 @@ func RefreshWitness(store string, mount MountDecl, sourceIdentity string) (ok bo
 			// malformed-ref, lock and disk failures are not lost races, so the ref itself
 			// decides: a valid witness present means someone published, anything else is
 			// an operational failure that must not read as success.
-			published = refOid(store, witnessRef) != "" && refOid(store, witnessRef) != expected
+			published = refOid(store, witnessRef, true) != "" && refOid(store, witnessRef, true) != expected
 		}
 	}
 	// Cleanup is not part of the outcome: the canonical ref has already moved, and a
 	// surviving temporary is inert (nothing reads the tmp namespace as a witness).
-	RunGit([]string{"-C", store, "update-ref", "-d", tempRef}, "")
+	RunGit(append(GitRepoArgs(store, true), "update-ref", "-d", tempRef), "")
 	if published {
 		return true, ""
 	}
@@ -757,8 +1084,8 @@ func decodeUTF8Replacing(b []byte) string {
 // entry the projection does not select. A path with no UTF-8 form is therefore
 // routed by selectsRawPath before it is judged: inside the projection it is the
 // safety failure it has always been, outside it is another repository's business.
-func listTree(repo, pin string, selectsRawPath func([]byte) bool) ([]treeEntry, string, string) {
-	args := []string{"-C", repo, "ls-tree", "-r", "-z", "--full-tree", pin}
+func listTree(repo, pin string, selectsRawPath func([]byte) bool, managedStore bool) ([]treeEntry, string, string) {
+	args := append(GitRepoArgs(repo, managedStore), "ls-tree", "-r", "-z", "--full-tree", pin)
 	r := runGitLimited(args, "", MaxTreeListingBytes)
 	if !r.OK {
 		// Transport, not content: the listing did not fit, so nothing can be said
@@ -794,8 +1121,8 @@ func listTree(repo, pin string, selectsRawPath func([]byte) bool) ([]treeEntry, 
 	return entries, "", ""
 }
 
-func catBlob(repo, oid string) ([]byte, bool) {
-	r := runGitLimited([]string{"-C", repo, "cat-file", "blob", oid}, "", MaxProjectionBytes)
+func catBlob(repo, oid string, managedStore bool) ([]byte, bool) {
+	r := runGitLimited(append(GitRepoArgs(repo, managedStore), "cat-file", "blob", oid), "", MaxProjectionBytes)
 	if !r.OK {
 		return nil, false
 	}
@@ -1007,22 +1334,22 @@ type closureResult struct {
 //
 // Every failure is tagged with its class where it is created, so the caller decides
 // unavailability from provenance rather than from the sentence it is about to print.
-func computeClosure(repo, pin string) closureResult {
+func computeClosure(repo, pin string, managedStore bool) closureResult {
 	unavailable := func(msg string) closureResult { return closureResult{Error: msg, Kind: KindUnavailable} }
 	unsafe := func(msg string) closureResult { return closureResult{Error: msg, Kind: KindSafety} }
 
-	commitR := RunGit([]string{"-C", repo, "rev-parse", pin + "^{commit}"}, "")
+	commitR := RunGit(append(GitRepoArgs(repo, managedStore), "rev-parse", pin+"^{commit}"), "")
 	if !commitR.OK {
 		return unavailable("pin does not resolve to a commit")
 	}
 	commit := strings.TrimSpace(string(commitR.Stdout))
-	treeR := RunGit([]string{"-C", repo, "rev-parse", pin + "^{tree}"}, "")
+	treeR := RunGit(append(GitRepoArgs(repo, managedStore), "rev-parse", pin+"^{tree}"), "")
 	tree := ""
 	if treeR.OK {
 		tree = strings.TrimSpace(string(treeR.Stdout))
 	}
 
-	manifestRaw := RunGit([]string{"-C", repo, "cat-file", "blob", commit + ":leji.json"}, "")
+	manifestRaw := RunGit(append(GitRepoArgs(repo, managedStore), "cat-file", "blob", commit+":leji.json"), "")
 	if !manifestRaw.OK {
 		return unavailable("the pinned tree has no leji.json at its root")
 	}
@@ -1030,11 +1357,15 @@ func computeClosure(repo, pin string) closureResult {
 	if err := json.Unmarshal(manifestRaw.Stdout, &parsedManifest); err != nil {
 		return unavailable("the pinned leji.json is not valid JSON")
 	}
+	// The members a parser keeps, which are the ones the decode above holds: the
+	// scalar gate and the key orders below read this text, never a member that a
+	// later one of the same name replaced.
+	keptManifest := []byte(manifest.LastMemberText(string(manifestRaw.Stdout)))
 	// A sibling manifest is untrusted input like any other: its strings reach hashing,
 	// sorting and path construction, so they clear the same scalar gate as the host's.
 	// The gate runs before the shape guard, so a malformed string is reported as the
 	// safety failure it is whatever shape carried it.
-	if !manifest.AllStringsScalar(manifestRaw.Stdout) {
+	if !manifest.AllStringsScalar(keptManifest) {
 		return unsafe("the pinned leji.json contains a malformed string")
 	}
 	sibling, isObject := parsedManifest.(map[string]any)
@@ -1145,7 +1476,7 @@ func computeClosure(repo, pin string) closureResult {
 	if err := addCritical(sibling["bootProfilePath"], "bootProfilePath"); err != nil {
 		return *err
 	}
-	for _, id := range jsonObjectKeyOrder(manifestRaw.Stdout, "categories") {
+	for _, id := range jsonObjectKeyOrder(keptManifest, "categories") {
 		cat, ok := categories[id].(map[string]any)
 		if !ok {
 			return unavailable("the pinned leji.json categories." + id + " is not an object")
@@ -1164,7 +1495,7 @@ func computeClosure(repo, pin string) closureResult {
 			}
 		}
 	}
-	for _, role := range jsonObjectKeyOrder(manifestRaw.Stdout, "agents") {
+	for _, role := range jsonObjectKeyOrder(keptManifest, "agents") {
 		if err := addCritical(agents[role], "agents."+role+" profile"); err != nil {
 			return *err
 		}
@@ -1207,7 +1538,7 @@ func computeClosure(repo, pin string) closureResult {
 	// Content closure: the pinned generated index names the governed paths, which are
 	// required wherever they live. Read as JSON from the object store; no new parser.
 	indexPath := machineFiles[0]
-	indexRaw := RunGit([]string{"-C", repo, "cat-file", "blob", commit + ":" + indexPath}, "")
+	indexRaw := RunGit(append(GitRepoArgs(repo, managedStore), "cat-file", "blob", commit+":"+indexPath), "")
 	if indexRaw.OK {
 		var stored any
 		if err := json.Unmarshal(indexRaw.Stdout, &stored); err != nil {
@@ -1246,7 +1577,7 @@ func computeClosure(repo, pin string) closureResult {
 	// it is a pinned machine artifact, and a projection that publishes one which does
 	// not validate hands the host malformed content under the schema's name. Absent is
 	// normal (a core layer has no changelog) and contributes nothing.
-	changelogRaw := RunGit([]string{"-C", repo, "cat-file", "blob", commit + ":" + machineFiles[1]}, "")
+	changelogRaw := RunGit(append(GitRepoArgs(repo, managedStore), "cat-file", "blob", commit+":"+machineFiles[1]), "")
 	if changelogRaw.OK {
 		var storedChangelog any
 		if err := json.Unmarshal(changelogRaw.Stdout, &storedChangelog); err != nil {
@@ -1318,7 +1649,7 @@ func computeClosure(repo, pin string) closureResult {
 		return false
 	}
 
-	listed, listErr, listKind := listTree(repo, commit, selectsRawPath)
+	listed, listErr, listKind := listTree(repo, commit, selectsRawPath, managedStore)
 	if listErr != "" {
 		return closureResult{Error: listErr, Kind: listKind}
 	}
@@ -1351,12 +1682,15 @@ func computeClosure(repo, pin string) closureResult {
 			return unsafe("case collision in the pinned tree: " + e.relPath)
 		}
 		lowered[lower] = true
+		if atResolverName := resolverFileNameRefusal(e.mode, e.relPath); atResolverName != "" {
+			return unsafe(atResolverName)
+		}
 		if e.mode == "160000" {
 			gitlinks = append(gitlinks, Gitlink{Path: e.relPath, Oid: e.oid})
 			continue
 		}
 		if e.mode == "120000" {
-			target, ok := catBlob(repo, e.oid)
+			target, ok := catBlob(repo, e.oid, managedStore)
 			if !ok {
 				return unsafe("unreadable symlink " + e.relPath)
 			}
@@ -1419,26 +1753,12 @@ func computeClosure(repo, pin string) closureResult {
 	}
 
 	// Symlink targets must stay inside the projection after resolution.
-	projected := map[string]bool{}
+	projectedFiles := make([]string, 0, len(writes))
 	for _, w := range writes {
-		projected[w.relPath] = true
+		projectedFiles = append(projectedFiles, w.relPath)
 	}
-	for _, s := range symlinks {
-		if strings.HasPrefix(s.target, "/") || strings.Contains(s.target, "\\") {
-			return unsafe("unsafe symlink target in " + s.relPath)
-		}
-		// Trailing slashes come off the resolved path before it is compared. An
-		// ordinary directory symlink (`ln -s sub/ link`) resolves to `dir/sub/`, which
-		// is not a key of any projected path and not a prefix any selection carries, so
-		// a conforming sibling was refused for pointing inside itself by the Node and
-		// Python ports; path.Join already Cleaned the slash away here, and the explicit
-		// strip is what makes all three answer the same. Containment itself is
-		// unchanged: an escaping trailing-slash target is still refused, because `..`
-		// resolves before this.
-		resolved := stripTrailingSlashes(path.Join(path.Dir(s.relPath), s.target))
-		if !containedRelPath(resolved) || (!projected[resolved] && !isUnderAny(resolved, prefixes)) {
-			return unsafe("symlink " + s.relPath + " escapes the projection")
-		}
+	if refusal := projectedLinkRefusal(projectedFiles, symlinks, prefixes); refusal != "" {
+		return unsafe(refusal)
 	}
 
 	result := closureResult{
@@ -1456,20 +1776,151 @@ func computeClosure(repo, pin string) closureResult {
 	return result
 }
 
+// resolverFileNameRefusal is the message refusing an entry of the pinned tree that stands
+// at one of the cache entry's own file names, or "". The cache entry's own files are
+// written at metadata.json and complete in the projection's top directory, so no file or
+// link of the pinned tree is projected there, ASCII letter case ignored. A gitlink is not
+// projected and is not refused.
+func resolverFileNameRefusal(mode, relPath string) string {
+	// Folding keeps a path's length, so a path of another length is neither name.
+	if mode == "160000" || len(relPath) != 8 && len(relPath) != 13 {
+		return ""
+	}
+	if folded := asciiFold(relPath); folded != "metadata.json" && folded != "complete" {
+		return ""
+	}
+	return "unsupported entry " + mode + " " + relPath + " in the pinned tree"
+}
+
+// projectedLinkRefusal is the projected-link check: the message of the first rule a
+// projected link breaks, or "". files and links are in listing order; prefixes are the
+// selected directories ("." = the whole tree). It reads neither git nor the disk. A
+// target is judged as text first; a second code point `:` (a Windows drive) is refused
+// on every platform; no projected path lies beneath a link, ASCII case ignored; then each
+// target is resolved inside the projection, following every projected link it names,
+// and must end at a projected file or under a selected directory.
+func projectedLinkRefusal(files []string, links []symlinkEntry, prefixes []string) string {
+	projected := map[string]bool{}
+	for _, f := range files {
+		projected[f] = true
+	}
+	for _, s := range links {
+		if strings.HasPrefix(s.target, "/") || strings.Contains(s.target, "\\") {
+			return "unsafe symlink target in " + s.relPath
+		}
+		// Trailing slashes come off the resolved path before it is compared. An
+		// ordinary directory symlink (`ln -s sub/ link`) resolves to `dir/sub/`, which
+		// is not a key of any projected path and not a prefix any selection carries, so
+		// a conforming sibling was refused for pointing inside itself by the Node and
+		// Python ports; path.Join already Cleaned the slash away here, and the explicit
+		// strip is what makes all three answer the same. Containment itself is
+		// unchanged: an escaping trailing-slash target is still refused, because `..`
+		// resolves before this.
+		resolved := stripTrailingSlashes(path.Join(path.Dir(s.relPath), s.target))
+		if !containedRelPath(resolved) || (!projected[resolved] && !isUnderAny(resolved, prefixes)) {
+			return "symlink " + s.relPath + " escapes the projection"
+		}
+	}
+	for _, s := range links {
+		if _, size := utf8.DecodeRuneInString(s.target); size < len(s.target) && s.target[size] == ':' {
+			return "unsafe symlink target in " + s.relPath
+		}
+	}
+	paths := append([]string{}, files...)
+	foldedLinks := map[string]bool{}
+	targets := map[string]string{}
+	for _, s := range links {
+		paths = append(paths, s.relPath)
+		foldedLinks[asciiFold(s.relPath)] = true
+		targets[s.relPath] = s.target
+	}
+	// dirs: the directories extraction creates, the top and every proper ancestor of an entry.
+	dirs := map[string]bool{"": true}
+	for _, p := range paths {
+		folded := asciiFold(p)
+		for i := 1; i < len(p); i++ {
+			if p[i] == '/' && foldedLinks[folded[:i]] {
+				return "unsafe path in the pinned tree: " + p
+			} else if p[i] == '/' {
+				dirs[p[:i]] = true
+			}
+		}
+	}
+	type place struct {
+		names    []string
+		onMap    bool
+		followed int
+	}
+	resolved := map[string]*place{}
+	resolving := map[string]bool{}
+	// On the map: a directory extraction creates. A `..` steps out only of one; out of any
+	// other name the filesystem decides, so it is refused. At most 255 links are followed.
+	var resolve func(rel string) *place
+	resolve = func(rel string) *place {
+		if done, ok := resolved[rel]; ok {
+			return done
+		}
+		if resolving[rel] || len(resolving) > 255 {
+			return nil
+		}
+		resolving[rel] = true
+		names := strings.Split(rel, "/")
+		names = names[:len(names)-1]
+		onMap, followed := true, 0
+		for _, name := range strings.Split(targets[rel], "/") {
+			next := strings.Join(append(append([]string{}, names...), name), "/")
+			if _, isLink := targets[next]; name == "" || name == "." {
+				continue
+			} else if name == ".." {
+				if len(names) == 0 || !onMap {
+					return nil
+				}
+				names = names[:len(names)-1]
+			} else if isLink {
+				r := resolve(next)
+				if r == nil || followed+1+r.followed > 255 {
+					return nil
+				}
+				names, onMap, followed = append([]string{}, r.names...), r.onMap, followed+1+r.followed
+			} else if foldedLinks[asciiFold(next)] {
+				// A link in another letter case: followed on a filesystem that folds case
+				// and not on one that does not.
+				return nil
+			} else {
+				names, onMap = append(names, name), dirs[next]
+			}
+		}
+		delete(resolving, rel)
+		end := strings.Join(names, "/")
+		if !containedRelPath(end) || (!projected[end] && !isUnderAny(end, prefixes)) {
+			return nil
+		}
+		resolved[rel] = &place{names: names, onMap: onMap, followed: followed}
+		return resolved[rel]
+	}
+	for _, s := range links {
+		if resolve(s.relPath) == nil {
+			return "symlink " + s.relPath + " escapes the projection"
+		}
+	}
+	return ""
+}
+
 // ExtractProjection extracts the layer projection of the pinned sibling into
 // destDir: the closure, materialized. Byte limits bind here, where content is
 // actually read. The error return carries filesystem failures (which the TS
 // reference surfaces as exceptions); projection rejections come back in the
 // result's Error, tagged with the class the closure gave them.
-func ExtractProjection(repo, pin, destDir string) (ProjectionResult, error) {
-	closure := computeClosure(repo, pin)
+func ExtractProjection(repo, pin, destDir string, managedStore ...bool) (ProjectionResult, error) {
+	managed := len(managedStore) > 0 && managedStore[0]
+	closure := computeClosure(repo, pin, managed)
 	if !closure.OK {
 		return ProjectionResult{Error: closure.Error, Kind: closure.Kind}, nil
 	}
 
 	var totalBytes int64
 	for _, w := range closure.Writes {
-		blob, ok := catBlob(repo, w.oid)
+		blob, ok := catBlob(repo, w.oid, managed)
 		if !ok {
 			return ProjectionResult{Error: "unreadable blob for " + w.relPath, Kind: KindSafety}, nil
 		}
@@ -1485,11 +1936,16 @@ func ExtractProjection(repo, pin, destDir string) (ProjectionResult, error) {
 			return ProjectionResult{}, err
 		}
 	}
+	// Every directory is made before any link, so no link is created through another; a
+	// link at a name the filesystem already holds fails here, and nothing is published.
 	for _, s := range closure.Symlinks {
 		abs := filepath.Join(append([]string{destDir}, strings.Split(s.relPath, "/")...)...)
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 			return ProjectionResult{}, err
 		}
+	}
+	for _, s := range closure.Symlinks {
+		abs := filepath.Join(append([]string{destDir}, strings.Split(s.relPath, "/")...)...)
 		if err := os.Symlink(s.target, abs); err != nil {
 			return ProjectionResult{}, err
 		}
@@ -1519,12 +1975,13 @@ type SelfProjection struct {
 
 // ComputeSelfProjection judges the layer at HEAD as a mounted sibling would be.
 func ComputeSelfProjection(root string) SelfProjection {
-	head := RunGit([]string{"-C", root, "rev-parse", "HEAD^{commit}"}, "")
+	at := git.DirForGit(root)
+	head := RunGit([]string{"-C", at, "rev-parse", "HEAD^{commit}"}, "")
 	if !head.OK {
 		return SelfProjection{State: "no-commit"}
 	}
 	commit := strings.TrimSpace(string(head.Stdout))
-	closure := computeClosure(root, commit)
+	closure := computeClosure(at, commit, false)
 	if !closure.OK {
 		return SelfProjection{State: "fail", Commit: commit, Detail: closure.Error}
 	}
@@ -1588,10 +2045,22 @@ func projectionDir(root, key string) string {
 	return filepath.Join(MountsDir(root), "cache", key, "projection")
 }
 
+// markerPublished is true when the projection's completion marker stands at the
+// location the walk from the root gives it: the one file test of the role's paths.
+func markerPublished(root, projection string) bool {
+	marker, ok := fsx.ResolvedUnderRoot(root, completeMarker(projection))
+	return ok && fsx.IsFile(marker)
+}
+
 // CacheEntryPublished is true when this cache key holds a published entry. The
-// directory existing proves nothing; only the marker inside it does.
-func CacheEntryPublished(root, key string) bool {
-	return fsx.IsFile(completeMarker(projectionDir(root, key)))
+// directory existing proves nothing; only the marker inside it does. A marker the walk
+// refuses, such as one reached through a link that leaves the root, is an entry that is
+// not there. tracked is the guard's answer when the caller already asked.
+func CacheEntryPublished(root, key string, tracked ...bool) bool {
+	if mountsTracked(root, tracked...) {
+		return false
+	}
+	return markerPublished(root, projectionDir(root, key))
 }
 
 // destinationExists reports the whole family of errors a rename onto an existing
@@ -1609,6 +2078,31 @@ func stagingToken() string {
 	return fmt.Sprintf("%d-%s", os.Getpid(), randomHex(8))
 }
 
+// writeResolverFile writes one of the cache entry's own files: created exclusively, or
+// refused, writing nothing and following nothing, when anything already stands at the
+// name. A filesystem failure comes back as the error.
+func writeResolverFile(directory, name string, data []byte) (bool, error) {
+	p := filepath.Join(directory, name)
+	return createResolverFileExclusive(p, data)
+}
+
+// createResolverFileExclusive creates p exclusively: false, writing nothing, when anything
+// stands at the name, a link included, whether or not the link's target exists.
+func createResolverFileExclusive(p string, data []byte) (bool, error) {
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return false, err
+	}
+	return true, f.Close()
+}
+
 // publishCacheEntry publishes the staged tree as this key's projection.
 //
 // The sidecar and the marker are written into staging first, so the single rename
@@ -1621,12 +2115,17 @@ func stagingToken() string {
 // would mean deciding from the outside that no other process is mid-publish, and
 // that decision cannot be made without reintroducing the race this protocol
 // removes. status is "hydrated" or "cached"; detail is set only on error.
-func publishCacheEntry(cacheDir, staging string, metadataJSON []byte) (status, detail string, err error) {
-	if err := os.WriteFile(filepath.Join(staging, "metadata.json"), metadataJSON, 0o644); err != nil {
-		return "", "", err
+func publishCacheEntry(root, cacheDir, staging string, metadataJSON []byte) (status, detail string, err error) {
+	written, werr := writeResolverFile(staging, "metadata.json", metadataJSON)
+	if werr == nil && written {
+		written, werr = writeResolverFile(staging, "complete", nil)
 	}
-	if err := os.WriteFile(completeMarker(staging), nil, 0o644); err != nil {
-		return "", "", err
+	if werr != nil || !written {
+		// A refusal or a filesystem failure on either write is this entry's, not the run's.
+		if rerr := os.RemoveAll(staging); rerr != nil {
+			return "", "", rerr
+		}
+		return "error", "the projection could not be published into the cache", nil
 	}
 	target := filepath.Join(cacheDir, "projection")
 	err = os.Rename(staging, target)
@@ -1639,7 +2138,7 @@ func publishCacheEntry(cacheDir, staging string, metadataJSON []byte) (status, d
 	if !destinationExists(err) {
 		return "error", "the projection could not be published into the cache", nil
 	}
-	if fsx.IsFile(completeMarker(target)) {
+	if markerPublished(root, target) {
 		return "cached", "", nil
 	}
 	return "error", "the cache entry is incomplete and is not repaired automatically", nil
@@ -1656,20 +2155,316 @@ func declaredMounts(m *manifest.Manifest) []MountDecl {
 	return out
 }
 
-// TrackedCacheFiles lists host-git-tracked files under .leji/mounts/ (hydrate
-// rejects outright when any exist).
-func TrackedCacheFiles(root string) []string {
-	r := RunGit([]string{"-C", root, "ls-files", "--", ".leji/mounts"}, "")
-	if !r.OK {
-		return nil
-	}
-	var out []string
-	for _, line := range strings.Split(string(r.Stdout), "\n") {
-		if line != "" {
-			out = append(out, line)
+// TrackedAnswer is what the repository holding the role's directory says of it.
+// State is "none" (nothing tracked under it), "tracked" (Path is a tracked path,
+// relative to the layer root, with forward slashes) or "unknown" (the listing
+// failed, and Cause says how).
+type TrackedAnswer struct {
+	State string
+	Path  string
+	Cause string
+}
+
+// repositoryTop is the top of the repository that holds start: the first directory,
+// from start upward, that holds an entry named `.git`. A repository cannot carry an
+// entry of that name, so its content cannot add one. Every directory up to the layer
+// root R is looked at, as git never passes over the directory it starts in; above R,
+// a directory GIT_CEILING_DIRECTORIES names stops the search, as it stops git's own.
+func repositoryTop(start, R string) (string, bool) {
+	ceilings := map[string]bool{}
+	for _, entry := range filepath.SplitList(os.Getenv("GIT_CEILING_DIRECTORIES")) {
+		if filepath.IsAbs(entry) {
+			ceilings[fsx.GuardRoot(entry)] = true
 		}
 	}
-	return out
+	aboveR := false
+	for dir := start; ; {
+		// An entry that cannot be read is no entry.
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return dir, true
+		}
+		if dir == R {
+			aboveR = true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || (aboveR && ceilings[parent]) {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
+func swapASCIICase(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		switch {
+		case c >= 'A' && c <= 'Z':
+			b[i] = c + ('a' - 'A')
+		case c >= 'a' && c <= 'z':
+			b[i] = c - ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// FoldsCase is whether dir folds letter case, asked of the file system itself at its
+// entry name: the entry as the directory spells it, with the case of each ASCII
+// letter swapped, finds an entry the listing does not hold. False when the entry or
+// the listing is missing. The directory is asked where it is, rather than git's
+// `core.ignoreCase`, which records where the repository was made.
+func FoldsCase(dir, name string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	listing := make([]string, 0, len(entries))
+	for _, e := range entries {
+		listing = append(listing, e.Name())
+	}
+	held := ""
+	if contains(listing, name) {
+		held = name
+	} else {
+		for _, n := range listing {
+			if asciiFold(n) == asciiFold(name) {
+				held = n
+				break
+			}
+		}
+	}
+	if held == "" {
+		return false
+	}
+	swapped := swapASCIICase(held)
+	if swapped == held || contains(listing, swapped) {
+		return false
+	}
+	_, err = os.Lstat(filepath.Join(dir, swapped))
+	return err == nil
+}
+
+// KeptByFold is whether a path git listed lies under the queried path: each of its
+// components equals the queried one exactly or, where the directory holding that
+// component folds case (folds, one flag per queried component), ignoring ASCII
+// case. Git compares a folded pathspec as a whole, so a case variant held by a
+// directory that keeps case apart is another directory and is dropped here.
+// Components below the queried path are not compared.
+func KeptByFold(listed string, queried []string, folds []bool) bool {
+	parts := strings.Split(listed, "/")
+	for i, q := range queried {
+		if i >= len(parts) {
+			return false
+		}
+		if parts[i] != q && !(i < len(folds) && folds[i] && asciiFold(parts[i]) == asciiFold(q)) {
+			return false
+		}
+	}
+	return true
+}
+
+// TrackedCacheFiles is whether the role's store or cache may have come from a
+// checkout. An answer other than none means nothing under `.leji/mounts` is used,
+// and a listing that fails is not read as "nothing tracked".
+//
+// The question is asked of the repository that holds the directory, found by its
+// `.git` entry and never by letting git search from the layer root: a repository
+// cannot carry `.git`, but it can carry a directory git would take for a repository.
+// The search starts inside what the containment walk accepted, so it never looks
+// beneath a link the walk refused, and it never starts above the root. The path is
+// matched without regard to case only where a directory on it folds case, as the
+// file system will open it. folds is the case probe, replaceable so a layout no file
+// system here can make is still asked.
+func TrackedCacheFiles(root string, folds ...func(dir, name string) bool) TrackedAnswer {
+	probe := FoldsCase
+	if len(folds) > 0 && folds[0] != nil {
+		probe = folds[0]
+	}
+	R := fsx.GuardRoot(root)
+	spelled := filepath.Join(R, ".leji", "mounts")
+	located, ok := fsx.ResolvedUnderRoot(root, MountsDir(root))
+	if !ok {
+		located = ""
+	}
+	below := located != "" && located != R
+	// Git is handed no inherited location variable (runGitLimited), so the
+	// repository found here is the one git reads.
+	start := R
+	if below {
+		start = filepath.Dir(located)
+	}
+	top, ok := repositoryTop(start, R)
+	if !ok {
+		return TrackedAnswer{State: "none"}
+	}
+	outside := func(rel string) bool {
+		return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel)
+	}
+	parts := func(p string) ([]string, bool) {
+		rel, err := filepath.Rel(top, p)
+		if err != nil || outside(rel) {
+			return nil, false
+		}
+		if rel == "." {
+			return []string{}, true
+		}
+		return strings.Split(rel, string(filepath.Separator)), true
+	}
+	// The directories that may be asked whether they fold: the root's ancestors from
+	// the top down, the root, and the link-free location inside it. None is beneath a
+	// link.
+	probed := map[string]bool{}
+	for d := R; ; d = filepath.Dir(d) {
+		probed[d] = true
+		if _, in := parts(d); d == top || filepath.Dir(d) == d || !in {
+			break
+		}
+	}
+	if below {
+		for d := filepath.Dir(located); d != R && strings.HasPrefix(d, R); d = filepath.Dir(d) {
+			probed[d] = true
+		}
+	}
+	candidates := []string{located, spelled}
+	switch {
+	case located == "":
+		candidates = []string{spelled}
+	case located == R:
+		candidates = []string{spelled, R}
+	}
+	var queried [][]string
+	for i, q := range candidates {
+		if contains(candidates[:i], q) {
+			continue
+		}
+		if p, in := parts(q); in {
+			queried = append(queried, p)
+		}
+	}
+	// A component held by a directory that is not asked (one beneath a link) folds
+	// when any directory of the layer that was asked does.
+	type flag struct{ asked, folds bool }
+	flags := make([][]flag, len(queried))
+	inner := false
+	for n, q := range queried {
+		for i, name := range q {
+			holder := filepath.Join(append([]string{top}, q[:i]...)...)
+			f := flag{}
+			if probed[holder] {
+				f = flag{asked: true, folds: probe(holder, name)}
+			}
+			if rel, err := filepath.Rel(R, holder); f.folds && err == nil && !outside(rel) {
+				inner = true
+			}
+			flags[n] = append(flags[n], f)
+		}
+	}
+	resolved := make([][]bool, len(queried))
+	icase := false
+	for n, row := range flags {
+		for _, f := range row {
+			v := f.folds
+			if !f.asked {
+				v = inner
+			}
+			resolved[n] = append(resolved[n], v)
+			icase = icase || v
+		}
+	}
+	magic := ":(literal)"
+	if icase {
+		magic = ":(literal,icase)"
+	}
+	args := []string{"-C", top, "ls-files", "-z", "--"}
+	for _, q := range queried {
+		spec := strings.Join(q, "/")
+		if spec == "" {
+			spec = "."
+		}
+		args = append(args, magic+spec)
+	}
+	r := RunGit(args, "")
+	if !r.OK {
+		switch {
+		case r.Missing:
+			return TrackedAnswer{State: "none"}
+		case r.Overflowed:
+			return TrackedAnswer{State: "unknown", Cause: "git ls-files printed more than 64 MiB"}
+		case r.Code >= 0:
+			return TrackedAnswer{State: "unknown", Cause: fmt.Sprintf("git ls-files exited %d", r.Code)}
+		}
+		return TrackedAnswer{State: "unknown", Cause: "git ls-files did not finish"}
+	}
+	// The listing is filtered as the file system's bytes, as the queried components
+	// are, so a name that is not UTF-8 matches its listed form; only the path the
+	// refusal names is decoded for display.
+	first := ""
+	for _, listed := range strings.Split(string(r.Stdout), "\x00") {
+		if listed == "" {
+			continue
+		}
+		for n, q := range queried {
+			if KeptByFold(listed, q, resolved[n]) {
+				first = listed
+				break
+			}
+		}
+		if first != "" {
+			break
+		}
+	}
+	if first == "" {
+		return TrackedAnswer{State: "none"}
+	}
+	// Named from the layer root: the root's own prefix from the top is removed by its
+	// component count, so a prefix spelled in another case is removed too.
+	rootParts, in := parts(R)
+	if !in {
+		rel, _ := filepath.Rel(R, top)
+		named := strings.Join(append(strings.Split(rel, string(filepath.Separator)), first), "/")
+		return TrackedAnswer{State: "tracked", Path: decodeUTF8Replacing([]byte(named))}
+	}
+	listedParts := strings.Split(first, "/")
+	named := strings.Join(listedParts[min(len(rootParts), len(listedParts)):], "/")
+	return TrackedAnswer{State: "tracked", Path: decodeUTF8Replacing([]byte(named))}
+}
+
+// mountsTracked is the guard's answer: the caller's, when it already asked, else
+// asked now.
+func mountsTracked(root string, tracked ...bool) bool {
+	if len(tracked) > 0 {
+		return tracked[0]
+	}
+	return TrackedCacheFiles(root).State != "none"
+}
+
+// trackedOnce is the guard's answer for a whole operation, asked once, on first need.
+func trackedOnce(root string) func() bool {
+	var answer *bool
+	return func() bool {
+		if answer == nil {
+			v := mountsTracked(root)
+			answer = &v
+		}
+		return *answer
+	}
+}
+
+// TrackedMountsRefusal is the refusal for an answer other than none, or "": the one
+// place either sentence is written. answer is the caller's, when it already asked.
+func TrackedMountsRefusal(root string, answer ...TrackedAnswer) string {
+	a := TrackedAnswer{}
+	if len(answer) > 0 {
+		a = answer[0]
+	} else {
+		a = TrackedCacheFiles(root)
+	}
+	switch a.State {
+	case "tracked":
+		return "git-tracked files under .leji/mounts/ (" + a.Path + "); the cache is never committed"
+	case "unknown":
+		return "could not list git-tracked files under .leji/mounts/ (" + a.Cause + "); the cache is never committed"
+	}
+	return ""
 }
 
 // NowISO is the observation clock every mount surface stamps with: UTC, millisecond
@@ -1689,12 +2484,8 @@ func HydrateMounts(root string, m *manifest.Manifest, opts HydrateOptions) (Hydr
 		ignoreContext = lejiignore.NewContext()
 	}
 	reasons := map[string]string{}
-	tracked := TrackedCacheFiles(root)
-	if len(tracked) > 0 {
-		return HydrateResult{
-			Fatal:   fmt.Sprintf("git-tracked files under .leji/mounts/ (%s); the cache is never committed", tracked[0]),
-			Reasons: reasons,
-		}, nil
+	if fatal := TrackedMountsRefusal(root); fatal != "" {
+		return HydrateResult{Fatal: fatal, Reasons: reasons}, nil
 	}
 	var mounts []MountDecl
 	for _, mount := range declaredMounts(m) {
@@ -1757,11 +2548,11 @@ func HydrateMounts(root string, m *manifest.Manifest, opts HydrateOptions) (Hydr
 		}
 		key := CacheKeyFor(identity, mount.Pin)
 		cacheDir := filepath.Join(MountsDir(root), "cache", key)
-		if CacheEntryPublished(root, key) {
+		if CacheEntryPublished(root, key, false) {
 			outcomes = append(outcomes, outcome(HydrateOutcome{Name: mount.Name, Status: "cached", CacheKey: key}))
 			continue
 		}
-		src := FindObjectSource(root, mount, identity)
+		src := FindObjectSource(root, mount, identity, false)
 		if src.Ambiguous {
 			outcomes = append(outcomes, outcome(HydrateOutcome{
 				Name:   mount.Name,
@@ -1799,7 +2590,7 @@ func HydrateMounts(root string, m *manifest.Manifest, opts HydrateOptions) (Hydr
 			continue
 		}
 		cacheEntryDir := filepath.Dir(staging)
-		projected, err := ExtractProjection(src.Repo, mount.Pin, staging)
+		projected, err := ExtractProjection(src.Repo, mount.Pin, staging, src.Kind == "store")
 		if err != nil {
 			return HydrateResult{}, err
 		}
@@ -1854,7 +2645,7 @@ func HydrateMounts(root string, m *manifest.Manifest, opts HydrateOptions) (Hydr
 		metadata.encodeIndent(&buf, "", "  ")
 		buf.WriteByte('\n')
 		// The whole tree is extracted and validated before it is publishable.
-		status, detail, perr := publishCacheEntry(cacheEntryDir, staging, buf.Bytes())
+		status, detail, perr := publishCacheEntry(root, cacheEntryDir, staging, buf.Bytes())
 		if perr != nil {
 			return HydrateResult{}, perr
 		}
@@ -1887,24 +2678,31 @@ func contains(list []string, s string) bool {
 // store: every projected file's bytes and mode against the pinned tree. Returns
 // nil when a prerequisite for verifying is unavailable (no reachable object
 // store, an unresolvable pin, no writable temp dir), leaving the projection
-// unverified rather than judged; true/false otherwise. The error return carries
-// filesystem failures (TS exceptions).
-func VerifyProjection(root string, mount MountDecl) (*bool, error) {
+// unverified rather than judged; true/false otherwise. The projection and its sidecar
+// are read at the locations the walk from the root gives them: one the walk refuses
+// does not match, and neither does an entry of the projection that names another
+// location. The error return carries filesystem failures (TS exceptions). tracked is
+// the guard's answer when the caller already asked.
+func VerifyProjection(root string, mount MountDecl, tracked ...bool) (*bool, error) {
 	f := false
 	identity, idOK := NormalizeSource(mount.Source)
 	if !idOK {
 		return &f, nil
 	}
 	key := CacheKeyFor(identity, mount.Pin)
-	if !CacheEntryPublished(root, key) {
+	storeTracked := mountsTracked(root, tracked...)
+	if !CacheEntryPublished(root, key, storeTracked) {
 		return &f, nil
 	}
-	projDir := projectionDir(root, key)
-	src := FindObjectSource(root, mount, identity)
+	projDir, found := fsx.ResolvedUnderRoot(root, projectionDir(root, key))
+	if !found {
+		return &f, nil
+	}
+	src := FindObjectSource(root, mount, identity, storeTracked)
 	if src.Repo == "" {
 		return nil, nil
 	}
-	commitR := RunGit([]string{"-C", src.Repo, "rev-parse", mount.Pin + "^{commit}"}, "")
+	commitR := RunGit(append(GitRepoArgs(src.Repo, src.Kind == "store"), "rev-parse", mount.Pin+"^{commit}"), "")
 	if !commitR.OK {
 		return nil, nil
 	}
@@ -1921,7 +2719,7 @@ func VerifyProjection(root string, mount MountDecl) (*bool, error) {
 		return nil, nil
 	}
 	defer os.RemoveAll(staging)
-	projected, err := ExtractProjection(src.Repo, commit, staging)
+	projected, err := ExtractProjection(src.Repo, commit, staging, src.Kind == "store")
 	if err != nil {
 		return nil, err
 	}
@@ -1931,15 +2729,24 @@ func VerifyProjection(root string, mount MountDecl) (*bool, error) {
 	// The published entry carries two resolver files the pinned tree does not: the
 	// completion marker and the sidecar. Staging them too keeps the comparison a
 	// comparison of sibling content, rather than one that always finds two extras.
-	if err := os.WriteFile(completeMarker(staging), nil, 0o644); err != nil {
+	// A refusal means the published entry is one the resolver would not publish.
+	if written, err := writeResolverFile(staging, "complete", nil); err != nil {
 		return nil, err
+	} else if !written {
+		return &f, nil
 	}
-	sidecar, err := os.ReadFile(filepath.Join(projDir, "metadata.json"))
+	sidecarAt, found := fsx.ResolvedUnderRoot(root, filepath.Join(projectionDir(root, key), "metadata.json"))
+	if !found {
+		return &f, nil
+	}
+	sidecar, err := os.ReadFile(sidecarAt)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(staging, "metadata.json"), sidecar, 0o644); err != nil {
+	if written, err := writeResolverFile(staging, "metadata.json", sidecar); err != nil {
 		return nil, err
+	} else if !written {
+		return &f, nil
 	}
 	eq, err := treesEqual(staging, projDir)
 	if err != nil {
@@ -1947,6 +2754,15 @@ func VerifyProjection(root string, mount MountDecl) (*bool, error) {
 	}
 	return &eq, nil
 }
+
+// Every call the comparison makes on an entry goes through one of these, so a test
+// can type and record each; nothing else rebinds them.
+var (
+	entryLstat    = os.Lstat
+	entryReadlink = os.Readlink
+	entryReadFile = os.ReadFile
+	entryResolved = fsx.ResolvedUnderRoot
+)
 
 func treesEqual(a, b string) (bool, error) {
 	listA, err := walkAll(a, "")
@@ -1970,16 +2786,20 @@ func treesEqual(a, b string) (bool, error) {
 	for _, rel := range listA {
 		fa := filepath.Join(a, filepath.FromSlash(rel))
 		fb := filepath.Join(b, filepath.FromSlash(rel))
-		sa, err := os.Lstat(fa)
+		sa, err := entryLstat(fa)
 		if err != nil {
 			return false, err
 		}
-		sb, err := os.Lstat(fb)
+		sb, err := entryLstat(fb)
 		if err != nil {
 			return false, err
 		}
-		aLink := sa.Mode()&os.ModeSymlink != 0
-		bLink := sb.Mode()&os.ModeSymlink != 0
+		kb := entryKind(b, fb, sb)
+		if kb == entryElsewhere {
+			return false, nil
+		}
+		aLink := entryKind(a, fa, sa) == entryLink
+		bLink := kb == entryLink
 		if aLink != bLink {
 			return false, nil
 		}
@@ -1988,11 +2808,11 @@ func treesEqual(a, b string) (bool, error) {
 			// raw bytes in a Go string, so this comparison is already byte-exact. The
 			// Node port compared decoded strings, where two targets differing in bytes
 			// both decode through U+FFFD and a tampered link verified.
-			ta, err := os.Readlink(fa)
+			ta, err := entryReadlink(fa)
 			if err != nil {
 				return false, err
 			}
-			tb, err := os.Readlink(fb)
+			tb, err := entryReadlink(fb)
 			if err != nil {
 				return false, err
 			}
@@ -2004,11 +2824,11 @@ func treesEqual(a, b string) (bool, error) {
 		if sa.Mode().Perm() != sb.Mode().Perm() {
 			return false, nil
 		}
-		ba, err := os.ReadFile(fa)
+		ba, err := entryReadFile(fa)
 		if err != nil {
 			return false, err
 		}
-		bb, err := os.ReadFile(fb)
+		bb, err := entryReadFile(fb)
 		if err != nil {
 			return false, err
 		}
@@ -2017,6 +2837,42 @@ func treesEqual(a, b string) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// entryType is how the comparison types one entry, without following it.
+type entryType int
+
+const (
+	entryFile entryType = iota
+	entryDir
+	entryLink
+	entryElsewhere
+)
+
+// entryKind types one entry of the tree at base without following it. A symbolic link
+// is a link. On Windows the toolchain gives a junction, and every other reparse point
+// that is a name surrogate, ModeIrregular: one os.Readlink reads is a junction, which
+// is a link; any other is handed to the containment walk from base, whose classifier
+// refuses a reparse point that names another location and presents any other as the
+// file it is. ModeIrregular occurs only for a Windows reparse point, so on POSIX the
+// walk is never called here.
+func entryKind(base, p string, info os.FileInfo) entryType {
+	mode := info.Mode()
+	switch {
+	case mode&os.ModeSymlink != 0:
+		return entryLink
+	case mode&os.ModeIrregular != 0:
+		if _, err := entryReadlink(p); err == nil {
+			return entryLink
+		}
+		if _, ok := entryResolved(base, p); !ok {
+			return entryElsewhere
+		}
+		return entryFile
+	case info.IsDir():
+		return entryDir
+	}
+	return entryFile
 }
 
 func walkAll(dir, prefix string) ([]string, error) {
@@ -2036,7 +2892,7 @@ func walkAll(dir, prefix string) ([]string, error) {
 		if prefix != "" {
 			rel = prefix + "/" + name
 		}
-		st, err := os.Lstat(abs)
+		st, err := entryLstat(abs)
 		if err != nil {
 			return nil, err
 		}
@@ -2082,10 +2938,11 @@ func LocateMount(root string, m *manifest.Manifest, name string) (LocateResult, 
 	}
 	key := CacheKeyFor(identity, mount.Pin)
 	projDir := projectionDir(root, key)
-	present := CacheEntryPublished(root, key)
+	tracked := mountsTracked(root)
+	present := CacheEntryPublished(root, key, tracked)
 	verified := false
 	if present {
-		v, err := VerifyProjection(root, *mount)
+		v, err := VerifyProjection(root, *mount, tracked)
 		if err != nil {
 			return LocateResult{}, err
 		}
@@ -2129,7 +2986,8 @@ type ComparisonSelection struct {
 // TipOid is the single witness snapshot for the whole operation. `status` reports
 // from it and `update-pin` targets, counts and gates from it, so no caller can end
 // up describing two different commits by re-reading a ref that moved in between.
-func SelectComparison(root string, mount MountDecl, effectiveRef string) ComparisonSelection {
+// tracked is the guard's answer when the caller already asked.
+func SelectComparison(root string, mount MountDecl, effectiveRef string, tracked ...bool) ComparisonSelection {
 	identity, idOK := NormalizeSource(mount.Source)
 	if !idOK {
 		return ComparisonSelection{Reason: "mount-source-unnormalizable"}
@@ -2138,10 +2996,14 @@ func SelectComparison(root string, mount MountDecl, effectiveRef string) Compari
 		return ComparisonSelection{Reason: "mount-tracking-ref-invalid"}
 	}
 	// Row 1: the managed store holds the pin and the resolver's own witness.
-	store := storeDir(root, identity)
+	storeTracked := mountsTracked(root, tracked...)
+	store, storeFound := "", false
+	if !storeTracked {
+		store, storeFound = storeLocation(root, identity)
+	}
 	managedTip := ""
-	if isGitRepo(store) && hasCommit(store, mount.Pin) {
-		managedTip = revOid(store, WitnessRefFor(identity, effectiveRef))
+	if storeFound && isStoreRepo(store) && hasCommit(store, mount.Pin, true) {
+		managedTip = revOid(store, WitnessRefFor(identity, effectiveRef), true)
 	}
 	// Row 2: the first pin-holding source that also resolves the ref itself. A
 	// candidate holding only the pin is passed over, never allowed to mask a
@@ -2149,14 +3011,14 @@ func SelectComparison(root string, mount MountDecl, effectiveRef string) Compari
 	var candidates []ObjectSource
 	ambiguous := false
 	if managedTip == "" {
-		candidates, ambiguous = ObjectSourceCandidates(root, mount, identity)
+		candidates, ambiguous = ObjectSourceCandidates(root, mount, identity, storeTracked)
 	}
 	selectedRepo, selectedKind, tipOid := "", "", ""
 	if managedTip != "" {
 		selectedRepo, selectedKind, tipOid = store, "store", managedTip
 	}
 	for _, candidate := range candidates {
-		if tip := revOid(candidate.Repo, effectiveRef); tip != "" {
+		if tip := revOid(candidate.Repo, effectiveRef, candidate.Kind == "store"); tip != "" {
 			selectedRepo, selectedKind, tipOid = candidate.Repo, candidate.Kind, tip
 			break
 		}
@@ -2205,14 +3067,15 @@ type PinComparison struct {
 // repository. Shared by `status`, which reports it, and `update-pin`, which
 // additionally gates on it, so the two can never describe the same pair of commits
 // differently.
-func ComparePins(repo, pin, tipOid string) PinComparison {
+func ComparePins(repo, pin, tipOid string, managedStore ...bool) PinComparison {
+	managed := len(managedStore) > 0 && managedStore[0]
 	incomplete := PinComparison{Reason: "mount-ancestry-incomplete"}
-	behind, behindOK := countRange(repo, pin, tipOid)
-	ahead, aheadOK := countRange(repo, tipOid, pin)
+	behind, behindOK := countRange(repo, pin, tipOid, managed)
+	ahead, aheadOK := countRange(repo, tipOid, pin, managed)
 	if !behindOK || !aheadOK {
 		return incomplete
 	}
-	shallow := RunGit([]string{"-C", repo, "rev-parse", "--is-shallow-repository"}, "")
+	shallow := RunGit(append(GitRepoArgs(repo, managed), "rev-parse", "--is-shallow-repository"), "")
 	ancestryComplete := shallow.OK && strings.TrimSpace(string(shallow.Stdout)) == "false"
 	// Both counts positive is either divergence or two unrelated histories, and
 	// only a merge base tells them apart. Exit 1 is the answer "no merge base";
@@ -2221,7 +3084,7 @@ func ComparePins(repo, pin, tipOid string) PinComparison {
 	// is a claim only complete ancestry makes.
 	disjoint := false
 	if behind > 0 && ahead > 0 {
-		mergeBase := RunGit([]string{"-C", repo, "merge-base", pin, tipOid}, "")
+		mergeBase := RunGit(append(GitRepoArgs(repo, managed), "merge-base", pin, tipOid), "")
 		if !mergeBase.OK && mergeBase.Code != 1 {
 			return incomplete
 		}
@@ -2284,6 +3147,7 @@ func MountStatus(root string, m *manifest.Manifest, opts StatusOptions) ([]Statu
 	// Go's string comparison is UTF-8 byte order: the one comparator every ordered
 	// canonical surface uses across the three SDKs.
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	tracked := trackedOnce(root)
 	var out []StatusResult
 	for _, mount := range sorted {
 		identity, idOK := NormalizeSource(mount.Source)
@@ -2297,10 +3161,10 @@ func MountStatus(root string, m *manifest.Manifest, opts StatusOptions) ([]Statu
 			tr := mount.TrackingRef
 			trackingRefPtr = &tr
 		}
-		present := idOK && CacheEntryPublished(root, CacheKeyFor(identity, mount.Pin))
+		present := idOK && CacheEntryPublished(root, CacheKeyFor(identity, mount.Pin), tracked())
 		var verified *bool
 		if opts.CheckIntegrity && present {
-			v, err := VerifyProjection(root, mount)
+			v, err := VerifyProjection(root, mount, tracked())
 			if err != nil {
 				return nil, err
 			}
@@ -2339,13 +3203,13 @@ func MountStatus(root string, m *manifest.Manifest, opts StatusOptions) ([]Statu
 			out = append(out, unknown("mount-tracking-ref-invalid", nil, nil))
 			continue
 		}
-		selection := SelectComparison(root, mount, mount.TrackingRef)
+		selection := SelectComparison(root, mount, mount.TrackingRef, tracked())
 		if selection.Reason != "" {
 			out = append(out, unknown(selection.Reason, nil, nil))
 			continue
 		}
 		cr, wp := selection.ComparisonRepository, selection.WitnessProvenance
-		comparison := ComparePins(selection.Repo, mount.Pin, selection.TipOid)
+		comparison := ComparePins(selection.Repo, mount.Pin, selection.TipOid, selection.ComparisonRepository == "managed-store")
 		if comparison.Reason != "" {
 			out = append(out, unknown(comparison.Reason, &cr, &wp))
 			continue
@@ -2369,8 +3233,8 @@ func MountStatus(root string, m *manifest.Manifest, opts StatusOptions) ([]Statu
 
 // countRange counts commits in from..to; ok is false when the range cannot be
 // counted (missing objects).
-func countRange(repo, from, to string) (int, bool) {
-	r := RunGit([]string{"-C", repo, "rev-list", "--count", from + ".." + to}, "")
+func countRange(repo, from, to string, managedStore bool) (int, bool) {
+	r := RunGit(append(GitRepoArgs(repo, managedStore), "rev-list", "--count", from+".."+to), "")
 	if !r.OK {
 		return 0, false
 	}
@@ -2428,6 +3292,9 @@ func CheckPinReachability(root string, mount MountDecl, ignoreContext ...*lejiig
 	tip := strings.Split(line, "\t")[0]
 	// Establish ancestry in the resolver store: fetch the witness ref (full history,
 	// no promisor state), then ask whether the pin is an ancestor of its tip.
+	if mountsTracked(root) {
+		return ReachabilityResult{State: "unknown", WitnessRef: &witnessRef, Detail: "the managed store could not be initialized"}, nil
+	}
 	store, established, err := establishMountsDir(root, filepath.Join(MountsDir(root), "store", Sha256Hex(identity)), lejiignore.From(ignoreContext...))
 	if err != nil {
 		return ReachabilityResult{}, err
@@ -2435,22 +3302,19 @@ func CheckPinReachability(root string, mount MountDecl, ignoreContext ...*lejiig
 	if !established {
 		return ReachabilityResult{State: "unknown", WitnessRef: &witnessRef, Detail: "the managed store could not be initialized"}, nil
 	}
-	if !isGitRepo(store) {
-		init := RunGit([]string{"init", "--bare", "-q", store}, "")
-		if !init.OK {
-			return ReachabilityResult{State: "unknown", WitnessRef: &witnessRef, Detail: "the managed store could not be initialized"}, nil
-		}
+	if !ensureStoreRepo(store) {
+		return ReachabilityResult{State: "unknown", WitnessRef: &witnessRef, Detail: "the managed store could not be initialized"}, nil
 	}
-	fetch := RunGit([]string{"-C", store, "-c", "fetch.recurseSubmodules=no", "fetch", "-q", mount.Source, witnessRef}, "")
+	fetch := RunGit(append(GitRepoArgs(store, true), "-c", "fetch.recurseSubmodules=no", "fetch", "-q", mount.Source, witnessRef), "")
 	if !fetch.OK {
 		return ReachabilityResult{State: "unknown", WitnessRef: &witnessRef, Detail: "the witness ref could not be fetched from the source"}, nil
 	}
-	anc := RunGit([]string{"-C", store, "merge-base", "--is-ancestor", mount.Pin, tip}, "")
+	anc := RunGit(append(GitRepoArgs(store, true), "merge-base", "--is-ancestor", mount.Pin, tip), "")
 	if anc.OK {
 		return ReachabilityResult{State: "reachable", WitnessRef: &witnessRef}, nil
 	}
 	// is-ancestor distinguishes "no" (exit 1) from "cannot answer" (missing objects).
-	if !hasCommit(store, mount.Pin) {
+	if !hasCommit(store, mount.Pin, true) {
 		return ReachabilityResult{State: "unreachable", WitnessRef: &witnessRef, Detail: "the pin is not in the history advertised by the source"}, nil
 	}
 	return ReachabilityResult{State: "unreachable", WitnessRef: &witnessRef, Detail: "the pin is not an ancestor of " + witnessRef}, nil
@@ -2474,6 +3338,7 @@ type EnforcementFinding struct {
 // The error return carries filesystem failures (TS exceptions).
 func FederationEnforcement(root string, m *manifest.Manifest, mode string, taskMountNames map[string]bool) ([]EnforcementFinding, error) {
 	var out []EnforcementFinding
+	tracked := trackedOnce(root)
 	for _, mount := range declaredMounts(m) {
 		if mode == "required" && (taskMountNames == nil || !taskMountNames[mount.Name]) {
 			continue
@@ -2482,7 +3347,7 @@ func FederationEnforcement(root string, m *manifest.Manifest, mode string, taskM
 		if !idOK {
 			continue // declaration errors are ordinary validation's
 		}
-		if !CacheEntryPublished(root, CacheKeyFor(identity, mount.Pin)) {
+		if !CacheEntryPublished(root, CacheKeyFor(identity, mount.Pin), tracked()) {
 			requiredBy := "by --federation=available"
 			if mode == "required" {
 				requiredBy = "by this task"
@@ -2495,7 +3360,7 @@ func FederationEnforcement(root string, m *manifest.Manifest, mode string, taskM
 			})
 			continue
 		}
-		verified, err := VerifyProjection(root, mount)
+		verified, err := VerifyProjection(root, mount, tracked())
 		if err != nil {
 			return nil, err
 		}
@@ -2519,14 +3384,16 @@ func FederationEnforcement(root string, m *manifest.Manifest, mode string, taskM
 // is not materialized here. The cache key is derived from the declaration itself,
 // so there is no state file to read and nothing to fall out of step with the
 // manifest; a projection counts only when it carries its completion marker, since
-// a directory without one is an entry that was never published.
-func ProjectionDir(root, source, pin string) string {
+// a directory without one is an entry that was never published. A cache the
+// repository tracks, or whose tracking git cannot list, is not this machine's:
+// tracked is that answer when the caller already has it.
+func ProjectionDir(root, source, pin string, tracked ...bool) string {
 	identity, ok := NormalizeSource(source)
 	if !ok {
 		return ""
 	}
 	key := CacheKeyFor(identity, pin)
-	if !CacheEntryPublished(root, key) {
+	if !CacheEntryPublished(root, key, tracked...) {
 		return ""
 	}
 	return projectionDir(root, key)

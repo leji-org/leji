@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { validateLayer } from '../dist/index.js';
 import { copyTree } from './helpers/copytree.ts';
@@ -10,10 +10,17 @@ import { copyTree } from './helpers/copytree.ts';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const minimal = path.join(repoRoot, 'fixtures', 'valid-minimal-core');
 
+const temps: string[] = [];
+
+after(() => {
+   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
+});
+
 /** A copy of the minimal core fixture whose decision records are replaced by the
  * given (filename -> frontmatter-fields) map. Returns the layer root. */
 function layerWithDecisions(records: Record<string, string>): string {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-sup-'));
+   temps.push(dir);
    copyTree(minimal, dir);
    const decisions = path.join(dir, 'docs', 'decisions');
    for (const f of fs.readdirSync(decisions)) fs.rmSync(path.join(decisions, f));

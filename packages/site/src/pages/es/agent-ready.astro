@@ -18,7 +18,7 @@ import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 // It carries its own role="img", <title> and aria-label, so it needs no wrapper.
 import badgeSvg from '../../../../../fixtures/badge/governed.svg?raw';
 
-const source = '5c8c494965adf111b26a09a4971295b119166e0a';
+const source = '21c72ef17a7325687499be3caccfef2a7d2eeb9c';
 const strings = translationStrings('es');
 
 // The badge markdown exactly as `leji badge` prints it, for one level, so the
@@ -86,8 +86,8 @@ const badgeLine = '[![Leji 1.0 · governed · self-attested](leji-badge.svg)](ht
                      Antes de lanzarlo, <code>leji start</code> mostró un bloque de preparación para este clon: si la CLI
                      de Leji declarada por el repositorio está disponible en la versión que necesita la línea de especificación
                      de la capa, si el servidor MCP está registrado para el host que eligió, si hay un{' '}
-                     <code>.mcp.json</code> compartido confirmado, y si el hook de pre-commit está instalado. Cada carencia
-                     se notifica junto con el comando para resolverla, pero ninguna impide continuar.
+                     <code>.mcp.json</code> compartido como archivo en la raíz del repositorio, y si el hook de pre-commit
+                     está instalado. Cada carencia se notifica junto con el comando para resolverla, pero ninguna impide continuar.
                   </li>
                   <li>
                      Comprobar la capa en sí es otra cosa: <code>leji validate</code> para los esquemas y las reglas de lint,{

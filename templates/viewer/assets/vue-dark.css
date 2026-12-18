@@ -14,11 +14,13 @@
 
 :root {
   color-scheme: dark;
-  --leji-link: #70d8c2; /* fixed in dark: the layer's accent colors no text here */
+  --leji-link: #70d8c2; /* the dark link tone of a context layer that sets no primary */
+  --leji-mark: #70d8c2; /* the powered-by link: Leji's mint whatever the context layer's tones */
   --leji-deep: #70d8c2;
   --leji-accent: #70d8c2;
   --leji-page: #131a19;
   --leji-paper: #1b2422;
+  --leji-heading: #f2f4f3;
   --leji-text: #f2f4f3;
   --leji-text-body: #c5ccca;
   --leji-text-muted: #8f9997; /* clears AA at any size on the dark grounds */

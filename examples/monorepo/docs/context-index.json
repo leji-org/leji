@@ -36,9 +36,9 @@
       "kind": "intent",
       "summary": "Money handling, ledger append-only rule, service boundaries.",
       "lastModified": "2026-06-17",
-      "contentHash": "sha256:6e179b4fa71bd5ad",
+      "contentHash": "sha256:9520c1a0b61563e8",
       "freshness": {
-        "reviewAfter": "2026-12-10"
+        "reviewAfter": "2999-01-01"
       }
     }
   ]

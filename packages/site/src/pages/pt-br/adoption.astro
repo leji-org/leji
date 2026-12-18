@@ -3,19 +3,12 @@
 // the page of record; `source` is its git blob sha at the revision this translation
 // follows.
 //
-// Two things differ from the English page, both forced by what a locale may own.
-// The layout is `Doc.astro`'s, written out here because that layout takes no `lang`
-// and a translated page has to declare its own. And the prose is held here rather
-// than read from a collection: the `adoption` collection is the repository's single
-// English source (`adoption/README.md`), and a translation of it is site content that
-// belongs to this locale. It goes through the same markdown pipeline, and it keeps
-// the English section ids the rest of the site links to.
+// The prose is held here rather than read from a collection: the `adoption` collection
+// is the repository's single English source (`adoption/README.md`), and a translation of
+// it is site content that belongs to this locale. It goes through the same markdown
+// pipeline, and it keeps the English section ids the rest of the site links to.
 import { createSatteriMarkdownProcessor } from '@astrojs/markdown-satteri';
-import Base from '../../layouts/Base.astro';
-import SiteHeader from '../../components/SiteHeader.astro';
-import SiteFooter from '../../components/SiteFooter.astro';
-import SectionNav from '../../components/SectionNav.astro';
-import PageHeader from '../../components/PageHeader.astro';
+import Doc from '../../layouts/Doc.astro';
 import TranslationNote from '../../components/TranslationNote.astro';
 import { translationStrings } from '../../data/i18n';
 import { markdownRenderOptions } from '../../markdown-options';
@@ -63,7 +56,7 @@ Traga também o seu histórico de decisões. Um diretório de ADR existente se i
 
 Em seguida, conecte a descoberta. Por decisão de projeto, adotar sobre um \`CLAUDE.md\`, \`GEMINI.md\`, \`.cursor/rules\` ou \`AGENTS.md\` existente não altera esse arquivo. Isso significa que a adoção ainda é um rascunho: o ponto de entrada antigo ainda não redireciona, \`leji validate\` reporta \`vendor-adapter-redirect\`, e \`leji conformance\` verifica \`none\` diante do \`core\` declarado.
 
-\`leji adopt --wire-adapters\` migra esse conteúdo para a camada de contexto e substitui o ponto de entrada por: \`Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository.\` A validação pode então passar em \`core\`.
+\`leji adopt --wire-adapters\` migra esse conteúdo para a camada de contexto e substitui o ponto de entrada por: \`Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\` A validação pode então passar em \`core\`.
 
 \`AGENTS.md\` é o adaptador portátil, lido nativamente por muitos hosts. Quando ele não existe, \`init\` e \`adopt\` criam um arquivo que contém apenas o ponteiro; \`--no-agents\` ignora essa criação. Pontos de entrada de um único fornecedor nunca são criados.
 
@@ -194,22 +187,13 @@ const processor = await createSatteriMarkdownProcessor(markdownRenderOptions);
 const html = (await processor.render(body)).code;
 ---
 
-<Base
+<Doc
    lang="pt-br"
+   kind="guide"
    title="Guia de adoção · Leji"
    description="Como adotar Leji em um monorepo, em uma organização multirrepo ou ao lado de um repositório de contexto existente, sem mover os documentos que você já tem."
 >
-   <SiteHeader />
-   <div class="wrap">
-      <div class="doc-shell">
-         <SectionNav current="/adoption/" />
-         <main id="content" class="prose">
-            <PageHeader kind="guide" />
-            <h1>Guia de adoção</h1>
-            <TranslationNote strings={strings.note} href="/adoption/" />
-            <Fragment set:html={html} />
-         </main>
-      </div>
-   </div>
-   <SiteFooter />
-</Base>
+   <h1>Guia de adoção</h1>
+   <TranslationNote strings={strings.note} href="/adoption/" />
+   <Fragment set:html={html} />
+</Doc>

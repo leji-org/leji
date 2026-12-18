@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import { type Finding, finding, sortFindings } from '../lib/findings.js';
-import { isDir, resolvedPath, resolvedWithinRoot, verifiedTargetRead, writeFileGuarded } from '../lib/fsx.js';
+import { guardRoot, guardedWrite, isDir, resolvedUnderRoot, verifiedTargetRead, writeFileGuarded } from '../lib/fsx.js';
 import { writableTarget } from '../lib/layout.js';
 import { type ConformanceLevel, CONFORMANCE_LEVELS } from '../lib/manifest.js';
 import { conformanceReport } from './conformance.js';
@@ -104,12 +104,13 @@ export function badgeMarkdown(level: ConformanceLevel, out: string): string {
 }
 
 /** Every canonical badge of this contract, which is exactly what an existing file
- * is recognized against: its own bytes, and no marker, sidecar, or state. */
+ * is recognized against: its own bytes with CRLF read as LF, and no marker, sidecar,
+ * or state. */
 const CANONICAL_BADGES: readonly string[] = CONFORMANCE_LEVELS.map(renderBadge);
 
 /** What the run did to the target file: `wrote` it (absent), left it `unchanged`
- * (it already held these exact bytes), or `overwrote` another canonical badge of
- * this contract, which is how a level change regenerates. */
+ * (it already held these bytes, with CRLF read as LF), or `overwrote` another
+ * canonical badge of this contract, which is how a level change regenerates. */
 export type BadgeAction = 'wrote' | 'unchanged' | 'overwrote';
 
 /** One `leji badge` run, in the shape the caller renders in either channel. A
@@ -150,18 +151,23 @@ function canonicalOut(out: string): string {
 
 /**
  * The `--out` check, run at argument parsing and BEFORE conformance: the syntax
- * rule above, then containment of the RESOLVED path: inside the repository, never
- * under `.leji/` at any depth (that tree is the tool's own domain and the badge is
- * user content), and not a directory. Returns the usage-error text on a rejection,
- * else the canonical relative path and the resolved absolute one.
+ * rule above, then containment of the RESOLVED path, walked from the root: inside the
+ * repository, never under `.leji/` at any depth (that tree is the tool's own domain
+ * and the badge is user content), and not a directory. A walk that leaves the root or
+ * cannot settle has no location; the guarded write, handed the same root and path,
+ * says which of the two it was, its operation never running. Returns the usage-error
+ * text on a rejection, else the canonical relative path and the resolved absolute one.
  */
 function checkOut(rootAbs: string, out: string): { error: string } | { rel: string; abs: string } {
    if (!acceptedOutSyntax(out)) return { error: `${OUT_RULE} (got "${out}")` };
    const rel = canonicalOut(out);
    const abs = path.resolve(rootAbs, rel);
-   const resolved = resolvedPath(abs);
-   if (resolved === null) return { error: `--out "${rel}" cannot be resolved (permission or I/O error)` };
-   if (!resolvedWithinRoot(rootAbs, abs)) return { error: `--out "${rel}" must resolve inside the repository` };
+   const resolved = resolvedUnderRoot(rootAbs, abs);
+   if (resolved === null) {
+      return guardedWrite(rootAbs, abs, null, () => {}).outsideRoot === true
+         ? { error: `--out "${rel}" must resolve inside the repository` }
+         : { error: `--out "${rel}" cannot be resolved (permission or I/O error)` };
+   }
    // No own role: the badge has no legitimate `.leji/` landing at any depth.
    const verdict = writableTarget(rootAbs, resolved, null);
    if (!verdict.ok) {
@@ -179,7 +185,7 @@ function checkOut(rootAbs: string, out: string): { error: string } | { rel: stri
  * the action.
  */
 export function badgeRun(root: string, out: string = DEFAULT_BADGE_OUT): BadgeResult {
-   const rootAbs = resolvedPath(path.resolve(root)) ?? path.resolve(root);
+   const rootAbs = guardRoot(root);
    const checked = checkOut(rootAbs, out);
    const empty: BadgeResult = {
       out: null,
@@ -246,7 +252,9 @@ export function badgeRun(root: string, out: string = DEFAULT_BADGE_OUT): BadgeRe
    // resolving nowhere) is a refusal rather than an absent target written through.
    const read = verifiedTargetRead(rootAbs, checked.abs, null);
    if (read.status === 'refused') return refuseTarget();
-   const existing = read.status === 'regular' ? read.bytes.toString('utf8') : null;
+   // Read with each CRLF as LF: a checkout that converts line endings hands the badge
+   // back with CRLF, and it is still that badge. A CR with no LF after it stays.
+   const existing = read.status === 'regular' ? read.bytes.toString('utf8').replaceAll('\r\n', '\n') : null;
    if (existing !== null && !CANONICAL_BADGES.includes(existing)) {
       return {
          ...empty,

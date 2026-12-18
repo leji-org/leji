@@ -7,20 +7,22 @@
    "type": "module",
    "scripts": {
       "dev": "ASTRO_DEV_BACKGROUND=1 astro dev",
-      "build": "node ../../scripts/site-i18n-drift.ts && astro build",
+      "build": "node ../../scripts/site-i18n-drift.ts && astro build && node ../../scripts/site-inline-gap.ts && node ../../scripts/site-cjk-spacing.ts && node ../../scripts/site-anchors.ts",
       "preview": "astro preview",
       "test": "node --test test/*.test.ts"
    },
    "dependencies": {
-      "@astrojs/markdown-satteri": "0.3.2",
-      "@astrojs/sitemap": "3.7.3",
-      "@fontsource-variable/fraunces": "5.2.9",
-      "@fontsource-variable/source-serif-4": "5.2.9",
-      "@fontsource/ibm-plex-mono": "5.2.7",
-      "@fontsource/source-sans-pro": "5.3.0",
-      "astro": "7.3.2"
+      "@astrojs/markdown-satteri": "0.4.10",
+      "@astrojs/sitemap": "3.7.7",
+      "@fontsource-variable/fraunces": "5.3.1",
+      "@fontsource-variable/source-serif-4": "5.3.2",
+      "@fontsource/ibm-plex-mono": "5.3.2",
+      "@fontsource/source-sans-pro": "5.3.1",
+      "astro": "7.4.14"
    },
    "devDependencies": {
-      "ajv": "8.20.0"
+      "@astrojs/compiler-rs": "0.5.3",
+      "ajv": "8.20.0",
+      "entities": "4.5.0"
    }
 }

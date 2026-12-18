@@ -6,28 +6,35 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
+import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
-from typing import Optional
+from types import SimpleNamespace
 
 import pytest
 
+from leji import init_cmd
 from leji.detect import DetectedHost
 from leji.ecosystem import detect_ecosystem
 from leji.init_cmd import (
     HandoffIO,
-    _capture_run,
     LaunchResult,
     RunOptions,
     StartHost,
+    _capture_run,
+    _default_handoff_io,
     ensure_local_hook,
     hook_status,
+    resolve_start_host,
 )
 from leji.preflight import (
     Check,
-    _node_bin_dir,
     PreflightResult,
+    _node_bin_dir,
+    _shell_quote,
     check_document,
     color_decision,
     offer_preflight_fixes,
@@ -76,9 +83,7 @@ def git_layer(tmp_path: Path, name: str = "repo") -> str:
     dir_path = tmp_path / name
     (dir_path / "docs").mkdir(parents=True)
     (dir_path / "docs" / "boot-profile.md").write_text("# boot\n")
-    run = lambda *a: subprocess.run(  # noqa: E731
-        ["git", *a], cwd=str(dir_path), check=True, capture_output=True
-    )
+    run = lambda *a: subprocess.run(["git", *a], cwd=str(dir_path), check=True, capture_output=True)
     run("init", "-q")
     run("add", "-A")
     run("-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-qm", "seed")
@@ -86,11 +91,11 @@ def git_layer(tmp_path: Path, name: str = "repo") -> str:
 
 
 def probe_io(
-    results: Optional[list[LaunchResult]] = None, answers: Optional[list[str]] = None
-) -> tuple[HandoffIO, list[tuple[str, list[str], Optional[str], RunOptions]], list[str]]:
+    results: list[LaunchResult] | None = None, answers: list[str] | None = None
+) -> tuple[HandoffIO, list[tuple[str, list[str], str | None, RunOptions]], list[str]]:
     """A scripted IO: ``results`` answers each run in order (the last one repeats), and
     every call is recorded so a probe's argv, cwd and bounds can be asserted."""
-    runs: list[tuple[str, list[str], Optional[str], RunOptions]] = []
+    runs: list[tuple[str, list[str], str | None, RunOptions]] = []
     questions: list[str] = []
     scripted = results if results else [LaunchResult(started=True, stdout="1.4.0\n")]
     replies = list(answers or ["y"])
@@ -102,7 +107,7 @@ def probe_io(
     def launch(*_args: object, **_kwargs: object) -> LaunchResult:
         raise AssertionError("the preflight never launches")
 
-    def run(bin_name: str, args: list[str], cwd: Optional[str], opts: RunOptions) -> LaunchResult:
+    def run(bin_name: str, args: list[str], cwd: str | None, opts: RunOptions) -> LaunchResult:
         runs.append((bin_name, args, cwd, opts))
         idx = len(runs) - 1
         return scripted[idx] if idx < len(scripted) else scripted[-1]
@@ -113,8 +118,8 @@ def probe_io(
 def preflight(
     root: str,
     io: HandoffIO,
-    host_sel: Optional[StartHost] = None,
-    detected: Optional[list[DetectedHost]] = None,
+    host_sel: StartHost | None = None,
+    detected: list[DetectedHost] | None = None,
 ) -> PreflightResult:
     return run_preflight(root, MANIFEST, host_sel, detected or [], detect_ecosystem(root), io)
 
@@ -179,7 +184,8 @@ def test_hook_status_global_hooks_path_is_external_and_report_only(tmp_path: Pat
     io, _runs, _q = probe_io()
     hook = row(preflight(root, io), "hook")
     assert hook.status == "missing"
-    assert "leji pre-commit (managed)" in "\n".join(hook.fix or [])
+    assert (hook.fix or [""])[0] == "# >>> leji hooks (managed) >>>", "the block is the fix"
+    assert "#!/bin/sh" not in "\n".join(hook.fix or []), "the block, not a whole hook file"
     assert not (outside / "pre-commit").exists(), "nothing was written there"
 
 
@@ -199,7 +205,8 @@ def test_hook_status_linked_worktree_resolves_shared_hooks_dir_as_personal(
     hook = row(result, "hook")
     assert hook.status == "missing"
     assert "hooks dir is outside this worktree" in hook.detail
-    assert hook.fix is not None and "# leji pre-commit (managed)" in "\n".join(hook.fix)
+    assert (hook.fix or [""])[0] == "# >>> leji hooks (managed) >>>", "the block is the fix"
+    assert "#!/bin/sh" not in "\n".join(hook.fix or []), "the block, not a whole hook file"
     offer_preflight_fixes(wt, None, result, ["leji"], True, io)
     assert questions == [], "a target outside the worktree is never offered"
     assert not (Path(main) / ".git" / "hooks" / "pre-commit").exists()
@@ -208,6 +215,117 @@ def test_hook_status_linked_worktree_resolves_shared_hooks_dir_as_personal(
 def test_hook_status_non_repository_is_no_git(tmp_path: Path) -> None:
     s = hook_status(str(tmp_path), ["leji"])
     assert (s.ownership, s.path) == ("no-git", "")
+
+
+# --- hook_status: what stands in a pre-commit that already exists -------------------
+# Mirrors the same group in preflight.test.ts.
+
+# The block for the plain `leji` on PATH, from its committed golden.
+BLOCK = (
+    Path(__file__).resolve().parents[3] / "fixtures" / "ci-goldens" / "husky-fallback.sh"
+).read_text(encoding="utf-8")
+PYTHON_HOOK = '#!/usr/bin/env python3\nprint("mine")\n'
+
+
+def layer_with_hook(tmp_path: Path, rel: str, body: str, hooks_path: str | None = None) -> str:
+    """A layer whose pre-commit at ``rel`` holds ``body``, with ``core.hooksPath`` set when given."""
+    root = git_layer(tmp_path)
+    if hooks_path is not None:
+        git_config(root, "core.hooksPath", hooks_path)
+    target = Path(root) / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(body, encoding="utf-8")
+    target.chmod(0o755)
+    return root
+
+
+def test_hook_status_hook_carrying_the_block_reads_current(tmp_path: Path) -> None:
+    for i, (rel, hooks_path) in enumerate(
+        [("githooks/pre-commit", "githooks"), (".git/hooks/pre-commit", None)]
+    ):
+        root = layer_with_hook(
+            tmp_path / str(i), rel, f"#!/bin/sh\n{BLOCK}\necho mine\n", hooks_path
+        )
+        s = hook_status(root, ["leji"])
+        assert (s.state, s.managed, s.non_shell) == ("current", "block", False), rel
+        io, _runs, _q = probe_io()
+        assert row(preflight(root, io), "hook").status == "ok", rel
+
+
+def test_hook_status_gates_without_the_block_read_foreign(tmp_path: Path) -> None:
+    gates = "#!/bin/sh\n'leji' validate || exit 1\n'leji' index --check || exit 1\n"
+    s = hook_status(layer_with_hook(tmp_path, "githooks/pre-commit", gates, "githooks"), ["leji"])
+    assert (s.state, s.non_shell) == ("foreign", False)
+
+
+def test_hook_status_personal_shell_hook_names_the_command(tmp_path: Path) -> None:
+    root = layer_with_hook(tmp_path, ".git/hooks/pre-commit", "#!/bin/sh\necho mine\n")
+    io, _runs, _q = probe_io()
+    hook = row(preflight(root, io), "hook")
+    assert hook.status == "missing"
+    assert hook.detail == "not leji-managed; add the block to .git/hooks/pre-commit"
+    assert (hook.fix, hook.fix_kind) == (["leji ci --hooks"], "command")
+
+
+def test_hook_status_personal_python_hook_carries_the_block(tmp_path: Path) -> None:
+    root = layer_with_hook(tmp_path, ".git/hooks/pre-commit", PYTHON_HOOK)
+    s = hook_status(root, ["leji"])
+    assert (s.state, s.non_shell, s.snippet) == ("foreign", True, BLOCK)
+    io, _runs, _q = probe_io()
+    hook = row(preflight(root, io), "hook")
+    assert hook.status == "missing"
+    assert hook.detail == "not leji-managed; add the block to .git/hooks/pre-commit"
+    assert (hook.fix, hook.fix_kind) == (BLOCK.split("\n"), "snippet")
+
+
+def test_hook_status_shared_python_hook_is_a_shared_gap_with_the_block(tmp_path: Path) -> None:
+    root = layer_with_hook(tmp_path, "githooks/pre-commit", PYTHON_HOOK, "githooks")
+    io, _runs, _q = probe_io()
+    hook = row(preflight(root, io), "hook")
+    assert hook.status == "shared-gap"
+    assert hook.detail == "not leji-managed; add the block to githooks/pre-commit"
+    assert (hook.fix, hook.fix_kind) == (BLOCK.split("\n"), "snippet")
+
+
+def test_hook_status_shared_python_hook_carrying_both_markers_is_never_ok(
+    tmp_path: Path,
+) -> None:
+    body = f'#!/usr/bin/env python3\n{BLOCK}print("mine")\n'
+    root = layer_with_hook(tmp_path, "githooks/pre-commit", body, "githooks")
+    s = hook_status(root, ["leji"])
+    assert (s.state, s.non_shell) == ("foreign", True)
+    io, _runs, _q = probe_io()
+    hook = row(preflight(root, io), "hook")
+    assert hook.status == "shared-gap"
+    assert hook.detail == "not leji-managed; add the block to githooks/pre-commit"
+    assert (hook.fix, hook.fix_kind) == (BLOCK.split("\n"), "snippet")
+
+
+def test_hook_status_managed_is_file_for_standalone_and_block_for_merged(
+    tmp_path: Path,
+) -> None:
+    root = git_layer(tmp_path)
+    ensure_local_hook(root, ["leji"])
+    standalone = hook_status(root, ["leji"])
+    assert (standalone.state, standalone.managed) == ("current", "file")
+    (Path(root) / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\necho mine\n")
+    ensure_local_hook(root, ["leji"])
+    merged = hook_status(root, ["leji"])
+    assert (merged.state, merged.managed) == ("current", "block")
+
+
+def test_hook_status_husky_start_marker_without_end_marker_is_not_a_block(
+    tmp_path: Path,
+) -> None:
+    body = "#!/bin/sh\n# >>> leji hooks (managed) >>>\nnpm test\n"
+    root = layer_with_hook(tmp_path, ".husky/pre-commit", body, ".husky/_")
+    assert hook_status(root, ["leji"]).state == "foreign"
+
+
+def test_hook_status_husky_never_judges_the_shebang(tmp_path: Path) -> None:
+    root = layer_with_hook(tmp_path, ".husky/pre-commit", PYTHON_HOOK, ".husky/_")
+    s = hook_status(root, ["leji"])
+    assert (s.state, s.non_shell) == ("foreign", False)
 
 
 # --- the version probe --------------------------------------------------------
@@ -395,13 +513,195 @@ def test_mcp_codex_registers_at_user_level_and_has_no_shared_form(tmp_path: Path
     assert row(result, "mcp-shared").status == "n/a"
 
 
-def test_mcp_several_hosts_and_no_pick_is_unresolved(tmp_path: Path) -> None:
+def query_io(status: dict[str, int]) -> tuple[HandoffIO, list[str]]:
+    """An IO whose host binaries answer the registration query with the status given for
+    their bin (an unlisted bin is not registered), and whose every other run is a version
+    probe answering 1.4.0. The queries are recorded in the order they ran."""
+    queried: list[str] = []
+
+    def read_line(_question: str, _fallback: str) -> str:
+        return "n"
+
+    def launch(*_args: object, **_kwargs: object) -> LaunchResult:
+        raise AssertionError("the preflight never launches")
+
+    def run(bin_name: str, args: list[str], _cwd: str | None, _opts: RunOptions) -> LaunchResult:
+        if args != ["mcp", "get", "leji"]:
+            return LaunchResult(started=True, stdout="1.4.0\n")
+        queried.append(bin_name)
+        code = status.get(bin_name, 1)
+        return LaunchResult(started=True, error=None if code == 0 else f"exit {code}")
+
+    return HandoffIO(read_line=read_line, launch=launch, run=run), queried
+
+
+TWO_HOSTS = [DETECTED_CLAUDE, DETECTED_CODEX]
+LEJI_MCP_JSON = '{"mcpServers":{"leji":{"command":"npx","args":["-y","@leji-org/mcp"]}}}\n'
+
+
+def row_of(c: Check) -> tuple[str, str, list[str] | None]:
+    return (c.status, c.detail, c.fix)
+
+
+def test_mcp_several_hosts_and_none_registered_is_unresolved_naming_the_commands_that_pick(
+    tmp_path: Path,
+) -> None:
     root = git_layer(tmp_path)
-    io, _r, _q = probe_io()
-    mcp = row(preflight(root, io, None, [DETECTED_CLAUDE, DETECTED_CODEX]), "mcp")
-    assert mcp.status == "unresolved"
-    assert "Claude Code, Codex" in mcp.detail
-    assert mcp.fix == ["leji start --agent <name>"]
+    io, queried = query_io({})
+    result = preflight(root, io, None, TWO_HOSTS)
+    # This root is not the working directory, so each command names it.
+    assert row_of(row(result, "mcp")) == (
+        "unresolved",
+        "pick one: Claude Code, Codex",
+        [
+            f"leji start --root {root}",
+            f"leji doctor --agent claude-code --root {root}",
+            f"leji doctor --agent codex --root {root}",
+        ],
+    )
+    assert queried == ["claude", "codex"], "each host's own query ran, in launch order"
+    assert row_of(row(result, "mcp-shared")) == ("n/a", "no host selected", None)
+
+
+def test_shell_quote_prints_a_safe_root_bare_and_single_quotes_any_other() -> None:
+    for safe in ("/tmp/leji-x", "a@b%c_d+e=f:g,h.i/j-k", "Repo2"):
+        assert _shell_quote(safe) == safe
+    assert _shell_quote("a b") == "'a b'"
+    assert _shell_quote("it's") == "'it'\\''s'"
+    for s in ("$HOME", "a;b", "*", "a\tb", "café"):
+        assert _shell_quote(s) == f"'{s}'"
+    assert _shell_quote("") == "''"
+
+
+def test_mcp_several_hosts_and_no_pick_answers_for_the_one_registered_here(
+    tmp_path: Path,
+) -> None:
+    root = git_layer(tmp_path)
+    claude = preflight(root, query_io({"claude": 0})[0], None, TWO_HOSTS)
+    assert row_of(row(claude, "mcp")) == ("ok", "registered for Claude Code", None)
+    # The shared row answers for the registered host that has a shared form.
+    assert row(claude, "mcp-shared").status == "shared-gap"
+
+    codex = preflight(root, query_io({"codex": 0})[0], None, TWO_HOSTS)
+    assert row_of(row(codex, "mcp")) == ("ok", "registered for Codex", None)
+    assert row_of(row(codex, "mcp-shared")) == ("n/a", "none for this host", None)
+
+
+def test_mcp_both_hosts_registered_is_one_ok_row_naming_both_in_launch_order(
+    tmp_path: Path,
+) -> None:
+    root = git_layer(tmp_path)
+    result = preflight(root, query_io({"claude": 0, "codex": 0})[0], None, TWO_HOSTS)
+    assert row_of(row(result, "mcp")) == ("ok", "registered for Claude Code, Codex", None)
+    assert [c.id for c in result.checks] == ["cli", "mcp", "mcp-shared", "hook"]
+
+
+def test_mcp_mcp_json_at_the_repository_root_carrying_leji_registers_claude_code_whatever_its_query_answers(
+    tmp_path: Path,
+) -> None:
+    root = git_layer(tmp_path)
+    (Path(root) / ".mcp.json").write_text(LEJI_MCP_JSON)
+    inferred = preflight(root, query_io({})[0], None, TWO_HOSTS)
+    assert row_of(row(inferred, "mcp")) == ("ok", "registered for Claude Code", None)
+    assert row_of(row(inferred, "mcp-shared")) == (
+        "ok",
+        "found at the repository root: .mcp.json",
+        None,
+    )
+    # The same definition holds when the host was selected.
+    pinned = preflight(root, query_io({})[0], CLAUDE_HOST, [DETECTED_CLAUDE])
+    assert row_of(row(pinned, "mcp")) == ("ok", "registered for Claude Code", None)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"mcpServers":{}}\n',
+        '{"mcpServers":{"other":{}}}\n',
+        '{"leji":{}}\n',
+        '{"mcpServers":["leji"]}\n',
+        "{ not json\n",
+    ],
+)
+def test_mcp_mcp_json_without_the_leji_key_or_not_json_registers_nothing_and_adds_no_finding(
+    tmp_path: Path, body: str
+) -> None:
+    root = git_layer(tmp_path)
+    (Path(root) / ".mcp.json").write_text(body)
+    inferred = preflight(root, query_io({})[0], None, TWO_HOSTS)
+    assert row(inferred, "mcp").status == "unresolved"
+    assert [c.id for c in inferred.checks] == ["cli", "mcp", "mcp-shared", "hook"]
+    pinned = preflight(root, query_io({})[0], CLAUDE_HOST, [DETECTED_CLAUDE])
+    assert row_of(row(pinned, "mcp")) == (
+        "missing",
+        "not registered for Claude Code",
+        ["claude mcp add leji --scope user -- npx -y @leji-org/mcp"],
+    )
+    # The Team MCP row asks only whether the file is present at the root, so it is unchanged.
+    assert row(pinned, "mcp-shared").status == "ok"
+
+
+_SHARED_CAP = 1024 * 1024
+_HEAD = b'{"mcpServers":{"leji":{}},"note":"'
+_TAIL = b'"}\n'
+
+
+def _padded(size: int) -> bytes:
+    return _HEAD + b"x" * (size - len(_HEAD) - len(_TAIL)) + _TAIL
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        pytest.param(
+            _HEAD + b"\xff" + _TAIL, "unresolved", id="an invalid byte in an unrelated string"
+        ),
+        pytest.param(b"\xef\xbb\xbf" + _padded(64), "unresolved", id="a leading byte-order mark"),
+        pytest.param(_padded(_SHARED_CAP + 1), "unresolved", id="one byte past 1 MiB"),
+        pytest.param(_padded(_SHARED_CAP), "ok", id="exactly 1 MiB"),
+    ],
+)
+def test_mcp_mcp_json_carrying_leji_registers_only_within_the_size_cap_and_as_strict_utf8(
+    tmp_path: Path, body: bytes, status: str
+) -> None:
+    root = git_layer(tmp_path)
+    (Path(root) / ".mcp.json").write_bytes(body)
+    inferred = preflight(root, query_io({})[0], None, TWO_HOSTS)
+    assert row(inferred, "mcp").status == status
+    assert [c.id for c in inferred.checks] == ["cli", "mcp", "mcp-shared", "hook"]
+
+
+def test_mcp_mcp_json_symlinked_outside_the_repository_is_never_read(tmp_path: Path) -> None:
+    root = git_layer(tmp_path)
+    outside = tmp_path / "outside" / "mcp.json"
+    outside.parent.mkdir()
+    outside.write_text(LEJI_MCP_JSON)
+    (Path(root) / ".mcp.json").symlink_to(outside)
+    inferred = preflight(root, query_io({})[0], None, TWO_HOSTS)
+    assert row(inferred, "mcp").status == "unresolved"
+    pinned = preflight(root, query_io({})[0], CLAUDE_HOST, [DETECTED_CLAUDE])
+    assert row(pinned, "mcp").status == "missing"
+
+
+def test_mcp_agent_still_pins_the_host_the_rows_answer_for_and_an_unknown_one_is_a_usage_error(
+    tmp_path: Path,
+) -> None:
+    root = git_layer(tmp_path)
+    (Path(root) / ".mcp.json").write_text(LEJI_MCP_JSON)
+    pinned = resolve_start_host(TWO_HOSTS, agent="codex", interactive=False)
+    assert pinned == CODEX_HOST
+    # Claude Code is registered twice over here, and the rows still answer for Codex alone.
+    io, queried = query_io({"claude": 0})
+    result = preflight(root, io, pinned, TWO_HOSTS)
+    assert row_of(row(result, "mcp")) == (
+        "missing",
+        "not registered for Codex",
+        ["codex mcp add leji -- npx -y @leji-org/mcp"],
+    )
+    assert queried == ["codex"], "no other host is asked"
+    assert row(result, "mcp-shared").status == "n/a"
+    with pytest.raises(RuntimeError, match="--agent must be a launchable host"):
+        resolve_start_host(TWO_HOSTS, agent="nosuchhost", interactive=False)
 
 
 def test_mcp_unregisterable_host_gets_the_standard_config_and_its_path(tmp_path: Path) -> None:
@@ -456,6 +756,7 @@ def test_mcp_shared_presence_and_absence(tmp_path: Path) -> None:
     absent = preflight(root, absent_io, CLAUDE_HOST, [DETECTED_CLAUDE])
     gap = row(absent, "mcp-shared")
     assert gap.status == "shared-gap"
+    assert gap.detail == "not found at the repository root: .mcp.json"
     assert gap.fix == ["claude mcp add leji --scope project -- npx -y @leji-org/mcp"]
     assert absent.ready is False, "ready is decided by cli, mcp and hook"
 
@@ -465,6 +766,7 @@ def test_mcp_shared_presence_and_absence(tmp_path: Path) -> None:
     )
     present = preflight(root, present_io, CLAUDE_HOST, [DETECTED_CLAUDE])
     assert row(present, "mcp-shared").status == "ok"
+    assert row(present, "mcp-shared").detail == "found at the repository root: .mcp.json"
 
 
 def test_mcp_shared_never_decides_ready_on_its_own(tmp_path: Path) -> None:
@@ -514,7 +816,9 @@ MCP_PROJECT_FIX = "claude mcp add leji --scope project -- npx -y @leji-org/mcp"
 ALL_TEAM = [
     Check("cli", "shared-gap", "not declared in this repository", ["npm i -D @leji-org/leji"]),
     Check("mcp", "ok", "registered for Claude Code", None),
-    Check("mcp-shared", "shared-gap", "no .mcp.json committed", [MCP_PROJECT_FIX]),
+    Check(
+        "mcp-shared", "shared-gap", "not found at the repository root: .mcp.json", [MCP_PROJECT_FIX]
+    ),
     Check("hook", "shared-gap", "no leji block in .husky/pre-commit", ["leji ci --hooks"]),
 ]
 
@@ -527,7 +831,7 @@ TEAM_CLI_AND_HOOK = [
         ["npm i -D @leji-org/leji"],
     ),
     Check("mcp", "ok", "registered for Claude Code", None),
-    Check("mcp-shared", "ok", ".mcp.json committed", None),
+    Check("mcp-shared", "ok", "found at the repository root: .mcp.json", None),
     Check("hook", "shared-gap", "no leji block in .husky/pre-commit", ["leji ci --hooks"]),
 ]
 
@@ -535,7 +839,9 @@ TEAM_CLI_AND_HOOK = [
 PERSONAL_AND_TEAM_MCP = [
     Check("cli", "ok", "1.4.0 (node_modules/.bin/leji)", None),
     Check("mcp", "missing", "not registered for Claude Code", [MCP_USER_FIX]),
-    Check("mcp-shared", "shared-gap", "no .mcp.json committed", [MCP_PROJECT_FIX]),
+    Check(
+        "mcp-shared", "shared-gap", "not found at the repository root: .mcp.json", [MCP_PROJECT_FIX]
+    ),
     Check("hook", "ok", "runs leji checks before each commit: .git/hooks/pre-commit", None),
 ]
 
@@ -550,7 +856,7 @@ SCENARIOS = [
                 "  team  Leji CLI    not declared in this repository",
                 "        $ npm i -D @leji-org/leji",
                 "  ok    MCP server  registered for Claude Code",
-                "  team  Team MCP    no .mcp.json committed",
+                "  team  Team MCP    not found at the repository root: .mcp.json",
                 f"        $ {MCP_PROJECT_FIX}",
                 "  team  Git hook    no leji block in .husky/pre-commit",
                 "        $ leji ci --hooks",
@@ -562,19 +868,17 @@ SCENARIOS = [
     (
         "the CLI and the hook are a maintainer's, both MCP rows ok",
         TEAM_CLI_AND_HOOK,
-        "\n".join(
-            [
-                "Setup for this clone",
-                "",
-                "  team  Leji CLI    not declared here (PATH has your own 1.4.0)",
-                "        $ npm i -D @leji-org/leji",
-                "  ok    MCP server  registered for Claude Code",
-                "  ok    Team MCP    .mcp.json committed",
-                "  team  Git hook    no leji block in .husky/pre-commit",
-                "        $ leji ci --hooks",
-                "",
-                "  2 fixes for a maintainer. The agent starts either way.",
-            ]
+        (
+            "Setup for this clone\n"
+            "\n"
+            "  team  Leji CLI    not declared here (PATH has your own 1.4.0)\n"
+            "        $ npm i -D @leji-org/leji\n"
+            "  ok    MCP server  registered for Claude Code\n"
+            "  ok    Team MCP    found at the repository root: .mcp.json\n"
+            "  team  Git hook    no leji block in .husky/pre-commit\n"
+            "        $ leji ci --hooks\n"
+            "\n"
+            "  2 fixes for a maintainer. The agent starts either way."
         ),
     ),
     (
@@ -587,7 +891,7 @@ SCENARIOS = [
                 "  ok    Leji CLI    1.4.0 (node_modules/.bin/leji)",
                 "  you   MCP server  not registered for Claude Code",
                 f"        $ {MCP_USER_FIX}",
-                "  team  Team MCP    no .mcp.json committed",
+                "  team  Team MCP    not found at the repository root: .mcp.json",
                 f"        $ {MCP_PROJECT_FIX}",
                 "  ok    Git hook    runs leji checks before each commit: .git/hooks/pre-commit",
                 "",
@@ -602,14 +906,14 @@ SCENARIOS = [
 def test_render_preflight_scenarios(name: str, checks: list[Check], expected: str) -> None:
     block = render_preflight(checks)
     assert block == expected, name
-    assert "–" not in block and "—" not in block, "no en or em dash reaches the terminal"
+    assert "\u2013" not in block and "\u2014" not in block, "no en or em dash reaches the terminal"
 
 
 # Only this clone's own gaps: the user's registration and the per-clone hook.
 PERSONAL_ONLY = [
     Check("cli", "ok", "1.4.0 (node_modules/.bin/leji)", None),
     Check("mcp", "missing", "not registered for Claude Code", [MCP_USER_FIX]),
-    Check("mcp-shared", "ok", ".mcp.json committed", None),
+    Check("mcp-shared", "ok", "found at the repository root: .mcp.json", None),
     Check("hook", "missing", "none yet (per clone)", ["leji ci --hooks"]),
 ]
 
@@ -617,7 +921,7 @@ PERSONAL_ONLY = [
 COMPLETE = [
     Check("cli", "ok", "1.4.0 (node_modules/.bin/leji)", None),
     Check("mcp", "ok", "registered for Claude Code", None),
-    Check("mcp-shared", "ok", ".mcp.json committed", None),
+    Check("mcp-shared", "ok", "found at the repository root: .mcp.json", None),
     Check("hook", "ok", "runs leji checks before each commit: .git/hooks/pre-commit", None),
 ]
 
@@ -699,22 +1003,20 @@ def test_color_on_wraps_the_status_word_only_and_the_columns_do_not_move() -> No
         [
             Check("cli", "ok", "1.4.0 (node_modules/.bin/leji)", None),
             Check("mcp", "missing", "not registered for Claude Code", None),
-            Check("mcp-shared", "shared-gap", "no .mcp.json committed", None),
+            Check("mcp-shared", "shared-gap", "not found at the repository root: .mcp.json", None),
             Check("hook", "n/a", "not a git repository", None),
         ],
         True,
     )
-    assert block == "\n".join(
-        [
-            "Setup for this clone",
-            "",
-            "  \x1b[32mok\x1b[0m    Leji CLI    1.4.0 (node_modules/.bin/leji)",
-            "  \x1b[33myou\x1b[0m   MCP server  not registered for Claude Code",
-            "  \x1b[36mteam\x1b[0m  Team MCP    no .mcp.json committed",
-            "  \x1b[2mn/a\x1b[0m   Git hook    not a git repository",
-            "",
-            "  1 fix for you, 1 for a maintainer. The agent starts either way.",
-        ]
+    assert block == (
+        "Setup for this clone\n"
+        "\n"
+        "  \x1b[32mok\x1b[0m    Leji CLI    1.4.0 (node_modules/.bin/leji)\n"
+        "  \x1b[33myou\x1b[0m   MCP server  not registered for Claude Code\n"
+        "  \x1b[36mteam\x1b[0m  Team MCP    not found at the repository root: .mcp.json\n"
+        "  \x1b[2mn/a\x1b[0m   Git hook    not a git repository\n"
+        "\n"
+        "  1 fix for you, 1 for a maintainer. The agent starts either way."
     )
 
 
@@ -821,6 +1123,48 @@ def test_second_run_of_an_all_ok_clone_offers_nothing(tmp_path: Path) -> None:
     assert questions == []
 
 
+def _accept_hook_offer(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], with_printer: bool
+) -> tuple[str, list[str], str]:
+    """The clone's hook written under a hooks path holding control characters, the offer
+    accepted: what the run prints, and each line it hands to the IO's line printer when
+    `with_printer` gives it one."""
+    hooks = ".git/git\x1b[31mhooks\x7f\x9b"
+    root = git_layer(tmp_path, "printer" if with_printer else "plain")
+    git_config(root, "core.hooksPath", hooks)
+    io, _runs, _questions = probe_io(answers=["y"])
+    printed: list[str] = []
+    if with_printer:
+        io.print_line = printed.append
+    result = preflight(root, io)
+    capsys.readouterr()
+    offer_preflight_fixes(root, None, result, ["leji"], True, io)
+    assert (Path(root) / hooks / "pre-commit").is_file(), "the clone hook was written"
+    return capsys.readouterr().out, printed, hooks
+
+
+def test_the_hook_line_a_hooks_path_holding_control_characters_prints_them_as_escapes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The library hands the line to the caller's printer, which escapes it, and prints
+    # nothing of it itself.
+    out, printed, hooks = _accept_hook_offer(tmp_path, capsys, True)
+    line = f"Wrote {hooks}/pre-commit; it runs before every commit in this clone."
+    assert printed == [line]
+    assert out == ""
+    # Without a printer the line is printed as it is.
+    assert _accept_hook_offer(tmp_path, capsys, False)[0] == line + "\n"
+
+
+def test_the_librarys_setup_block_is_unchanged_render_preflight_returns_a_detail_as_it_is(
+    tmp_path: Path,
+) -> None:
+    root = git_layer(tmp_path)
+    git_config(root, "core.hooksPath", "git\x1b[31mhooks\x7f\x9b")
+    text = render_preflight(preflight(root, probe_io()[0]).checks)
+    assert "no leji block in git\x1b[31mhooks\x7f\x9b/pre-commit" in text, text
+
+
 # --- the capture bounds, against a real child ---------------------------------
 
 
@@ -848,7 +1192,7 @@ def test_capture_kills_a_child_that_streams_past_the_cap(tmp_path: Path) -> None
     # not kill the child would still be waiting.
     stub.write_text(
         "#!/bin/sh\ni=0\nwhile [ $i -lt 1024 ]; do printf '%1024s' ''; i=$((i+1)); done\n"
-        f"{STUB_HOLD}\n"
+        f"exec {STUB_HOLD}\n"
     )
     stub.chmod(0o755)
     started = time.monotonic()
@@ -925,7 +1269,7 @@ def test_capture_ends_a_sparse_overflow_promptly(tmp_path: Path) -> None:
     the run at once."""
     cap = 64
     stub = tmp_path / "trickle"
-    stub.write_text(f"#!/bin/sh\nprintf '%{cap + 1}s' ''\n{STUB_HOLD}\n")
+    stub.write_text(f"#!/bin/sh\nprintf '%{cap + 1}s' ''\nexec {STUB_HOLD}\n")
     stub.chmod(0o755)
     started = time.monotonic()
     res = _capture_run(
@@ -954,7 +1298,7 @@ def test_capture_returns_bounded_output_for_a_well_behaved_child(tmp_path: Path)
 
 def test_capture_times_out_a_child_that_never_finishes(tmp_path: Path) -> None:
     stub = tmp_path / "hang"
-    stub.write_text(f"#!/bin/sh\n{STUB_HOLD}\n")
+    stub.write_text(f"#!/bin/sh\nexec {STUB_HOLD}\n")
     stub.chmod(0o755)
     started = time.monotonic()
     res = _capture_run(
@@ -965,3 +1309,315 @@ def test_capture_times_out_a_child_that_never_finishes(tmp_path: Path) -> None:
     # Here the deadline IS the mechanism under test; the bound only has to separate it
     # from the child's own 60s, with room for a loaded runner.
     assert elapsed < PROMPT_WITHIN_S, f"the timeout did not end the run ({elapsed:.1f}s)"
+
+
+# --- a probe that leaves a process holding its stdout -------------------------
+# The run's result is the direct child's own exit. Once it has exited, the capture
+# reads on for a short grace and then lets go of the pipe, whatever still holds the
+# other end; a bound while the child runs ends the probe's group with no grace at all.
+
+# The process a probe leaves behind: it writes a newline a second to the stdout it
+# inherited. It ignores SIGPIPE, so the first write after leji has let go of the pipe
+# fails, creates ``<stub>.released`` beside the stub and ends it, which lets a test see
+# the release without a process id. The first write comes a second in, past the grace,
+# so a healthy run captures none of it, and after 30 turns it gives up, so a capture
+# that never lets go fails an assertion instead of leaving it behind.
+HOLDER = (
+    "( trap '' PIPE; i=0; while [ $i -lt 30 ] && /bin/sleep 1; do "
+    'echo 2>/dev/null || { : > "$0.released"; exit 0; }; i=$((i+1)); done ) &'
+)
+
+# A grace far longer than every other time in these tests, so that what ends a run
+# inside it can only be the deadline or the cap, never the grace.
+LONG_GRACE_S = 20.0
+
+
+def holder_stub(tmp_path: Path, name: str, body: str, tail: str) -> str:
+    """A stub that runs ``body``, starts the holder, and ends with ``tail``."""
+    stub = tmp_path / name
+    stub.write_text(f"#!/bin/sh\n{body}\n{HOLDER}\n{tail}\n")
+    stub.chmod(0o755)
+    return str(stub)
+
+
+def pipe_released(stub: str) -> bool:
+    """Whether the holder saw the pipe released within ``PROMPT_WITHIN_S``."""
+    until = time.monotonic() + PROMPT_WITHIN_S
+    while time.monotonic() < until:
+        if Path(f"{stub}.released").exists():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def capture_long_grace(stub: str, cwd: str, opts: RunOptions) -> LaunchResult:
+    return _capture_run(stub, [], cwd, opts, grace_s=LONG_GRACE_S)
+
+
+def test_capture_a_probe_that_leaves_a_holder_returns_its_own_exit(tmp_path: Path) -> None:
+    stub = holder_stub(tmp_path, "holder", "echo 1.4.0", "exit 0")
+    started = time.monotonic()
+    res = _capture_run(
+        stub,
+        [],
+        str(tmp_path),
+        RunOptions(capture=True, timeout_ms=OVERFLOW_TIMEOUT_MS, max_bytes=4096),
+    )
+    elapsed = time.monotonic() - started
+    assert (res.started, res.error) == (True, None)
+    assert res.stdout.split("\n")[0] == "1.4.0"
+    assert elapsed < PROMPT_WITHIN_S, f"the run waited on the holder: {elapsed:.1f}s"
+    assert pipe_released(stub), "the run never let go of the pipe"
+
+
+def test_capture_a_failing_probe_that_leaves_a_holder_is_its_exit(tmp_path: Path) -> None:
+    stub = holder_stub(tmp_path, "holder", "echo 1.4.0", "exit 3")
+    started = time.monotonic()
+    res = _capture_run(
+        stub,
+        [],
+        str(tmp_path),
+        RunOptions(capture=True, timeout_ms=OVERFLOW_TIMEOUT_MS, max_bytes=4096),
+    )
+    elapsed = time.monotonic() - started
+    assert (res.started, res.error) == (True, "exit 3")
+    assert elapsed < PROMPT_WITHIN_S, f"the run waited on the holder: {elapsed:.1f}s"
+
+
+def test_capture_a_deadline_inside_the_grace_ends_the_reading(tmp_path: Path) -> None:
+    """The child exits at once and the holder keeps the pipe; the deadline then falls
+    inside the grace. It ends the reading there, and the result is still the exit."""
+    stub = holder_stub(tmp_path, "holder", "echo 1.4.0", "exit 0")
+    started = time.monotonic()
+    res = capture_long_grace(
+        stub, str(tmp_path), RunOptions(capture=True, timeout_ms=2000, max_bytes=4096)
+    )
+    elapsed = time.monotonic() - started
+    assert (res.started, res.error) == (True, None), "the deadline made the answer a failure"
+    assert res.stdout.split("\n")[0] == "1.4.0"
+    assert elapsed < PROMPT_WITHIN_S, f"the grace outlasted the deadline: {elapsed:.1f}s"
+
+
+def test_capture_bytes_past_the_cap_inside_the_grace_are_the_cap_failure(tmp_path: Path) -> None:
+    """The child exits at once; a second later what it left behind writes past the cap."""
+    cap = 64
+    stub = tmp_path / "late-flood"
+    stub.write_text(f"#!/bin/sh\necho 1.4.0\n( /bin/sleep 1; printf '%{cap * 2}s' '' ) &\nexit 0\n")
+    stub.chmod(0o755)
+    started = time.monotonic()
+    res = capture_long_grace(
+        str(stub),
+        str(tmp_path),
+        RunOptions(capture=True, timeout_ms=OVERFLOW_TIMEOUT_MS, max_bytes=cap),
+    )
+    elapsed = time.monotonic() - started
+    assert (res.started, res.error) == (True, "probe output exceeded the cap")
+    assert elapsed < PROMPT_WITHIN_S, f"the cap was not checked inside the grace: {elapsed:.1f}s"
+
+
+def test_capture_a_bound_with_a_holder_on_the_pipe_returns_at_the_bound(tmp_path: Path) -> None:
+    """The child itself hangs, so the deadline ends it, and no grace follows a bound. On
+    POSIX the bound ends the probe's process group, the holder with it, so the holder
+    never sees the pipe released."""
+    stub = holder_stub(tmp_path, "holder", ":", "exec /bin/sleep 60")
+    started = time.monotonic()
+    res = _capture_run(
+        stub, [], str(tmp_path), RunOptions(capture=True, timeout_ms=500, max_bytes=4096)
+    )
+    elapsed = time.monotonic() - started
+    assert (res.started, res.error) == (True, "timed out")
+    assert elapsed < PROMPT_WITHIN_S, f"the deadline did not hold: {elapsed:.1f}s, against 500ms"
+    time.sleep(3)
+    assert not Path(f"{stub}.released").exists(), "the holder outlived the group's end"
+
+
+def test_cli_row_for_a_shim_that_leaves_a_holder_is_its_own_exit(tmp_path: Path) -> None:
+    for code, status, detail in (
+        (0, "ok", "1.4.0 (node_modules/.bin/leji)"),
+        (3, "missing", "node_modules/.bin/leji reported no version here"),
+    ):
+        root = git_layer(tmp_path, f"repo-{code}")
+        Path(root, "package.json").write_text(
+            '{"name":"app","devDependencies":{"@leji-org/leji":"^1"}}\n'
+        )
+        Path(root, "package-lock.json").write_text('{"lockfileVersion":3}\n')
+        Path(install_node_bin(root)).write_text(f"#!/bin/sh\necho 1.4.0\n{HOLDER}\nexit {code}\n")
+        cli = row(preflight(root, _default_handoff_io()), "cli")
+        assert (cli.status, cli.detail) == (status, detail), f"exit {code}"
+        if code == 0:
+            assert cli.fix is None
+
+
+def test_capture_the_deadline_is_time_not_polls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline is an instant on a monotonic clock, not a count of polls: under a
+    clock that moves an hour after its first reading the run is past its deadline at once.
+    The elapsed time is measured on a clock the capture does not read."""
+    stub = tmp_path / "hang"
+    stub.write_text("#!/bin/sh\nexec /bin/sleep 60\n")
+    stub.chmod(0o755)
+    readings = [0]
+
+    def jumping() -> float:
+        readings[0] += 1
+        return time.monotonic() + (0.0 if readings[0] == 1 else 3600.0)
+
+    # Only the capture's own view of the clock moves; ``raising=False`` lets the same test
+    # judge a capture that reads no clock at all.
+    monkeypatch.setattr(
+        init_cmd, "time", SimpleNamespace(monotonic=jumping, sleep=time.sleep), raising=False
+    )
+    started = time.perf_counter()
+    res = _capture_run(
+        str(stub), [], str(tmp_path), RunOptions(capture=True, timeout_ms=30000, max_bytes=4096)
+    )
+    elapsed = time.perf_counter() - started
+    assert (res.started, res.error) == (True, "timed out")
+    assert elapsed < PROMPT_WITHIN_S, f"the deadline counted polls: {elapsed:.1f}s"
+
+
+def _recording_popen(
+    monkeypatch: pytest.MonkeyPatch, interrupt: bool
+) -> list[subprocess.Popen[bytes]]:
+    """Wrap ``subprocess.Popen`` for one test: the real call, kept, so the test asks its
+    own unreaped child and never a recycled pid; with ``interrupt``, SIGINT is raised the
+    moment it returns."""
+    made: list[subprocess.Popen[bytes]] = []
+    real = subprocess.Popen
+
+    def popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        proc = real(*args, **kwargs)  # type: ignore[call-overload]
+        made.append(proc)
+        if interrupt:
+            signal.raise_signal(signal.SIGINT)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    return made
+
+
+def test_capture_an_interrupt_as_the_probe_starts_leaves_no_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = tmp_path / "hang"
+    stub.write_text("#!/bin/sh\nexec /bin/sleep 5\n")
+    stub.chmod(0o755)
+    made = _recording_popen(monkeypatch, interrupt=True)
+    with pytest.raises(KeyboardInterrupt):
+        _capture_run(
+            str(stub), [], str(tmp_path), RunOptions(capture=True, timeout_ms=30000, max_bytes=4096)
+        )
+    monkeypatch.undo()
+    assert len(made) == 1
+    assert made[0].poll() is not None, "the interrupt left the probe running"
+
+
+def test_capture_an_interrupt_during_the_wait_leaves_no_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = tmp_path / "hang"
+    stub.write_text("#!/bin/sh\nexec /bin/sleep 5\n")
+    stub.chmod(0o755)
+    made = _recording_popen(monkeypatch, interrupt=False)
+    timer = threading.Timer(0.2, signal.raise_signal, args=(signal.SIGINT,))
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _capture_run(
+                str(stub),
+                [],
+                str(tmp_path),
+                RunOptions(capture=True, timeout_ms=30000, max_bytes=4096),
+            )
+    finally:
+        timer.join()
+    monkeypatch.undo()
+    assert len(made) == 1
+    assert made[0].poll() is not None, "the interrupt left the probe running"
+
+
+def test_capture_nothing_outlives_the_run(tmp_path: Path) -> None:
+    """No thread is left behind by a run that returns through the grace, the cap or the
+    deadline, and the run's end of the pipe is closed by then."""
+    cap = 64
+    over = tmp_path / "over"
+    over.write_text(f"#!/bin/sh\nprintf '%{cap + 1}s' ''\nexec /bin/sleep 60\n")
+    over.chmod(0o755)
+    hang = tmp_path / "hang"
+    hang.write_text("#!/bin/sh\nexec /bin/sleep 60\n")
+    hang.chmod(0o755)
+    for name, stub, opts, error in (
+        (
+            "the grace",
+            holder_stub(tmp_path, "holder", "echo 1.4.0", "exit 0"),
+            RunOptions(capture=True, timeout_ms=OVERFLOW_TIMEOUT_MS, max_bytes=4096),
+            None,
+        ),
+        (
+            "the cap",
+            str(over),
+            RunOptions(capture=True, timeout_ms=OVERFLOW_TIMEOUT_MS, max_bytes=cap),
+            "probe output exceeded the cap",
+        ),
+        (
+            "the deadline",
+            str(hang),
+            RunOptions(capture=True, timeout_ms=500, max_bytes=4096),
+            "timed out",
+        ),
+    ):
+        before = threading.active_count()
+        res = _capture_run(stub, [], str(tmp_path), opts)
+        assert res.error == error, name
+        assert threading.active_count() == before, f"a thread outlived the run through {name}"
+
+
+def test_capture_a_cleanup_that_raises_still_releases_the_pipe_and_the_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kill that fails at the deadline raises out of the run, and every later cleanup
+    step still runs: the selector and the pipe are closed and SIGINT is given back."""
+    stub = tmp_path / "hang"
+    stub.write_text("#!/bin/sh\nexec /bin/sleep 5\n")
+    stub.chmod(0o755)
+    popen_class = subprocess.Popen
+    made = _recording_popen(monkeypatch, interrupt=False)
+    selectors_made: list[selectors.BaseSelector] = []
+    real_selector = init_cmd.selectors.DefaultSelector
+
+    def recording_selector() -> selectors.BaseSelector:
+        sel = real_selector()
+        selectors_made.append(sel)
+        return sel
+
+    def denied(*_args: object) -> None:
+        raise PermissionError("signal delivery denied")
+
+    monkeypatch.setattr(init_cmd.selectors, "DefaultSelector", recording_selector)
+    monkeypatch.setattr(init_cmd.os, "killpg", denied)
+    monkeypatch.setattr(popen_class, "kill", denied)
+    try:
+        with pytest.raises(PermissionError):
+            _capture_run(
+                str(stub),
+                [],
+                str(tmp_path),
+                RunOptions(capture=True, timeout_ms=300, max_bytes=4096),
+            )
+        handler = signal.getsignal(signal.SIGINT)
+    finally:
+        monkeypatch.undo()
+        # The probe was never ended by the run, so the test ends its own child, and a
+        # handler the run failed to give back is not left for the rest of the session.
+        for proc in made:
+            proc.kill()
+            proc.wait()
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    assert handler is signal.default_int_handler, "the interrupt was left held"
+    assert len(made) == 1 and made[0].stdout is not None and made[0].stdout.closed, (
+        "the pipe was left open"
+    )
+    assert len(selectors_made) == 1 and selectors_made[0].get_map() is None, (
+        "the selector was left open"
+    )

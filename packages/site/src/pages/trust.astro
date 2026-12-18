@@ -76,9 +76,10 @@ import Doc from '../layouts/Doc.astro';
 
    <h2>Independent implementations</h2>
    <p>
-      The reference SDKs are three independent codebases (TypeScript, Python, Go) held behaviorally identical by one
-      shared fixture suite, which is the same suite an outside implementation can test against. Conformance is
-      self-attested against the published checklist; there is no certification program and no commercial gate:{' '}
+      The reference SDKs are three independent codebases (TypeScript, Python, Go) that give the same results on every
+      case one shared fixture suite and the parity harness check, and that fixture suite is the same one an outside
+      implementation can test against. Conformance is self-attested against the published checklist; there is no
+      certification program and no commercial gate:{' '}
       <a href="/spec/conformance/">every level is reachable with the open spec and reference tooling alone</a>.
    </p>
 

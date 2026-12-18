@@ -50,7 +50,10 @@ JSON Schemas served at their canonical $id URLs:
 
 - [What is an AI-native team?](https://leji.org/ai-native/): the definitional page for the term and its vocabulary
 - [Quickstart](https://leji.org/quickstart/): install the reference CLI (npm, PyPI, and Go), bootstrap or map a context layer, validate, score conformance
+- [Agent-ready](https://leji.org/agent-ready/): install the CLI and run `leji start` so an agent boots from the team's context layer, and what the self-attested conformance badge claims
 - [Adoption guide](https://leji.org/adoption/): monorepo, multi-repo, and federation adoption paths
+- [Adopters](https://leji.org/adopters/): public repositories that carry a Leji context layer, starting with the Leji repository itself, and how to add yours
+- [Federation](https://leji.org/federation/): compose separately owned context layers as pinned sibling mounts, each team keeping its repository, ownership, and review workflow
 - [Rationale](https://leji.org/rationale/): why the specification exists and the design bets
 - [Trust](https://leji.org/trust/): who stewards Leji, how the steward's commercial products relate to the specification, the versioning promise, and what continues without the steward
 - [Translation](https://leji.org/translation/): how leji.org is translated, which text governs where a translation and the English differ, the terminology references each language follows, and how to report a mistake

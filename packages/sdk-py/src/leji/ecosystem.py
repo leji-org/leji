@@ -16,12 +16,12 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
-from .fsx import open_verified_source, read_all, resolved_within_root
+from .fsx import open_verified_source, read_all, resolved_under_root, resolved_within_root
 
 # The npm package name. Its presence in package.json's dependency maps is what
 # ``directDeclared`` reports for a Node repository.
@@ -35,7 +35,7 @@ GO_TOOL_PATH = "github.com/leji-org/leji/packages/sdk-go/cmd/leji"
 # dependency from the command line; its guidance is printed instead. Argv lists,
 # never shell strings. No version pin: the lockfile pins the exact version, and Go
 # needs a selector, so it takes @latest.
-MANAGER_COMMANDS: dict[str, dict[str, Optional[list[str]]]] = {
+MANAGER_COMMANDS: dict[str, dict[str, list[str] | None]] = {
     "npm": {
         "add": ["npm", "i", "-D", DEP_NAME],
         "runner": ["npx", "--no-install", DEP_NAME],
@@ -87,14 +87,14 @@ MANAGER_COMMANDS: dict[str, dict[str, Optional[list[str]]]] = {
 }
 
 
-def manager_runner_argv(manager: str) -> Optional[list[str]]:
+def manager_runner_argv(manager: str) -> list[str] | None:
     """The runner argv for one manager name, or None when leji does not know it.
     One runner table serves detection, the hook, and CI."""
     cell = MANAGER_COMMANDS.get(manager)
     return list(cell["runner"]) if cell and cell["runner"] else None
 
 
-def manager_install_argv(manager: str) -> Optional[list[str]]:
+def manager_install_argv(manager: str) -> list[str] | None:
     """The plain install argv for one manager name: what a joiner runs on a fresh clone
     so the CLI the repository declares actually resolves. ``None`` when leji does not
     know the manager, or when the manager has no single install command."""
@@ -184,7 +184,7 @@ def text_multiple(manifests: list[str], commands: bool) -> str:
 
 TEXT_NONE = [
     "No package.json, pyproject.toml or go.mod here, so there is nothing for leji to declare itself in. "
-    "Install the Leji CLI for yourself:",
+    + "Install the Leji CLI for yourself:",
     f"{INDENT}npm install -g {DEP_NAME}",
     "Other runtimes and the full walkthrough: https://leji.org/quickstart/",
 ]
@@ -208,7 +208,7 @@ def text_refused(files: list[str]) -> str:
 def text_pip_groups(file: str) -> list[str]:
     return [
         f"Detected pip ({file}). To declare the Leji CLI as a dev dependency so a clean install brings leji, "
-        f"add to {PYPROJECT}:",
+        + f"add to {PYPROJECT}:",
         f"{INDENT}[dependency-groups]",
         f'{INDENT}dev = ["{PY_DIST}"]',
         "then run it with pip 25.1 or newer:",
@@ -219,7 +219,7 @@ def text_pip_groups(file: str) -> list[str]:
 def text_pip_requirements(file: str) -> list[str]:
     return [
         f"Detected pip ({file}). To declare the Leji CLI as a dev dependency so a clean install brings leji, "
-        f"add a line `{PY_DIST}` to requirements-dev.txt, then run:",
+        + f"add a line `{PY_DIST}` to requirements-dev.txt, then run:",
         f"{INDENT}pip install -r requirements-dev.txt",
     ]
 
@@ -227,7 +227,7 @@ def text_pip_requirements(file: str) -> list[str]:
 def text_go_legacy(file: str) -> list[str]:
     return [
         f"Detected Go ({file}) without a go directive of 1.24 or newer, so leji cannot be declared as a "
-        "module tool. Install the Leji CLI for yourself:",
+        + "module tool. Install the Leji CLI for yourself:",
         f"{INDENT}go install {GO_TOOL_PATH}@latest",
     ]
 
@@ -322,7 +322,7 @@ class _Verified:
     read from the descriptor the verdict was proved on, never re-opened by name."""
 
     kind: str
-    text: Optional[str] = None
+    text: str | None = None
 
 
 def _verify(root_abs: str, name: str, want_text: bool) -> _Verified:
@@ -364,10 +364,12 @@ def _verify(root_abs: str, name: str, want_text: bool) -> _Verified:
         return _Verified(ENTRY_REFUSED)
     if not resolved_within_root(root_abs, Path(abs_path)):
         return _Verified(ENTRY_REFUSED)
-    fd: Optional[int] = None
+    fd: int | None = None
     try:
         source = open_verified_source(
-            abs_path, lambda real: resolved_within_root(root_abs, Path(real))
+            abs_path,
+            lambda real: resolved_within_root(root_abs, Path(real)),
+            resolve=lambda p: resolved_under_root(root_abs, p),
         )
         fd = source.fd
         if fd is None:
@@ -409,7 +411,7 @@ class _RootScan:
     def __init__(self, root_abs: str) -> None:
         self.root_abs = root_abs
         self._kinds: dict[str, str] = {}
-        self._entries: Optional[list[str]] = None
+        self._entries: list[str] | None = None
 
     def kind(self, name: str) -> str:
         if name not in self._kinds:
@@ -426,7 +428,7 @@ class _RootScan:
         """The refused names among ``names``, in the order given."""
         return [n for n in names if self.kind(n) == ENTRY_REFUSED]
 
-    def read(self, name: str) -> Optional[str]:
+    def read(self, name: str) -> str | None:
         """The bytes of one probed name, or None. Structurally gated: a name that is
         not an eligible regular file inside the real root is never opened, so no read
         can bypass the eligibility rule by being spelled at a new call site, and the
@@ -457,12 +459,12 @@ class EcoResult:
 
     ecosystem: str
     status: str
-    manifest: Optional[str]
-    manager: Optional[str]
-    source: Optional[str]
+    manifest: str | None
+    manager: str | None
+    source: str | None
     evidence: list[str]
-    add: Optional[list[str]]
-    runner: Optional[list[str]]
+    add: list[str] | None
+    runner: list[str] | None
     direct_declared: bool
     lock_evidenced: bool
     candidates: list[dict[str, Any]]
@@ -489,9 +491,9 @@ class EcosystemReport:
     """The whole answer for one root. ``selected`` is non-None only when exactly one
     ecosystem is gated AND it chose a manager."""
 
-    selected: Optional[EcoResult]
+    selected: EcoResult | None
     all: list[EcoResult] = field(default_factory=list)
-    reason: Optional[str] = None
+    reason: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -505,13 +507,13 @@ def _result(
     ecosystem: str,
     *,
     status: str = "ok",
-    manifest: Optional[str] = None,
-    manager: Optional[str] = None,
-    source: Optional[str] = None,
-    evidence: Optional[list[str]] = None,
+    manifest: str | None = None,
+    manager: str | None = None,
+    source: str | None = None,
+    evidence: list[str] | None = None,
     direct_declared: bool = False,
     lock_evidenced: bool = False,
-    candidates: Optional[list[dict[str, Any]]] = None,
+    candidates: list[dict[str, Any]] | None = None,
 ) -> EcoResult:
     """The one EcoResult constructor. Every field of the result is set here, in the
     fixed key order the JSON contract pins, so no branch can build a partial outcome
@@ -625,11 +627,11 @@ def _reject_non_finite(_: str) -> object:
     raise ValueError("non-finite JSON constant")
 
 
-def _parse_package_json(raw: str) -> Optional[dict[str, Any]]:
+def _parse_package_json(raw: str) -> dict[str, Any] | None:
     """Strict JSON after one BOM strip; anything else (unparseable, or parsed to
     something that is not a JSON object) leaves the manifest unreadable, and locks
     and defaults are not consulted from incomplete evidence."""
-    text = raw[1:] if raw.startswith("\ufeff") else raw
+    text = raw.removeprefix("\ufeff")
     try:
         # parse_constant rejects NaN/Infinity/-Infinity, which JSON.parse and Go's
         # encoding/json both forbid and Python's json.loads would otherwise accept:
@@ -657,13 +659,13 @@ class PythonChoice:
     when the evidence is ambiguous, and ``candidates`` then names what it could not
     choose between."""
 
-    manager: Optional[str]
-    source: Optional[str]
+    manager: str | None
+    source: str | None
     lock_evidenced: bool
     candidates: list[str]
 
 
-def python_manager_choice(lock_names: list[str], pyproject_text: Optional[str]) -> PythonChoice:
+def python_manager_choice(lock_names: list[str], pyproject_text: str | None) -> PythonChoice:
     """The manager decision table for a Python root, over NAMES and TEXT alone.
 
     One home for the table, because two callers ask it: the ecosystem report below,
@@ -694,9 +696,9 @@ def python_manager_choice(lock_names: list[str], pyproject_text: Optional[str]) 
 
 
 def python_declares(
-    pyproject_text: Optional[str],
-    pipfile_text: Optional[str],
-    requirements_texts: Iterable[Optional[str]],
+    pyproject_text: str | None,
+    pipfile_text: str | None,
+    requirements_texts: Iterable[str | None],
 ) -> bool:
     """Whether a Python root declares the Leji CLI, over TEXT alone. The same two
     callers as :func:`python_manager_choice`, for the same reason. The requirement
@@ -753,7 +755,7 @@ def _python_result(scan: _RootScan) -> EcoResult:
     )
 
 
-def _python_manifest(scan: _RootScan, requirements: list[str]) -> Optional[str]:
+def _python_manifest(scan: _RootScan, requirements: list[str]) -> str | None:
     """Manifest precedence: pyproject, then Pipfile, then the conventional
     requirements files. Decided on presence, so a refused entry still names what was
     refused."""
@@ -941,7 +943,7 @@ _TOML_HEADER_RE = re.compile(r"^\s*\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
-def _toml_table_header(line: str) -> Optional[str]:
+def _toml_table_header(line: str) -> str | None:
     """``[table]`` or ``[[array-of-tables]]``, with inner whitespace removed."""
     match = _TOML_ARRAY_HEADER_RE.match(line)
     if match:
@@ -955,7 +957,7 @@ def _toml_table_header(line: str) -> Optional[str]:
 _TOML_KEY_RE = re.compile(r"""^\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.-]+))\s*=\s*""")
 
 
-def _toml_key_at(line: str) -> Optional[tuple[str, int]]:
+def _toml_key_at(line: str) -> tuple[str, int] | None:
     """The key a line assigns to, bare or quoted, and where its value starts."""
     match = _TOML_KEY_RE.match(line)
     if not match:
@@ -1042,7 +1044,7 @@ def _requirements_declare_leji(text: str) -> bool:
 
 
 def _split_lines(text: str) -> list[str]:
-    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    return [line.removesuffix("\r") for line in text.split("\n")]
 
 
 # --- the report -----------------------------------------------------------

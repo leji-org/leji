@@ -1,0 +1,18 @@
+{
+  "routes": [
+    "_404.md",
+    "_decisions.md",
+    "_manifest.md",
+    "_sidebar.md",
+    "agents/reviewer.md",
+    "boot-profile.md",
+    "context/decisions.md",
+    "context/domain.md",
+    "context/governance.md",
+    "decisions/0001-adopt-leji.md",
+    "domain/glossary.md",
+    "overview.md",
+    "roles/charter.md",
+    "roles/planner.md"
+  ]
+}

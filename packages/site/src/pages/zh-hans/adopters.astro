@@ -1,0 +1,48 @@
+---
+// Simplified Chinese translation of src/pages/adopters.astro. The English page is the
+// page of record; `source` is its git blob sha at the revision this translation follows.
+import Doc from '../../layouts/Doc.astro';
+import TranslationNote from '../../components/TranslationNote.astro';
+import { translationStrings } from '../../data/i18n';
+import { adopters } from '../../data/adopters';
+
+const source = 'fee29a281296f5ea7a8a18d7d4eef65c2b163321';
+const strings = translationStrings('zh-hans');
+---
+
+<Doc
+   lang="zh-hans"
+   kind="guide"
+   title="接入方 · Leji"
+   description="带有 Leji 上下文层的公开仓库，从 Leji 仓库本身开始，以及如何添加你的仓库。"
+>
+   <h1>接入方</h1>
+   <TranslationNote strings={strings.note} href="/adopters/" />
+   <p>
+      根目录中带有 <code>leji.json</code> 的公开仓库，每一个都是你可以打开阅读的上下文层。列表从 Leji 仓库本身开始，通过拉取请求增加。被列入本列表，表示该仓库带有上下文层；该上下文层符合什么，是仓库自己的声明，按照<a
+         href="/zh-hans/spec/conformance/">一致性</a
+      >中描述的方式作出。
+   </p>
+   <ul>
+      {
+         adopters.map((adopter) => (
+            <li>
+               <a href={adopter.repository} target="_blank" rel="noopener">
+                  {adopter.name}
+               </a>
+            </li>
+         ))
+      }
+   </ul>
+
+   <h2>如何加入列表</h2>
+   <p>需要两点：仓库是公开的，并且根目录中有一个 <code>leji.json</code>。</p>
+   <p>
+      然后发起一个拉取请求，在 <code>packages/site/src/data/adopters.ts</code> 中添加一行，本列表就是由这个文件渲染出来的：<a
+         href="https://github.com/leji-org/leji/edit/main/packages/site/src/data/adopters.ts"
+         target="_blank"
+         rel="noopener">在 GitHub 上编辑该文件</a
+      >，添加一行，写明名称和仓库
+      URL，然后发起拉取请求。它会像其他任何改动一样经过评审；合并后，这一行会随下一次发布出现在这里。
+   </p>
+</Doc>

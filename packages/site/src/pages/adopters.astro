@@ -1,0 +1,41 @@
+---
+import Doc from '../layouts/Doc.astro';
+import { adopters } from '../data/adopters';
+---
+
+<Doc
+   kind="guide"
+   title="Adopters · Leji"
+   description="Public repositories that carry a Leji context layer, starting with the Leji repository itself, and how to add yours."
+>
+   <h1>Adopters</h1>
+   <p>
+      Public repositories with a <code>leji.json</code> at their root, each one a context layer you can open and read. The
+      list starts with the Leji repository itself and grows by pull request. A listing says that the repository carries a
+      context layer; what the context layer conforms to is the repository's own claim, made the way{' '}
+      <a href="/spec/conformance/">conformance</a> describes.
+   </p>
+   <ul>
+      {
+         adopters.map((adopter) => (
+            <li>
+               <a href={adopter.repository} target="_blank" rel="noopener">
+                  {adopter.name}
+               </a>
+            </li>
+         ))
+      }
+   </ul>
+
+   <h2>How to be added</h2>
+   <p>Two things: the repository is public, and it has a <code>leji.json</code> at its root.</p>
+   <p>
+      Then open one pull request that adds a row to <code>packages/site/src/data/adopters.ts</code>, the file this list
+      is rendered from: <a
+         href="https://github.com/leji-org/leji/edit/main/packages/site/src/data/adopters.ts"
+         target="_blank"
+         rel="noopener">edit the file on GitHub</a
+      >, add a row with the name and the repository URL, and open the pull request. It is reviewed like any other
+      change; once merged, the row appears here with the next release.
+   </p>
+</Doc>

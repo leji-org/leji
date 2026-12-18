@@ -167,12 +167,16 @@ ALLOWED_WRITES: dict[str, str] = {
     "fsx.py#rename_guarded": "the chokepoint itself: the guarded rename, both ends judged",
     "fsx.py#chmod_guarded": "the chokepoint itself: the guarded mode change",
     "fsx.py#open_write_guarded": "the chokepoint itself: the guarded destination descriptor",
-    "fsx.py#write_file_atomic_guarded": "the chokepoint itself: temp sibling plus rename, both ends judged",
+    "fsx.py#write_file_atomic_guarded": (
+        "the chokepoint itself: its own temporary file, created exclusively in the destination's directory, then a rename"
+    ),
+    "fsx.py#_held_as_given": "opens a directory read-only to ask it for one name; creates nothing",
     "export_cmd.py#_copy_from_descriptor": (
         "writes into the descriptor open_write_guarded returned, never to a path"
     ),
     "mounts.py#extract_projection": "mounts per-entry protocol, under a store root the chokepoint established",
     "mounts.py#_publish_cache_entry": "mounts per-entry protocol: sidecar, marker, publish-by-rename, staging clear",
+    "mounts.py#_create_resolver_file_exclusive": "the cache entry's own files: created exclusively, following nothing",
     "mounts.py#hydrate_mounts": "mounts per-entry protocol: clears its own established staging directory",
     "mounts.py#verify_projection": "verification staging under the OS temp directory, outside the repository",
     "init_cmd.py#init_layer": "root bootstrap: creates the selected root before any repository root exists",
@@ -183,6 +187,9 @@ ALLOWED_WRITES: dict[str, str] = {
 #: enforce, so each caller is named with what it runs and what it may write.
 ALLOWED_SUBPROCESSES: dict[str, str] = {
     "gitutil.py#_git": "read-only git queries (log, ls-files, status) in the host repository",
+    "gitutil.py#git_answer": (
+        "read-only `git rev-parse --show-toplevel`, its standard error captured to read the answer"
+    ),
     "mounts.py#run_git": (
         "the federation resolver: git init/fetch write ONLY into a store or cache root the "
         "chokepoint established, plus read-only queries"
@@ -251,6 +258,7 @@ class _Analyzer(ast.NodeVisitor):
 
     def __init__(self, rel: str, tree: ast.AST) -> None:
         self.rel = rel
+        self.tree = tree
         self.writes: list[Hit] = []
         self.subprocesses: list[Hit] = []
         self.modules: dict[str, str] = {}
@@ -377,7 +385,7 @@ class _Analyzer(ast.NodeVisitor):
         look like, since the arguments were written for the binding the author had in
         mind, not for the one this member names."""
         if qualified == "os.open":
-            if not _read_only_os_open(node):
+            if not _read_only_os_open(node, self):
                 self._record(self.writes, node, "os.open")
         elif qualified in ("io.open", "builtins.open"):
             # `io.open` IS the builtin, reached through the module that defines it.
@@ -403,9 +411,8 @@ class _Analyzer(ast.NodeVisitor):
             isinstance(node.func, ast.Name)
             and node.func.id == "open"
             and "open" not in self.symbols
-        ):
-            if not _read_only_open(node, BUILTIN_OPEN_MODE_INDEX):
-                self._record(self.writes, node, "open")
+        ) and not _read_only_open(node, BUILTIN_OPEN_MODE_INDEX):
+            self._record(self.writes, node, "open")
         # The pathlib mutator methods, whatever the receiver.
         if isinstance(node.func, ast.Attribute) and not self._resolutions(node.func):
             attr = node.func.attr
@@ -433,19 +440,189 @@ def _read_only_open(node: ast.Call, mode_index: int) -> bool:
     return isinstance(mode, ast.Constant) and mode.value in READ_ONLY_OPEN_MODES
 
 
-def _read_only_os_open(node: ast.Call) -> bool:
-    """``os.open`` reads only when its flags are literally ``os.O_RDONLY``; anything
-    else (a creating or truncating flag set, or flags this audit cannot read) is a
-    mutation."""
+def _read_only_os_open(node: ast.Call, analyzer: _Analyzer) -> bool:
+    """``os.open`` reads only when its flags take one of two shapes and the module meets
+    three conditions; anything else (a creating or truncating flag set, or flags this
+    audit cannot read) is a mutation.
+
+    The two shapes:
+
+    1. ``os.O_RDONLY`` alone.
+    2. That ``os.O_RDONLY`` ``|``-ed with nothing but the binary flag, one or more times:
+       ``os.O_BINARY``, ``getattr(os, "O_BINARY", 0)`` with ``getattr`` unbound in the
+       module, or a name the module binds exactly once, as the one target of a plain
+       assignment of one of those two.
+
+    The three conditions:
+
+    1. No starred argument stands at the call's first or second position, so the flags
+       read are the flags the call passes.
+    2. Every ``os`` those leaves name is a name the module binds only by ``import os``
+       or ``import os.<submodule>``, and the module stores or deletes no attribute named
+       ``O_RDONLY`` or ``O_BINARY``, so each leaf holds the platform's own flag.
+    3. The module refers, in any context, to none of these: a name among ``globals``,
+       ``vars``, ``locals``, ``setattr``, ``delattr``, ``exec``, ``eval``, ``compile``,
+       ``__import__``, ``__builtins__``, ``builtins`` and ``importlib``, whether called,
+       aliased, passed, stored, imported or used as an attribute's receiver; an attribute
+       named ``__dict__``, ``__setattr__`` or ``__delattr__``; ``sys.modules``, as an
+       attribute of a name bound to ``sys`` or imported from it; or a call of the bare
+       name ``getattr`` whose second argument is the string ``"__dict__"``,
+       ``"__setattr__"``, ``"__delattr__"`` or ``"modules"``, on any object. Each of
+       those can rebind a name where no binding below can see it, so any use of one
+       makes every ``os.open`` in the module a write.
+
+    The binary flag's name is traced to its one value rather than matched by its
+    spelling, because a write reached through an innocent spelling is what this audit
+    exists to catch: a name that merely reads ``_O_BINARY`` can hold creating flags.
+    A name counts as bound by any binding anywhere in the module, in any scope: an
+    assignment of any kind, a ``for``, ``with``, comprehension or walrus target, a
+    ``del``, an import (a star import binds every name), a ``def`` or ``class``, a
+    parameter, an ``except`` name, a ``match`` capture or a type parameter, and an
+    attribute target of that name."""
+
+    if any(isinstance(arg, ast.Starred) for arg in node.args[:2]):
+        return False
+    dynamic_binders = frozenset(
+        {
+            "globals",
+            "vars",
+            "locals",
+            "setattr",
+            "delattr",
+            "exec",
+            "eval",
+            "compile",
+            "__import__",
+            "__builtins__",
+            "builtins",
+            "importlib",
+        }
+    )
+    for seen in ast.walk(analyzer.tree):
+        if isinstance(seen, ast.Name) and seen.id in dynamic_binders:
+            return False
+        if (
+            isinstance(seen, ast.Call)
+            and isinstance(seen.func, ast.Name)
+            and seen.func.id == "getattr"
+            and len(seen.args) > 1
+            and isinstance(seen.args[1], ast.Constant)
+            and seen.args[1].value in ("__dict__", "__setattr__", "__delattr__", "modules")
+        ):
+            return False
+        if isinstance(seen, ast.alias) and (
+            seen.name.split(".")[0] in dynamic_binders or seen.asname in dynamic_binders
+        ):
+            return False
+        if isinstance(seen, ast.ImportFrom) and seen.module is not None:
+            if seen.module.split(".")[0] in dynamic_binders:
+                return False
+            if seen.module == "sys" and any(a.name in ("modules", "*") for a in seen.names):
+                return False
+        if isinstance(seen, ast.Attribute) and (
+            seen.attr in ("__dict__", "__setattr__", "__delattr__")
+            or (seen.attr in ("O_RDONLY", "O_BINARY") and not isinstance(seen.ctx, ast.Load))
+            or (
+                seen.attr == "modules"
+                and isinstance(seen.value, ast.Name)
+                and analyzer.modules.get(seen.value.id) == "sys"
+            )
+        ):
+            return False
+
+    def imports_os(name: str) -> bool:
+        imported = {
+            alias
+            for statement in ast.walk(analyzer.tree)
+            if isinstance(statement, ast.Import)
+            for alias in statement.names
+            if alias.name == "os" or alias.name.startswith("os.")
+        }
+        bound = bindings(name)
+        return bool(bound) and all(binding in imported for binding in bound)
+
+    def os_attribute(leaf: ast.expr, attr: str) -> bool:
+        return (
+            isinstance(leaf, ast.Attribute)
+            and leaf.attr == attr
+            and isinstance(leaf.value, ast.Name)
+            and analyzer.modules.get(leaf.value.id) == "os"
+            and imports_os(leaf.value.id)
+        )
+
+    def bindings(name: str) -> list[ast.AST]:
+        found: list[ast.AST] = []
+        for bound in ast.walk(analyzer.tree):
+            if isinstance(bound, ast.Name):
+                binds = bound.id == name and not isinstance(bound.ctx, ast.Load)
+            elif isinstance(bound, ast.Attribute):
+                binds = bound.attr == name and not isinstance(bound.ctx, ast.Load)
+            elif isinstance(bound, ast.alias):
+                binds = bound.name == "*" or (bound.asname or bound.name.split(".")[0]) == name
+            elif isinstance(bound, ast.arg):
+                binds = bound.arg == name
+            elif isinstance(bound, ast.MatchMapping):
+                binds = bound.rest == name
+            else:
+                binds = getattr(bound, "name", None) == name
+            if binds:
+                found.append(bound)
+        return found
+
+    def getattr_binary(leaf: ast.expr) -> bool:
+        if not (
+            isinstance(leaf, ast.Call)
+            and isinstance(leaf.func, ast.Name)
+            and leaf.func.id == "getattr"
+            and len(leaf.args) == 3
+            and not leaf.keywords
+        ):
+            return False
+        module, attr, default = leaf.args
+        return (
+            isinstance(module, ast.Name)
+            and analyzer.modules.get(module.id) == "os"
+            and imports_os(module.id)
+            and isinstance(attr, ast.Constant)
+            and attr.value == "O_BINARY"
+            and isinstance(default, ast.Constant)
+            and type(default.value) is int
+            and default.value == 0
+            and not bindings("getattr")
+        )
+
+    def binary_flag(leaf: ast.expr) -> bool:
+        if os_attribute(leaf, "O_BINARY") or getattr_binary(leaf):
+            return True
+        if not isinstance(leaf, ast.Name):
+            return False
+        bound = bindings(leaf.id)
+        if len(bound) != 1 or not isinstance(bound[0], ast.Name):
+            return False
+        for owner in ast.walk(analyzer.tree):
+            if isinstance(owner, ast.Assign) and owner.targets == [bound[0]]:
+                value: ast.expr | None = owner.value
+            elif isinstance(owner, ast.AnnAssign) and owner.target is bound[0]:
+                value = owner.value
+            else:
+                continue
+            return value is not None and (os_attribute(value, "O_BINARY") or getattr_binary(value))
+        return False
+
+    def bit_or_leaves(expr: ast.expr) -> list[ast.expr]:
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return bit_or_leaves(expr.left) + bit_or_leaves(expr.right)
+        return [expr]
+
     flags: ast.expr | None = node.args[1] if len(node.args) > 1 else None
     for keyword in node.keywords:
         if keyword.arg == "flags":
             flags = keyword.value
-    return (
-        isinstance(flags, ast.Attribute)
-        and flags.attr == "O_RDONLY"
-        and isinstance(flags.value, ast.Name)
-    )
+    if flags is None:
+        return False
+    leaves = bit_or_leaves(flags)
+    read = [leaf for leaf in leaves if os_attribute(leaf, "O_RDONLY")]
+    return len(read) == 1 and all(leaf is read[0] or binary_flag(leaf) for leaf in leaves)
 
 
 def _analyze(rel: str, source: str) -> tuple[list[Hit], list[Hit]]:
@@ -568,6 +745,111 @@ PROBES: list[tuple[str, str, bool]] = [
         "import os\ndef launder(p):\n    os.open(p, os.O_WRONLY | os.O_CREAT)\n",
         True,
     ),
+    *[
+        (
+            f"os.open with O_RDONLY and {flag}",
+            f"import os\ndef launder(p):\n    os.open(p, os.O_RDONLY | os.{flag})\n",
+            True,
+        )
+        for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND")
+    ],
+    (
+        "os.open with O_RDONLY, the binary flag and a truncating flag",
+        'import os\n_O_BINARY: int = getattr(os, "O_BINARY", 0)\n'
+        + "def launder(p):\n    os.open(p, os.O_RDONLY | _O_BINARY | os.O_TRUNC)\n",
+        True,
+    ),
+    (
+        "a creating flag bound to the binary flag's name, beside O_RDONLY",
+        "import os\n_O_BINARY = os.O_WRONLY | os.O_CREAT\n"
+        + "def launder(p):\n    os.open(p, os.O_RDONLY | _O_BINARY)\n",
+        True,
+    ),
+    (
+        "a binary flag read from a module that is not os, beside O_RDONLY",
+        'import io\nimport os\n_O_BINARY = getattr(io, "O_BINARY", 0)\n'
+        + "def launder(p):\n    os.open(p, os.O_RDONLY | _O_BINARY)\n",
+        True,
+    ),
+    (
+        "a class attribute named O_RDONLY that holds creating flags",
+        "import os\nclass F:\n    O_RDONLY = os.O_WRONLY | os.O_CREAT\n"
+        + "def launder(p):\n    os.open(p, F.O_RDONLY)\n",
+        True,
+    ),
+    (
+        "a starred argument ahead of read-only flags",
+        'import os\n_O_BINARY: int = getattr(os, "O_BINARY", 0)\ndef launder(p):\n'
+        + "    os.open(*(p, os.O_WRONLY | os.O_CREAT), os.O_RDONLY | _O_BINARY)\n",
+        True,
+    ),
+    (
+        "the imported os reassigned to another module",
+        "import io\nimport os\nos = io\ndef launder(p):\n    os.open(p, os.O_RDONLY)\n",
+        True,
+    ),
+    (
+        "the imported os shadowed by a later from-import",
+        "import os\nfrom pathlib import Path as os\ndef launder(p):\n    os.open(p, os.O_RDONLY)\n",
+        True,
+    ),
+    (
+        "os.O_RDONLY assigned creating flags",
+        "import os\nos.O_RDONLY = os.O_WRONLY | os.O_CREAT\n"
+        + "def launder(p):\n    os.open(p, os.O_RDONLY)\n",
+        True,
+    ),
+    (
+        "os.O_BINARY assigned creating flags",
+        "import os\nos.O_BINARY = os.O_WRONLY | os.O_CREAT\n"
+        + "def launder(p):\n    os.open(p, os.O_RDONLY | os.O_BINARY)\n",
+        True,
+    ),
+    (
+        "the binary flag's name reassigned through globals()",
+        'import os\n_O_BINARY: int = getattr(os, "O_BINARY", 0)\n'
+        + 'globals()["_O_BINARY"] = os.O_WRONLY | os.O_CREAT\n'
+        + "def launder(p):\n    os.open(p, os.O_RDONLY | _O_BINARY)\n",
+        True,
+    ),
+    (
+        "os.O_RDONLY assigned creating flags through setattr",
+        'import os\nsetattr(os, "O_RDONLY", os.O_WRONLY | os.O_CREAT)\n'
+        + "def launder(p):\n    os.open(p, os.O_RDONLY)\n",
+        True,
+    ),
+    (
+        "os.O_RDONLY assigned creating flags through an alias of setattr",
+        'import os\ng = setattr\ng(os, "O_RDONLY", os.O_WRONLY | os.O_CREAT)\n'
+        + "def launder(p):\n    os.open(p, os.O_RDONLY)\n",
+        True,
+    ),
+    (
+        "os.O_RDONLY assigned creating flags through builtins.setattr",
+        'import builtins\nimport os\nbuiltins.setattr(os, "O_RDONLY", os.O_WRONLY | os.O_CREAT)\n'
+        + "def launder(p):\n    os.open(p, os.O_RDONLY)\n",
+        True,
+    ),
+    (
+        "the binary flag's name reassigned through sys.modules",
+        'import os\nimport sys\n_O_BINARY: int = getattr(os, "O_BINARY", 0)\n'
+        + "sys.modules[__name__]._O_BINARY = os.O_WRONLY | os.O_CREAT\n"
+        + "def launder(p):\n    os.open(p, os.O_RDONLY | _O_BINARY)\n",
+        True,
+    ),
+    (
+        "os.O_RDONLY assigned creating flags through getattr of __setattr__",
+        'import os\ngetattr(os, "__setattr__")("O_RDONLY", os.O_WRONLY | os.O_CREAT)\n'
+        + "def launder(p):\n    os.open(p, os.O_RDONLY)\n",
+        True,
+    ),
+    (
+        "the binary flag's name reassigned through getattr of sys.modules",
+        'import os\nimport sys\n_O_BINARY: int = getattr(os, "O_BINARY", 0)\n'
+        + 'getattr(sys, "modules")[__name__]._O_BINARY = os.O_WRONLY | os.O_CREAT\n'
+        + "def launder(p):\n    os.open(p, os.O_RDONLY | _O_BINARY)\n",
+        True,
+    ),
     (
         "a renamed subprocess import",
         "from subprocess import run as go\ndef launder():\n    go(['rm', '-rf', '/'])\n",
@@ -624,6 +906,12 @@ PROBES: list[tuple[str, str, bool]] = [
         False,
     ),
     (
+        "negative: a read-only os.open with the module's binary flag",
+        'import os\n_O_BINARY: int = getattr(os, "O_BINARY", 0)\n'
+        + "def read(p):\n    return os.open(p, os.O_RDONLY | _O_BINARY)\n",
+        False,
+    ),
+    (
         f"negative: a {CHAIN_LINKS}-link chain ending in a function nobody watches",
         _reverse_alias_chain(CHAIN_LINKS, "os.getcwd"),
         False,
@@ -675,7 +963,7 @@ REBINDING_PROBES: list[tuple[str, str, list[str], list[str]]] = [
     (
         "rebinding across the write/subprocess line",
         "import os, subprocess\nx = os.rename\nx = subprocess.run\n"
-        "def launder(a, b):\n    x(a, b)\n",
+        + "def launder(a, b):\n    x(a, b)\n",
         ["os.rename"],
         ["subprocess.run"],
     ),
@@ -706,7 +994,7 @@ def _analyze_within(seconds: float, rel: str, source: str) -> tuple[list[Hit], l
     def run() -> None:
         try:
             found.append(_analyze(rel, source))
-        except BaseException as error:  # reported by the caller, never swallowed
+        except BaseException as error:  # noqa: BLE001 - reported by the caller, never swallowed
             failed.append(error)
 
     worker = threading.Thread(target=run, daemon=True)

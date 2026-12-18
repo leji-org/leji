@@ -1,0 +1,50 @@
+---
+// Vietnamese translation of src/pages/adopters.astro. The English page is the page of
+// record; `source` is its git blob sha at the revision this translation follows.
+import Doc from '../../layouts/Doc.astro';
+import TranslationNote from '../../components/TranslationNote.astro';
+import { translationStrings } from '../../data/i18n';
+import { adopters } from '../../data/adopters';
+
+const source = 'fee29a281296f5ea7a8a18d7d4eef65c2b163321';
+const strings = translationStrings('vi');
+---
+
+<Doc
+   lang="vi"
+   kind="guide"
+   title="Người áp dụng · Leji"
+   description="Các kho mã nguồn công khai có một lớp ngữ cảnh Leji, bắt đầu từ chính kho mã nguồn của Leji, và cách thêm kho mã nguồn của bạn."
+>
+   <h1>Người áp dụng</h1>
+   <TranslationNote strings={strings.note} href="/adopters/" />
+   <p>
+      Các kho mã nguồn công khai có một tệp <code>leji.json</code> ở gốc, mỗi kho mã nguồn ấy là một lớp ngữ cảnh mà bạn có
+      thể mở ra và đọc. Danh sách bắt đầu từ chính kho mã nguồn của Leji và lớn dần qua các pull request. Việc có tên trong
+      danh sách cho biết kho mã nguồn đó có một lớp ngữ cảnh; còn lớp ngữ cảnh ấy tuân thủ điều gì là tuyên bố của riêng kho
+      mã nguồn đó, được đưa ra theo cách mà trang <a href="/vi/spec/conformance/">mức tuân thủ</a> mô tả.
+   </p>
+   <ul>
+      {
+         adopters.map((adopter) => (
+            <li>
+               <a href={adopter.repository} target="_blank" rel="noopener">
+                  {adopter.name}
+               </a>
+            </li>
+         ))
+      }
+   </ul>
+
+   <h2>Cách được thêm vào danh sách</h2>
+   <p>Cần hai điều: kho mã nguồn là công khai, và có một tệp <code>leji.json</code> ở gốc.</p>
+   <p>
+      Sau đó, mở một pull request duy nhất để thêm một dòng vào <code>packages/site/src/data/adopters.ts</code>, tệp
+      dùng để tạo ra danh sách này: <a
+         href="https://github.com/leji-org/leji/edit/main/packages/site/src/data/adopters.ts"
+         target="_blank"
+         rel="noopener">sửa tệp trên GitHub</a
+      >, thêm một dòng gồm tên và URL của kho mã nguồn, rồi mở pull request. Pull request được xem xét như mọi thay đổi
+      khác; sau khi được merge, dòng đó sẽ xuất hiện ở đây trong bản phát hành kế tiếp.
+   </p>
+</Doc>

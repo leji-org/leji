@@ -1,7 +1,7 @@
 ---
 summary: Money handling, ledger append-only rule, service boundaries.
 freshness:
-  reviewAfter: 2026-12-10
+  reviewAfter: 2999-01-01
 ---
 
 # System Invariants

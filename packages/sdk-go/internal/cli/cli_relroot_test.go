@@ -32,6 +32,7 @@ func chdirTo(t *testing.T, dir string) {
 func TestViewerRelativeRootFromLayerCwd(t *testing.T) {
 	dir := copyExample(t) // rootPath "docs/": the artifacts land outside the content root
 	chdirTo(t, dir)
+	os.Remove(filepath.Join(dir, "docs", "overview.md")) // drop the example's own overview so the seed runs
 
 	code, _, errs := captureRun(t, []string{"viewer"})
 	if code != 0 {

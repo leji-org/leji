@@ -1,6 +1,6 @@
-import * as fs from 'node:fs';
+import fs from './diskfs.js';
 import * as path from 'node:path';
-import { openVerifiedSource, resolvedWithinRoot } from './fsx.js';
+import { openVerifiedSource, resolvedUnderRoot, resolvedWithinRoot } from './fsx.js';
 
 /**
  * Which dependency ecosystem owns a repository root, which package manager runs
@@ -272,8 +272,8 @@ interface VerifiedEntry {
  * and on its own it leaves the entry free to become a link before the open, which
  * the open would then resolve and verify perfectly well: no swap back needed, and
  * the name would have evidenced a manager it never stood for. So the name is
- * opened through {@link openVerifiedSource}, which resolves, opens, and proves the
- * descriptor is the file it judged, and the descriptor's own `fstat` must then
+ * opened through {@link openVerifiedSource}, which resolves it by the walk from the
+ * root, opens, and proves the descriptor is the file it judged, and the descriptor's own `fstat` must then
  * report the same regular file a FRESH `lstat` of the NAME does. A symlink's inode
  * is never the inode of the file it points at, so an entry that is a link at that
  * instant cannot pass, and neither can one that has become a different file,
@@ -305,7 +305,11 @@ function verify(rootAbs: string, name: string, wantText: boolean): VerifiedEntry
    if (!st.isFile()) return { kind: 'refused', text: null };
    if (!resolvedWithinRoot(rootAbs, abs)) return { kind: 'refused', text: null };
    try {
-      const source = openVerifiedSource(abs, (real) => resolvedWithinRoot(rootAbs, real));
+      const source = openVerifiedSource(
+         abs,
+         (real) => resolvedWithinRoot(rootAbs, real),
+         (p) => resolvedUnderRoot(rootAbs, p),
+      );
       if (source.fd === null) return { kind: 'refused', text: null };
       try {
          const opened = fs.fstatSync(source.fd);

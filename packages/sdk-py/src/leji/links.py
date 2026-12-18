@@ -21,6 +21,9 @@ parentheses in a bare destination nest exactly one level (``dir/(x).md``), the t
 is read only to find the closing ``)`` and is then discarded, and autolinks and raw
 HTML are not links at all: ``<a href>`` is outside the rendering subset, and an
 autolink is a URL, which this rule never judges.
+
+A line ends at a newline, and a carriage return directly before that newline belongs
+to the line ending; a carriage return anywhere else is a character.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ import os
 import posixpath
 import re
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 from urllib.parse import unquote
 
 from .findings import Finding
@@ -77,6 +80,11 @@ def _is_space(text: str, i: int) -> bool:
     return i < len(text) and text[i] in (" ", "\t")
 
 
+def _is_crlf(text: str, i: int) -> bool:
+    """Whether a carriage return at ``i`` is the first half of a CRLF line ending."""
+    return 0 <= i and i + 1 < len(text) and text[i] == "\r" and text[i + 1] == "\n"
+
+
 def _skip_spaces(text: str, i: int) -> int:
     """The offset just past the run of spaces and tabs at ``i``."""
     j = i
@@ -85,7 +93,7 @@ def _skip_spaces(text: str, i: int) -> int:
     return j
 
 
-def _destination_at(text: str, i: int) -> Optional[_Span]:
+def _destination_at(text: str, i: int) -> _Span | None:
     """A destination at ``i``, as written, and the offset just past it; None when
     none can be read there: an empty run, an unterminated angle form, a newline
     inside either, or parentheses nested past the one level a destination may
@@ -110,7 +118,7 @@ def _destination_at(text: str, i: int) -> Optional[_Span]:
         if c == "\\" and escapable(text, j + 1):
             j += 2
             continue
-        if c == "\n" or c in (" ", "\t"):
+        if c == "\n" or c in (" ", "\t") or _is_crlf(text, j):
             break
         if c == "(":
             if depth == 1:
@@ -172,7 +180,7 @@ def _label_end(text: str, i: int) -> int:
     return -1
 
 
-def _inline_link_at(text: str, i: int) -> Optional[_Span]:
+def _inline_link_at(text: str, i: int) -> _Span | None:
     """An inline link (or image) opening at the ``[`` at ``i``: its destination and
     the offset just past the whole construct, or None when nothing there is a link."""
     label = _label_end(text, i)
@@ -185,13 +193,16 @@ def _inline_link_at(text: str, i: int) -> Optional[_Span]:
     return None if end == -1 else _Span(target=dest.target, end=end)
 
 
-def _reference_definition_at(text: str, i: int) -> Optional[_Span]:
+def _reference_definition_at(text: str, i: int) -> _Span | None:
     """A reference definition opening at ``i``, which is known to be a line start:
     its destination and the offset just past the line, or None. The remainder of the
     line must be empty or one title: ``[^1]: a footnote's prose`` is neither, and is
     prose."""
     newline = text.find("\n", i)
-    line = text[i:] if newline == -1 else text[i:newline]
+    if newline == -1:
+        line = text[i:]
+    else:
+        line = text[i : newline - 1] if _is_crlf(text, newline - 1) else text[i:newline]
     open_match = _REFERENCE_OPEN.match(line)
     if open_match is None:
         return None
@@ -259,7 +270,7 @@ def _unescape_markdown(target: str) -> str:
 
 def resolve_link_target(
     root_abs: str, layer_root_abs: str, from_rel_path: str, target: str
-) -> Optional[str]:
+) -> str | None:
     """The absolute path a destination points at, or None when this rule does not
     judge it: a URI scheme (``mailto:`` and ``data:`` included), a bare fragment, or
     an empty destination. A leading ``/`` resolves against the layer's ``rootPath``,

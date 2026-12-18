@@ -1,3 +1,5 @@
+import { diskBytes } from './diskname.js';
+
 /**
  * One text contract for every canonical surface, so the three SDKs agree byte for
  * byte: a single UTF-8 byte-order comparator, and a scalar-string guard at the
@@ -12,11 +14,12 @@
  * compares code points, the same order). JavaScript's own `<` compares UTF-16
  * code units, which orders astral characters before U+E000..U+FFFF where UTF-8
  * bytes order them after; this is the difference the comparator exists to remove.
- * Callers pass scalar strings only (see `isScalarString`): encoding an unpaired
- * surrogate substitutes U+FFFD and would compare something the input never said.
+ * A name read from disk compares by its bytes on disk (`diskBytes`), as Go's do; any
+ * other string holding an unpaired surrogate compares as U+FFFD, so callers judging
+ * text pass scalar strings only (see `isScalarString`).
  */
 export function byteCompare(a: string, b: string): number {
-   return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+   return Buffer.compare(diskBytes(a), diskBytes(b));
 }
 
 /**

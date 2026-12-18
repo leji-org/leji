@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 import re
-from functools import lru_cache
+from functools import cache
 from importlib.resources import files
 from pathlib import Path
-from typing import Optional
 from urllib.parse import unquote, urlsplit
 
 from jsonschema.exceptions import ValidationError
@@ -29,7 +28,7 @@ SchemaName = (
 )
 
 
-def _file_url_path(url: str) -> Optional[str]:
+def _file_url_path(url: str) -> str | None:
     """The local path a ``file://`` URL names, or None when it names something this
     will not treat as one. Pure string handling, so the module graph the export walks
     stays socket-free: ``urllib.request.url2pathname`` would do this too, but that
@@ -52,7 +51,7 @@ def _file_url_path(url: str) -> Optional[str]:
     return path
 
 
-def _editable_source_dir() -> Optional[str]:
+def _editable_source_dir() -> str | None:
     """The source tree this package was installed from in editable mode, or None for
     every other install form.
 
@@ -71,7 +70,7 @@ def _editable_source_dir() -> Optional[str]:
     except (PackageNotFoundError, OSError, ValueError):  # no metadata to read
         return None
     # `--version` never raises; anything unreadable is not a checkout.
-    except Exception:
+    except Exception:  # noqa: BLE001 - `--version` never raises
         return None
     if not raw:
         return None
@@ -93,7 +92,7 @@ def _editable_source_dir() -> Optional[str]:
     # `--version` never raises; anything unparseable is not a checkout. The clause
     # above names what is expected, this one closes the class: deeply nested JSON
     # raises RecursionError, which is a RuntimeError and not a ValueError.
-    except Exception:
+    except Exception:  # noqa: BLE001 - `--version` never raises
         return None
 
 
@@ -115,7 +114,7 @@ def display_version() -> str:
         if source is None:
             return SDK_VERSION
         sha = git_short_revision(source, 2)
-    except Exception:
+    except Exception:  # noqa: BLE001 - `--version` never raises
         return SDK_VERSION
     return f"{SDK_VERSION}+dev.{sha}" if sha else f"{SDK_VERSION}+dev"
 
@@ -132,14 +131,14 @@ def templates_dir() -> Path:
     return _assets_dir() / "templates"
 
 
-@lru_cache(maxsize=None)
+@cache
 def get_validator(name: SchemaName) -> Draft202012Validator:
     schema = json.loads((schemas_dir() / f"{name}.schema.json").read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema)
     return Draft202012Validator(schema)
 
 
-@lru_cache(maxsize=None)
+@cache
 def load_cli_spec() -> dict[str, object]:
     """The canonical CLI description, single-sourced from the vendored cli.json
     (byte-identical to packages/sdk/cli.json). The terminal help renders from
@@ -163,7 +162,7 @@ def _plural(limit: object, one: str, many: str = "") -> str:
     return many or f"{one}s"
 
 
-def _normalized_message(kind: str, prop: Optional[str], want: object) -> Optional[str]:
+def _normalized_message(kind: str, prop: str | None, want: object) -> str | None:
     """The Leji sentence for a violation kind, or None to fall back to the
     validator's own text.
 
@@ -260,7 +259,7 @@ def schema_errors(name: SchemaName, data: object) -> list[str]:
         path = "/" + "/".join(str(p) for p in error.absolute_path) if error.absolute_path else ""
         kind = str(error.validator) if error.validator is not None else ""
         want: object = error.validator_value
-        props: list[Optional[str]] = [None]
+        props: list[str | None] = [None]
         # A property-name failure arrives as the keyword that judged the name, with
         # the name itself as the instance; `propertyNames` in the schema path is what
         # identifies it. Reported at the root, per _normalized_message.

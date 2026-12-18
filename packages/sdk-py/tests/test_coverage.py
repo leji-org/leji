@@ -5,13 +5,15 @@ suite (units, sdk, cli, fixtures) leaves uncovered. Behavior is verified
 against the documented contract, not merely line-touched.
 """
 
+import io
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
-
 from helpers.copytree import copy_tree
+
 from leji import (
     check_changelog_append_only,
     check_index,
@@ -20,11 +22,11 @@ from leji import (
     validate_layer,
     write_index,
 )
-from leji.viewer_cmd import _relative_to_root
 from leji.findings import Finding, has_errors
 from leji.gitutil import git_last_modified, git_show_head
 from leji.layer import read_json_artifact, scan_categories
 from leji.mounts import cache_key_for, normalize_source
+from leji.viewer_cmd import _relative_to_root
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO_ROOT / "examples" / "monorepo"
@@ -365,6 +367,107 @@ def test_cli_view_command_opens_browser(tmp_path, monkeypatch, capsys) -> None:
     assert "acme-billing-context viewer → http://localhost:5354/   (Ctrl+C to stop)" in out
     assert len(opened) == 1
     assert opened[0] == "http://localhost:5354/"
+
+
+@pytest.mark.parametrize("argv", [["viewer", "serve", "--json"], ["view", "--json"]])
+def test_cli_serve_json_keeps_standard_output_to_its_document(
+    argv, tmp_path, monkeypatch, capsys
+) -> None:
+    from leji import cli
+
+    layer = _copy(EXAMPLE, tmp_path)
+
+    class FakeServer:
+        server_address = ("127.0.0.1", 5354)
+
+        def serve_forever(self) -> None:
+            raise KeyboardInterrupt
+
+        def shutdown(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        cli,
+        "serve_viewer",
+        lambda _root, _port, _root_rel="", log=None, entries=None: FakeServer(),
+    )
+    monkeypatch.setattr(cli, "open_browser", lambda _url: None)
+    code = cli.main([*argv, "--root", str(layer)])
+    captured = capsys.readouterr()
+    assert code == 0
+    # All of standard output is the one document; the serving line is on standard error.
+    assert json.loads(captured.out)["command"] == "viewer"
+    assert "acme-billing-context viewer → http://localhost:5354/   (Ctrl+C to stop)" in captured.err
+
+
+class _ServingServer:
+    """A server that records that its loop was entered, then ends it as Ctrl+C does."""
+
+    server_address = ("127.0.0.1", 5354)
+
+    def __init__(self) -> None:
+        self.served = 0
+
+    def serve_forever(self) -> None:
+        self.served += 1
+        raise KeyboardInterrupt
+
+    def shutdown(self) -> None:
+        pass
+
+
+def _titled(tmp_path, title: str) -> Path:
+    layer = _copy(EXAMPLE, tmp_path)
+    manifest = json.loads((layer / "leji.json").read_text(encoding="utf-8"))
+    manifest["viewer"] = {**manifest.get("viewer", {}), "title": title}
+    (layer / "leji.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return layer
+
+
+# The serving line names the viewer's title, a value from leji.json: text output writes its
+# control characters as escapes, on standard output, and on standard error under --json,
+# where standard output is still one JSON document.
+def test_the_serving_line_a_viewer_title_holding_control_characters_prints_them_as_escapes(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from leji import cli
+
+    layer = _titled(tmp_path, "Acme\x1b[2J\x7f\x9b")
+    monkeypatch.setattr(
+        cli,
+        "serve_viewer",
+        lambda _root, _port, _root_rel="", log=None, entries=None: _ServingServer(),
+    )
+    serving = "Acme\\u001b[2J\\u007f\\u009b viewer → http://localhost:5354/   (Ctrl+C to stop)"
+    for flags in ([], ["--json"]):
+        code = cli.main(["viewer", "serve", *flags, "--root", str(layer)])
+        out, err = capsys.readouterr()
+        assert code == 0, flags
+        assert serving in (err if flags else out).split("\n"), (out, err)
+        assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", out + err), flags
+        if flags:
+            assert json.loads(out)["command"] == "viewer"
+
+
+def test_python_view_opens_the_browser_and_serves_when_the_serving_line_holds_a_character_the_encoding_cannot_write(
+    tmp_path, monkeypatch
+) -> None:
+    from leji import cli
+
+    layer = _copy(EXAMPLE, tmp_path)
+    server = _ServingServer()
+    monkeypatch.setattr(
+        cli, "serve_viewer", lambda _root, _port, _root_rel="", log=None, entries=None: server
+    )
+    opened: list[str] = []
+    monkeypatch.setattr(cli, "open_browser", lambda url: opened.append(url))
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+    monkeypatch.setattr(cli.sys, "stdout", stdout)
+    code = cli.main(["view", "--root", str(layer)])
+    stdout.flush()
+    line = "acme-billing-context viewer → http://localhost:5354/   (Ctrl+C to stop)\n"
+    assert line.encode("utf-8") in stdout.buffer.getvalue()
+    assert (code, opened, server.served) == (0, ["http://localhost:5354/"], 1)
 
 
 # --- layer.py ---------------------------------------------------------------
