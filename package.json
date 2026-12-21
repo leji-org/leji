@@ -34,7 +34,7 @@
     "lint:fix": "prettier --write \"packages/e2e/**/*.{ts,mjs}\" \"packages/sdk/src/**/*.ts\" \"packages/sdk/test/**/*.ts\" \"packages/mcp/src/**/*.ts\" \"packages/mcp/test/**/*.ts\" \"packages/create-leji/*.js\" \"packages/create-leji/test/**/*.js\" \"packages/site/src/**/*.{ts,astro}\" \"packages/site/src/data/i18n/**/*.json\" \"packages/site/src/data/manifest-complete.json\" \"packages/site/test/**/*.{ts,astro}\" \"packages/site/astro.config.ts\" \"scripts/*.ts\"",
     "lint:all": "npm run lint && npm run lint --workspaces --if-present",
     "parity": "node scripts/parity-test.ts",
-    "prepare": "husky"
+    "prepare": "git --git-dir=.git config core.hooksPath .githooks || exit 0"
   },
   "license": "SEE LICENSE IN LICENSE.md",
   "type": "module",
@@ -42,7 +42,6 @@
     "esbuild": "^0.28.1"
   },
   "devDependencies": {
-    "husky": "9.1.7",
     "prettier": "3.8.5",
     "prettier-plugin-astro": "0.14.1"
   },

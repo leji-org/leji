@@ -44,7 +44,7 @@ jobs:
           grep "  ${asset}$" checksums.txt | sha256sum -c -
           tar -xzf "$asset" trufflehog
           # Lob excluded: its test-key pattern matches pytest function names (FP
-          # since trufflehog 3.96.0); keep in sync with .husky/pre-commit.
+          # since trufflehog 3.96.0); keep in sync with .githooks/pre-commit.
           ./trufflehog git "file://$PWD" --only-verified --fail --no-update --exclude-detectors=lob
 
   dco:
