@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { run } from '../../dist/index.js';
 import { displayVersion } from '../../dist/lib/schemas.js';
 import { copyTree } from '../helpers/copytree.ts';
+import { withStubHosts } from '../helpers/stub-host.ts';
 
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const repoRoot = path.resolve(pkgRoot, '..', '..');
@@ -115,7 +116,8 @@ for (const argv of READ_COMMANDS) {
    test(`read command "${argv.join(' ')}" does not modify the filesystem`, async () => {
       const dir = sandboxWithLayer();
       const before = snapshot(dir);
-      await runCli(argv, dir);
+      // `doctor` is the one that asks a host.
+      await (argv[0] === 'doctor' ? withStubHosts(() => runCli(argv, dir)) : runCli(argv, dir));
       assert.deepEqual(snapshot(dir), before, `${argv.join(' ')} changed files`);
    });
 }

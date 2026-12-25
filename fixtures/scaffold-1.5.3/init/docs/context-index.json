@@ -1,0 +1,42 @@
+{
+  "$schema": "https://leji.org/schemas/v1.0/context-index.schema.json",
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-12-22T01:47:00.381Z",
+  "generator": {
+    "name": "leji",
+    "version": "1.5.3"
+  },
+  "rootPath": "docs/",
+  "entries": [
+    {
+      "id": "adopt-leji",
+      "path": "docs/decisions/0001-adopt-leji.md",
+      "title": "Adopt the Leji context layer",
+      "category": "decisions",
+      "kind": "record",
+      "date": "2026-12-22",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:8c541293239b9f69"
+    },
+    {
+      "id": "glossary",
+      "path": "docs/domain/glossary.md",
+      "title": "Glossary",
+      "category": "domain",
+      "kind": "intent",
+      "summary": "What the core terms of this product mean, in our own words.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:5c31911baf1782cd"
+    },
+    {
+      "id": "invariants",
+      "path": "docs/system/invariants.md",
+      "title": "System Invariants",
+      "category": "system",
+      "kind": "intent",
+      "summary": "The constraints every change lives with.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:5f6b1f2fa5370ffd"
+    }
+  ]
+}

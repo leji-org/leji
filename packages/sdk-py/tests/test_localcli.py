@@ -17,6 +17,7 @@ from typing import NoReturn
 
 import pytest
 from helpers.copytree import copy_tree
+from helpers.diskfails import each_read_fails
 
 import leji.ecosystem
 import leji.localcli
@@ -541,6 +542,39 @@ def test_a_spec_line_linked_out_of_the_repository_is_refused(tmp_path: Path) -> 
     (root / "leji.json").unlink()
     (root / "leji.json").symlink_to(outside / "leji.json")
     assert resolve_in(root) is None
+
+
+def test_a_leji_json_that_links_into_the_private_folder_is_not_handed_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = Path(os.path.realpath(seed("python-eligible", tmp_path)))
+    manifest = root / "leji.json"
+    for rel in (".leji/work/private.json", "config/leji.json"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(manifest.read_bytes())
+
+    def relink(target: str | Path) -> None:
+        manifest.unlink(missing_ok=True)
+        manifest.symlink_to(target)
+
+    relink("config/leji.json")
+    assert resolve_in(root) is not None, "an ordinary link"
+    (root / "shared").symlink_to(".leji/work")
+    for target in (".leji/work/private.json", "shared/private.json", ".leji/work/never.json"):
+        relink(target)
+        assert resolve_in(root) is None, target
+        # Nor where one read of the disk fails.
+        answers = each_read_fails(monkeypatch, lambda: resolve_in(root))
+        handed = [a for a in answers if a is not None and not isinstance(a, OSError)]
+        assert len(answers) > 20 and handed == [], target
+    # An absolute target counts by the root's spelling, as the read that follows takes it.
+    via = tmp_path / "via"
+    via.symlink_to(root)
+    for spelled in (root, via):
+        relink(spelled / "config/leji.json")
+        assert resolve_in(via) is not None, "an ordinary absolute link"
+        relink(spelled / ".leji/work/private.json")
+        assert resolve_in(via) is None, "a private absolute link"
 
 
 @pytest.mark.parametrize(

@@ -1,11 +1,19 @@
 import { strict as assert } from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import Module, { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { defaultHandoffIo, handoffIoWithProbeGrace, resolveStartHost } from '../dist/commands/init.js';
+import {
+   type HandoffIo,
+   defaultHandoffIo,
+   handoffIoWithProbeGrace,
+   offerMcpInstall,
+   plainResult,
+   resolveStartHost,
+} from '../dist/commands/init.js';
 import { checkDocument, colorDecision, shellQuote } from '../dist/commands/preflight.js';
 import {
    type Check,
@@ -18,6 +26,7 @@ import {
    runPreflight,
 } from '../dist/index.js';
 import { copyTree } from './helpers/copytree.ts';
+import { withStubHosts } from './helpers/stub-host.ts';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const exampleDir = path.resolve(testDir, '..', '..', '..', 'examples', 'monorepo');
@@ -74,7 +83,13 @@ const DETECTED_CODEX = host('codex', 'Codex');
 const DETECTED_CURSOR = host('cursor', 'Cursor');
 const DETECTED_COPILOT = host('copilot', 'GitHub Copilot');
 
-type RunResult = { error?: Error; status?: number | null; signal?: NodeJS.Signals | null; stdout?: string };
+type RunResult = {
+   error?: Error;
+   status?: number | null;
+   signal?: NodeJS.Signals | null;
+   stdout?: string;
+   timedOut?: boolean;
+};
 type RunOpts = {
    quiet: boolean;
    capture?: boolean;
@@ -255,13 +270,41 @@ test('hookStatus: a hook carrying the block reads current, in a hooks-path direc
    }
 });
 
-test('hookStatus: a hook running the gates without the block reads foreign', () => {
+test('hookStatus: a hook running the gates without the block reads current, personal and shared alike', () => {
    const gates = "#!/bin/sh\n'leji' validate || exit 1\n'leji' index --check || exit 1\n";
-   const s = hookStatus(layerWithHook('leji-preflight-hook-gates-', 'githooks/pre-commit', gates, 'githooks'), [
-      'leji',
-   ]);
-   assert.equal(s.state, 'foreign');
-   assert.equal(s.nonShell, false);
+   for (const [rel, hooksPath, ownership] of [
+      ['githooks/pre-commit', 'githooks', 'shared'],
+      ['.git/hooks/pre-commit', undefined, 'personal'],
+   ] as const) {
+      const dir = layerWithHook('leji-preflight-hook-gates-', rel, gates, hooksPath);
+      const s = hookStatus(dir, ['leji']);
+      assert.deepEqual([s.ownership, s.state, s.managed, s.nonShell], [ownership, 'current', 'none', false], rel);
+      const row = byId(preflight(dir, fakeIo().io).checks, 'hook');
+      assert.equal(row.status, 'ok', rel);
+      assert.equal(row.detail, `runs leji checks from its own lines: ${rel}`);
+      assert.equal(row.fix, null, rel);
+   }
+});
+
+test('hookStatus: a hook whose guarded read fails after the first one succeeded gets the answer of any other hook', () => {
+   const gates = '#!/bin/sh\nleji validate\nleji index --check\n';
+   const dir = layerWithHook('leji-preflight-hook-eio-', '.git/hooks/pre-commit', gates);
+   assert.equal(hookStatus(dir, ['leji']).managed, 'none');
+   // The guarded read is the only one made through a descriptor.
+   const nodeFs = createRequire(import.meta.url)('node:fs') as Record<string, unknown>;
+   const readFileSync = nodeFs.readFileSync as (...args: unknown[]) => unknown;
+   nodeFs.readFileSync = (...args: unknown[]): unknown => {
+      if (typeof args[0] === 'number') throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+      return readFileSync(...args);
+   };
+   Module.syncBuiltinESMExports();
+   try {
+      const s = hookStatus(dir, ['leji']);
+      assert.deepEqual([s.ownership, s.state, s.managed], ['personal', 'foreign', 'block']);
+   } finally {
+      nodeFs.readFileSync = readFileSync;
+      Module.syncBuiltinESMExports();
+   }
 });
 
 test("hookStatus: a personal shell hook of the clone's own names the command that adds the block", () => {
@@ -706,6 +749,175 @@ test('mcp: --agent still pins the host the rows answer for, and an unknown one i
       resolveStartHost({ detected: TWO_HOSTS, agent: 'nosuchhost', interactive: false }),
       /--agent must be a launchable host/,
    );
+});
+
+// --- a host whose registration query does not answer --------------------------
+
+/** What the real run returns when the query's deadline ended it. */
+const NO_ANSWER: RunResult = {
+   error: Object.assign(new Error('spawnSync claude ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+   status: null,
+   signal: 'SIGKILL',
+   timedOut: true,
+};
+const CLAUDE_SILENT = 'claude mcp get leji did not answer within 10 s';
+const CODEX_SILENT = 'codex mcp get leji did not answer within 10 s';
+const BOTH_SILENT = 'claude mcp get leji, codex mcp get leji did not answer within 10 s';
+
+/** An IO that answers each host's query as given, and any other run as a version probe;
+ * every query is recorded with its options. */
+function answeringIo(answers: { claude: RunResult; codex: RunResult }, reply = 'n') {
+   const queries: { bin: string; cwd?: string; opts: RunOpts }[] = [];
+   const questions: string[] = [];
+   const io: HandoffIo = {
+      async readLine(q) {
+         questions.push(q);
+         return reply;
+      },
+      launch() {
+         throw new Error('nothing here launches');
+      },
+      run(bin, args, cwd, opts) {
+         if (args.join(' ') !== 'mcp get leji') return { status: 0, stdout: '1.4.0\n' };
+         queries.push({ bin, cwd, opts });
+         return answers[bin as 'claude' | 'codex'];
+      },
+   };
+   return { io: io as never, queries, questions };
+}
+
+/** Everything `fn` prints with console.log. */
+async function printed(fn: () => Promise<unknown>): Promise<string> {
+   const lines: string[] = [];
+   const log = console.log;
+   console.log = (...a: unknown[]) => void lines.push(a.join(' '));
+   try {
+      await fn();
+   } finally {
+      console.log = log;
+   }
+   return lines.join('\n');
+}
+
+test('a registration query is bounded, captures nothing and inherits the environment, from the report and from the offer', async () => {
+   const bounded = { quiet: true, timeoutMs: 10_000 };
+   const dir = gitLayer('leji-preflight-query-opts-');
+   const report = answeringIo({ claude: { status: 1 }, codex: { status: 1 } });
+   preflight(dir, report.io, { detected: TWO_HOSTS });
+   preflight(dir, report.io, { host: CODEX_HOST, detected: TWO_HOSTS });
+   assert.deepEqual(
+      report.queries,
+      ['claude', 'codex', 'codex'].map((bin) => ({ bin, cwd: dir, opts: bounded })),
+   );
+   const offer = answeringIo({ claude: { status: 1 }, codex: { status: 1 } });
+   await printed(() =>
+      offerMcpInstall({ root: '/repo', detected: [DETECTED_CLAUDE], interactive: true, io: offer.io }),
+   );
+   assert.deepEqual(offer.queries, [{ bin: 'claude', cwd: '/repo', opts: bounded }]);
+   assert.equal(offer.questions.length, 1, 'a query that answered no is followed by the offer');
+});
+
+test('mcp: a query that did not answer is unresolved with no fix, unless the shared file or another host registers', () => {
+   const no = { status: 1 };
+   const yes = { status: 0 };
+   const cases: {
+      name: string;
+      host?: unknown;
+      claude?: RunResult;
+      codex?: RunResult;
+      file?: boolean;
+      status: string;
+      detail: string;
+   }[] = [
+      { name: 'claude alone', host: CLAUDE_HOST, status: 'unresolved', detail: CLAUDE_SILENT },
+      {
+         name: 'claude alone, the shared file naming the server',
+         host: CLAUDE_HOST,
+         file: true,
+         status: 'ok',
+         detail: `registered for Claude Code; ${CLAUDE_SILENT}`,
+      },
+      {
+         name: 'codex pinned: the shared file is not its registration',
+         host: CODEX_HOST,
+         file: true,
+         status: 'unresolved',
+         detail: CODEX_SILENT,
+      },
+      { name: 'neither answered', status: 'unresolved', detail: BOTH_SILENT },
+      { name: 'claude silent, codex not registered', codex: no, status: 'unresolved', detail: CLAUDE_SILENT },
+      { name: 'claude not registered, codex silent', claude: no, status: 'unresolved', detail: CODEX_SILENT },
+      {
+         name: 'claude silent, codex registered',
+         codex: yes,
+         status: 'ok',
+         detail: `registered for Codex; ${CLAUDE_SILENT}`,
+      },
+      {
+         name: 'claude registered, codex silent',
+         claude: yes,
+         status: 'ok',
+         detail: `registered for Claude Code; ${CODEX_SILENT}`,
+      },
+      {
+         name: 'neither answered, the shared file naming the server',
+         file: true,
+         status: 'ok',
+         detail: `registered for Claude Code; ${BOTH_SILENT}`,
+      },
+   ];
+   for (const c of cases) {
+      const dir = gitLayer('leji-preflight-silent-');
+      if (c.file) fs.writeFileSync(path.join(dir, '.mcp.json'), LEJI_MCP_JSON);
+      const { io } = answeringIo({ claude: c.claude ?? NO_ANSWER, codex: c.codex ?? NO_ANSWER });
+      const { checks, ready } = preflight(dir, io, { host: c.host, detected: TWO_HOSTS });
+      const mcp = byId(checks, 'mcp');
+      assert.deepEqual(rowOf(mcp), { status: c.status, detail: c.detail, fix: null }, c.name);
+      if (c.status !== 'unresolved') continue;
+      assert.equal(ready, false, c.name);
+      // The row counts for the reader, so a run holding it never reads as complete.
+      assert.match(renderPreflight([mcp], { launch: false }), /\n {2}1 fix for you\.$/, c.name);
+   }
+});
+
+test('mcp-shared: a query that did not answer leaves the Team MCP row as it is', () => {
+   const dir = gitLayer('leji-preflight-silent-shared-');
+   const row = (claude: RunResult): Check => {
+      const { io } = answeringIo({ claude, codex: { status: 1 } });
+      return byId(preflight(dir, io, { host: CLAUDE_HOST, detected: [DETECTED_CLAUDE] }).checks, 'mcp-shared');
+   };
+   assert.deepEqual(row(NO_ANSWER), row({ status: 1 }));
+   assert.equal(row(NO_ANSWER).status, 'shared-gap');
+});
+
+test('the offers: a query that did not answer skips the registration, and the init one says so', async () => {
+   const init = answeringIo({ claude: NO_ANSWER, codex: NO_ANSWER }, 'y');
+   let outcome: unknown;
+   const out = await printed(async () => {
+      outcome = await offerMcpInstall({
+         root: '/repo',
+         detected: [DETECTED_CLAUDE],
+         interactive: true,
+         io: init.io,
+      });
+   });
+   assert.equal(out, CLAUDE_SILENT);
+   assert.deepEqual(outcome, { next: 'default' });
+   assert.equal(init.questions.length, 0);
+   // The repair `start` offers is for a missing registration, which this is not.
+   const dir = gitLayer('leji-preflight-silent-offer-');
+   ensureLocalHook(dir, ['leji']);
+   const start = answeringIo({ claude: NO_ANSWER, codex: NO_ANSWER }, 'y');
+   const result = preflight(dir, start.io, { host: CLAUDE_HOST, detected: [DETECTED_CLAUDE] });
+   await offerPreflightFixes({
+      root: dir,
+      host: CLAUDE_HOST as never,
+      result,
+      runner: ['leji'],
+      interactive: true,
+      io: start.io,
+   });
+   assert.equal(start.questions.length, 0);
 });
 
 test('mcp: a host leji cannot register for gets the standard config and its path', () => {
@@ -1637,4 +1849,132 @@ test('capture: a host started with --input-type=module still gets the probe answ
    assert.equal(got.code, null, `the run failed: ${String(got.message)}`);
    assert.equal(got.status, 0);
    assert.equal(got.stdout, '1.4.0\n');
+});
+
+// --- the quiet run's deadline, against a real child ---------------------------
+// A registration query is read for its exit alone, so nothing it prints is held, and
+// what ends it at the deadline is told apart from every other failure.
+
+/** Whether the process a stub recorded in `<stub>.pid` is still there. */
+function stillRunning(stub: string): boolean {
+   try {
+      process.kill(Number(fs.readFileSync(`${stub}.pid`, 'utf8')), 0);
+      return true;
+   } catch {
+      return false;
+   }
+}
+
+/** A stub that records its pid, ignores SIGTERM, and becomes a sleep that ends by itself. */
+const HANG = `echo $$ > "$0.pid"\ntrap '' TERM\nexec /bin/sleep 60`;
+
+test('a quiet run returns the exit of a child that answered, and tells its deadline from every other failure', () => {
+   const dir = tmpdir('leji-quiet-run-');
+   const quiet = (bin: string, timeoutMs = OVERFLOW_TIMEOUT_MS) =>
+      defaultHandoffIo().run(bin, [], dir, { quiet: true, timeoutMs });
+
+   const ok = quiet(captureStub(dir, 'ok', 'exit 0'));
+   assert.deepEqual([ok.error, ok.status, ok.timedOut], [undefined, 0, false]);
+   const failing = quiet(captureStub(dir, 'failing', 'exit 3'));
+   assert.deepEqual([failing.error, failing.status, failing.timedOut], [undefined, 3, false]);
+   const absent = quiet(path.join(dir, 'absent'));
+   assert.equal((absent.error as NodeJS.ErrnoException).code, 'ENOENT');
+   assert.equal(absent.timedOut, false);
+   // Ended by the same signal the deadline uses, before the deadline.
+   const killed = quiet(captureStub(dir, 'killed', 'kill -KILL $$'));
+   assert.deepEqual([killed.error, killed.signal, killed.timedOut], [undefined, 'SIGKILL', false]);
+
+   const hung = captureStub(dir, 'hung', HANG);
+   const started = Date.now();
+   const late = quiet(hung, 1_000);
+   const elapsed = Date.now() - started;
+   assert.equal(late.timedOut, true);
+   assert.notEqual(late.status, 0);
+   assert.ok(elapsed < PROMPT_MS, `the deadline did not hold: ${elapsed}ms`);
+   assert.equal(stillRunning(hung), false, 'the child was left running');
+});
+
+test('a quiet run holds nothing a child prints, and gives it the whole environment', async () => {
+   const dir = tmpdir('leji-quiet-run-output-');
+   const quiet = (bin: string) => defaultHandoffIo().run(bin, [], dir, { quiet: true, timeoutMs: OVERFLOW_TIMEOUT_MS });
+   const flood = quiet(
+      captureStub(dir, 'flood', `i=0\nwhile [ $i -lt 1024 ]; do printf '%1024s' ''; i=$((i+1)); done\nexit 0`),
+   );
+   assert.deepEqual([flood.error, flood.status, flood.stdout], [undefined, 0, undefined]);
+   // A host finds its configuration through HOME.
+   await withStubHosts(() => {
+      const needsHome = captureStub(dir, 'needs-home', `[ -f "$HOME/registered" ]`);
+      assert.equal(quiet(needsHome).status, 1);
+      fs.writeFileSync(path.join(process.env.HOME as string, 'registered'), '');
+      assert.equal(quiet(needsHome).status, 0);
+   });
+});
+
+test('a quiet run of a native child keeps its exit, and its deadline ends one that outlives it', () => {
+   // Node itself is the child, so this runs on every platform.
+   const node = (program: string, timeoutMs: number) =>
+      defaultHandoffIo().run(process.execPath, ['-e', program], undefined, { quiet: true, timeoutMs });
+   const ok = node('process.exit(0)', OVERFLOW_TIMEOUT_MS);
+   assert.deepEqual([ok.error, ok.status, ok.timedOut], [undefined, 0, false]);
+   const failing = node('process.exit(3)', OVERFLOW_TIMEOUT_MS);
+   assert.deepEqual([failing.error, failing.status, failing.timedOut], [undefined, 3, false]);
+   const started = Date.now();
+   const late = node('setTimeout(() => {}, 45_000)', 1_000);
+   const elapsed = Date.now() - started;
+   assert.equal(late.timedOut, true);
+   assert.notEqual(late.status, 0);
+   assert.ok(elapsed < PROMPT_MS, `the deadline did not hold: ${elapsed}ms`);
+});
+
+test('a run past its deadline is a timeout only when the signal that ended the child is the one the deadline sends', () => {
+   // The runtime reports the deadline for every one of these.
+   const error = Object.assign(new Error('spawnSync claude ETIMEDOUT'), { code: 'ETIMEDOUT' });
+   const ended = (status: number | null, signal: NodeJS.Signals | null) => plainResult({ error, status, signal });
+   assert.deepEqual(ended(null, 'SIGKILL'), { error, status: null, signal: 'SIGKILL', timedOut: true });
+   assert.deepEqual(ended(null, 'SIGTERM'), { error: undefined, status: null, signal: 'SIGTERM', timedOut: false });
+   assert.deepEqual(ended(0, null), { error: undefined, status: 0, signal: null, timedOut: false });
+   assert.deepEqual(ended(null, null), { error, status: null, signal: null, timedOut: false });
+   // The same signal with no deadline reported came from elsewhere.
+   assert.equal(plainResult({ status: null, signal: 'SIGKILL' }).timedOut, false);
+});
+
+/** The real IO with the registration query's deadline shortened, so a test does not wait
+ * for the real one. A question is answered with the first choice. */
+function shortDeadlineIo(): HandoffIo {
+   const io = defaultHandoffIo();
+   return {
+      ...io,
+      readLine: async () => '1',
+      run: (bin, args, cwd, opts) => io.run(bin, args, cwd, opts.capture ? opts : { ...opts, timeoutMs: 500 }),
+   };
+}
+
+test('a host that never answers holds up neither the report nor the offer', async () => {
+   const dir = gitLayer('leji-hung-host-');
+   const started = Date.now();
+   await withStubHosts(
+      async (bin) => {
+         for (const [detected, detail, asked] of [
+            [[DETECTED_CLAUDE], CLAUDE_SILENT, ['claude']],
+            [TWO_HOSTS, BOTH_SILENT, ['claude', 'codex']],
+         ] as const) {
+            const host = await resolveStartHost({ detected: [...detected], interactive: false });
+            const { checks, ready } = preflight(dir, shortDeadlineIo() as never, { host, detected: [...detected] });
+            assert.equal(ready, false);
+            // The row, and right after it the next row: no fix line under it.
+            const block = renderPreflight(checks, { launch: false });
+            assert.match(block, new RegExp(`\\n {2}you {3}MCP server {2}${detail}\\n {2}\\S+ +Team MCP`));
+            for (const name of asked)
+               assert.equal(stillRunning(path.join(bin, name)), false, `${name} was left running`);
+            // The offer asks the one host picked.
+            const out = await printed(() =>
+               offerMcpInstall({ root: dir, detected: [...detected], interactive: true, io: shortDeadlineIo() }),
+            );
+            assert.equal(out.split('\n').at(-1), CLAUDE_SILENT);
+            assert.equal(stillRunning(path.join(bin, 'claude')), false, 'claude was left running');
+         }
+      },
+      { claude: HANG, codex: HANG },
+   );
+   assert.ok(Date.now() - started < PROMPT_MS, `the hosts held the run: ${Date.now() - started}ms`);
 });

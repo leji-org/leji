@@ -1609,9 +1609,7 @@ export function publishCacheEntry(
  * it, a tracked path (relative to the layer root, with forward slashes), or a listing
  * that failed, with its cause. */
 export type TrackedAnswer =
-   | { state: 'none' }
-   | { state: 'tracked'; path: string }
-   | { state: 'unknown'; cause: string };
+   { state: 'none' } | { state: 'tracked'; path: string } | { state: 'unknown'; cause: string };
 
 /**
  * The top of the repository that holds `start`: the first directory, from `start`
@@ -1627,7 +1625,7 @@ function repositoryTop(start: string, R: string): string | null {
       ceilings.add(guardRoot(entry));
    }
    let aboveR = false;
-   for (let dir = start; ; ) {
+   for (let dir = start; ;) {
       try {
          if (fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false }) !== undefined) return dir;
       } catch {

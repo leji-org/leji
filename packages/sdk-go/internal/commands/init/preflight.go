@@ -43,8 +43,9 @@ const (
 // Check is what one check found. "ok" needs nothing; "missing" is personal (offered
 // here, or printed); "shared-gap" is the repository's own state, for a maintainer;
 // "skipped" means the check does not apply to this machine; "n/a" means it does not
-// apply to this host; "unresolved" means the run could not tell which host to answer
-// for.
+// apply to this host; "unresolved" means the run could not tell: which host to answer
+// for, or, with no fix, whether a host whose registration query did not answer has the
+// server.
 type Check struct {
 	ID     string
 	Status string
@@ -191,7 +192,7 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// textMCPPick is the unresolved row's fixes: `leji start` asks which on a terminal,
+// textMCPPick is the pick-one row's fixes: `leji start` asks which on a terminal,
 // and each `doctor --agent` form answers for one host. root is the inspected root when
 // it is not the working directory, else "": every line then names it, quoted for the
 // shell, so each works from where the reader stands.
@@ -218,6 +219,10 @@ func textMCPSharedAbsent(file string) string {
 
 func textHookCurrent(target string) string {
 	return "runs leji checks before each commit: " + target
+}
+
+func textHookOwnLines(target string) string {
+	return "runs leji checks from its own lines: " + target
 }
 
 func textHookAbsentShared(target string) string {
@@ -277,8 +282,9 @@ func textOfferHookDone(target string) string {
 
 // --- the version probe ----------------------------------------------------
 
-// How long a probe may take, and how much of its output is read. A probe that
-// exceeds either bound fails closed, exactly like one that never started.
+// How long a probe, or a host's registration query, may take, and how much of a probe's
+// output is read. A probe that exceeds either bound fails closed, exactly like one that
+// never started.
 const (
 	probeTimeoutMs = 10000
 	probeMaxBytes  = 4096
@@ -617,51 +623,64 @@ func sharedFileRegisters(root, rel string) bool {
 	return found
 }
 
-// isRegistered reports whether the server is registered for host: its own query
-// exits 0, or, failing that, its shared file at the repository root names the server.
-func isRegistered(root string, host StartHost, hio *HandoffIO) bool {
-	spec := detect.SpecByID(host.ID)
-	if spec != nil && len(spec.McpCheck) > 0 && hio != nil && hio.Run != nil {
-		res := hio.Run(host.Bin, spec.McpCheck, root, RunOptions{Quiet: true})
-		if res.Started && res.Err == nil {
-			return true
-		}
-	}
-	return spec != nil && spec.McpSharedFile != "" && sharedFileRegisters(root, spec.McpSharedFile)
+// registrations is what the hosts asked about their registration said, each list in
+// launch order. A host can be in both: its query did not answer, and its shared file
+// names the server.
+type registrations struct {
+	registered []StartHost
+	noAnswer   []StartHost
 }
 
-// registeredHosts is, with no host selected and several launchable, the hosts this
-// machine shows registered, in launch order: the MCP rows answer for them instead of
-// asking which. Empty in every other case. It feeds the report only; nothing is
-// offered or launched from it.
-func registeredHosts(root string, host *StartHost, detected []detect.DetectedHost, hio *HandoffIO) []StartHost {
+// askRegistrations asks the selected host, or, with none selected and several
+// launchable, each of those: the MCP rows then answer for the registered ones instead of
+// asking which. No host is asked in any other case. A host is registered when its own
+// query exits 0, or, failing that, when its shared file at the repository root names the
+// server. It feeds the report only; nothing is offered or launched from it.
+func askRegistrations(root string, host *StartHost, detected []detect.DetectedHost, hio *HandoffIO) registrations {
+	var asked []StartHost
 	if host != nil {
-		return nil
+		asked = []StartHost{*host}
+	} else if launchable := StartHosts(detected); len(launchable) > 1 {
+		asked = launchable
 	}
-	launchable := StartHosts(detected)
-	if len(launchable) < 2 {
-		return nil
-	}
-	var out []StartHost
-	for _, h := range launchable {
-		if isRegistered(root, h, hio) {
-			out = append(out, h)
+	var out registrations
+	for _, h := range asked {
+		answer := queryRegistration(h, root, hio)
+		if answer == answerNone {
+			out.noAnswer = append(out.noAnswer, h)
+		}
+		spec := detect.SpecByID(h.ID)
+		if answer == answerRegistered || spec != nil && spec.McpSharedFile != "" && sharedFileRegisters(root, spec.McpSharedFile) {
+			out.registered = append(out.registered, h)
 		}
 	}
 	return out
 }
 
-func mcpRow(root string, host *StartHost, detected []detect.DetectedHost, registered []StartHost, hio *HandoffIO, fixRoot string) Check {
+func mcpRow(host *StartHost, detected []detect.DetectedHost, answers registrations, fixRoot string) Check {
+	// Every host that did not answer is named, whatever the row's status.
+	silent := ""
+	if len(answers.noAnswer) > 0 {
+		silent = noAnswerText(answers.noAnswer)
+	}
+	if len(answers.registered) > 0 {
+		names := make([]string, 0, len(answers.registered))
+		for _, h := range answers.registered {
+			names = append(names, h.Name)
+		}
+		detail := textMCPRegistered(strings.Join(names, ", "))
+		if silent != "" {
+			detail += "; " + silent
+		}
+		return newCheck(CheckMCP, "ok", detail, nil)
+	}
+	// No fix: a registration command would tell a registered user to register again.
+	if silent != "" {
+		return newCheck(CheckMCP, "unresolved", silent, nil)
+	}
 	if host == nil {
 		launchable := StartHosts(detected)
 		if len(launchable) > 1 {
-			if len(registered) > 0 {
-				names := make([]string, 0, len(registered))
-				for _, h := range registered {
-					names = append(names, h.Name)
-				}
-				return newCheck(CheckMCP, "ok", textMCPRegistered(strings.Join(names, ", ")), nil)
-			}
 			names := make([]string, 0, len(launchable))
 			ids := make([]string, 0, len(launchable))
 			for _, h := range launchable {
@@ -684,9 +703,6 @@ func mcpRow(root string, host *StartHost, detected []detect.DetectedHost, regist
 			return newSnippetCheck(CheckMCP, "missing", textMCPManual(h.Name), fix)
 		}
 		return newCheck(CheckMCP, "skipped", textMCPNone, nil)
-	}
-	if isRegistered(root, *host, hio) {
-		return newCheck(CheckMCP, "ok", textMCPRegistered(host.Name), nil)
 	}
 	bin, argv := personalMcpAdd(host.ID)
 	var fix []string
@@ -747,6 +763,9 @@ func hookRow(status HookReport, root string) Check {
 		return newCheck(CheckHook, "missing", textHookNoAnswer, nil)
 	}
 	if status.State == "current" {
+		if status.Managed == "none" {
+			return newCheck(CheckHook, "ok", textHookOwnLines(status.Path), nil)
+		}
 		return newCheck(CheckHook, "ok", textHookCurrent(status.Path), nil)
 	}
 	// `leji ci --hooks` adds the block to a shell hook of the repository's own; a hook it
@@ -794,8 +813,8 @@ var readyIDs = map[string]bool{CheckCLI: true, CheckMCP: true, CheckHook: true}
 var readyStatuses = map[string]bool{"ok": true, "skipped": true, "n/a": true}
 
 // RunPreflight runs every check, in the fixed order, writing nothing. The only child
-// processes are the bounded version probe and the hosts' own registration queries (the
-// selected host's, or each launchable host's when none was selected), all through the
+// processes are the bounded version probe and the hosts' own bounded registration queries
+// (the selected host's, or each launchable host's when none was selected), all through the
 // injectable IO.
 func RunPreflight(opts PreflightOptions, hio *HandoffIO) PreflightResult {
 	root, err := fsx.Absolute(opts.Root)
@@ -812,11 +831,11 @@ func RunPreflight(opts PreflightOptions, hio *HandoffIO) PreflightResult {
 	// The version probe runs first and the registration queries after it, in that fixed
 	// order; both MCP rows then read the one answer.
 	cli := cliRow(root, opts.Manifest, opts.Report, hio)
-	registered := registeredHosts(root, opts.Host, opts.Detected, hio)
+	answers := askRegistrations(root, opts.Host, opts.Detected, hio)
 	checks := []Check{
 		cli,
-		mcpRow(root, opts.Host, opts.Detected, registered, hio, fixRoot),
-		mcpSharedRow(root, opts.Host, registered),
+		mcpRow(opts.Host, opts.Detected, answers, fixRoot),
+		mcpSharedRow(root, opts.Host, answers.registered),
 		hookRow(hook, root),
 	}
 	ready := true

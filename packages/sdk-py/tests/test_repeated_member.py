@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import NamedTuple
 
+import pytest
 from helpers.copytree import copy_tree
 
 from leji import load_manifest, validate_layer
@@ -314,7 +315,7 @@ def test_validate_reads_the_last_categories_member(tmp_path: Path) -> None:
     ]
 
 
-def test_the_agent_binding_reads_the_last_agents_member() -> None:
+def test_the_agent_binding_refuses_a_repeated_agents_member() -> None:
     fixture = (FIXTURE / "leji.json").read_text(encoding="utf-8")
     reviewer = '"reviewer": "docs/agents/reviewer.md"'
     core = '"core": "docs/agents/core.md"'
@@ -323,12 +324,11 @@ def test_the_agent_binding_reads_the_last_agents_member() -> None:
         block = f'  "agents": {{\n    {first}\n  }},\n  "agents": {{\n    {last}\n  }},\n'
         return _before_owners(fixture, block)
 
-    # Bound in the earlier member alone: the manifest a parser reads binds no reviewer.
-    earlier = agents_twice(reviewer, core)
-    assert bind_agent_in_manifest_text(earlier, "reviewer", "docs/agents/reviewer.md")[1] is True
-    # Bound in the last member: already bound, and the text comes back as given.
-    later = agents_twice(core, reviewer)
-    assert bind_agent_in_manifest_text(later, "reviewer", "docs/agents/reviewer.md") == (
-        later,
-        False,
-    )
+    # Refused wherever the name is bound: in the earlier member, which no parser reads, or
+    # in the last.
+    for text in (agents_twice(reviewer, core), agents_twice(core, reviewer)):
+        with pytest.raises(RuntimeError) as refusal:
+            bind_agent_in_manifest_text(text, "reviewer", "docs/agents/reviewer.md")
+        assert str(refusal.value) == (
+            'leji.json: "agents" appears more than once; keep one and run leji agent again'
+        )

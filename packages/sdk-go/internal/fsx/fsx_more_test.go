@@ -24,14 +24,14 @@ func TestWalkMdRejectsSymlinkEscape(t *testing.T) {
 	if err := os.Symlink(secret, topLink); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	if got := WalkMd(root, "link.md"); len(got) != 0 {
+	if got := WalkMd(root, "link.md", nil); len(got) != 0 {
 		t.Fatalf("WalkMd top-level symlink escape should yield nothing, got %v", got)
 	}
 	// Symlinked child inside a declared directory must also be skipped.
 	if err := os.Symlink(secret, filepath.Join(root, "docs", "child.md")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	for _, p := range WalkMd(root, "docs/") {
+	for _, p := range WalkMd(root, "docs/", nil) {
 		if p == "docs/child.md" {
 			t.Fatalf("WalkMd should skip symlinked child escaping root, got %v", p)
 		}
@@ -108,7 +108,7 @@ func TestWalkMdSkipsHiddenAndNodeModules(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "docs", "node_modules", "dep.md"), []byte("# d"), 0o644)
 	os.WriteFile(filepath.Join(dir, "docs", ".hidden", "h.md"), []byte("# h"), 0o644)
 
-	got := WalkMd(dir, "docs/")
+	got := WalkMd(dir, "docs/", nil)
 	if len(got) != 1 || got[0] != "docs/keep.md" {
 		t.Fatalf("WalkMd should only keep docs/keep.md, got %v", got)
 	}

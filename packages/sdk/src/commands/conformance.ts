@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import { type Finding, finding, sortFindings } from '../lib/findings.js';
 import { GIT_NO_ANSWER, gitAnswer } from '../lib/git.js';
 import { exists, isFile, resolvedWithinRoot } from '../lib/fsx.js';
-import { scanAgentProfiles } from '../lib/layer.js';
+import { scanProfileSet } from '../lib/layer.js';
 import {
    type ConformanceLevel,
    type Manifest,
@@ -244,7 +244,7 @@ export function conformanceReport(
    // --- governed ---
    add('review-gate', 'governed', "layer changes ride the repository's review gate; people approve", 'manual');
 
-   const validProfiles = scanAgentProfiles(root, manifest).filter((p) => p.findings.length === 0);
+   const validProfiles = scanProfileSet(root, manifest).filter((p) => p.findings.length === 0);
    // The checklist says "at least a core profile", so check the role rather than the
    // count: a layer carrying only a reviewer or release profile does not have the
    // shared posture the item exists to require.

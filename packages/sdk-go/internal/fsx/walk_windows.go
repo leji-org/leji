@@ -33,52 +33,19 @@ const (
 	reparseNameSurrogate = 0x20000000 // a tag that names another entry
 )
 
-// classifyWindows reads name at dir on Windows. Every name is first found in its
-// directory's listing, exactly, else ignoring letter case, so the name the walk carries
-// is the one the filesystem holds; a name the listing does not hold is absent only
-// when a non-following lstat says so, and otherwise an alias the walk cannot judge,
-// such as an 8.3 short name. Lstat opens the entry without following it. A symbolic
-// link is a link; another reparse point is judged by its tag, which FindFirstFile
-// reads from the directory entry: a junction is a link, a tag that names another
-// entry cannot be classified, and any other tag presents the directory or file it is.
-func classifyWindows(dir, name string, listings map[string][]os.DirEntry) classified {
-	listing, listed := listings[dir]
-	if !listed {
-		entries, err := readDir(dir)
-		if err != nil {
-			return classified{kind: kindStop, stop: "permission"}
-		}
-		listing = entries
-		listings[dir] = listing
-	}
-	var entry os.DirEntry
-	for _, e := range listing {
-		if e.Name() == name {
-			entry = e
-			break
-		}
-	}
-	if entry == nil {
-		for _, e := range listing {
-			if strings.EqualFold(e.Name(), name) {
-				entry = e
-				break
-			}
-		}
-	}
-	if entry == nil {
-		if _, err := lstat(joinedUnder(dir, []string{name})); os.IsNotExist(err) {
-			return classified{kind: kindAbsent, name: name}
-		}
-		return classified{kind: kindStop, stop: "an alias the listing does not hold"}
-	}
-	at := joinedUnder(dir, []string{entry.Name()})
+// typeWindows types the entry name, which the listing of dir holds. Lstat opens it without
+// following it. A symbolic link is a link; another reparse point is judged by its tag,
+// which FindFirstFile reads from the directory entry: a junction is a link, a tag that
+// names another entry cannot be classified, and any other tag presents the directory or
+// file it is.
+var typeWindows = func(dir, name string) classified {
+	at := joinedUnder(dir, []string{name})
 	info, err := lstat(at)
 	if err != nil {
 		return classified{kind: kindStop, stop: stopKind(err)}
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return classified{kind: kindLink, name: entry.Name()}
+		return classified{kind: kindLink, name: name}
 	}
 	attrs, ok := info.Sys().(*syscall.Win32FileAttributeData)
 	if !ok {
@@ -90,19 +57,19 @@ func classifyWindows(dir, name string, listings map[string][]os.DirEntry) classi
 		case err != nil || tag&reparseNameSurrogate != 0 && tag != reparseTagMountPoint:
 			return classified{kind: kindStop, stop: "unclassifiable"}
 		case tag == reparseTagMountPoint:
-			return classified{kind: kindLink, name: entry.Name()}
+			return classified{kind: kindLink, name: name}
 		case attrs.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY != 0:
-			return classified{kind: kindDir, name: entry.Name()}
+			return classified{kind: kindDir, name: name}
 		}
-		return classified{kind: kindFile, name: entry.Name()}
+		return classified{kind: kindFile, name: name}
 	}
 	switch mode := info.Mode(); {
 	case mode.IsDir():
-		return classified{kind: kindDir, name: entry.Name()}
+		return classified{kind: kindDir, name: name}
 	case mode.IsRegular():
-		return classified{kind: kindFile, name: entry.Name()}
+		return classified{kind: kindFile, name: name}
 	}
-	return classified{kind: kindOther, name: entry.Name()}
+	return classified{kind: kindOther, name: name}
 }
 
 // errRootUnproven is the root's resolution when the system names the root only in its
@@ -169,6 +136,21 @@ func finalNameAt(p string) (name string, named bool, err error) {
 		buf = make([]uint16, n)
 	}
 	return "", false, nil
+}
+
+// NameCount is how many names the file at abs has on disk. Windows gives the count for an
+// open file alone, so abs is opened to read, which a file this command may edit allows.
+func NameCount(abs string) (uint64, error) {
+	f, err := os.Open(abs)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &info); err != nil {
+		return 0, err
+	}
+	return uint64(info.NumberOfLinks), nil
 }
 
 // extendedForm is p as os opens it. A path already in an extended form is kept. A path

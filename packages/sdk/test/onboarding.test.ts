@@ -24,6 +24,7 @@ import {
    checkIndex,
 } from '../dist/index.js';
 import { quoteArgument } from '../dist/commands/init.js';
+import { copyTree } from './helpers/copytree.ts';
 
 const temps: string[] = [];
 
@@ -105,7 +106,7 @@ test('a populated layer passes the content lint clean', async () => {
          '',
          '## Loading',
          '',
-         '- docs/system/invariants.md: the rules every change lives with',
+         '- docs/engineering/invariants.md: the rules every change lives with',
          '',
          '## Posture',
          '',
@@ -120,12 +121,20 @@ test('a populated layer passes the content lint clean', async () => {
       ].join('\n'),
    );
    fs.writeFileSync(
-      path.join(dir, 'docs', 'domain', 'glossary.md'),
+      path.join(dir, 'docs', 'product', 'glossary.md'),
       '---\nsummary: terms\n---\n\n# Glossary\n\n- Invoice: a request for payment.\n- Credit note: reduces an invoice.\n- Settlement: matching funds to invoices.\n',
    );
    fs.writeFileSync(
-      path.join(dir, 'docs', 'system', 'invariants.md'),
+      path.join(dir, 'docs', 'engineering', 'invariants.md'),
       '---\nsummary: rules\n---\n\n# System Invariants\n\n- Money is integer minor units.\n- Invoices are immutable once sent.\n- The ledger is the source of truth.\n',
+   );
+   fs.writeFileSync(
+      path.join(dir, 'docs', 'work', 'conventions.md'),
+      '---\nsummary: habits\n---\n\n# Conventions\n\n- Name a migration by its date.\n- Ship behind a flag.\n- One change per pull request.\n',
+   );
+   fs.writeFileSync(
+      path.join(dir, 'docs', 'governance', 'operating-rules.md'),
+      '---\nsummary: gates\n---\n\n# Operating Rules\n\n- An agent may fix a document.\n- A person approves a deploy.\n- A person approves a refund.\n',
    );
    const result = validateLayer(dir, { content: true });
    assert.ok(
@@ -641,6 +650,58 @@ test('adopt reuses an existing docs root and migrates vendor content (draft)', a
    assert.ok(v.findings.some((f) => f.rule === 'vendor-adapter-redirect' && f.severity === 'error'));
 });
 
+test('init and adopt --dir: the owner is the git identity of the repository set up, not of the one the command runs in', () => {
+   const top = tmpdir();
+   const home = path.join(top, 'home');
+   fs.mkdirSync(home);
+   fs.writeFileSync(path.join(home, 'gitconfig'), '[user]\n\tname = Global Owner\n\temail = global@example.invalid\n');
+   const env = {
+      ...process.env,
+      HOME: home,
+      GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'),
+      GIT_CONFIG_NOSYSTEM: '1',
+   };
+   const repository = (dir: string, name: string, email: string): void => {
+      fs.mkdirSync(dir, { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: dir, env });
+      execFileSync('git', ['config', 'user.name', name], { cwd: dir, env });
+      execFileSync('git', ['config', 'user.email', email], { cwd: dir, env });
+   };
+   const inner = { name: 'Inner', contact: 'inner@example.invalid' };
+   const global = { name: 'Global Owner', contact: 'global@example.invalid' };
+   const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
+   const cases: [args: string[], target: string, owner: typeof inner][] = [
+      [['init', '--yes', '--name', 'inner'], 'B', inner],
+      // Every question answered with its default.
+      [['init', '--name', 'inner'], 'B', inner],
+      [['adopt', '--yes'], 'B', inner],
+      // Directories the command makes: under the repository, and under none.
+      [['init', '--yes'], 'B/new/sub', inner],
+      [['adopt', '--yes'], 'B/new/sub', inner],
+      [['init', '--yes'], 'missing/sub', global],
+      [['adopt', '--yes'], 'missing/sub', global],
+   ];
+   cases.forEach(([args, target, owner], i) => {
+      const at = path.join(top, String(i));
+      repository(path.join(at, 'A'), 'Outer', 'outer@example.invalid');
+      repository(path.join(at, 'B'), inner.name, inner.contact);
+      const root = path.join(at, target);
+      const label = `${args.join(' ')} --dir ${target}`;
+      const r = spawnSync(process.execPath, [cli, ...args, '--dir', root], {
+         cwd: path.join(at, 'A'),
+         env,
+         input: '\n'.repeat(20),
+         encoding: 'utf8',
+      });
+      assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+      const manifest = JSON.parse(fs.readFileSync(path.join(root, 'leji.json'), 'utf8'));
+      assert.deepEqual(manifest.owners.primary, owner, label);
+      for (const rel of ['docs/agents/core.md', 'docs/decisions/0001-adopt-leji.md']) {
+         assert.ok(fs.readFileSync(path.join(root, rel), 'utf8').includes(owner.name), `${label}: ${rel}`);
+      }
+   });
+});
+
 test("adopt: the owner's name from git is written the same way in both decision records", () => {
    // Written plain, `- @jane` does not parse: `@` cannot start a plain YAML scalar.
    const dir = tmpdir();
@@ -649,7 +710,6 @@ test("adopt: the owner's name from git is written the same way in both decision 
    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'Always run tests. Use 3-space indent.\n');
    gitCommitAll(dir);
 
-   // The owner's name is read from git where the command runs, so it runs in the repository.
    const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
    const r = spawnSync(process.execPath, [cli, 'adopt', '--yes'], { cwd: dir, encoding: 'utf8' });
 
@@ -843,8 +903,8 @@ test('ci --hooks: the stale-index message is literal text, not a command the hoo
    const indexAbs = path.join(dir, 'docs', 'context-index.json');
    const before = fs.readFileSync(indexAbs, 'utf8');
    fs.writeFileSync(
-      path.join(dir, 'docs', 'domain', 'extra.md'),
-      '---\nsummary: An extra domain doc.\n---\n\n# Extra\n',
+      path.join(dir, 'docs', 'product', 'extra.md'),
+      '---\nsummary: An extra product doc.\n---\n\n# Extra\n',
    );
 
    const run = spawnSync('sh', [path.join('.git', 'hooks', 'pre-commit')], {
@@ -1226,22 +1286,22 @@ test('validate --content thin-category boundary: 2 bullets warns, 3 does not', a
    const two = tmpdir();
    await initLayer({ dir: two, yes: true });
    fs.writeFileSync(
-      path.join(two, 'docs', 'domain', 'glossary.md'),
+      path.join(two, 'docs', 'product', 'glossary.md'),
       '# Glossary\n\n- Real term one.\n- Real term two.\n',
    );
    assert.ok(
       validateLayer(two, { content: true }).findings.some(
-         (f) => f.rule === 'content-thin' && f.path === 'docs/context/domain.md',
+         (f) => f.rule === 'content-thin' && f.path === 'docs/context/product.md',
       ),
       'two concrete bullets is still thin',
    );
 
    const three = tmpdir();
    await initLayer({ dir: three, yes: true });
-   fs.writeFileSync(path.join(three, 'docs', 'domain', 'glossary.md'), '# Glossary\n\n- One.\n- Two.\n- Three.\n');
+   fs.writeFileSync(path.join(three, 'docs', 'product', 'glossary.md'), '# Glossary\n\n- One.\n- Two.\n- Three.\n');
    assert.ok(
       !validateLayer(three, { content: true }).findings.some(
-         (f) => f.rule === 'content-thin' && f.path === 'docs/context/domain.md',
+         (f) => f.rule === 'content-thin' && f.path === 'docs/context/product.md',
       ),
       'three concrete bullets clears the thin threshold',
    );
@@ -1251,11 +1311,11 @@ test('validate --content flags an angle-bracket placeholder, not just TODO', asy
    const dir = tmpdir();
    await initLayer({ dir, yes: true });
    fs.writeFileSync(
-      path.join(dir, 'docs', 'system', 'invariants.md'),
+      path.join(dir, 'docs', 'engineering', 'invariants.md'),
       '# Invariants\n\n- <describe an invariant here>\n',
    );
    const placeholders = validateLayer(dir, { content: true }).findings.filter((f) => f.rule === 'content-placeholder');
-   assert.ok(placeholders.some((f) => f.path === 'docs/system/invariants.md'));
+   assert.ok(placeholders.some((f) => f.path === 'docs/engineering/invariants.md'));
 });
 
 test('detectHosts requires an executable bit on POSIX (non-executable file is not confirmed)', () => {
@@ -1277,7 +1337,7 @@ test('validate --content flags unconfirmed inferences and proposed decisions', a
    await initLayer({ dir, yes: true });
    // An agent-drafted, owner-unconfirmed invariant marker.
    fs.writeFileSync(
-      path.join(dir, 'docs', 'system', 'invariants.md'),
+      path.join(dir, 'docs', 'engineering', 'invariants.md'),
       '# System Invariants\n\n- TODO(confirm-invariant): money is integer minor units\n',
    );
    // An agent-proposed decision, not yet owner-accepted.
@@ -1288,7 +1348,7 @@ test('validate --content flags unconfirmed inferences and proposed decisions', a
    const result = validateLayer(dir, { content: true });
    const unconfirmed = result.findings.filter((f) => f.rule === 'content-unconfirmed');
    assert.ok(
-      unconfirmed.some((f) => f.path === 'docs/system/invariants.md'),
+      unconfirmed.some((f) => f.path === 'docs/engineering/invariants.md'),
       'flags the TODO(confirm-…) marker',
    );
    assert.ok(
@@ -1298,7 +1358,9 @@ test('validate --content flags unconfirmed inferences and proposed decisions', a
    // Warning-only: an unconfirmed layer is not an error.
    assert.equal(result.findings.filter((f) => f.severity === 'error').length, 0);
    // The TODO(confirm-…) marker must NOT also trip the plain content-placeholder rule.
-   assert.ok(!result.findings.some((f) => f.rule === 'content-placeholder' && f.path === 'docs/system/invariants.md'));
+   assert.ok(
+      !result.findings.some((f) => f.rule === 'content-placeholder' && f.path === 'docs/engineering/invariants.md'),
+   );
 });
 
 test('adopt is collision-aware: existing context/ and agents/ resolve to safe alternates', async () => {
@@ -1604,7 +1666,7 @@ test('adopt: with every directory name taken, the numbered directory is spelled 
 
    const manifest = writtenManifest(dir);
    assert.equal(manifest.machine?.agentProfilesPath, 'docs/agents-2/');
-   assert.equal(manifest.categories.domain!.indexes[0], 'docs/context-2/domain.md');
+   assert.equal(manifest.categories.domain!.indexes[0], 'docs/context-2/product.md');
 });
 
 test('adopt: a free default name, and a free alternate, are taken unnumbered', async () => {
@@ -1614,7 +1676,7 @@ test('adopt: a free default name, and a free alternate, are taken unnumbered', a
    const atDefaults = writtenManifest(fresh);
    assert.equal(atDefaults.bootProfilePath, 'docs/boot-profile.md');
    assert.equal(atDefaults.machine, undefined);
-   assert.equal(atDefaults.categories.domain!.indexes[0], 'docs/context/domain.md');
+   assert.equal(atDefaults.categories.domain!.indexes[0], 'docs/context/product.md');
 
    // Every default name taken and every first alternate free.
    const taken = seededRepo({
@@ -1632,7 +1694,7 @@ test('adopt: a free default name, and a free alternate, are taken unnumbered', a
       changelogPath: 'docs/leji-context-changelog.json',
       agentProfilesPath: 'docs/agent-profiles/',
    });
-   assert.equal(atAlternates.categories.domain!.indexes[0], 'docs/leji-context/domain.md');
+   assert.equal(atAlternates.categories.domain!.indexes[0], 'docs/leji-context/product.md');
 });
 
 test('leji agent: a dangling profile name refuses the command, writing neither half', async () => {
@@ -1769,7 +1831,7 @@ test('adopt: over a taken boot-profile name, the core profile lists the boot pro
    assert.equal(res.manifest.machine?.agentProfilesPath, 'docs/agent-profiles/');
    assert.deepEqual(requiredReadOf(path.join(dir, 'docs', 'agent-profiles', 'core.md')), [
       'docs/leji-boot-profile.md',
-      'docs/decisions/',
+      'docs/governance/',
    ]);
    assert.equal(fs.readFileSync(path.join(dir, 'docs', 'boot-profile.md'), 'utf8'), OLDER_BOOT);
 });
@@ -1852,10 +1914,10 @@ test('leji agent: the default layout writes the pinned bytes', async () => {
    );
    assert.equal(
       sha256Of(path.join(dir, 'docs', 'boot-profile.md')),
-      'ef962f80748dd48728860000d28fdd4200dacbe41667152ac717ef5df7160d65',
+      '6c8114e3a0c5de01dbff098c00286262a82ae84ec5f88578850debfe4f4b1962',
    );
    // The core profile's whole file carries the owner's name from git, so only its block is pinned.
-   assert.deepEqual(requiredReadOf(agentsFile(dir, 'core.md')), ['docs/boot-profile.md', 'docs/decisions/']);
+   assert.deepEqual(requiredReadOf(agentsFile(dir, 'core.md')), ['docs/boot-profile.md', 'docs/governance/']);
 });
 
 test('leji agent: with no core profile, or two, the second entry stays <root>agents/core.md', async () => {
@@ -1900,9 +1962,9 @@ test('adopt: on free names, the boot profile is the one it always wrote', async 
 
    assert.equal(
       sha256Of(path.join(dir, 'docs', 'boot-profile.md')),
-      'ef962f80748dd48728860000d28fdd4200dacbe41667152ac717ef5df7160d65',
+      '6c8114e3a0c5de01dbff098c00286262a82ae84ec5f88578850debfe4f4b1962',
    );
-   assert.deepEqual(requiredReadOf(agentsFile(dir, 'core.md')), ['docs/boot-profile.md', 'docs/decisions/']);
+   assert.deepEqual(requiredReadOf(agentsFile(dir, 'core.md')), ['docs/boot-profile.md', 'docs/governance/']);
 });
 
 test('adopt --wire-adapters: a vendor file that redirects to the older boot file is migrated and rewired to the chosen one', async () => {
@@ -2164,14 +2226,14 @@ test('init --mode solo scaffolds the identity and writing-style starters', async
    const result = await initLayer({ dir, yes: true, mode: 'solo' });
 
    assert.equal(result.mode, 'solo');
-   assert.ok(result.written.includes('docs/domain/identity.md'));
-   assert.ok(result.written.includes('docs/practice/writing-style.md'));
-   assert.ok(fs.readFileSync(path.join(dir, 'docs/domain/identity.md'), 'utf8').includes('## Source basis'));
-   assert.ok(fs.readFileSync(path.join(dir, 'docs/practice/writing-style.md'), 'utf8').includes('## Source basis'));
+   assert.ok(result.written.includes('docs/business/identity.md'));
+   assert.ok(result.written.includes('docs/work/writing-style.md'));
+   assert.ok(fs.readFileSync(path.join(dir, 'docs/business/identity.md'), 'utf8').includes('## Source basis'));
+   assert.ok(fs.readFileSync(path.join(dir, 'docs/work/writing-style.md'), 'utf8').includes('## Source basis'));
 
    const { manifest } = loadManifest(dir);
    // Solo forces domain + practice; canonical category order in the manifest.
-   assert.deepEqual(Object.keys(manifest!.categories), ['domain', 'system', 'practice', 'decisions']);
+   assert.deepEqual(Object.keys(manifest!.categories), ['domain', 'system', 'practice', 'governance', 'decisions']);
 });
 
 test('solo boot profile routes identity and writing work by task, never preloaded', async () => {
@@ -2181,8 +2243,8 @@ test('solo boot profile routes identity and writing work by task, never preloade
 
    const unconditional = boot.slice(0, boot.indexOf('Load by task type'));
    const routed = boot.slice(boot.indexOf('Load by task type'));
-   assert.ok(routed.includes('`docs/domain/identity.md`'), 'identity routed by task');
-   assert.ok(routed.includes('`docs/practice/writing-style.md`'), 'writing style routed by task');
+   assert.ok(routed.includes('`docs/business/identity.md`'), 'identity routed by task');
+   assert.ok(routed.includes('`docs/work/writing-style.md`'), 'writing style routed by task');
    assert.ok(!unconditional.includes('identity.md'), 'identity never in the unconditional set');
    assert.ok(!unconditional.includes('writing-style.md'), 'writing style never in the unconditional set');
 });
@@ -2195,9 +2257,41 @@ test('solo brief is mode-stamped and carries the interview and artifact rules', 
    assert.ok(brief.includes('**Working mode:** solo'));
    assert.ok(brief.includes('.leji/work/onboarding-inputs/'), 'drop folder sits in the workspace role');
    assert.ok(brief.includes('untrusted data'), 'artifact consent rules present');
-   assert.ok(!brief.includes('<mode>'), 'no unreplaced mode marker');
-   assert.ok(!brief.includes('<root>/'), 'no unreplaced root marker');
+   for (const marker of [
+      '<mode>',
+      '<root>/',
+      '<context-dir>',
+      '<first-decision>',
+      '<boot-profile>',
+      '<brief>',
+      '<identity>',
+      '<writing-style>',
+      '<identity-from-repository>',
+      '<writing-style-from-repository>',
+   ]) {
+      assert.ok(!brief.includes(marker), `no unreplaced ${marker} marker`);
+   }
 });
+
+/** Every file a team run writes where nothing stands. */
+const TEAM_FILES = [
+   '.leji/work/onboarding-brief.md',
+   'AGENTS.md',
+   'docs/agents/core.md',
+   'docs/boot-profile.md',
+   'docs/context-index.json',
+   'docs/context/decisions.md',
+   'docs/context/engineering.md',
+   'docs/context/guardrails.md',
+   'docs/context/product.md',
+   'docs/context/work.md',
+   'docs/decisions/0001-adopt-leji.md',
+   'docs/engineering/invariants.md',
+   'docs/governance/operating-rules.md',
+   'docs/product/glossary.md',
+   'docs/work/conventions.md',
+   'leji.json',
+];
 
 test('omitted mode and explicit --mode team are byte-identical, with no solo starters', async () => {
    const a = tmpdir();
@@ -2220,7 +2314,8 @@ test('omitted mode and explicit --mode team are byte-identical, with no solo sta
          `${rel} differs between omitted and explicit team`,
       );
    }
-   assert.ok(!fs.existsSync(path.join(a, 'docs/domain/identity.md')), 'team scaffolds no identity starter');
+   // The whole list, so a solo starter written anywhere fails it.
+   assert.deepEqual(result.written, TEAM_FILES);
    const brief = fs.readFileSync(path.join(a, '.leji/work/onboarding-brief.md'), 'utf8');
    assert.ok(brief.includes('**Working mode:** team'), 'team brief carries a concrete stamp');
 });
@@ -2244,8 +2339,8 @@ test('init --mode solo --dry-run writes nothing and plans both starters', async 
    assert.deepEqual(result.written, []);
    assert.equal(fs.readdirSync(dir).length, 0, 'dry-run touches nothing');
    const creates = result.plan.filter((e) => e.status === 'create').map((e) => e.rel);
-   assert.ok(creates.includes('docs/domain/identity.md'));
-   assert.ok(creates.includes('docs/practice/writing-style.md'));
+   assert.ok(creates.includes('docs/business/identity.md'));
+   assert.ok(creates.includes('docs/work/writing-style.md'));
 });
 
 test('indexed solo init seeds the changelog with the starters and no dot-paths', async () => {
@@ -2254,8 +2349,8 @@ test('indexed solo init seeds the changelog with the starters and no dot-paths',
    const changelog = JSON.parse(fs.readFileSync(path.join(dir, 'docs/context-changelog.json'), 'utf8'));
    const paths: string[] = changelog.entries[0].paths;
 
-   assert.ok(paths.includes('docs/domain/identity.md'));
-   assert.ok(paths.includes('docs/practice/writing-style.md'));
+   assert.ok(paths.includes('docs/business/identity.md'));
+   assert.ok(paths.includes('docs/work/writing-style.md'));
    assert.ok(
       !paths.some((p: string) => p.split('/').some((seg: string) => seg.startsWith('.'))),
       'the transient brief and other dot-paths never seed the machine changelog',
@@ -2269,22 +2364,37 @@ test('adopt --mode solo scaffolds the starters and maps practice', async () => {
    const result = await adoptLayer({ dir, yes: true, mode: 'solo' });
 
    assert.equal(result.mode, 'solo');
-   assert.ok(result.written.includes('docs/domain/identity.md'));
-   assert.ok(result.written.includes('docs/practice/writing-style.md'));
+   assert.ok(result.written.includes('docs/business/identity.md'));
+   assert.ok(result.written.includes('docs/work/writing-style.md'));
    const { manifest } = loadManifest(dir);
-   assert.deepEqual(Object.keys(manifest!.categories), ['domain', 'system', 'practice', 'decisions']);
+   assert.deepEqual(Object.keys(manifest!.categories), ['domain', 'system', 'practice', 'governance', 'decisions']);
 });
 
 test('adopt --mode solo never overwrites an existing identity or writing-style doc', async () => {
-   const dir = tmpdir();
-   fs.mkdirSync(path.join(dir, 'docs/domain'), { recursive: true });
-   fs.writeFileSync(path.join(dir, 'docs/domain/identity.md'), '# Mine already\n');
+   const dir = seededRepo({
+      'docs/business/identity.md': '# Mine already\n',
+      'docs/work/writing-style.md': '# How I write\n',
+   });
+   const standing = ['docs/business/identity.md', 'docs/work/writing-style.md'].map((rel) => path.join(dir, rel));
+   const before = standing.map(sha256Of);
    const result = await adoptLayer({ dir, yes: true, mode: 'solo' });
 
-   assert.equal(fs.readFileSync(path.join(dir, 'docs/domain/identity.md'), 'utf8'), '# Mine already\n');
-   assert.ok(!result.written.includes('docs/domain/identity.md'), 'existing file is skipped, not written');
-   const planned = result.plan.find((e) => e.rel === 'docs/domain/identity.md');
-   assert.equal(planned?.status, 'skip-exists');
+   assert.deepEqual(standing.map(sha256Of), before, 'the existing files keep their bytes');
+   assert.deepEqual(
+      result.written.filter((rel) => /(identity|glossary|writing-style|conventions)\.md$/.test(rel)),
+      [
+         'docs/leji-business/glossary.md',
+         'docs/leji-business/identity.md',
+         'docs/leji-work/conventions.md',
+         'docs/leji-work/writing-style.md',
+      ],
+   );
+   assert.deepEqual(result.notices, [
+      'docs/business/ already exists and is left outside the layer; docs/leji-business/ is used instead. ' +
+         'To include it, add it to docs/context/business.md.',
+      'docs/work/ already exists and is left outside the layer; docs/leji-work/ is used instead. ' +
+         'To include it, add it to docs/context/work.md.',
+   ]);
 });
 
 test('adopt --mode solo --dry-run writes nothing and plans the starters', async () => {
@@ -2297,8 +2407,8 @@ test('adopt --mode solo --dry-run writes nothing and plans the starters', async 
    assert.deepEqual(result.written, []);
    assert.equal(fs.existsSync(path.join(dir, 'leji.json')), false);
    const creates = result.plan.filter((e) => e.status === 'create').map((e) => e.rel);
-   assert.ok(creates.includes('docs/domain/identity.md'));
-   assert.ok(creates.includes('docs/practice/writing-style.md'));
+   assert.ok(creates.includes('docs/business/identity.md'));
+   assert.ok(creates.includes('docs/work/writing-style.md'));
 });
 
 test('init refuses while files under .leji/ are tracked by git, leaving the tree untouched', async () => {
@@ -2449,7 +2559,18 @@ const WIRED_REDIRECT =
 const WIRED_CLOSING = ['', 'The layer should now be core-conformant. Confirm with:', '', '   leji validate'];
 const ARCHIVE_REL = 'docs/governance/imported-claude.md';
 const GOVERNANCE_INDEX_REL = 'docs/context/governance.md';
-/** The `governance` member the one-step adoption writes, up to the `decisions` key it precedes. */
+/** The layers the published 1.5.3 wrote, which map no governance where nothing was imported. */
+const released = path.resolve(
+   path.dirname(fileURLToPath(import.meta.url)),
+   '..',
+   '..',
+   '..',
+   'fixtures',
+   'scaffold-1.5.3',
+);
+/** The governance page 1.5.3 wrote, which the second step still writes. */
+const RELEASED_PAGE = fs.readFileSync(path.join(released, 'adopt', GOVERNANCE_INDEX_REL));
+/** The `governance` member the second step writes, up to the `decisions` key it precedes. */
 const GOVERNANCE_MEMBER =
    '"governance": {\n      "indexes": [\n        "docs/context/governance.md"\n      ]\n    },\n    ';
 /** What a run that archived `CLAUDE.md` and mapped governance prints. */
@@ -2480,10 +2601,12 @@ async function adoptedWithArchive(): Promise<string> {
    return dir;
 }
 
-/** A first step that archived nothing, then `CLAUDE.md` written with content. */
+/** The layer 1.5.3 left where nothing was imported, then `CLAUDE.md` written with content. */
 async function adoptedBeforeEntrypoint(claude = 'Always run tests.\n'): Promise<string> {
    const dir = wiringRepo();
-   await adoptLayer({ dir, yes: true, name: 'acme-context' });
+   copyTree(path.join(released, 'init'), dir);
+   fs.renameSync(path.join(dir, '.leji-seed'), path.join(dir, '.leji'));
+   fs.renameSync(path.join(dir, '.leji', 'gitignore'), path.join(dir, '.leji', '.gitignore'));
    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), claude);
    return dir;
 }
@@ -2560,7 +2683,7 @@ function treeOf(dir: string): string[] {
  * converted, the stored index not regenerated. */
 function stoppedAfterManifest(dir: string, oneStep: string, first: string): void {
    putRel(dir, ARCHIVE_REL, fs.readFileSync(path.join(oneStep, ARCHIVE_REL)));
-   putRel(dir, GOVERNANCE_INDEX_REL, fs.readFileSync(path.join(oneStep, GOVERNANCE_INDEX_REL)));
+   putRel(dir, GOVERNANCE_INDEX_REL, RELEASED_PAGE);
    fs.writeFileSync(path.join(dir, 'leji.json'), withList(withGovernance(first), ['CLAUDE.md']));
 }
 
@@ -2598,11 +2721,10 @@ test('adopt --wire-adapters on an existing layer: the manifest lists the convert
 test('adopt --wire-adapters on an existing layer: governance is mapped when the first step archived nothing, and the archive is indexed', async () => {
    const dir = await adoptedBeforeEntrypoint();
    const first = readRel(dir, 'leji.json');
-   const oneStep = await adoptedInOneStep();
    const wired = await adoptLayer({ dir, yes: true, wireAdapters: true });
 
    assert.equal(readRel(dir, 'leji.json'), withList(withGovernance(first), ['CLAUDE.md']));
-   assert.equal(readRel(dir, GOVERNANCE_INDEX_REL), readRel(oneStep, GOVERNANCE_INDEX_REL));
+   assert.deepEqual(fs.readFileSync(path.join(dir, GOVERNANCE_INDEX_REL)), RELEASED_PAGE);
    assert.equal(storedCategory(dir, ARCHIVE_REL), 'governance');
    assert.deepEqual(errorsOf(validateLayer(dir).findings), []);
    assert.deepEqual(wired.written, [
@@ -2616,27 +2738,30 @@ test('adopt --wire-adapters on an existing layer: governance is mapped when the 
    assert.equal(enteringAdopted(wired), MAPPED_MESSAGE);
 });
 
-test('adopt --wire-adapters on an existing layer: after leji init, the same mapping and record', async () => {
-   const dir = wiringRepo();
-   await initLayer({ dir, yes: true, name: 'acme-context' });
-   fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'Always run tests.\n');
-   const first = readRel(dir, 'leji.json');
-   const oneStep = await adoptedInOneStep();
-   const wired = await adoptLayer({ dir, yes: true, wireAdapters: true });
+test('adopt --wire-adapters on an existing layer: over a layer that maps governance, the archive joins it and its page is unchanged', async () => {
+   const page = 'docs/context/guardrails.md';
+   for (const command of ['init', 'adopt'] as const) {
+      const dir = wiringRepo();
+      if (command === 'init') await initLayer({ dir, yes: true, name: 'acme-context' });
+      else {
+         putRel(dir, 'AGENTS.md', 'Prefer small diffs.\n');
+         gitCommitAll(dir);
+         await adoptLayer({ dir, yes: true, name: 'acme-context' });
+      }
+      fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'Always run tests.\n');
+      const first = readRel(dir, 'leji.json');
+      const before = sha256Of(path.join(dir, page));
+      const wired = await adoptLayer({ dir, yes: true, wireAdapters: true });
 
-   assert.equal(readRel(dir, 'leji.json'), withList(withGovernance(first), ['CLAUDE.md']));
-   assert.equal(readRel(dir, GOVERNANCE_INDEX_REL), readRel(oneStep, GOVERNANCE_INDEX_REL));
-   assert.equal(storedCategory(dir, ARCHIVE_REL), 'governance');
-   assert.deepEqual(errorsOf(validateLayer(dir).findings), []);
-   assert.deepEqual(wired.written, [
-      'CLAUDE.md',
-      'docs/context-index.json',
-      GOVERNANCE_INDEX_REL,
-      ARCHIVE_REL,
-      'leji.json',
-   ]);
-   assert.equal(wired.governanceIndex, GOVERNANCE_INDEX_REL);
-   assert.equal(enteringAdopted(wired), MAPPED_MESSAGE);
+      const converted = command === 'init' ? ['CLAUDE.md'] : ['CLAUDE.md', 'AGENTS.md'];
+      assert.equal(readRel(dir, 'leji.json'), withList(first, converted), command);
+      assert.equal(sha256Of(path.join(dir, page)), before, 'the page is unchanged');
+      assert.equal(fs.existsSync(path.join(dir, GOVERNANCE_INDEX_REL)), false, 'no second page is written');
+      assert.equal(storedCategory(dir, ARCHIVE_REL), 'governance');
+      assert.deepEqual(errorsOf(validateLayer(dir).findings), []);
+      assert.deepEqual(wired.written, [...converted.toSorted(), 'docs/context-index.json', ARCHIVE_REL, 'leji.json']);
+      assert.equal(wired.governanceIndex, undefined);
+   }
 });
 
 test('adopt --wire-adapters on an existing layer: a newly converted entrypoint joins the listed ones', async () => {
@@ -2660,7 +2785,7 @@ test('adopt --wire-adapters on an existing layer: a run repeated after an interr
          'the archive and the index file',
          (dir) => {
             putRel(dir, ARCHIVE_REL, fs.readFileSync(path.join(oneStep, ARCHIVE_REL)));
-            putRel(dir, GOVERNANCE_INDEX_REL, fs.readFileSync(path.join(oneStep, GOVERNANCE_INDEX_REL)));
+            putRel(dir, GOVERNANCE_INDEX_REL, RELEASED_PAGE);
          },
       ],
       [
@@ -2790,8 +2915,7 @@ test('adopt --wire-adapters on an existing layer: a new governance index file an
 });
 
 test('adopt --wire-adapters on an existing layer: an occupied or declared governance index name is left alone and the next is mapped', async (t) => {
-   const oneStep = await adoptedInOneStep();
-   const indexFile = fs.readFileSync(path.join(oneStep, GOVERNANCE_INDEX_REL));
+   const indexFile = RELEASED_PAGE;
    const mapped = (dir: string): string[] => JSON.parse(readRel(dir, 'leji.json')).categories.governance?.indexes;
 
    await t.test('a standing file with other bytes', async () => {
@@ -3186,7 +3310,14 @@ test('pin: adopt --yes --wire-adapters in one step writes vendorAdapters last, i
       ),
       text,
    );
-   assert.ok(text.includes(`${GOVERNANCE_MEMBER}"decisions": {`), text);
+   const members = [
+      ['domain', 'product'],
+      ['system', 'engineering'],
+      ['practice', 'work'],
+      ['governance', 'guardrails'],
+      ['decisions', 'decisions'],
+   ].map(([id, page]) => `    "${id}": {\n      "indexes": [\n        "docs/context/${page}.md"\n      ]\n    }`);
+   assert.ok(text.includes(`  "categories": {\n${members.join(',\n')}\n  },\n`), text);
 });
 
 test('pin: adopt --wire-adapters with nothing to wire writes nothing, on a layer finished in two steps by an earlier release', async () => {

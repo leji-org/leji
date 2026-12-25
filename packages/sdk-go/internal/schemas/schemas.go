@@ -26,7 +26,7 @@ import (
 var SupportedLines = []string{"1.0"}
 
 // SDKVersion is overridable via ldflags; defaults to match Node/Python.
-var SDKVersion = "1.5.3"
+var SDKVersion = "1.5.4"
 
 // ReleaseBuild is set by the release build's ldflags. When it is non-empty the
 // binary is a published artifact and DisplayVersion returns the bare version
@@ -234,11 +234,7 @@ func normalizedMessage(k jsonschema.ErrorKind) []string {
 			out = append(out, "has unexpected property "+quoteJSON(p)+"; this object declares a closed set")
 		}
 		return out
-	// Anchored at the document root by the caller, not at the offending object: this
-	// validator records no instance location for a property-name failure (the
-	// "instance" it judged is the name, which has none), and a cross-SDK guarantee
-	// that holds in two of three is not a guarantee. The property name is the
-	// actionable part and is preserved; the path precision is the deliberate trade.
+	// Reported at the document root, the same in the three SDKs.
 	case *kind.PropertyNames:
 		return []string{"has an invalid property name " + quoteJSON(v.Property)}
 	case *kind.Type:

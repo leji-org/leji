@@ -1,0 +1,7 @@
+{
+  "note": "a profile path the manifest schema refuses",
+  "name": "reviewer",
+  "profile": "./reviewer.md",
+  "outcome": "error",
+  "error": "leji.json: binding \"reviewer\" to \"./reviewer.md\" would leave an invalid manifest; nothing was written"
+}

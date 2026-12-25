@@ -414,6 +414,67 @@
       "categories": [
         "practice"
       ]
+    },
+    {
+      "id": "trust-boundary-tree-under-another-name",
+      "date": "2026-12-22",
+      "type": "changed",
+      "summary": "The trust-boundary practice states when another name for .leji is the tool's private tree, and what an export refused by its second judgment leaves.",
+      "paths": [
+        "docs/practice/trust-boundary.md"
+      ],
+      "categories": [
+        "practice"
+      ]
+    },
+    {
+      "id": "trust-boundary-brief-next-name",
+      "date": "2026-12-22",
+      "type": "changed",
+      "summary": "The trust-boundary practice states that, for the onboarding brief, the exclusive create's exists verdict is the step to the next free name.",
+      "paths": [
+        "docs/practice/trust-boundary.md"
+      ],
+      "categories": [
+        "practice"
+      ]
+    },
+    {
+      "id": "trust-boundary-private-documents-left-out",
+      "date": "2026-12-23",
+      "type": "changed",
+      "summary": "The trust-boundary practice states that a document a path of the layer reaches in the private tree is left out of the index, the viewer and the export.",
+      "paths": [
+        "docs/practice/trust-boundary.md"
+      ],
+      "categories": [
+        "practice"
+      ]
+    },
+    {
+      "id": "trust-boundary-linked-manifest-refused",
+      "date": "2026-12-22",
+      "type": "changed",
+      "summary": "The trust-boundary practice states that a leji.json linked into the private tree is refused, and not handed to the installed CLI.",
+      "paths": [
+        "docs/practice/trust-boundary.md"
+      ],
+      "categories": [
+        "practice"
+      ]
+    },
+    {
+      "id": "practice-porting-and-cli-testing-reviewed",
+      "date": "2026-12-24",
+      "type": "changed",
+      "summary": "The porting and CLI-testing practices match the code again: live splice names, version count, port gate, and a repository that runs its own CLI.",
+      "paths": [
+        "docs/practice/porting-ts-to-go-py.md",
+        "docs/practice/testing-cli-adoptions.md"
+      ],
+      "categories": [
+        "practice"
+      ]
     }
   ]
 }

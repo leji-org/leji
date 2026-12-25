@@ -1,0 +1,86 @@
+{
+  "cli": "1.5.3, Python and Go",
+  "command": "leji adopt --yes",
+  "archives": [
+    {
+      "entrypoint": "# Rules\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n"
+    },
+    {
+      "entrypoint": "\ufeff# Rules\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\ufeff# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\ufeff# Rules\n```\n"
+    },
+    {
+      "entrypoint": "# Rules\ufeff\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\ufeff\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\ufeff\n```\n"
+    },
+    {
+      "entrypoint": "\ufeff# Rules\ufeff\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\ufeff# Rules\ufeff\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\ufeff# Rules\ufeff\n```\n"
+    },
+    {
+      "entrypoint": "\u0085# Rules\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n"
+    },
+    {
+      "entrypoint": "# Rules\u0085\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n"
+    },
+    {
+      "entrypoint": "\u0085# Rules\u0085\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n"
+    },
+    {
+      "entrypoint": "\u001c# Rules\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\u001c# Rules\n```\n"
+    },
+    {
+      "entrypoint": "# Rules\u001c\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\u001c\n```\n"
+    },
+    {
+      "entrypoint": "\u001c# Rules\u001c\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\u001c# Rules\u001c\n```\n"
+    },
+    {
+      "entrypoint": "\u00a0# Rules\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n"
+    },
+    {
+      "entrypoint": "# Rules\u00a0\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n"
+    },
+    {
+      "entrypoint": "\u00a0# Rules\u00a0\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\n```\n"
+    },
+    {
+      "entrypoint": "\u001c# Rules\ufeff\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n# Rules\ufeff\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\u001c# Rules\ufeff\n```\n"
+    },
+    {
+      "entrypoint": "\ufeff\n\n  # Rules\n\nPrefer small diffs.\n\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\ufeff\n\n  # Rules\n\nPrefer small diffs.\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\ufeff\n\n  # Rules\n\nPrefer small diffs.\n```\n"
+    },
+    {
+      "entrypoint": "\ufeff# Rules\r\n\r\nPrefer small diffs.\r\n",
+      "python": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\ufeff# Rules\r\n\r\nPrefer small diffs.\n```\n",
+      "go": "---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n# Imported agent instructions (AGENTS.md)\n\n<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance as appropriate; the original file is unchanged. -->\n\n```\n\ufeff# Rules\r\n\r\nPrefer small diffs.\n```\n"
+    }
+  ]
+}

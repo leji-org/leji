@@ -11,11 +11,13 @@ and by `leji export`; this file is never rewritten.
 ```mermaid
 flowchart LR
   boot["🤖 Boot profile"]
-  cat_domain["📖 Domain · 1 doc"]
+  cat_domain["📦 Product · 1 doc"]
   boot --> cat_domain
-  cat_system["⚙️ System · 1 doc"]
+  cat_system["🔧 Engineering · 1 doc"]
   boot --> cat_system
-  cat_governance["🛡️ Governance · 2 docs"]
+  cat_practice["🗂️ Work · 1 doc"]
+  boot --> cat_practice
+  cat_governance["🛡️ Guardrails · 2 docs"]
   boot --> cat_governance
   cat_decisions["🧭 Decisions · 2 docs"]
   boot --> cat_decisions

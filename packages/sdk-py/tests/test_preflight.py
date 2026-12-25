@@ -4,17 +4,22 @@ state is ever offered."""
 
 from __future__ import annotations
 
+import dataclasses
+import errno
 import json
 import os
+import re
 import selectors
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_doctor import _stubs
 
 from leji import init_cmd
 from leji.detect import DetectedHost
@@ -22,12 +27,15 @@ from leji.ecosystem import detect_ecosystem
 from leji.init_cmd import (
     HandoffIO,
     LaunchResult,
+    McpOfferOptions,
+    McpOfferOutcome,
     RunOptions,
     StartHost,
     _capture_run,
     _default_handoff_io,
     ensure_local_hook,
     hook_status,
+    offer_mcp_install,
     resolve_start_host,
 )
 from leji.preflight import (
@@ -151,7 +159,7 @@ def test_hook_status_managed_is_current_and_foreign_is_foreign(tmp_path: Path) -
     root = git_layer(tmp_path)
     ensure_local_hook(root, ["leji"])
     assert hook_status(root, ["leji"]).state == "current"
-    (Path(root) / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\necho mine\n")
+    (Path(root) / ".git" / "hooks" / "pre-commit").write_bytes(b"#!/bin/sh\necho mine\n")
     s = hook_status(root, ["leji"])
     assert (s.state, s.ownership) == ("foreign", "personal")
 
@@ -234,7 +242,7 @@ def layer_with_hook(tmp_path: Path, rel: str, body: str, hooks_path: str | None 
         git_config(root, "core.hooksPath", hooks_path)
     target = Path(root) / rel
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(body, encoding="utf-8")
+    target.write_bytes(body.encode())
     target.chmod(0o755)
     return root
 
@@ -252,10 +260,41 @@ def test_hook_status_hook_carrying_the_block_reads_current(tmp_path: Path) -> No
         assert row(preflight(root, io), "hook").status == "ok", rel
 
 
-def test_hook_status_gates_without_the_block_read_foreign(tmp_path: Path) -> None:
+def test_hook_status_gates_without_the_block_read_current_personal_and_shared(
+    tmp_path: Path,
+) -> None:
     gates = "#!/bin/sh\n'leji' validate || exit 1\n'leji' index --check || exit 1\n"
-    s = hook_status(layer_with_hook(tmp_path, "githooks/pre-commit", gates, "githooks"), ["leji"])
-    assert (s.state, s.non_shell) == ("foreign", False)
+    for rel, hooks_path, ownership in [
+        ("githooks/pre-commit", "githooks", "shared"),
+        (".git/hooks/pre-commit", None, "personal"),
+    ]:
+        root = layer_with_hook(tmp_path / ownership, rel, gates, hooks_path)
+        s = hook_status(root, ["leji"])
+        assert (s.ownership, s.state, s.managed, s.non_shell) == (
+            ownership,
+            "current",
+            "none",
+            False,
+        )
+        io, _runs, _q = probe_io()
+        hook = row(preflight(root, io), "hook")
+        assert (hook.status, hook.fix) == ("ok", None)
+        assert hook.detail == f"runs leji checks from its own lines: {rel}"
+
+
+def test_hook_status_guarded_read_failing_after_the_first_gets_the_answer_of_any_other_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gates = "#!/bin/sh\nleji validate\nleji index --check\n"
+    root = layer_with_hook(tmp_path, ".git/hooks/pre-commit", gates)
+    assert hook_status(root, ["leji"]).managed == "none"
+
+    def fails(*_args: object) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr("leji.init_cmd.verified_target_read", fails)
+    s = hook_status(root, ["leji"])
+    assert (s.ownership, s.state, s.managed) == ("personal", "foreign", "block")
 
 
 def test_hook_status_personal_shell_hook_names_the_command(tmp_path: Path) -> None:
@@ -308,7 +347,7 @@ def test_hook_status_managed_is_file_for_standalone_and_block_for_merged(
     ensure_local_hook(root, ["leji"])
     standalone = hook_status(root, ["leji"])
     assert (standalone.state, standalone.managed) == ("current", "file")
-    (Path(root) / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\necho mine\n")
+    (Path(root) / ".git" / "hooks" / "pre-commit").write_bytes(b"#!/bin/sh\necho mine\n")
     ensure_local_hook(root, ["leji"])
     merged = hook_status(root, ["leji"])
     assert (merged.state, merged.managed) == ("current", "block")
@@ -702,6 +741,187 @@ def test_mcp_agent_still_pins_the_host_the_rows_answer_for_and_an_unknown_one_is
     assert row(result, "mcp-shared").status == "n/a"
     with pytest.raises(RuntimeError, match="--agent must be a launchable host"):
         resolve_start_host(TWO_HOSTS, agent="nosuchhost", interactive=False)
+
+
+# --- a host whose registration query does not answer --------------------------
+
+# What the real run returns when the query's deadline ended it.
+NO_ANSWER = LaunchResult(started=True, error="timed out", timed_out=True)
+NOT_REGISTERED = LaunchResult(started=True, error="exit 1")
+REGISTERED = LaunchResult(started=True)
+CLAUDE_SILENT = "claude mcp get leji did not answer within 10 s"
+CODEX_SILENT = "codex mcp get leji did not answer within 10 s"
+BOTH_SILENT = "claude mcp get leji, codex mcp get leji did not answer within 10 s"
+
+
+def answering_io(
+    claude: LaunchResult, codex: LaunchResult, reply: str = "n"
+) -> tuple[HandoffIO, list[tuple[str, str | None, RunOptions]], list[str]]:
+    """An IO that answers each host's query as given, and any other run as a version
+    probe; every query is recorded with its options."""
+    queries: list[tuple[str, str | None, RunOptions]] = []
+    questions: list[str] = []
+
+    def read_line(question: str, _fallback: str) -> str:
+        questions.append(question)
+        return reply
+
+    def launch(*_args: object, **_kwargs: object) -> LaunchResult:
+        raise AssertionError("nothing here launches")
+
+    def run(bin_name: str, args: list[str], cwd: str | None, opts: RunOptions) -> LaunchResult:
+        if args != ["mcp", "get", "leji"]:
+            return LaunchResult(started=True, stdout="1.4.0\n")
+        queries.append((bin_name, cwd, opts))
+        return claude if bin_name == "claude" else codex
+
+    return HandoffIO(read_line=read_line, launch=launch, run=run), queries, questions
+
+
+def test_a_registration_query_is_bounded_captures_nothing_and_inherits_the_environment(
+    tmp_path: Path,
+) -> None:
+    """From the report and from the offer alike."""
+    bounded = RunOptions(quiet=True, capture=False, timeout_ms=10000, max_bytes=0, env=None)
+    root = git_layer(tmp_path)
+    io, queries, _q = answering_io(NOT_REGISTERED, NOT_REGISTERED)
+    preflight(root, io, None, TWO_HOSTS)
+    preflight(root, io, CODEX_HOST, TWO_HOSTS)
+    assert queries == [(name, root, bounded) for name in ("claude", "codex", "codex")]
+    io, queries, questions = answering_io(NOT_REGISTERED, NOT_REGISTERED)
+    offer_mcp_install(
+        McpOfferOptions(root="/repo", detected=[DETECTED_CLAUDE], interactive=True, io=io)
+    )
+    assert queries == [("claude", "/repo", bounded)]
+    assert len(questions) == 1, "a query that answered no is followed by the offer"
+
+
+@pytest.mark.parametrize(
+    ("selected", "claude", "codex", "file", "status", "detail"),
+    [
+        pytest.param(
+            CLAUDE_HOST, NO_ANSWER, NO_ANSWER, False, "unresolved", CLAUDE_SILENT, id="claude alone"
+        ),
+        pytest.param(
+            CLAUDE_HOST,
+            NO_ANSWER,
+            NO_ANSWER,
+            True,
+            "ok",
+            f"registered for Claude Code; {CLAUDE_SILENT}",
+            id="claude alone, the shared file naming the server",
+        ),
+        pytest.param(
+            CODEX_HOST,
+            NO_ANSWER,
+            NO_ANSWER,
+            True,
+            "unresolved",
+            CODEX_SILENT,
+            id="codex pinned: the shared file is not its registration",
+        ),
+        pytest.param(
+            None, NO_ANSWER, NO_ANSWER, False, "unresolved", BOTH_SILENT, id="neither answered"
+        ),
+        pytest.param(
+            None,
+            NO_ANSWER,
+            NOT_REGISTERED,
+            False,
+            "unresolved",
+            CLAUDE_SILENT,
+            id="claude silent, codex not registered",
+        ),
+        pytest.param(
+            None,
+            NOT_REGISTERED,
+            NO_ANSWER,
+            False,
+            "unresolved",
+            CODEX_SILENT,
+            id="claude not registered, codex silent",
+        ),
+        pytest.param(
+            None,
+            NO_ANSWER,
+            REGISTERED,
+            False,
+            "ok",
+            f"registered for Codex; {CLAUDE_SILENT}",
+            id="claude silent, codex registered",
+        ),
+        pytest.param(
+            None,
+            REGISTERED,
+            NO_ANSWER,
+            False,
+            "ok",
+            f"registered for Claude Code; {CODEX_SILENT}",
+            id="claude registered, codex silent",
+        ),
+        pytest.param(
+            None,
+            NO_ANSWER,
+            NO_ANSWER,
+            True,
+            "ok",
+            f"registered for Claude Code; {BOTH_SILENT}",
+            id="neither answered, the shared file naming the server",
+        ),
+    ],
+)
+def test_mcp_a_query_that_did_not_answer_is_unresolved_with_no_fix_unless_something_registers(
+    tmp_path: Path,
+    selected: StartHost | None,
+    claude: LaunchResult,
+    codex: LaunchResult,
+    file: bool,
+    status: str,
+    detail: str,
+) -> None:
+    root = git_layer(tmp_path)
+    if file:
+        (Path(root) / ".mcp.json").write_text(LEJI_MCP_JSON)
+    io, _queries, _q = answering_io(claude, codex)
+    result = preflight(root, io, selected, TWO_HOSTS)
+    mcp = row(result, "mcp")
+    assert row_of(mcp) == (status, detail, None)
+    if status == "unresolved":
+        assert result.ready is False
+        # The row counts for the reader, so a run holding it never reads as complete.
+        assert render_preflight([mcp], launch=False).endswith("\n  1 fix for you.")
+
+
+def test_mcp_shared_a_query_that_did_not_answer_leaves_the_team_mcp_row_as_it_is(
+    tmp_path: Path,
+) -> None:
+    root = git_layer(tmp_path)
+
+    def shared(claude: LaunchResult) -> Check:
+        io, _queries, _q = answering_io(claude, NOT_REGISTERED)
+        return row(preflight(root, io, CLAUDE_HOST, [DETECTED_CLAUDE]), "mcp-shared")
+
+    assert shared(NO_ANSWER) == shared(NOT_REGISTERED)
+    assert shared(NO_ANSWER).status == "shared-gap"
+
+
+def test_the_offers_a_query_that_did_not_answer_skips_the_registration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    io, _queries, questions = answering_io(NO_ANSWER, NO_ANSWER, "y")
+    outcome = offer_mcp_install(
+        McpOfferOptions(root="/repo", detected=[DETECTED_CLAUDE], interactive=True, io=io)
+    )
+    assert capsys.readouterr().out == f"{CLAUDE_SILENT}\n"
+    assert outcome == McpOfferOutcome()
+    assert questions == []
+    # The repair `start` offers is for a missing registration, which this is not.
+    root = git_layer(tmp_path)
+    ensure_local_hook(root, ["leji"])
+    io, _queries, questions = answering_io(NO_ANSWER, NO_ANSWER, "y")
+    result = preflight(root, io, CLAUDE_HOST, [DETECTED_CLAUDE])
+    offer_preflight_fixes(root, CLAUDE_HOST, result, ["leji"], True, io)
+    assert questions == []
 
 
 def test_mcp_unregisterable_host_gets_the_standard_config_and_its_path(tmp_path: Path) -> None:
@@ -1621,3 +1841,203 @@ def test_capture_a_cleanup_that_raises_still_releases_the_pipe_and_the_interrupt
     assert len(selectors_made) == 1 and selectors_made[0].get_map() is None, (
         "the selector was left open"
     )
+
+
+# --- the quiet run's deadline, against a real child ---------------------------
+# A registration query is read for its exit alone, so nothing it prints is held, and
+# what ends it at the deadline is told apart from every other failure.
+
+
+def sh_stub(path: Path, body: str) -> str:
+    """An executable ``/bin/sh`` stub, and its path."""
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def quiet_run(stub: str, cwd: Path, timeout_ms: int = OVERFLOW_TIMEOUT_MS) -> LaunchResult:
+    run = _default_handoff_io().run
+    assert run is not None
+    return run(stub, [], str(cwd), RunOptions(quiet=True, timeout_ms=timeout_ms))
+
+
+def still_running(pid_file: Path) -> bool:
+    """Whether the process recorded there still runs. A process the run did not start
+    itself ends a moment after it is signalled, so this waits for that. One that has ended
+    and that nothing has reaped keeps its entry, in state Z, and does not run."""
+    pid = pid_file.read_text().strip()
+    until = time.monotonic() + 5
+    while time.monotonic() < until:
+        ps = ["/bin/ps", "-o", "stat=", "-p", pid]
+        state = subprocess.run(ps, capture_output=True, text=True, check=False).stdout.strip()
+        if not state or state.startswith("Z"):
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def test_still_running_does_not_count_a_process_that_ended_and_was_not_reaped(
+    tmp_path: Path,
+) -> None:
+    pid_file = tmp_path / "pid"
+    child = subprocess.Popen(["/bin/sleep", "60"])
+    try:
+        pid_file.write_text(f"{child.pid}\n")
+        ps = ["/bin/ps", "-o", "stat=", "-p", str(child.pid)]
+        assert subprocess.run(ps, capture_output=True, text=True, check=True).stdout.strip()
+        os.kill(child.pid, signal.SIGKILL)
+        assert not still_running(pid_file)
+        os.kill(child.pid, 0)  # its entry is still there
+    finally:
+        child.kill()
+        child.wait()
+
+
+# Records its pid and a child's, ignores SIGTERM, and becomes a sleep; both sleeps end by
+# themselves.
+HANG = """/bin/sleep 60 &
+echo $! > "$0.child.pid"
+echo $$ > "$0.pid"
+trap '' TERM
+exec /bin/sleep 60"""
+
+
+def test_quiet_run_returns_the_exit_of_a_child_that_answered(tmp_path: Path) -> None:
+    assert quiet_run(sh_stub(tmp_path / "ok", "exit 0"), tmp_path) == LaunchResult(started=True)
+    failing = quiet_run(sh_stub(tmp_path / "failing", "exit 3"), tmp_path)
+    assert failing == LaunchResult(started=True, error="exit 3")
+    absent = quiet_run(str(tmp_path / "absent"), tmp_path)
+    assert (absent.started, absent.timed_out) == (False, False)
+    # Ended by the same signal the deadline uses, before the deadline.
+    killed = quiet_run(sh_stub(tmp_path / "killed", "kill -KILL $$"), tmp_path)
+    assert killed == LaunchResult(started=True, error="exit -9")
+
+
+def test_quiet_run_the_deadline_ends_the_process_group_and_is_its_own_result(
+    tmp_path: Path,
+) -> None:
+    stub = sh_stub(tmp_path / "hung", HANG)
+    started = time.monotonic()
+    res = quiet_run(stub, tmp_path, 1000)
+    elapsed = time.monotonic() - started
+    assert res == LaunchResult(started=True, error="timed out", timed_out=True)
+    assert elapsed < PROMPT_WITHIN_S, f"the deadline did not hold: {elapsed:.1f}s"
+    assert not still_running(Path(f"{stub}.pid")), "the host was left running"
+    assert not still_running(Path(f"{stub}.child.pid")), "what the host started was left running"
+
+
+def test_quiet_run_of_a_native_child_keeps_its_exit_and_ends_at_the_deadline() -> None:
+    """Python itself is the child, so this runs on every platform."""
+    run = _default_handoff_io().run
+    assert run is not None
+
+    def python(program: str, timeout_ms: int) -> LaunchResult:
+        opts = RunOptions(quiet=True, timeout_ms=timeout_ms)
+        return run(sys.executable, ["-c", program], None, opts)
+
+    ok = python("raise SystemExit(0)", OVERFLOW_TIMEOUT_MS)
+    assert ok == LaunchResult(started=True)
+    failing = python("raise SystemExit(3)", OVERFLOW_TIMEOUT_MS)
+    assert failing == LaunchResult(started=True, error="exit 3")
+    started = time.monotonic()
+    late = python("import time; time.sleep(45)", 1000)
+    elapsed = time.monotonic() - started
+    assert late == LaunchResult(started=True, error="timed out", timed_out=True)
+    assert elapsed < PROMPT_WITHIN_S, f"the deadline did not hold: {elapsed:.1f}s"
+
+
+@pytest.mark.parametrize(
+    ("signum", "expected"),
+    [
+        (signal.SIGTERM, LaunchResult(started=True, error="exit -15")),
+        # The deadline's own signal.
+        (9, LaunchResult(started=True, error="timed out", timed_out=True)),
+    ],
+)
+def test_quiet_run_a_child_that_another_signal_ends_as_the_deadline_passes_did_not_time_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signum: int, expected: LaunchResult
+) -> None:
+    """The child runs when the deadline passes and is ended by a known signal before the
+    run's own can reach it."""
+
+    def ends_first(proc: subprocess.Popen[bytes]) -> None:
+        proc.send_signal(signum)
+        proc.wait()
+
+    monkeypatch.setattr(init_cmd, "_end_probe", ends_first)
+    assert quiet_run(sh_stub(tmp_path / "slow", "exec /bin/sleep 45"), tmp_path, 200) == expected
+
+
+def test_quiet_run_an_interrupt_leaves_no_host_running(tmp_path: Path) -> None:
+    """The host has a session of its own, so the terminal's interrupt does not reach it:
+    the run ends it."""
+    stub = sh_stub(tmp_path / "hung", HANG)
+    timer = threading.Timer(0.5, signal.raise_signal, args=(signal.SIGINT,))
+    timer.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            quiet_run(stub, tmp_path)
+    finally:
+        timer.join()
+    assert time.monotonic() - started < PROMPT_WITHIN_S
+    assert not still_running(Path(f"{stub}.pid")), "the interrupt left the host running"
+
+
+def test_quiet_run_holds_nothing_a_child_prints_and_gives_it_the_whole_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flood = "i=0\nwhile [ $i -lt 1024 ]; do printf '%1024s' ''; i=$((i+1)); done\nexit 0"
+    assert quiet_run(sh_stub(tmp_path / "flood", flood), tmp_path) == LaunchResult(started=True)
+    # A host finds its configuration through HOME.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    needs_home = sh_stub(tmp_path / "needs-home", '[ -f "$HOME/registered" ]')
+    assert quiet_run(needs_home, tmp_path).error == "exit 1"
+    (home / "registered").write_text("")
+    assert quiet_run(needs_home, tmp_path).error is None
+
+
+def short_deadline_io() -> HandoffIO:
+    """The real IO with the registration query's deadline shortened, so a test does not
+    wait for the real one. A question is answered with the first choice."""
+    io = _default_handoff_io()
+    real = io.run
+    assert real is not None
+
+    def run(bin_name: str, args: list[str], cwd: str | None, opts: RunOptions) -> LaunchResult:
+        return real(
+            bin_name, args, cwd, opts if opts.capture else dataclasses.replace(opts, timeout_ms=500)
+        )
+
+    return dataclasses.replace(io, read_line=lambda _question, _fallback: "1", run=run)
+
+
+def test_a_host_that_never_answers_holds_up_neither_the_report_nor_the_offer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = git_layer(tmp_path)
+    stubs = Path(_stubs(tmp_path, {"claude": HANG, "codex": HANG}))
+    monkeypatch.setenv("PATH", str(stubs))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    started = time.monotonic()
+    for detected, detail, asked in (
+        ([DETECTED_CLAUDE], CLAUDE_SILENT, ["claude"]),
+        (TWO_HOSTS, BOTH_SILENT, ["claude", "codex"]),
+    ):
+        io = short_deadline_io()
+        selected = resolve_start_host(detected, None, False, io)
+        result = preflight(root, io, selected, detected)
+        assert result.ready is False
+        # The row, and right after it the next row: no fix line under it.
+        block = render_preflight(result.checks, launch=False)
+        assert re.search(rf"\n  you   MCP server  {detail}\n  \S+ +Team MCP", block), block
+        for name in asked:
+            assert not still_running(stubs / f"{name}.pid"), f"{name} was left running"
+        # The offer asks the one host picked.
+        offer_mcp_install(McpOfferOptions(root=root, detected=detected, interactive=True, io=io))
+        assert capsys.readouterr().out.splitlines()[-1] == CLAUDE_SILENT
+        assert not still_running(stubs / "claude.pid"), "claude was left running"
+    elapsed = time.monotonic() - started
+    assert elapsed < PROMPT_WITHIN_S, f"the hosts held the run: {elapsed:.1f}s"

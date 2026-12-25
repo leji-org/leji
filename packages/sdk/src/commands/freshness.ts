@@ -1,6 +1,6 @@
 import { type Finding, finding, sortFindings } from '../lib/findings.js';
 import { readReviewAfter } from '../lib/horizon.js';
-import { scanAgentProfiles, scanCategories } from '../lib/layer.js';
+import { fileSet, scanCategories, scanProfileSet } from '../lib/layer.js';
 import { type Manifest } from '../lib/manifest.js';
 import { byteCompare } from '../lib/text.js';
 
@@ -27,16 +27,23 @@ export function freshnessReport(root: string, manifest: Manifest, strict = false
    const horizon = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString().slice(0, 10);
 
    const items: FreshnessItem[] = [];
+   // Two paths can reach one file: each file is one item, under the first path.
+   const files = fileSet(root);
+   const add = (relPath: string, reviewAfter: string): void => {
+      if (files.has(relPath)) return;
+      items.push({ path: relPath, reviewAfter });
+      files.add(relPath);
+   };
    for (const doc of scanCategories(root, manifest).docs) {
       // Freshness is an intent mechanism: records are dated evidence and carry
       // no review horizon (a horizon on a record is a validation error).
       if (doc.kind === 'record') continue;
       const reviewAfter = readReviewAfter(doc.frontmatter).horizon;
-      if (reviewAfter) items.push({ path: doc.relPath, reviewAfter });
+      if (reviewAfter) add(doc.relPath, reviewAfter);
    }
-   for (const profile of scanAgentProfiles(root, manifest)) {
+   for (const profile of scanProfileSet(root, manifest)) {
       const reviewAfter = readReviewAfter(profile.frontmatter).horizon;
-      if (reviewAfter) items.push({ path: profile.relPath, reviewAfter });
+      if (reviewAfter) add(profile.relPath, reviewAfter);
    }
    // Date first, then the path in byte order: the tiebreak the Python tuple key and
    // the Go comparator already give. Dates are ASCII so `<` answers for them; a path

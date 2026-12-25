@@ -1,0 +1,6 @@
+{
+  "note": "a minified manifest with one entry",
+  "name": "reviewer",
+  "profile": "docs/agents/reviewer.md",
+  "outcome": "bound"
+}

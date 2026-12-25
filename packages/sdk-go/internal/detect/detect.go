@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+
+	"github.com/leji-org/leji/packages/sdk-go/internal/commands/indexgen"
 )
 
 // HostSpec is a coding-agent host Leji knows how to wire. Adapter is the vendor
@@ -360,13 +362,13 @@ func ShortAdapterContent(bootProfilePath string) string {
 }
 
 // IsLejiRedirect reports whether a vendor file's content is Leji's own redirect to
-// bootProfilePath, in either form. Trimmed content is compared, so this establishes
-// the content and not who wrote it: a file that holds exactly that line carries the
-// same pointer.
+// bootProfilePath, in either form. Content trimmed as JavaScript trims it is compared, so a
+// leading byte order mark does not count, and this establishes the content and not who
+// wrote it: a file that holds exactly that line carries the same pointer.
 func IsLejiRedirect(content, bootProfilePath string) bool {
-	t := strings.TrimSpace(content)
-	return t == strings.TrimSpace(AdapterContent(bootProfilePath)) ||
-		t == strings.TrimSpace(ShortAdapterContent(bootProfilePath))
+	t := indexgen.JSTrim(content)
+	return t == indexgen.JSTrim(AdapterContent(bootProfilePath)) ||
+		t == indexgen.JSTrim(ShortAdapterContent(bootProfilePath))
 }
 
 // SpecByID returns the host spec for a canonical id, or nil when unknown.

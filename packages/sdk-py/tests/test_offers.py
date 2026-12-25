@@ -308,9 +308,9 @@ def test_the_numbered_choice_and_leji_inits_own_questions_keep_their_defaults(
     assert menu.launches == []
     assert menu.hints == ["skip"]
 
-    # `leji init`'s own questions take their defaults on empty lines: domain and system
-    # are mapped, and those two questions still show [Y/n]. Standard input is not a
-    # terminal, so there are ten questions and no working-mode question.
+    # `leji init`'s own questions take their defaults on empty lines: every category is
+    # mapped, and each of those questions shows [Y/n]. Standard input is not a terminal, so
+    # there are ten questions and no working-mode question.
     empty = tmp_path / "empty-path"
     empty.mkdir()
     directory = tmp_path / "repo"
@@ -327,8 +327,38 @@ def test_the_numbered_choice_and_leji_inits_own_questions_keep_their_defaults(
     assert proc.returncode == 0, proc.stderr.decode("utf-8")
     assert "Map domain (business language, product semantics)? [Y/n]: " in stdout, stdout
     assert "Map system (architecture, invariants)? [Y/n]: " in stdout, stdout
+    assert "Map practice (conventions, proven patterns)? [Y/n]: " in stdout, stdout
+    assert "Map governance (agent guardrails, operating rules)? [Y/n]: " in stdout, stdout
     manifest = json.loads((directory / "leji.json").read_text(encoding="utf-8"))
-    assert list(manifest["categories"]) == ["domain", "system", "decisions"]
+    assert list(manifest["categories"]) == [
+        "domain",
+        "system",
+        "practice",
+        "governance",
+        "decisions",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("typed", "answers"),
+    [
+        ("\ufeffy\n", ["y", ""]),
+        ("\x85y\n", ["\x85y", ""]),
+        ("\ry\n", ["y", ""]),
+        ("\u2028y\n", ["y", ""]),
+        ("n\u2029y\n", ["n\u2029y", ""]),
+        ("y\r\nn\n", ["y", "n"]),
+        ("y", ["y", ""]),
+    ],
+)
+def test_the_real_line_reader_ends_an_answer_at_lf_alone_and_trims_it_as_node_does(
+    typed: str, answers: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for read_line in (default_dependency_io().read_line, _default_handoff_io().read_line):
+        # As the interpreter opens standard input on Windows, where a lone CR ends a line.
+        stdin = io.TextIOWrapper(io.BytesIO(typed.encode()), encoding="utf-8", newline=None)
+        monkeypatch.setattr(sys, "stdin", stdin)
+        assert [read_line("Which?", "skip"), read_line("Which?", "skip")] == answers
 
 
 def test_the_real_line_reader_gives_an_offer_no_answer_at_the_end_of_input_and_the_next_offer_too(

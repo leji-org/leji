@@ -329,7 +329,7 @@ def _with_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> tu
     )
     hook = Path(root) / ".githooks" / "pre-commit"
     hook.parent.mkdir(parents=True)
-    hook.write_text(body, encoding="utf-8")
+    hook.write_bytes(body.encode())
     hook.chmod(0o755)
     return root, hook
 
@@ -392,6 +392,184 @@ def test_ci_hooks_leaves_a_python_pre_commit_and_doctor_prints_the_block(
     pasted = "\n".join(f"        {line}" for line in BLOCK.rstrip("\n").split("\n"))
     assert pasted in out, f"the row prints the block to paste:\n{out}"
     assert "$ leji ci --hooks" not in out, "never the command that declines this hook"
+
+
+# Three hooks of fixtures/hook-detect that run both checks from their own lines.
+OWN_CHECK_HOOKS = [
+    (REPO_ROOT / "fixtures" / "hook-detect" / name).read_text(encoding="utf-8")
+    for name in ("or-exit.sh", "joined.sh", "quoted-runner.sh")
+]
+
+
+def _plant(hook: Path, body: str, mode: int = 0o755) -> None:
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_bytes(body.encode())
+    hook.chmod(mode)
+
+
+# The `pre-commit` husky writes in `.husky/_`, which git runs and which runs the user's own.
+HUSKY_DISPATCHER = '#!/usr/bin/env sh\n. "$(dirname "$0")/h"'
+
+# Windows has no execute bits.
+POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+
+
+def _set_hooks_path(root: str, value: str) -> None:
+    subprocess.run(
+        ["git", "config", "core.hooksPath", value], cwd=root, check=True, capture_output=True
+    )
+
+
+def _hook_row(capsys, command: str, root: str) -> dict:
+    _code, out, _err = _run(capsys, [command, "--root", root, "--json"])
+    return next(c for c in _doc(out)["checks"] if c["id"] == "hook")
+
+
+@pytest.mark.parametrize(
+    ("rel", "hooks_path", "mode"),
+    [
+        (".git/hooks/pre-commit", None, 0o755),
+        (".githooks/pre-commit", ".githooks", 0o755),
+        (".husky/pre-commit", ".husky", 0o755),
+        # Husky's dispatcher runs this one through `sh`, so it needs no execute bit.
+        (".husky/pre-commit", ".husky/_", 0o644),
+    ],
+)
+def test_ci_hooks_leaves_a_pre_commit_that_already_runs_both_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    rel: str,
+    hooks_path: str | None,
+    mode: int,
+) -> None:
+    root = _fixture(tmp_path, monkeypatch, "node-undeclared", {"leji": VERSION_STUB})
+    if hooks_path is not None:
+        _set_hooks_path(root, hooks_path)
+    if hooks_path == ".husky/_":
+        _plant(Path(root) / hooks_path / "pre-commit", HUSKY_DISPATCHER)
+    hook = Path(root) / rel
+    for own in OWN_CHECK_HOOKS:
+        _plant(hook, own, mode)
+        for _ in range(2):
+            code, out, err = _run(capsys, ["ci", "--hooks", "--root", root])
+            assert code == 0, err
+            assert out.startswith(
+                f"{rel} already runs `leji validate` and `leji index --check`; "
+                "no leji block added.\n"
+            ), out
+        _code, out, _err = _run(capsys, ["ci", "--hooks", "--root", root, "--json"])
+        doc = _doc(out)
+        assert list(doc) == ["command", "ok", "hook", "action", "managed", "reason", "ecosystem"]
+        assert (doc["hook"], doc["action"], doc["managed"], doc["reason"]) == (
+            rel,
+            "unchanged",
+            "none",
+            "runs-checks",
+        )
+        assert hook.read_text(encoding="utf-8") == own
+        if sys.platform != "win32":
+            assert hook.stat().st_mode & 0o777 == mode
+        for command in ("doctor", "start"):
+            assert _hook_row(capsys, command, root) == {
+                "id": "hook",
+                "status": "ok",
+                "detail": f"runs leji checks from its own lines: {rel}",
+                "fix": None,
+            }
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize(("before", "after"), [(0o644, 0o755), (0o655, 0o655)])
+def test_a_pre_commit_with_both_checks_its_owner_cannot_execute_gets_the_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, before: int, after: int
+) -> None:
+    """The execute bits come with it where there were none at all."""
+    own = OWN_CHECK_HOOKS[0]
+    root = _fixture(tmp_path, monkeypatch, "node-undeclared", {"leji": VERSION_STUB})
+    hook = Path(root) / ".git" / "hooks" / "pre-commit"
+    _plant(hook, own, before)
+    row = _hook_row(capsys, "doctor", root)
+    assert (row["status"], row["detail"], row["fix"]) == (
+        "missing",
+        "not leji-managed; add the block to .git/hooks/pre-commit",
+        ["leji ci --hooks"],
+    )
+    _code, out, _err = _run(capsys, ["ci", "--hooks", "--root", root, "--json"])
+    assert _doc(out)["action"] == "updated"
+    lines = own.removeprefix("#!/bin/sh\n")
+    assert hook.read_text(encoding="utf-8") == f"#!/bin/sh\n{BLOCK}\n{lines}"
+    assert hook.stat().st_mode & 0o777 == after
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("dispatcher", [None, 0o644])
+def test_a_husky_pre_commit_with_both_checks_and_no_dispatcher_git_can_run_gets_the_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, dispatcher: int | None
+) -> None:
+    own = OWN_CHECK_HOOKS[0]
+    root = _fixture(tmp_path, monkeypatch, "node-undeclared", {"leji": VERSION_STUB})
+    _set_hooks_path(root, ".husky/_")
+    if dispatcher is not None:
+        _plant(Path(root) / ".husky" / "_" / "pre-commit", HUSKY_DISPATCHER, dispatcher)
+    hook = Path(root) / ".husky" / "pre-commit"
+    _plant(hook, own)
+    row = _hook_row(capsys, "doctor", root)
+    assert (row["status"], row["detail"], row["fix"]) == (
+        "shared-gap",
+        "no leji block in .husky/pre-commit",
+        ["leji ci --hooks"],
+    )
+    _code, out, _err = _run(capsys, ["ci", "--hooks", "--root", root, "--json"])
+    assert _doc(out)["action"] == "updated"
+    assert hook.read_text(encoding="utf-8") == f"{own}\n{BLOCK}"
+
+
+@pytest.mark.parametrize("where", ["worktree", "external"])
+def test_a_pre_commit_with_both_checks_outside_the_repository_stays_manual(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, where: str
+) -> None:
+    own = OWN_CHECK_HOOKS[0]
+    root = _fixture(tmp_path, monkeypatch, "node-undeclared", {"leji": VERSION_STUB})
+    if where == "worktree":
+        hook = Path(root) / ".git" / "hooks" / "pre-commit"
+        worktree = str(tmp_path / "wt")
+        subprocess.run(
+            ["git", "worktree", "add", "-q", worktree], cwd=root, check=True, capture_output=True
+        )
+        root, detail = worktree, "hooks dir is outside this worktree: "
+    else:
+        hook = tmp_path / "hooks" / "pre-commit"
+        _set_hooks_path(root, str(hook.parent))
+        detail = "add it yourself; hooks run from "
+    _plant(hook, own)
+    _code, out, _err = _run(capsys, ["ci", "--hooks", "--root", root, "--json"])
+    doc = _doc(out)
+    assert (doc["action"], doc["reason"], doc["snippet"]) == ("manual", "outside-root", BLOCK)
+    assert hook.read_text(encoding="utf-8") == own
+    row = _hook_row(capsys, "doctor", root)
+    assert row["detail"].startswith(detail), row["detail"]
+    assert (row["status"], row["fix"]) == ("missing", BLOCK.split("\n"))
+
+
+def test_a_direct_husky_python_hook_holding_both_checks_in_a_string_gets_the_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    lines = OWN_CHECK_HOOKS[0].removeprefix("#!/bin/sh\n")
+    own = f'#!/usr/bin/env python3\nprint("""\n{lines}""")\n'
+    root = _fixture(tmp_path, monkeypatch, "node-undeclared", {"leji": VERSION_STUB})
+    _set_hooks_path(root, ".husky")
+    hook = Path(root) / ".husky" / "pre-commit"
+    _plant(hook, own)
+    row = _hook_row(capsys, "doctor", root)
+    assert (row["status"], row["detail"], row["fix"]) == (
+        "shared-gap",
+        "no leji block in .husky/pre-commit",
+        ["leji ci --hooks"],
+    )
+    _code, out, _err = _run(capsys, ["ci", "--hooks", "--root", root, "--json"])
+    assert _doc(out)["action"] == "updated"
+    assert hook.read_text(encoding="utf-8") == f"{own}\n{BLOCK}"
 
 
 def test_doctor_agent_bogus_is_a_usage_error_in_both_modes(

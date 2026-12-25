@@ -1635,7 +1635,7 @@ def test_viewer_after_init(tmp_path: Path) -> None:
     init_layer(str(tmp_path), yes=True, name="demo-context")
     manifest = load_manifest(str(tmp_path)).manifest
     result = generate_viewer(str(tmp_path), manifest)
-    assert result.entries == 3
+    assert result.entries == 5
     assert (tmp_path / ".leji" / "viewer" / "index.html").is_file()
 
 

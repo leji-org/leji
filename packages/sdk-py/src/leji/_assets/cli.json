@@ -62,7 +62,7 @@
       "details": [
         "Writes `leji.json`, a boot profile, a pointer-only `AGENTS.md` (the portable entrypoint many agent hosts read, redirecting to the boot profile; `--no-agents` skips it), seeded category documents, a first decision record, an agent onboarding brief, and a generated index, so the scaffold is ready for the CI job `leji ci` writes. At the indexed level it also writes the machine changelog. The index is a requirement of `indexed`, not of `core`; a hand-authored core context layer without one still conforms.",
         "`--mode solo` (a team of one) also seeds identity and writing-style starters, maps the practice category, routes identity and writing work in the boot profile, and points the onboarding brief at the owner interview (answer in text or with dropped files).",
-        "Refuses to overwrite an existing `leji.json`, `--dry-run` included. Also refuses when the git tree has uncommitted changes, which `--dry-run` is exempt from because it writes nothing. Overwrites no existing file except the generated index, which it regenerates.",
+        "Refuses to overwrite an existing `leji.json`, `--dry-run` included. Also refuses when the git tree has uncommitted changes, which `--dry-run` is exempt from because it writes nothing. The one change the scaffold makes to an existing file is the line `.leji/`, added to `.gitignore`; where a generated index already stands, the index is written under another name, which `leji.json` then declares.",
         "Reports the repository's dependency ecosystem (its package manager, from the manifest and lockfiles present) and how to declare the Leji CLI as a dev dependency there, so a clean install brings `leji`; on a real terminal it offers to run that manager's own add command, and only on your explicit yes. `--yes`, a non-TTY and `--json` print the command instead of running it, and leji never edits a manifest or lockfile itself.",
         "`--dry-run` prints the write plan without writing.",
         "Also backs `npm create leji`."
@@ -70,11 +70,11 @@
       "options": [
         {
           "flags": "--dir <path>",
-          "summary": "Target directory (default: the current directory)."
+          "summary": "Target directory (default: the current directory); the owner's name and email come from git there."
         },
         {
           "flags": "--yes, -y",
-          "summary": "Accept all defaults; run non-interactively."
+          "summary": "Accept the defaults; run non-interactively. An existing `docs/governance/` folder is not mapped."
         },
         {
           "flags": "--mode <mode>",
@@ -117,7 +117,7 @@
       "details": [
         "Reuses an existing `docs/` root, migrates any vendor entrypoints (`CLAUDE.md`, `AGENTS.md`, and so on) into the context layer without modifying the originals, and seeds the scaffold.",
         "Writes a generated index, so the adopted context layer is ready for the CI job `leji ci` writes. The index is a requirement of `indexed`, not of `core`; a hand-authored core context layer without one still conforms.",
-        "`--wire-adapters` converts those entrypoints to one-line redirects, after migrating their content.",
+        "`--wire-adapters` converts those entrypoints to one-line redirects, after migrating their content. Where an entrypoint leads through a link to a file that is not an agent entrypoint, leji does not convert it. One line says so, except with `--json`, for a file that is outside the repository or that leji does not read, and for one that is already the redirect.",
         "When no `AGENTS.md` exists, writes a pointer-only one (the portable entrypoint many agent hosts read) redirecting to the boot profile; `--no-agents` skips it, and an existing file is never touched unless `--wire-adapters` is requested, which converts it with the other entrypoints.",
         "`--mode solo` (a team of one) also seeds identity and writing-style starters and points the onboarding brief at the owner interview; existing files are never overwritten.",
         "Refuses when a `leji.json` exists, `--dry-run` included: a repository that already has a context layer has nothing to adopt. `--wire-adapters` is the exception, because an existing context layer is exactly what it finishes. Also refuses when the git tree has uncommitted changes, which `--dry-run` is exempt from because it writes nothing, and `--wire-adapters` because the adopt run it finishes is what left the tree dirty.",
@@ -127,7 +127,7 @@
       "options": [
         {
           "flags": "--dir <path>",
-          "summary": "Target directory (default: the current directory)."
+          "summary": "Target directory (default: the current directory); the owner's name and email come from git there."
         },
         {
           "flags": "--yes, -y",
@@ -169,7 +169,7 @@
       "description": "Detects an installed agent (or use --agent), launches it from the repository root, and points it at the boot profile so it loads the team's context first. The agent-facing counterpart to `leji view`. Several detected agents prompt for which; with none detected or in a non-interactive shell, it prints the command to run. Everything after a literal -- passes verbatim to the launched host binary, before the boot prompt. Host-specific flags ride with a pinned host: `leji start --agent claude-code -- --chrome`, never bare `-- --chrome`, which could hand the flag to whichever host gets picked. `leji doctor` prints the same Setup report without launching an agent.",
       "details": [
         "Before the agent starts, prints a Setup block for this clone: whether the Leji CLI this repository declares resolves here and meets the minimum version for the context layer's spec line, whether the MCP server is registered for the selected or inferred host, whether the shared `.mcp.json` exists as a file at the repository root, and whether the pre-commit hook is installed.",
-        "Each row is personal or shared. Personal state (your host's MCP registration, this clone's `.git` hook) is offered on a real terminal and printed as an exact command otherwise; shared state (the dependency declaration, a committed `.mcp.json`, a hooks directory inside the working tree) is only ever reported, with the command a maintainer runs and commits. A gap never blocks entry: the agent still boots.",
+        "Each row is personal or shared. Personal state (your host's MCP registration, this clone's `.git` hook) is offered on a real terminal and printed as an exact command otherwise; shared state (the dependency declaration, a committed `.mcp.json`, a hooks directory inside the working tree) is only ever reported, with the command a maintainer runs and commits. A gap never blocks entry: the agent still boots. A host's registration query has 10 seconds to answer; one that does not is reported as not checked, with no fix.",
         "`--json` makes it report-only: one document, no prompts and no launch. With no `leji.json` that loads, the document is the findings report other commands print, with no `ready` or `checks`, and the exit is 1. When the manifest's `bootProfilePath` is absolute, starts with `./`, holds a `..` segment or a backslash, or names no file, the document has `ready: false`, `error: \"boot-missing\"` and empty `checks`, and the exit is 1. Otherwise the document has `ready` and the same checks, and the exit is 0 even when `ready` is false. In this mode `--agent` chooses the host the MCP checks report on. An `--agent` naming no launchable host is still a usage error. Host flags after `--` are accepted and ignored, because nothing launches."
       ],
       "options": [
@@ -200,7 +200,8 @@
         "`--host` is optional: a host pins the profile to a specific external CLI; with none, it's a host-agnostic resident agent any host can run.",
         "The role defaults to reviewer; pass `--role` for a different one.",
         "Binding the `default` key prints a note: `agents.default` selects a role profile, it does not load it, so instructions that must apply before every task belong in the boot profile rather than that profile. This note prints once, when the binding is written.",
-        "Idempotent: an existing profile or binding is left untouched. Requires an existing context layer."
+        "Idempotent: an existing profile or binding is left untouched, and a name already bound to another file gets no second profile. Requires an existing context layer.",
+        "A manifest that repeats `agents` is refused, and nothing is written."
       ],
       "options": [
         {
@@ -246,15 +247,16 @@
         "GitLab: merges a managed block into `.gitlab-ci.yml`, creating the file if it's absent.",
         "CircleCI: writes `.circleci/config.yml` if absent; when a config already exists that leji did not generate, prints a snippet to add by hand instead of editing it.",
         "Azure DevOps: writes `.azure-pipelines/leji.yml`. ADO does not auto-discover it, so activation is manual: create a pipeline that points at the file (e.g. `az pipelines create --yml-path .azure-pipelines/leji.yml`), then add a build-validation branch policy on `main` for pull-request checks. This activation note prints once, on first creation.",
-        "Local hook (`--hooks`): writes a managed pre-commit running `leji validate` and `leji index --check` through the detected package manager's runner when the repository declares the CLI (`'pnpm' 'exec' 'leji' validate`, and so on), each argument single-quoted for the shell, and through the `leji` on PATH otherwise. `core.hooksPath` is detected. Where no pre-commit exists yet, the hook is written whole; a husky repo gets `.husky/pre-commit` rather than a dead `.git/hooks` file. A pre-commit that already exists inside the repository keeps its own lines: the two gates go into one marked block, replaced in place on a re-run, and removing the block is the opt-out. The block goes after the hook's `#!` line and before its own lines, so a failing gate stops the commit and the hook's own lines still decide the rest; in a husky hook it goes at the end.",
+        "Local hook (`--hooks`): writes a managed pre-commit running `leji validate` and `leji index --check` through the detected package manager's runner when the repository declares the CLI (`'pnpm' 'exec' 'leji' validate`, and so on), each argument single-quoted for the shell, and through the `leji` on PATH otherwise. `core.hooksPath` is detected. Where no pre-commit exists yet, the hook is written whole; a husky repo gets `.husky/pre-commit` rather than a dead `.git/hooks` file. A pre-commit that already exists inside the repository keeps its own lines: the two gates go into one marked block, replaced in place on a re-run, and removing the block is the opt-out. One that already runs both checks from its own lines gets no block. The block goes after the hook's `#!` line and before its own lines, so a failing gate stops the commit and the hook's own lines still decide the rest; in a husky hook it goes at the end.",
         "Outside husky, an existing pre-commit gets the block only when it is a POSIX shell script: its `#!` line names `sh`, `bash`, `dash`, `ksh` or `zsh`, directly or through `env` with nothing before the shell but `-i`, `-` and `NAME=value` words, or it has no `#!` line, or one that names nothing, and holds no NUL byte. Any other hook is left byte for byte as it is, as is a hooks directory outside the repository, and the block is printed instead, to run its two checks from there; `leji doctor` and `leji start` print the same block on the hook row rather than naming `leji ci --hooks`. With `--json`, such a result carries `action` `manual`, `reason` and `snippet` (the block): `reason` is `outside-root` for a hooks directory outside the repository, or `non-shell-hook`, which adds `interpreter` before `snippet`: the name the `#!` line runs; `env` and every word after it, when `env` carries another option or names nothing; or an empty string for a binary file.",
+        "A pre-commit inside the repository that already runs both checks from its own lines is left as it is, and `leji doctor` and `leji start` read it as ready. The rule compares the text as written, single spaces and the spaces around `&&` and before `||` included, and reads no shell syntax. A check is `leji`, or a runner Leji writes (`npx --no-install @leji-org/leji`, `pnpm exec leji`, `yarn leji`, `bun run leji`, `uv run leji`, `poetry run leji`, `pdm run leji`, `pipenv run leji`, `go tool leji`), plain or quoted as the block quotes it, then `validate` or `index --check`. It counts alone on its line, or joined to another check by `&&`, and `||` with any text may follow the last one; a line that continues the one before it does not count. A hook with any other form gets the block, and so does one that holds `<<` or a carriage return, or that Git cannot run as it stands: the file Git runs, the hook itself or husky's `.husky/_/pre-commit` in front of it, is missing or lacks its owner's execute bit. The rule does not follow control flow: checks after an early `exit` count, and so do the same lines inside a quoted text of several lines. Where the repository has a script of its own named `leji`, `yarn leji`, `bun run leji`, `poetry run leji`, `pdm run leji` and `pipenv run leji` start that script, as they do in the block. With `--json`, the result carries `action` `unchanged`, `managed` `none` and `reason` `runs-checks`.",
         "Local-first, through the package manager this repository actually uses: `leji ci` detects it from the manifest and lockfiles present, and when the repository DECLARES the Leji CLI and carries that manager's lock evidence the generated job installs its locked dependencies and runs the local binary (`corepack enable && pnpm install --frozen-lockfile` then `pnpm exec leji`, `uv sync --locked` then `uv run leji`, `go mod download` then `go tool leji`, and so on). Everything else takes a fallback that needs no manifest: `npx @leji-org/leji@1` for Node, several ecosystems and none; `pip install 'leji>=1,<2'` for Python; `go install .../cmd/leji@latest` for Go. A bootstrap tool the job installs unpinned (poetry, pdm, pipenv, uv outside GitHub) is disclosed in one comment line.",
         "Generated files carry the marker `# generated by leji ci (managed) v2`. A re-run replaces a whole file (GitHub, CircleCI, Azure) only when its bytes are ones leji generated, in this release or an earlier one, so a manager change or an upgrade refreshes the job; a generated file you edited, and any file you wrote yourself, are left untouched with a snippet to add by hand. Editing the file, or deleting the marker, is the opt-out. GitLab owns only its marker-delimited block inside `.gitlab-ci.yml`."
       ],
       "options": [
         {
           "flags": "--hooks",
-          "summary": "Write a managed local pre-commit running validate + index --check; core.hooksPath is detected, and a shell pre-commit that already exists inside the repository gets one marked block, its own lines untouched."
+          "summary": "Write a managed local pre-commit running validate + index --check; core.hooksPath is detected, and a shell pre-commit that already exists inside the repository gets one marked block, its own lines untouched, unless it already runs both checks."
         },
         {
           "flags": "--provider <name>",
@@ -335,7 +337,7 @@
       "usage": "leji doctor [--agent <name>] [--root <dir>] [--json]",
       "description": "Checks whether the Leji CLI this repository declares resolves here and meets the minimum version for the context layer's spec line, whether the MCP server is registered for the selected or inferred host, whether the shared `.mcp.json` exists as a file at the repository root, and whether the pre-commit hook is installed. Exits 1 when the clone is not ready. `leji start` runs the same report before it launches an agent.",
       "details": [
-        "Prints the block `leji start` prints before it launches, with one difference: the closing line counts the fixes and does not say the agent starts; nothing is offered, written, or launched.",
+        "Prints the block `leji start` prints before it launches, with one difference: the closing line counts the fixes and does not say the agent starts; nothing is offered, written, or launched. A host's registration query has 10 seconds to answer; one that does not is reported as not checked, with no fix.",
         "Exit status agrees with `ready`: 0 when the clone is ready, 1 otherwise. In `--json`, `ok` says only that the report was produced."
       ],
       "options": [
@@ -393,7 +395,7 @@
     {
       "name": "freshness",
       "group": "everyday",
-      "summary": "Report review horizons across category documents and agent profiles.",
+      "summary": "Report review horizons across category documents and the agent profile set.",
       "usage": "leji freshness [--strict] [--root <dir>] [--json]",
       "description": "Lists documents whose freshness.reviewAfter horizon has passed (expired) or falls within the next 30 days (upcoming). Report-only by default; expired horizons are warnings.",
       "options": [

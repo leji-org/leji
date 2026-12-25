@@ -1,0 +1,260 @@
+{
+  "cli": "@leji-org/leji@1.5.3",
+  "layers": {
+    "init": {
+      "scaffold": "init --yes",
+      "output": {
+        "validate --json": {
+          "exit": 0,
+          "stdout": "{\n  \"command\": \"validate\",\n  \"ok\": true,\n  \"findings\": [],\n  \"summary\": {\n    \"errors\": 0,\n    \"warnings\": 0\n  }\n}\n",
+          "stderr": ""
+        },
+        "index --check": {
+          "exit": 0,
+          "stdout": "ok (0 errors, 0 warnings)\n",
+          "stderr": ""
+        }
+      }
+    },
+    "init-solo": {
+      "scaffold": "init --yes --mode solo",
+      "output": {
+        "validate --json": {
+          "exit": 0,
+          "stdout": "{\n  \"command\": \"validate\",\n  \"ok\": true,\n  \"findings\": [],\n  \"summary\": {\n    \"errors\": 0,\n    \"warnings\": 0\n  }\n}\n",
+          "stderr": ""
+        },
+        "index --check": {
+          "exit": 0,
+          "stdout": "ok (0 errors, 0 warnings)\n",
+          "stderr": ""
+        }
+      }
+    },
+    "adopt": {
+      "scaffold": "adopt --yes",
+      "output": {
+        "validate --json": {
+          "exit": 1,
+          "stdout": "{\n  \"command\": \"validate\",\n  \"ok\": false,\n  \"findings\": [\n    {\n      \"rule\": \"vendor-adapter-redirect\",\n      \"severity\": \"error\",\n      \"path\": \"AGENTS.md\",\n      \"message\": \"vendor entrypoint does not redirect to the boot profile (docs/boot-profile.md)\"\n    }\n  ],\n  \"summary\": {\n    \"errors\": 1,\n    \"warnings\": 0\n  }\n}\n",
+          "stderr": ""
+        },
+        "index --check": {
+          "exit": 0,
+          "stdout": "ok (0 errors, 0 warnings)\n",
+          "stderr": ""
+        }
+      }
+    }
+  },
+  "files": [
+    [
+      "init/.gitignore",
+      "sha256:11d2aea0f0bdef90960b6e2d5f681730069469fab5dd97c087fb9e89dd0143ff"
+    ],
+    [
+      "init/.leji-seed/gitignore",
+      "sha256:cdbcae15105d6b781e620813c79c7e868740d4e9cc53ce6f5fcbbc12387adf4b"
+    ],
+    [
+      "init/.leji-seed/work/onboarding-brief.md",
+      "sha256:077ac6b9978a354de9008d8280baab9dac1fe801e7ebac24aa2599022010af52"
+    ],
+    [
+      "init/AGENTS.md",
+      "sha256:976f84c2888c8fb3ae3f43fb4382608b535087074af569ac6d05d1dc8cd9886a"
+    ],
+    [
+      "init/docs/agents/core.md",
+      "sha256:41de4c33a8e177a0cb5e44dd9165f830de080607372324f99bebc49ccb866e25"
+    ],
+    [
+      "init/docs/boot-profile.md",
+      "sha256:ef962f80748dd48728860000d28fdd4200dacbe41667152ac717ef5df7160d65"
+    ],
+    [
+      "init/docs/context/decisions.md",
+      "sha256:04f607fa93b5a04d8d48c9b171a7d3504230928efb891dc01c7979b9d020729f"
+    ],
+    [
+      "init/docs/context/domain.md",
+      "sha256:7d8e49e7689c883efdccbf632ee161108e8bc446b521ebca2149ae2a25a248ef"
+    ],
+    [
+      "init/docs/context/system.md",
+      "sha256:9a1fc1d44916f1a7c959615e5edb7a7d98133c0bcd2eccf412b80ce3c658d6c1"
+    ],
+    [
+      "init/docs/context-index.json",
+      "sha256:03dc6cf2935004a97e74d996389aed25af4f4a8250ef4b8fa02e200f58b47d00"
+    ],
+    [
+      "init/docs/decisions/0001-adopt-leji.md",
+      "sha256:8c541293239b9f698ec84ba9b783282e828bda76340292f3cd98646bb4583bcc"
+    ],
+    [
+      "init/docs/domain/glossary.md",
+      "sha256:5c31911baf1782cd4293d873f2dfdedbff42ffae98c729e4264533ea1178d9f2"
+    ],
+    [
+      "init/docs/system/invariants.md",
+      "sha256:5f6b1f2fa5370ffdd610346824d0655f6657e68e24f8b8aef7d02fbbfd0bbf3b"
+    ],
+    [
+      "init/leji.json",
+      "sha256:bc053fb9dbe9a7c4323799f72c5d10a5689d7f346cd72fb17a22eea4e28d8746"
+    ],
+    [
+      "init-solo/.gitignore",
+      "sha256:11d2aea0f0bdef90960b6e2d5f681730069469fab5dd97c087fb9e89dd0143ff"
+    ],
+    [
+      "init-solo/.leji-seed/gitignore",
+      "sha256:cdbcae15105d6b781e620813c79c7e868740d4e9cc53ce6f5fcbbc12387adf4b"
+    ],
+    [
+      "init-solo/.leji-seed/work/onboarding-brief.md",
+      "sha256:85056e28c7d9bb91fd6c6459149328fd8448072905cfd1d4576e4fc65c56f9d1"
+    ],
+    [
+      "init-solo/AGENTS.md",
+      "sha256:976f84c2888c8fb3ae3f43fb4382608b535087074af569ac6d05d1dc8cd9886a"
+    ],
+    [
+      "init-solo/docs/agents/core.md",
+      "sha256:41de4c33a8e177a0cb5e44dd9165f830de080607372324f99bebc49ccb866e25"
+    ],
+    [
+      "init-solo/docs/boot-profile.md",
+      "sha256:3ab7d8ac8aee3f25374b51ccc0a5bd03b9a6a01e08ec8b4dd6589cd25bc38b6d"
+    ],
+    [
+      "init-solo/docs/context/decisions.md",
+      "sha256:04f607fa93b5a04d8d48c9b171a7d3504230928efb891dc01c7979b9d020729f"
+    ],
+    [
+      "init-solo/docs/context/domain.md",
+      "sha256:7d8e49e7689c883efdccbf632ee161108e8bc446b521ebca2149ae2a25a248ef"
+    ],
+    [
+      "init-solo/docs/context/practice.md",
+      "sha256:3a6b0483d27c57f55b5a81676aa21b06319eb107cfa99bb931fc7e49721a610c"
+    ],
+    [
+      "init-solo/docs/context/system.md",
+      "sha256:9a1fc1d44916f1a7c959615e5edb7a7d98133c0bcd2eccf412b80ce3c658d6c1"
+    ],
+    [
+      "init-solo/docs/context-index.json",
+      "sha256:15b9d7e71d7513c6c760c8e604758b001ee07c06de20f2279349f1ec08f22f4b"
+    ],
+    [
+      "init-solo/docs/decisions/0001-adopt-leji.md",
+      "sha256:8c541293239b9f698ec84ba9b783282e828bda76340292f3cd98646bb4583bcc"
+    ],
+    [
+      "init-solo/docs/domain/glossary.md",
+      "sha256:5c31911baf1782cd4293d873f2dfdedbff42ffae98c729e4264533ea1178d9f2"
+    ],
+    [
+      "init-solo/docs/domain/identity.md",
+      "sha256:dc9b30ab64ba13f27db998c1bb070e5f560b8c442881566f3426fcf637fbfc62"
+    ],
+    [
+      "init-solo/docs/practice/conventions.md",
+      "sha256:861fe45819f5e7e68520d88baa709c3b3606432c929cce5e1eec796a041fd55f"
+    ],
+    [
+      "init-solo/docs/practice/writing-style.md",
+      "sha256:ee17bb1b97cbe87c4d8ef59b80b2e1d03d997d8839a98d3eb2080c540efa7b2c"
+    ],
+    [
+      "init-solo/docs/system/invariants.md",
+      "sha256:5f6b1f2fa5370ffdd610346824d0655f6657e68e24f8b8aef7d02fbbfd0bbf3b"
+    ],
+    [
+      "init-solo/leji.json",
+      "sha256:2fbaeeda0fd52f4663f922e155aeffad155b2965bfe3e43e95ce910b9d2597ed"
+    ],
+    [
+      "adopt/.gitignore",
+      "sha256:11d2aea0f0bdef90960b6e2d5f681730069469fab5dd97c087fb9e89dd0143ff"
+    ],
+    [
+      "adopt/.leji-seed/gitignore",
+      "sha256:cdbcae15105d6b781e620813c79c7e868740d4e9cc53ce6f5fcbbc12387adf4b"
+    ],
+    [
+      "adopt/.leji-seed/work/onboarding-brief.md",
+      "sha256:077ac6b9978a354de9008d8280baab9dac1fe801e7ebac24aa2599022010af52"
+    ],
+    [
+      "adopt/AGENTS.md",
+      "sha256:82fd0aa1bd56b53aef6b3f8afef3d01056c15805219283c5f06f15060650800c"
+    ],
+    [
+      "adopt/docs/agents/core.md",
+      "sha256:49ff43c841073c93e5dde1df4d1206968c40842022c4ae3eefae08b122dcd2c3"
+    ],
+    [
+      "adopt/docs/architecture.md",
+      "sha256:fe711958fefbaeef502458bc237d34ca98a06290c6e834b67816ba5101c5a06c"
+    ],
+    [
+      "adopt/docs/boot-profile.md",
+      "sha256:ef962f80748dd48728860000d28fdd4200dacbe41667152ac717ef5df7160d65"
+    ],
+    [
+      "adopt/docs/context/decisions.md",
+      "sha256:04f607fa93b5a04d8d48c9b171a7d3504230928efb891dc01c7979b9d020729f"
+    ],
+    [
+      "adopt/docs/context/domain.md",
+      "sha256:7d8e49e7689c883efdccbf632ee161108e8bc446b521ebca2149ae2a25a248ef"
+    ],
+    [
+      "adopt/docs/context/governance.md",
+      "sha256:06d5f4a7f7cf3fec39a68fa1ecce5a608ad3c55006aa54a522dfb60474e5e078"
+    ],
+    [
+      "adopt/docs/context/system.md",
+      "sha256:9a1fc1d44916f1a7c959615e5edb7a7d98133c0bcd2eccf412b80ce3c658d6c1"
+    ],
+    [
+      "adopt/docs/context-index.json",
+      "sha256:dcfb2e5ad6afc9530e3fdce6fe21ecba92a2d05fc63f50c975ad06171ec5fffc"
+    ],
+    [
+      "adopt/docs/decisions/0001-adopt-leji.md",
+      "sha256:8c541293239b9f698ec84ba9b783282e828bda76340292f3cd98646bb4583bcc"
+    ],
+    [
+      "adopt/docs/decisions/0002-adopt-existing-agent-context.md",
+      "sha256:8061de87ca593db0ac866c8bf7f6bf00c779ef9b801e65ab0daeb3a76650b012"
+    ],
+    [
+      "adopt/docs/domain/glossary.md",
+      "sha256:5c31911baf1782cd4293d873f2dfdedbff42ffae98c729e4264533ea1178d9f2"
+    ],
+    [
+      "adopt/docs/governance/imported-agents.md",
+      "sha256:669b65732985f52de8ce671ce6a0945794dec8cc3fe0e7ccf394296b04bfdecb"
+    ],
+    [
+      "adopt/docs/governance/operating-rules.md",
+      "sha256:6ceb8eaf47d05c1b1939d2f97036f6fff9effed189a4bae1db427498c909a007"
+    ],
+    [
+      "adopt/docs/runbook.md",
+      "sha256:30fed373ba3f0a49230909759fbe525e21cf3bbaf7ba9913d213849f742c9243"
+    ],
+    [
+      "adopt/docs/system/invariants.md",
+      "sha256:5f6b1f2fa5370ffdd610346824d0655f6657e68e24f8b8aef7d02fbbfd0bbf3b"
+    ],
+    [
+      "adopt/leji.json",
+      "sha256:e4d6e19deaab23d54250fccd318f30e1b405432e30f6e715cd7a5347e4d82041"
+    ]
+  ]
+}

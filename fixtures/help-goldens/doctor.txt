@@ -12,7 +12,9 @@ report before it launches an agent.
 Details:
    - Prints the block `leji start` prints before it launches, with one
      difference: the closing line counts the fixes and does not say the agent
-     starts; nothing is offered, written, or launched.
+     starts; nothing is offered, written, or launched. A host's registration
+     query has 10 seconds to answer; one that does not is reported as not
+     checked, with no fix.
    - Exit status agrees with `ready`: 0 when the clone is ready, 1 otherwise. In
      `--json`, `ok` says only that the report was produced.
 

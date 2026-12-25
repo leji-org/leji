@@ -795,6 +795,10 @@ def test_ci_provider_inference_from_origin_remote() -> None:
     assert ci_provider_from_remote(None) is None
 
 
+# Modes and symlinks are POSIX facts; Windows has neither execute bits nor plain links.
+_POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes and links")
+
+
 # Mirrors units.test.ts "ci --hooks: managed pre-commit hook is created,
 # idempotent, and never clobbers".
 def test_ci_hooks_created_idempotent_never_clobbers(tmp_path: Path) -> None:
@@ -806,11 +810,12 @@ def test_ci_hooks_created_idempotent_never_clobbers(tmp_path: Path) -> None:
     second = ensure_local_hook(str(tmp_path))
     assert second.action == "unchanged"
     hook_path = tmp_path / ".git" / "hooks" / "pre-commit"
-    assert hook_path.stat().st_mode & 0o111, "hook is executable"
+    if sys.platform != "win32":
+        assert hook_path.stat().st_mode & 0o111, "hook is executable"
     assert hook_path.read_text(encoding="utf-8") == golden("hook-fallback.sh")
     # A hook somebody else wrote keeps every line of its own: the gates go in as one
     # marked block after its #! line, and nothing else is rewritten.
-    hook_path.write_text("#!/bin/sh\necho custom hook\n", encoding="utf-8")
+    hook_path.write_bytes(b"#!/bin/sh\necho custom hook\n")
     third = ensure_local_hook(str(tmp_path))
     assert third.action == "updated"
     assert third.managed == "block"
@@ -849,7 +854,7 @@ def test_ci_hooks_husky_merges_managed_block(tmp_path: Path) -> None:
     _set_hooks_path(tmp_path, ".husky/_")
     husky_pre = tmp_path / ".husky" / "pre-commit"
     husky_pre.parent.mkdir(parents=True)
-    husky_pre.write_text("#!/bin/sh\nnpm test\n", encoding="utf-8")
+    husky_pre.write_bytes(b"#!/bin/sh\nnpm test\n")
     r = ensure_local_hook(str(tmp_path))
     assert r.path == ".husky/pre-commit"
     assert r.action == "updated"
@@ -917,7 +922,8 @@ def test_ci_hooks_husky_creates_file_when_absent(tmp_path: Path) -> None:
     husky_pre = tmp_path / ".husky" / "pre-commit"
     body = husky_pre.read_text(encoding="utf-8")
     assert body.startswith("#!/bin/sh\n")
-    assert husky_pre.stat().st_mode & 0o111, "husky hook is executable"
+    if sys.platform != "win32":
+        assert husky_pre.stat().st_mode & 0o111, "husky hook is executable"
     assert not (tmp_path / ".git" / "hooks" / "pre-commit").exists()
 
 
@@ -934,12 +940,14 @@ def test_ci_hooks_custom_dir_writes_managed_file(tmp_path: Path) -> None:
     custom = tmp_path / "githooks" / "pre-commit"
     assert "# leji pre-commit (managed)" in custom.read_text(encoding="utf-8")
     assert "'leji' validate || exit 1" in custom.read_text(encoding="utf-8")
-    assert custom.stat().st_mode & 0o111, "custom hook is executable"
+    if sys.platform != "win32":
+        assert custom.stat().st_mode & 0o111, "custom hook is executable"
     assert not (tmp_path / ".git" / "hooks" / "pre-commit").exists()
 
 
 # Mirrors units.test.ts "ci --hooks: direct .husky (v8) hook is executable and
 # mode-corrected on rerun".
+@_POSIX_ONLY
 def test_ci_hooks_direct_husky_v8_mode_correction(tmp_path: Path) -> None:
     from leji.init_cmd import ensure_local_hook
 
@@ -982,6 +990,7 @@ def test_ci_hooks_path_outside_repo_is_manual(
 
 # Mirrors units.test.ts "ci --hooks: a byte-current .git/hooks/pre-commit that lost
 # its exec bit is mode-corrected".
+@_POSIX_ONLY
 def test_ci_hooks_standalone_mode_correction(tmp_path: Path) -> None:
     from leji.init_cmd import ensure_local_hook
 
@@ -1015,9 +1024,6 @@ def test_ci_hooks_relative_out_of_root_normalized(tmp_path: Path) -> None:
 # --- ci --hooks: a pre-commit that already exists -------------------------------
 # Mirrors the same group in units.test.ts.
 
-# Modes and symlinks are POSIX facts; Windows has neither execute bits nor plain links.
-_POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes and links")
-
 
 def _perm_bits(path: Path) -> int:
     """The permission bits: the part of a hook's mode the merge promises to keep."""
@@ -1044,14 +1050,79 @@ def test_ci_hooks_committed_dir_own_pre_commit_gets_the_block_after_its_shebang(
     assert ensure_local_hook(str(tmp_path), ["leji"]).action == "unchanged"
 
 
-def test_ci_hooks_gates_without_the_block_still_get_the_block(tmp_path: Path) -> None:
+def _own_checks(root: Path) -> tuple[str, str, str, str | None]:
+    """What `leji ci --hooks` answers for the committed hook at ``root``."""
+    from leji.init_cmd import ensure_local_hook
+
+    r = ensure_local_hook(str(root), ["leji"])
+    return r.path, r.action, r.managed, r.reason
+
+
+# The answer for a hook that runs both checks from its own lines.
+_OWN_CHECKS = ("githooks/pre-commit", "unchanged", "none", "runs-checks")
+
+
+def test_ci_hooks_hook_detect_corpus_reads_as_its_table_says(tmp_path: Path) -> None:
     from leji.init_cmd import ensure_local_hook, hook_status
 
-    own = "'leji' validate || exit 1\n'leji' index --check || exit 1\n"
-    hook = _committed_hook(tmp_path, f"#!/bin/sh\n{own}")
-    assert hook_status(str(tmp_path), ["leji"]).state == "foreign", "still the gap"
-    assert ensure_local_hook(str(tmp_path), ["leji"]).action == "updated"
+    corpus = REPO_ROOT / "fixtures" / "hook-detect"
+    cases = json.loads((corpus / "cases.json").read_text(encoding="utf-8"))
+    assert sorted(cases) == sorted(p.name for p in corpus.glob("*.sh")), "the table names each hook"
+    hook = _committed_hook(tmp_path, "")
+    for name, runs_checks in cases.items():
+        own = (corpus / name).read_bytes()
+        hook.write_bytes(own)
+        status = hook_status(str(tmp_path), ["leji"])
+        if runs_checks:
+            assert (status.state, status.managed) == ("current", "none"), name
+            for _ in range(2):
+                assert _own_checks(tmp_path) == _OWN_CHECKS, name
+                assert hook.read_bytes() == own, name
+        else:
+            assert (status.state, status.managed) == ("foreign", "block"), name
+            assert ensure_local_hook(str(tmp_path), ["leji"]).action == "updated", name
+            first = own.index(b"\n") + 1
+            assert hook.read_bytes() == own[:first] + f"{BLOCK}\n".encode() + own[first:], name
+
+
+def test_ci_hooks_check_lines_of_every_generated_hook_are_read_as_running_the_checks(
+    tmp_path: Path,
+) -> None:
+    hook = _committed_hook(tmp_path, "")
+    goldens = sorted(GOLDENS.glob("hook-*.sh"))
+    assert goldens
+    for path in goldens:
+        # Without its marker line the hook is no longer leji's own file, so its lines are
+        # asked.
+        hook.write_bytes(path.read_bytes().replace(b"# leji pre-commit (managed)\n", b""))
+        assert _own_checks(tmp_path) == _OWN_CHECKS, path.name
+
+
+def test_ci_hooks_loose_copies_beside_the_block_leave_the_block_managed(tmp_path: Path) -> None:
+    from leji.init_cmd import hook_status
+
+    own = "leji validate || exit 1\nleji index --check || exit 1\n"
+    hook = _committed_hook(tmp_path, f"#!/bin/sh\n{golden('husky-pnpm.sh')}\n{own}")
+    status = hook_status(str(tmp_path), ["leji"])
+    assert (status.state, status.managed) == ("current", "block")
+    assert _own_checks(tmp_path) == ("githooks/pre-commit", "updated", "block", None), "refreshed"
     assert hook.read_text(encoding="utf-8") == f"#!/bin/sh\n{BLOCK}\n{own}"
+    assert _own_checks(tmp_path) == ("githooks/pre-commit", "unchanged", "block", None)
+
+
+@_POSIX_ONLY
+def test_ci_hooks_hook_linked_into_the_leji_tree_is_manual(tmp_path: Path) -> None:
+    from leji.init_cmd import ensure_local_hook, hook_status
+
+    hook = _committed_hook(tmp_path, "")
+    target = tmp_path / ".leji" / "work" / "pre-commit"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"#!/bin/sh\nleji validate\nleji index --check\n")
+    target.chmod(0o755)
+    hook.unlink()
+    hook.symlink_to("../.leji/work/pre-commit")
+    assert hook_status(str(tmp_path), ["leji"]).state == "foreign"
+    assert ensure_local_hook(str(tmp_path), ["leji"]).action == "manual"
 
 
 def test_ci_hooks_stale_block_replaced_where_it_stands(tmp_path: Path) -> None:
@@ -1117,7 +1188,7 @@ def test_ci_hooks_merged_hook_keeps_permission_bits(tmp_path: Path) -> None:
         assert ensure_local_hook(str(tmp_path), ["leji"]).action == "updated", oct(before)
         assert _perm_bits(hook) == expected, oct(before)
     # A merged hook that lost its execute bit is a mode-only correction, reported updated.
-    hook.write_text(f"#!/bin/sh\n{BLOCK}\necho mine\n", encoding="utf-8")
+    hook.write_bytes(f"#!/bin/sh\n{BLOCK}\necho mine\n".encode())
     hook.chmod(0o644)
     assert ensure_local_hook(str(tmp_path), ["leji"]).action == "updated"
     assert _perm_bits(hook) == 0o755
@@ -1273,7 +1344,7 @@ def test_ci_hooks_python_hook_left_byte_for_byte_manual(tmp_path: Path) -> None:
     # Through a symlink inside the repository, the target's first line decides.
     script = tmp_path / "scripts" / "hook.py"
     script.parent.mkdir(parents=True)
-    script.write_text(own, encoding="utf-8")
+    script.write_bytes(own.encode())
     hook.unlink()
     hook.symlink_to("../scripts/hook.py")
     linked = ensure_local_hook(str(tmp_path), ["leji"])
@@ -1423,12 +1494,12 @@ def test_ci_hooks_gates_run_first_and_a_failing_check_still_fails(
     bin_dir = tmp_path_factory.mktemp("hook-stub")
     log = bin_dir / "calls.log"
     stub = bin_dir / "leji"
-    stub.write_text('#!/bin/sh\necho "$*" >> "$STUB_LOG"\nexit "$STUB_EXIT"\n', encoding="utf-8")
+    stub.write_bytes(b'#!/bin/sh\necho "$*" >> "$STUB_LOG"\nexit "$STUB_EXIT"\n')
     stub.chmod(0o755)
     hook = _committed_hook(tmp_path, "")
 
     def merged_hook(own: str) -> None:
-        hook.write_text(own, encoding="utf-8")
+        hook.write_bytes(own.encode())
         assert ensure_local_hook(str(tmp_path), ["leji"]).action == "updated", own
 
     def run_hook(stub_exit: int) -> tuple[int, list[str]]:

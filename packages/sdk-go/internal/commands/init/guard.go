@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -28,7 +29,7 @@ import (
 const ProposalMarker = "# Proposal for approval"
 
 // approvalGuardScript renders the guard script, byte-identical to the Node SDK's.
-func approvalGuardScript(lejiRel string) string {
+func approvalGuardScript(lejiRel, briefPath string) string {
 	lejiJSON, _ := jsonenc.Marshal(lejiRel)
 	markerJSON, _ := jsonenc.Marshal(ProposalMarker)
 	return "#!/usr/bin/env node\n" +
@@ -43,7 +44,7 @@ func approvalGuardScript(lejiRel string) string {
 		"const read = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } };\n" +
 		"const root = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();\n" +
 		"const lejiDir = path.join(root, " + string(lejiJSON) + ");\n" +
-		"if (read(path.join(lejiDir, 'onboarding-brief.md')) === null) process.exit(0);\n" +
+		"if (read(path.join(lejiDir, '" + path.Base(briefPath) + "')) === null) process.exit(0);\n" +
 		"const MARKER = " + string(markerJSON) + ";\n" +
 		"const proposal = read(path.join(lejiDir, 'proposal.md'));\n" +
 		"let printed = false;\n" +
@@ -147,6 +148,13 @@ func decodeOrderedValue(dec *json.Decoder) (any, error) {
 	return nil, errors.New("unexpected JSON delimiter")
 }
 
+// holdsAlready reports whether the file at abs holds contents already, so that it needs no
+// write. One that cannot be read does not.
+func holdsAlready(rootAbs, abs, rel, contents string) bool {
+	read, err := fsx.VerifiedTargetRead(fsx.GuardRoot(rootAbs), abs, initRole(rel))
+	return err == nil && read.Status == fsx.ReadRegular && string(read.Bytes) == contents
+}
+
 // EnsureApprovalGuard writes the guard script under the onboarding workspace
 // (`.leji/work/hooks/`) and merges its PreToolUse entry into
 // .claude/settings.json (created if absent, other settings preserved).
@@ -157,6 +165,14 @@ func decodeOrderedValue(dec *json.Decoder) (any, error) {
 // `.leji/work/hooks/`; omitted means a context local to this call.
 func EnsureApprovalGuard(root, rootPath string, ignoreContext ...*lejiignore.Context) (GuardAction, error) {
 	_ = rootPath
+	return ensureApprovalGuard(root, BriefPath, ignoreContext...)
+}
+
+// ensureApprovalGuard is EnsureApprovalGuard for the brief at briefPath, whose removal ends
+// the guard: the one this run wrote. Neither file is written over a brief
+// (guardAgainstBriefs), and both are judged before the first is written. A file that needs
+// no write is refused for no brief.
+func ensureApprovalGuard(root, briefPath string, ignoreContext ...*lejiignore.Context) (GuardAction, error) {
 	rootAbs, err := fsx.Absolute(root)
 	if err != nil {
 		rootAbs = root
@@ -164,6 +180,13 @@ func EnsureApprovalGuard(root, rootPath string, ignoreContext ...*lejiignore.Con
 	lejiRel := layout.WorkRel
 	scriptRel := lejiRel + "/hooks/approval-guard.mjs"
 	scriptAbs := filepath.Join(fsx.GuardRoot(rootAbs), scriptRel)
+	script := approvalGuardScript(lejiRel, briefPath)
+	scriptStands := holdsAlready(rootAbs, scriptAbs, scriptRel, script)
+	if !scriptStands {
+		if err := guardAgainstBriefs(rootAbs, scriptAbs, scriptRel); err != nil {
+			return "", err
+		}
+	}
 	if err := guardWithinRoot(rootAbs, scriptAbs, scriptRel); err != nil {
 		return "", err
 	}
@@ -223,8 +246,15 @@ func EnsureApprovalGuard(root, rootPath string, ignoreContext ...*lejiignore.Con
 			}
 		}
 	}
-	if err := writeFileAtomic(rootAbs, scriptAbs, scriptRel, approvalGuardScript(lejiRel)); err != nil {
-		return "", err
+	if !present {
+		if err := guardAgainstBriefs(rootAbs, settingsAbs, settingsRel); err != nil {
+			return "", err
+		}
+	}
+	if !scriptStands {
+		if err := writeFileAtomic(rootAbs, scriptAbs, scriptRel, script); err != nil {
+			return "", err
+		}
 	}
 	// `.leji/work/hooks/` now exists: this is a role establisher like any other.
 	if err := ensureLejiIgnoreOrRefuse(rootAbs, lejiignore.From(ignoreContext...)); err != nil {
@@ -262,6 +292,9 @@ type GuardOfferOptions struct {
 	// IgnoreContext is the invocation's notice state for the self-managed
 	// `.leji/.gitignore`, passed through to the install this offer nests.
 	IgnoreContext *lejiignore.Context
+	// BriefPath is the brief this run wrote, passed through to the install; the fixed name
+	// when empty.
+	BriefPath string
 }
 
 // OfferApprovalGuard offers the onboarding approval guard for a Claude Code
@@ -298,7 +331,7 @@ func OfferApprovalGuard(opts GuardOfferOptions, hio *HandoffIO, out io.Writer) e
 	if !(answer == "y" || answer == "yes") {
 		return nil
 	}
-	action, err := EnsureApprovalGuard(opts.Root, opts.RootPath, opts.IgnoreContext)
+	action, err := ensureApprovalGuard(opts.Root, thisRunsBrief([]string{opts.BriefPath}), opts.IgnoreContext)
 	if err != nil {
 		return err
 	}

@@ -2,14 +2,12 @@ package manifest
 
 // The mount pin span. Mirrors lib/manifest.ts.
 //
-// `leji mounts update-pin` moves one declared pin. The agent edits in manifest.go
-// anchor on the canonical two-space layout, which the manifest schema does not
-// require, so a pin move gets a lexical scanner instead: it walks the document as
-// JSON tokens, finds `federation.mounts[i]` whose `name` equals the addressed
-// mount, and returns the byte span of THAT object's `pin` string value. Only that
-// span is replaced. Nothing is reserialized or normalized, so field order,
-// indentation, line endings, escapes, unmodeled keys, and every other byte of the
-// file survive untouched.
+// `leji mounts update-pin` moves one declared pin. The manifest schema requires no
+// layout, so a lexical scanner walks the document as JSON tokens, finds
+// `federation.mounts[i]` whose `name` equals the addressed mount, and returns the
+// byte span of THAT object's `pin` string value. Only that span is replaced.
+// Nothing is reserialized or normalized, so field order, indentation, line endings,
+// escapes, unmodeled keys, and every other byte of the file survive untouched.
 
 import (
 	"errors"
@@ -22,7 +20,7 @@ import (
 )
 
 // pinScanError is a lexical failure: the document is not shaped the way a manifest
-// is. Callers turn it into the same "cannot locate" refusal as a missing mount,
+// is. A pin move turns it into the same "cannot locate" refusal as a missing mount,
 // because both mean the same thing operationally: this text has no such pin to
 // move.
 type pinScanError struct{ msg string }
@@ -50,9 +48,11 @@ func quoteJSONString(s string) string {
 	return string(b)
 }
 
-// jsonMember is one object member: its decoded key and the index of its value.
+// jsonMember is one object member: its decoded key and the indexes of its key and
+// its value.
 type jsonMember struct {
 	key     string
+	keyAt   int
 	valueAt int
 }
 
@@ -233,7 +233,7 @@ func skipJSONValue(text string, i int) (int, error) {
 }
 
 // jsonMembers returns each member of the object beginning at i, as (decoded key,
-// index of its value), plus the index just past the object.
+// index of its key, index of its value), plus the index just past the object.
 func jsonMembers(text string, i int) ([]jsonMember, int, error) {
 	i = skipJSONWs(text, i)
 	if i >= len(text) || text[i] != '{' {
@@ -253,7 +253,8 @@ func jsonMembers(text string, i int) ([]jsonMember, int, error) {
 			j++
 			continue
 		}
-		key, err := scanJSONString(text, j)
+		keyAt := j
+		key, err := scanJSONString(text, keyAt)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -262,7 +263,7 @@ func jsonMembers(text string, i int) ([]jsonMember, int, error) {
 			return nil, 0, pinScanError{`expected ":"`}
 		}
 		valueAt := skipJSONWs(text, j+1)
-		members = append(members, jsonMember{key: key.value, valueAt: valueAt})
+		members = append(members, jsonMember{key: key.value, keyAt: keyAt, valueAt: valueAt})
 		next, err := skipJSONValue(text, valueAt)
 		if err != nil {
 			return nil, 0, err

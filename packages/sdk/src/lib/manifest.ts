@@ -1,6 +1,8 @@
 import * as path from 'node:path';
+import fs from './diskfs.js';
 import { type Finding, finding } from './findings.js';
-import { isDir, isFile, joinUnderRoot, readTextWithin, resolvedWithinRoot } from './fsx.js';
+import { isDir, isFile, joinUnderRoot, privatePlace, readTextWithin, resolvedWithinRoot } from './fsx.js';
+import { LEJI_DIR } from './layout.js';
 import { SUPPORTED_LINES, schemaErrors } from './schemas.js';
 import { isScalarString } from './text.js';
 
@@ -77,6 +79,32 @@ export interface ManifestLoad {
 export const MANIFEST_FILENAME = 'leji.json';
 
 /**
+ * Why the `leji.json` of `rootAbs` may not be read, or null when it may: it is a link,
+ * and the file it leads to, all links followed, is in leji's private folder, or its place
+ * could not be checked. Every field of the manifest can reach a page leji publishes, so
+ * nothing of such a file is taken. A `leji.json` that is no link is never asked where it
+ * is. `rootAbs` is the root as the caller's own containment walk is handed it, so a link
+ * that names the root by that spelling is followed here as it is there. A link that leaves
+ * the root has no place here either: a caller with an answer of its own for it asks first.
+ */
+export function linkedManifestRefusal(rootAbs: string): string | null {
+   const lejiDir = path.join(rootAbs, LEJI_DIR);
+   try {
+      const entry = fs.lstatSync(path.join(rootAbs, MANIFEST_FILENAME), { throwIfNoEntry: false });
+      if (entry === undefined || !entry.isSymbolicLink()) return null;
+      // The answer does not say that a lookup of `.leji` failed under it, so `.leji` is
+      // looked up before the question and after it, and must answer both times.
+      fs.lstatSync(lejiDir, { throwIfNoEntry: false });
+      const isPrivate = privatePlace(rootAbs)(MANIFEST_FILENAME);
+      fs.lstatSync(lejiDir, { throwIfNoEntry: false });
+      if (isPrivate !== null) return isPrivate ? `${MANIFEST_FILENAME} leads into leji's private folder` : null;
+   } catch {
+      // The place is not known, as where the question found none.
+   }
+   return `the place of ${MANIFEST_FILENAME} could not be checked`;
+}
+
+/**
  * Load and structurally validate leji.json: existence, JSON parse, declared spec
  * line, manifest schema. Content-level checks (paths exist, categories populated)
  * live in the validate command.
@@ -87,7 +115,8 @@ export function loadManifest(root: string): ManifestLoad {
    // Containment first, so a leji.json linked out of the tree is the escape even when
    // its target is missing. Only over a root that is a directory: containment fails
    // closed on a root it cannot resolve, and nothing stands in a root that is not one.
-   if (isDir(rootAbs) && !resolvedWithinRoot(rootAbs, abs)) {
+   const standing = isDir(rootAbs);
+   if (standing && !resolvedWithinRoot(rootAbs, abs)) {
       return {
          manifest: null,
          findings: [
@@ -99,6 +128,14 @@ export function loadManifest(root: string): ManifestLoad {
             ),
          ],
       };
+   }
+   // Before the file is asked for, so a link into the private folder reads the same
+   // whether or not its target stands. It is asked whatever the root was read as, and a
+   // refusal is dropped only where the root is twice no directory: one failed lookup of the
+   // root never lets such a link through.
+   const refusal = linkedManifestRefusal(rootAbs);
+   if (refusal !== null && (standing || isDir(rootAbs))) {
+      return { manifest: null, findings: [finding('manifest-parse', 'error', refusal, MANIFEST_FILENAME)] };
    }
    if (!isFile(abs)) {
       return {
@@ -124,6 +161,14 @@ export function loadManifest(root: string): ManifestLoad {
          ],
       };
    }
+   return loadManifestText(raw);
+}
+
+/**
+ * The judgment `loadManifest` makes over the text of leji.json once it is read: JSON
+ * parse, declared spec line, manifest schema. For a caller that already holds the text.
+ */
+export function loadManifestText(raw: string): ManifestLoad {
    let data: unknown;
    try {
       data = JSON.parse(raw);
@@ -159,7 +204,7 @@ function declaresCategoryPaths(data: unknown): boolean {
 /**
  * Validate an already-parsed manifest object: supported spec line, then schema.
  * Filesystem-independent, so a caller holding the object inline (e.g. an MCP) can
- * validate without writing to disk. `loadManifest` calls this after read + parse.
+ * validate without writing to disk. `loadManifestText` calls this after the parse.
  */
 export function validateManifestObject(data: unknown): ManifestLoad {
    const findings: Finding[] = [];
@@ -243,61 +288,77 @@ export function effectiveDecisionRecordsPath(manifest: Manifest): string {
 // `leji agent` edits the raw manifest text rather than parse + re-serialize, to
 // preserve the user's field order, formatting, and unmodeled keys, and so all
 // three reference SDKs produce byte-identical output (a generic re-serialize
-// diverges, e.g. Go alphabetizes map keys). The edits assume the canonical
-// two-space layout, and use `owners` (required) as the anchor for inserting a new
-// top-level key in schema position (before `owners`).
-
-/** Insert `line` (already indented) as the first member after the line opening
- * `marker` (e.g. `"agents": {`). Prepending sidesteps the previous member's
- * trailing comma. */
-function insertAfterMarkerLine(text: string, marker: string, line: string): string {
-   const at = text.indexOf(marker);
-   if (at < 0) throw new Error(`leji.json: cannot locate ${JSON.stringify(marker)} to anchor the edit`);
-   const nl = text.indexOf('\n', at);
-   if (nl < 0) throw new Error(`leji.json: malformed ${JSON.stringify(marker)} block`);
-   return text.slice(0, nl + 1) + line + '\n' + text.slice(nl + 1);
-}
-
-/** Insert a multi-line top-level block immediately before the `owners` key, so a
- * newly created `agents` key lands in schema position. */
-function insertBeforeOwners(text: string, lines: string[]): string {
-   const anchor = '\n  "owners":';
-   const at = text.indexOf(anchor);
-   if (at < 0) throw new Error('leji.json: cannot locate the "owners" key to anchor the edit');
-   return text.slice(0, at + 1) + lines.join('\n') + '\n' + text.slice(at + 1);
-}
+// diverges, e.g. Go alphabetizes map keys). The manifest schema fixes no layout, so
+// the edits find their place with the member scanner below, never by matching lines. A
+// new `agents` key goes in schema position, before `owners` (required).
 
 /**
  * Bind a named agent to its profile path in the `agents` map. Creates the map
- * (before `owners`) when absent, else prepends. Idempotent: an already-bound name
- * leaves the text untouched.
+ * (before `owners`) when absent, fills an empty one, else prepends. Idempotent: an
+ * already-bound name leaves the text untouched. A manifest that repeats `agents` is
+ * refused: every parser keeps the last one, so an entry in another binds nothing.
  */
 export function bindAgentInManifestText(
    text: string,
    name: string,
    profileRel: string,
 ): { text: string; changed: boolean } {
-   const agents = (JSON.parse(text) as { agents?: Record<string, unknown> }).agents;
-   if (agents && typeof agents === 'object' && name in agents) return { text, changed: false };
-   const entry = `${JSON.stringify(name)}: ${JSON.stringify(profileRel)}`;
-   if (!agents) {
-      return { text: insertBeforeOwners(text, ['  "agents": {', `    ${entry}`, '  },']), changed: true };
+   // Parsed first: the scanner reads past a trailing comma, so a text that is not JSON
+   // could otherwise read as already bound.
+   JSON.parse(text);
+   const root = jsonMembers(text, 0).members;
+   const agents = root.filter((m) => m.key === 'agents');
+   if (agents.length > 1) {
+      throw new Error(`${MANIFEST_FILENAME}: "agents" appears more than once; keep one and run leji agent again`);
    }
-   return { text: insertAfterMarkerLine(text, '"agents": {', `    ${entry},`), changed: true };
+   const entry = `${JSON.stringify(name)}: ${JSON.stringify(profileRel)}`;
+   const map = `{\n    ${entry}\n  }`;
+   const splice = (start: number, end: number, insert: string): { text: string; changed: boolean } => ({
+      text: text.slice(0, start) + insert + text.slice(end),
+      changed: true,
+   });
+   if (agents.length === 0) {
+      const owners = root.find((m) => m.key === 'owners');
+      if (!owners) throw new PinScanError('expected "owners"');
+      return splice(owners.keyAt, owners.keyAt, `"agents": ${map},\n  `);
+   }
+   const { valueAt } = agents[0];
+   const { members, end } = jsonMembers(text, valueAt);
+   if (members.length === 0) return splice(valueAt, end, map);
+   if (members.some((m) => m.key === name)) return { text, changed: false };
+   // The whitespace before the first member is repeated after the new one, so the entry
+   // takes the map's own layout: a line of its own, or a place on the map's one line.
+   const first = members[0].keyAt;
+   return splice(first, first, `${entry},${text.slice(valueAt + 1, first)}`);
+}
+
+/** Refuse an edited manifest text unless it parses, passes the manifest schema, and
+ * reads `name` in `agents` as `profileRel`. `leji agent` writes nothing before this. */
+export function checkAgentBinding(text: string, name: string, profileRel: string): void {
+   let data: Manifest | null = null;
+   try {
+      data = JSON.parse(text) as Manifest;
+   } catch {
+      // Left null, which the schema refuses.
+   }
+   if (schemaErrors('context-manifest', data).length > 0 || data?.agents?.[name] !== profileRel) {
+      throw new Error(
+         `${MANIFEST_FILENAME}: binding ${JSON.stringify(name)} to ${JSON.stringify(profileRel)} would leave an invalid manifest; nothing was written`,
+      );
+   }
 }
 
 // --- The mount pin span -------------------------------------------------------
 //
-// `leji mounts update-pin` moves one declared pin. The agent edits above anchor on
-// the canonical two-space layout, which the manifest schema does not require, so a
-// pin move gets a lexical scanner instead: it walks the document as JSON tokens,
-// finds `federation.mounts[i]` whose `name` equals the addressed mount, and returns
-// the byte span of THAT object's `pin` string value. Only that span is replaced.
+// `leji mounts update-pin` moves one declared pin. The manifest schema requires no
+// layout, so a lexical scanner walks the document as JSON tokens, finds
+// `federation.mounts[i]` whose `name` equals the addressed mount, and returns the
+// byte span of THAT object's `pin` string value. Only that span is replaced.
 // Nothing is reserialized or normalized, so field order, indentation, line endings,
 // escapes, unmodeled keys, and every other byte of the file survive untouched.
 
-/** A lexical failure: the document is not shaped the way a manifest is. Callers
- * turn it into the same "cannot locate" refusal as a missing mount, because both
+/** A lexical failure: the document is not shaped the way a manifest is. A pin move
+ * turns it into the same "cannot locate" refusal as a missing mount, because both
  * mean the same thing operationally: this text has no such pin to move. */
 class PinScanError extends Error {}
 
@@ -417,12 +478,15 @@ function skipJsonValue(text: string, i: number): number {
    return j;
 }
 
-/** Each member of the object beginning at `i`, as (decoded key, index of its
- * value); plus the index just past the object. */
-function jsonMembers(text: string, i: number): { members: { key: string; valueAt: number }[]; end: number } {
+/** Each member of the object beginning at `i`, as (decoded key, index of its key,
+ * index of its value); plus the index just past the object. */
+function jsonMembers(
+   text: string,
+   i: number,
+): { members: { key: string; keyAt: number; valueAt: number }[]; end: number } {
    i = skipJsonWs(text, i);
    if (text[i] !== '{') throw new PinScanError('expected an object');
-   const members: { key: string; valueAt: number }[] = [];
+   const members: { key: string; keyAt: number; valueAt: number }[] = [];
    let j = i + 1;
    for (;;) {
       j = skipJsonWs(text, j);
@@ -432,11 +496,12 @@ function jsonMembers(text: string, i: number): { members: { key: string; valueAt
          j++;
          continue;
       }
-      const key = scanJsonString(text, j);
+      const keyAt = j;
+      const key = scanJsonString(text, keyAt);
       j = skipJsonWs(text, key.end);
       if (text[j] !== ':') throw new PinScanError('expected ":"');
       const valueAt = skipJsonWs(text, j + 1);
-      members.push({ key: key.value, valueAt });
+      members.push({ key: key.value, keyAt, valueAt });
       j = skipJsonValue(text, valueAt);
    }
 }

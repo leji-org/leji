@@ -233,17 +233,21 @@ func Report(root string, federation bool, ignoreContext ...*lejiignore.Context) 
 
 	add("review-gate", "governed", "layer changes ride the repository's review gate; people approve", Manual, "")
 
-	var validProfiles int
-	for _, p := range layer.ScanAgentProfiles(root, m) {
-		if len(p.Findings) == 0 {
-			validProfiles++
-		}
-	}
+	// The checklist says "at least a core profile", so check the role rather than the
+	// count: a layer carrying only a reviewer or release profile does not have the
+	// shared posture the item exists to require.
 	profileStatus := Fail
 	profileDetail := "no valid agent profile found"
-	if validProfiles > 0 {
-		profileStatus = Pass
-		profileDetail = ""
+	for _, p := range layer.ScanProfileSet(root, m) {
+		if len(p.Findings) != 0 {
+			continue
+		}
+		if p.Frontmatter["role"] == "core" {
+			profileStatus = Pass
+			profileDetail = ""
+			break
+		}
+		profileDetail = `no valid profile declares role "core"`
 	}
 	add("agent-profiles", "governed", "agent profiles (at least a core profile) valid against the profile schema",
 		profileStatus, profileDetail)

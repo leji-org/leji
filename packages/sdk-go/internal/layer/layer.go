@@ -56,6 +56,8 @@ type ScannedDoc struct {
 	// block it refused, and empty otherwise; Frontmatter is nil beside it. Validation
 	// reports it; nothing else reads it.
 	FrontmatterError string
+	// Unread says that the document could not be read; it is then scanned as an empty one.
+	Unread bool
 }
 
 type ScannedProfile struct {
@@ -162,12 +164,21 @@ func EntryStanding(root, entryPath string) Standing {
 	return StandingOther
 }
 
+// leftOutFinding is the warning for a declared path whose documents are left out because
+// they are in leji's private folder: how is "leads into" it itself, or "holds a path into"
+// it.
+func leftOutFinding(declared, how, at string) findings.Finding {
+	return findings.New("index-entry-missing", findings.Warning,
+		declared+" "+how+" leji's private folder; its documents are left out", at)
+}
+
 // expandEntry expands one parsed entry to its markdown paths, with per-entry
 // diagnostics (a typo and a non-markdown file each get a distinct finding
-// instead of collapsing to one warning). Whether a directory that yields no
-// markdown is empty is the caller's decision: it depends on the rest of the
-// index. Returns ok=false when the entry does not resolve.
-func expandEntry(root, indexRel, entryPath string, fs *[]findings.Finding) (covered []string, isFileSelector bool, skippedReadmes []string, ok bool) {
+// instead of collapsing to one warning). What isPrivate says yes to is left out, with
+// one warning. Whether a directory that yields no markdown is empty is the caller's
+// decision: it depends on the rest of the index. Returns ok=false when the entry does not
+// resolve, or is itself left out.
+func expandEntry(root, indexRel, entryPath string, isPrivate func(string) bool, fs *[]findings.Finding) (covered []string, isFileSelector bool, skippedReadmes []string, ok bool) {
 	standing := EntryStanding(root, entryPath)
 	if standing == StandingEscapes {
 		*fs = append(*fs, findings.New("index-entry-missing", findings.Error,
@@ -183,13 +194,25 @@ func expandEntry(root, indexRel, entryPath string, fs *[]findings.Finding) (cove
 			"entry \""+entryPath+"\" does not exist", indexRel))
 		return nil, false, nil, false
 	}
+	var leftOut []string
+	leaveOut := func(relPath string) bool {
+		if !isPrivate(relPath) {
+			return false
+		}
+		leftOut = append(leftOut, relPath)
+		return true
+	}
 	if standing == StandingFile {
 		if !strings.HasSuffix(entryPath, ".md") {
 			*fs = append(*fs, findings.New("index-entry-not-markdown", findings.Error,
 				"entry \""+entryPath+"\" is not a markdown file", indexRel))
 			return nil, false, nil, false
 		}
-		md := fsx.WalkMd(root, entryPath) // [entryPath] unless a symlink escapes root
+		md := fsx.WalkMd(root, entryPath, leaveOut) // [entryPath] unless private, or a symlink escapes root
+		if len(leftOut) > 0 {
+			*fs = append(*fs, leftOutFinding("entry \""+entryPath+"\"", "leads into", indexRel))
+			return nil, false, nil, false
+		}
 		if len(md) == 0 {
 			*fs = append(*fs, findings.New("index-entry-missing", findings.Error,
 				"entry \""+entryPath+"\" escapes the layer root", indexRel))
@@ -202,7 +225,14 @@ func expandEntry(root, indexRel, entryPath string, fs *[]findings.Finding) (cove
 		// explicit file selector includes one deliberately. The skips are reported
 		// so the carve-out is never silent (leji status surfaces them). An empty
 		// result is not judged here: collectSelectors decides it against the index.
-		all := fsx.WalkMd(root, entryPath)
+		all := fsx.WalkMd(root, entryPath, leaveOut)
+		if len(leftOut) > 0 && leftOut[0] == entryPath {
+			*fs = append(*fs, leftOutFinding("entry \""+entryPath+"\"", "leads into", indexRel))
+			return nil, false, nil, false
+		}
+		if len(leftOut) > 0 {
+			*fs = append(*fs, leftOutFinding("entry \""+entryPath+"\"", "holds a path into", indexRel))
+		}
 		var md, skipped []string
 		for _, p := range all {
 			if strings.ToLower(path.Base(p)) == "readme.md" {
@@ -226,6 +256,7 @@ func collectSelectors(root string, m *manifest.Manifest) ([]*selector, []finding
 	var fs []findings.Finding
 	var skippedReadmes []ShadowedSelector
 	rootAbs, _ := fsx.Absolute(root)
+	isPrivate := fsx.PrivatePaths(root)
 	for _, category := range manifest.CategoryIDs {
 		mapping, ok := m.Categories[category]
 		if !ok {
@@ -251,7 +282,7 @@ func collectSelectors(root string, m *manifest.Manifest) ([]*selector, []finding
 			// `README.md/.` entry, which errors as not markdown, governs nothing; then
 			// containment and the stat keep the rule to files inside the root: a link
 			// out of the tree, a directory named README.md, a dangling link or a missing
-			// path governs nothing either.
+			// path governs nothing either, and neither does a README left out as private.
 			var listedReadmes []string
 			for _, e := range parsed.Entries {
 				if !strings.HasSuffix(e.Path, ".md") {
@@ -262,7 +293,7 @@ func collectSelectors(root string, m *manifest.Manifest) ([]*selector, []finding
 					continue
 				}
 				abs := filepath.Join(root, p)
-				if fsx.ResolvedWithinRoot(rootAbs, abs) && fsx.IsFile(abs) {
+				if fsx.ResolvedWithinRoot(rootAbs, abs) && fsx.IsFile(abs) && !isPrivate(p) {
 					listedReadmes = append(listedReadmes, p)
 				}
 			}
@@ -271,7 +302,7 @@ func collectSelectors(root string, m *manifest.Manifest) ([]*selector, []finding
 			// Positions enumerate PARSED entries: a malformed, invalid or duplicate
 			// line produced no entry above and so spends no place.
 			for pos, entry := range parsed.Entries {
-				covered, isFile, skipped, ok := expandEntry(root, indexRel, entry.Path, &fs)
+				covered, isFile, skipped, ok := expandEntry(root, indexRel, entry.Path, isPrivate, &fs)
 				if !ok {
 					continue
 				}
@@ -307,6 +338,15 @@ func collectSelectors(root string, m *manifest.Manifest) ([]*selector, []finding
 					skippedReadmes = append(skippedReadmes, ShadowedSelector{IndexRel: indexRel, Path: rel})
 				}
 			}
+		}
+	}
+	// The decision records path is no index entry, and the scan that reads it returns only
+	// records, so what it leaves out is said here, where every command takes its findings.
+	if m.Machine != nil && m.Machine.DecisionRecordsPath != "" && isPrivate(m.Machine.DecisionRecordsPath) {
+		records := m.Machine.DecisionRecordsPath
+		standing := EntryStanding(root, records)
+		if standing == StandingDirectory || (standing == StandingFile && strings.HasSuffix(records, ".md")) {
+			fs = append(fs, leftOutFinding("decisionRecordsPath \""+records+"\"", "leads into", manifest.Filename))
 		}
 	}
 	return selectors, fs, skippedReadmes
@@ -487,7 +527,7 @@ func ScanCategories(root string, m *manifest.Manifest) CategoryScan {
 	docs := make([]ScannedDoc, 0, len(keys))
 	for _, relPath := range keys {
 		a := res.Assignments[relPath]
-		text, _ := fsx.ReadText(filepath.Join(root, relPath))
+		text, err := fsx.ReadText(filepath.Join(root, relPath))
 		fm := frontmatter.Parse(GovernedText(text))
 		// Decision-category documents are inherently records; their (closed)
 		// schema rejects an explicit `kind`, so no override applies.
@@ -517,6 +557,7 @@ func ScanCategories(root string, m *manifest.Manifest) CategoryScan {
 			Frontmatter:      fm.Data,
 			Body:             fm.Body,
 			FrontmatterError: fm.Error,
+			Unread:           err != nil,
 		})
 	}
 	return CategoryScan{Docs: docs, Findings: fs}
@@ -563,7 +604,7 @@ type ArtifactReader func(relPath string) (string, bool)
 
 func scanFrontmatterArtifacts(root, dir, schemaName, rule string, read ArtifactReader) []ScannedProfile {
 	var out []ScannedProfile
-	for _, relPath := range fsx.WalkMd(root, dir) {
+	for _, relPath := range fsx.WalkMd(root, dir, nil) {
 		if strings.ToLower(path.Base(relPath)) == "readme.md" {
 			continue
 		}
@@ -593,7 +634,13 @@ func ScanAgentProfiles(root string, m *manifest.Manifest) []ScannedProfile {
 // can be an inheritance target and it counts toward target ambiguity). Sorted by
 // path so ambiguity messages and finding order are deterministic.
 //
-// Out-of-directory entries are validated here, by the same per-file path the
+// The directory walk takes no links, so a bound path under the directory that it did
+// not collect is read as an outside one is. One that names a file the set already
+// holds adds nothing: a second member with the same id would make that id ambiguous.
+// These paths are taken last and in byte order, so where several name one file, the
+// member does not depend on the order of the `agents` map.
+//
+// Bound entries are validated here, by the same per-file path the
 // directory scan uses, so every profile in the set carries its own findings. A
 // profile whose validity was never established is exactly the one a resolver
 // would compose into an effective profile and a viewer would render as governing
@@ -601,12 +648,46 @@ func ScanAgentProfiles(root string, m *manifest.Manifest) []ScannedProfile {
 // findings, so ProfileInheritanceFindings collapses the pair rather than
 // reporting either twice.
 func ScanProfileSet(root string, m *manifest.Manifest) []ScannedProfile {
-	return ScanProfileSetWith(root, m, nil)
+	profiles := ScanProfileSetWith(root, m, nil)
+	dir := manifest.EffectiveAgentProfilesPath(m)
+	files := NewFileSet(root)
+	for _, p := range profiles {
+		files.Add(p.RelPath)
+	}
+	var bound []string
+	for _, rel := range m.Agents {
+		if fsx.UnderPath(rel, dir) {
+			bound = append(bound, rel)
+		}
+	}
+	sort.Strings(bound)
+	for _, rel := range bound {
+		if files.Has(rel) {
+			continue
+		}
+		text, ok := readBoundProfile(root, rel)
+		if !ok {
+			continue
+		}
+		files.Add(rel)
+		profiles = append(profiles, scanFrontmatterArtifact(text, rel, "agent-profile", "profile-frontmatter"))
+	}
+	sort.SliceStable(profiles, func(i, j int) bool { return profiles[i].RelPath < profiles[j].RelPath })
+	return profiles
 }
 
-// ScanProfileSetWith is the same scan through a caller's reader: the seam a viewer
-// or export needs and nobody else does. A nil reader is ScanProfileSet's own
-// read-by-path behavior.
+// readBoundProfile is a bound profile's text; ok is false when it is missing, leaves
+// the root or cannot be read: the agents-map check owns that.
+func readBoundProfile(root, rel string) (string, bool) {
+	rootAbs, _ := fsx.Absolute(root)
+	text, ok := fsx.ReadTextWithin(rootAbs, filepath.Join(root, rel))
+	return GovernedText(text), ok
+}
+
+// ScanProfileSetWith is the directory scan and the profiles bound outside it, through a
+// caller's reader: the seam a viewer or export needs and nobody else does. A nil reader
+// reads by path. A bound path under the directory that the walk did not collect is not
+// in it.
 func ScanProfileSetWith(root string, m *manifest.Manifest, read ArtifactReader) []ScannedProfile {
 	dir := manifest.EffectiveAgentProfilesPath(m)
 	profiles := scanFrontmatterArtifacts(root, dir, "agent-profile", "profile-frontmatter", read)
@@ -614,7 +695,6 @@ func ScanProfileSetWith(root string, m *manifest.Manifest, read ArtifactReader) 
 	for _, p := range profiles {
 		seen[p.RelPath] = true
 	}
-	rootAbs, _ := fsx.Absolute(root)
 	for _, rel := range sortedValues(m.Agents) {
 		if seen[rel] || fsx.UnderPath(rel, dir) {
 			continue
@@ -622,13 +702,12 @@ func ScanProfileSetWith(root string, m *manifest.Manifest, read ArtifactReader) 
 		var text string
 		var ok bool
 		if read == nil {
-			text, ok = fsx.ReadTextWithin(rootAbs, filepath.Join(root, rel))
-			text = GovernedText(text)
+			text, ok = readBoundProfile(root, rel)
 		} else {
 			text, ok = read(rel)
 		}
 		if !ok {
-			continue // missing or escaping: the agents-map check owns that
+			continue // the agents-map check owns that
 		}
 		seen[rel] = true
 		profiles = append(profiles, scanFrontmatterArtifact(text, rel, "agent-profile", "profile-frontmatter"))
@@ -928,9 +1007,10 @@ func ProfileInheritanceFindings(profiles []ScannedProfile) []findings.Finding {
 
 func ScanDecisionRecords(root string, m *manifest.Manifest) []ScannedProfile {
 	// Decision records are scanned from the declared records path and from the
-	// decisions category's resolved index entries; a layer may use either or both.
+	// decisions category's resolved index entries; a layer may use either or both. Neither
+	// gives a record in leji's private folder.
 	relPaths := map[string]bool{}
-	for _, rel := range fsx.WalkMd(root, manifest.EffectiveDecisionRecordsPath(m)) {
+	for _, rel := range fsx.WalkMd(root, manifest.EffectiveDecisionRecordsPath(m), fsx.PrivatePaths(root)) {
 		relPaths[rel] = true
 	}
 	resolved, _ := ResolveCategoryPaths(root, m, "decisions")

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from helpers.copytree import copy_tree
+from test_doctor import _stubs
 
 from leji.cli import main
 from leji.frontmatter import parse_frontmatter
@@ -360,7 +361,10 @@ def test_init_interactive_prompts(tmp_path, monkeypatch, capsys) -> None:
     assert manifest["name"] == "acme-context"
     assert manifest["rootPath"] == "context/"
     assert manifest["conformance"]["claimedLevel"] == "indexed"
-    assert list(manifest["categories"]) == ["domain", "decisions"]
+    assert manifest["categories"] == {
+        "domain": {"indexes": ["context/context/product.md"]},
+        "decisions": {"indexes": ["context/context/decisions.md"]},
+    }
     assert (tmp_path / "context" / "context-index.json").is_file()
     code, _, _ = run_cli(capsys, ["validate", "--root", str(tmp_path)])
     assert code == 0
@@ -406,8 +410,8 @@ def test_init_asks_its_questions_on_standard_output_when_standard_input_is_piped
         "Primary owner (contact): "
         "Map domain (business language, product semantics)? [Y/n]: "
         "Map system (architecture, invariants)? [Y/n]: "
-        "Map practice (conventions, proven patterns)? [y/N]: "
-        "Map governance (agent guardrails, operating rules)? [y/N]: "
+        "Map practice (conventions, proven patterns)? [Y/n]: "
+        "Map governance (agent guardrails, operating rules)? [Y/n]: "
         "Claim the indexed level (adds the machine changelog)? [y/N]: "
     )
     assert (result.returncode, result.stderr) == (0, b""), result.stderr
@@ -454,8 +458,8 @@ def _ten_questions(marker: str) -> str:
         "Primary owner (contact): "
         "Map domain (business language, product semantics)? [Y/n]: "
         "Map system (architecture, invariants)? [Y/n]: "
-        "Map practice (conventions, proven patterns)? [y/N]: "
-        "Map governance (agent guardrails, operating rules)? [y/N]: "
+        "Map practice (conventions, proven patterns)? [Y/n]: "
+        "Map governance (agent guardrails, operating rules)? [Y/n]: "
         f"Claim the indexed level (adds the machine changelog)? [{marker}]: "
     )
 
@@ -511,12 +515,24 @@ def _core_reads(dir_: Path, root: str) -> str:
     return block.group(1)
 
 
+# The page and the folder of each category in team mode.
+_TOPICS = {
+    "domain": ("product", "product"),
+    "system": ("engineering", "engineering"),
+    "practice": ("work", "work"),
+    "governance": ("guardrails", "governance"),
+    "decisions": ("decisions", "decisions"),
+}
+
+
 def _assert_plain_index_lines(dir_: Path, root: str) -> None:
-    """Each category index names its directory plain: the index grammar has no quoted form."""
+    """Each topic page names its directory plain: the index grammar has no quoted form."""
     manifest = json.loads((dir_ / "leji.json").read_text(encoding="utf-8"))
     for category, entry in manifest["categories"].items():
+        page, folder = _TOPICS[category]
+        assert entry["indexes"] == [f"{root}/context/{page}.md"]
         text = (dir_ / entry["indexes"][0]).read_text(encoding="utf-8")
-        assert f"- path: {root}/{category}/" in text.split("\n"), text
+        assert f"- path: {root}/{folder}/" in text.split("\n"), text
 
 
 # Mirrors cli.test.ts "init: a context root YAML cannot carry plain is written
@@ -1051,8 +1067,8 @@ def test_init_adopt_mode_invalid_and_missing_values_fail_solo_plans_starters(
         capsys, ["init", "--dir", str(tmp_path), "--yes", "--mode", "solo", "--dry-run"]
     )
     assert code == 0
-    assert re.search(r"create\s+docs/domain/identity\.md", out)
-    assert re.search(r"create\s+docs/practice/writing-style\.md", out)
+    assert re.search(r"create\s+docs/business/identity\.md", out)
+    assert re.search(r"create\s+docs/work/writing-style\.md", out)
     assert list(tmp_path.iterdir()) == [], "dry-run writes nothing"
 
 
@@ -1071,11 +1087,16 @@ def test_start_no_manifest_exits_1(capsys, tmp_path) -> None:
     assert "manifest-missing" in (out + err) or "no leji.json" in (out + err)
 
 
-def test_start_on_core_layer_non_tty_falls_back(capsys, tmp_path) -> None:
+def test_start_on_core_layer_non_tty_falls_back(capsys, tmp_path, monkeypatch) -> None:
     # Build a real core layer, then `start` it. Under pytest stdin is not a TTY, so
     # interactive=False: never launch, never hang; print the boot commands, exit 0.
-    run_cli(capsys, ["init", "--dir", str(tmp_path), "--yes", "--name", "demo"])
-    code, out, err = run_cli(capsys, ["start", "--root", str(tmp_path)])
+    # The one host is a stub that answers at once, never one this machine has.
+    monkeypatch.setenv("PATH", _stubs(tmp_path, {"claude": "exit 1"}))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    layer = tmp_path / "layer"
+    layer.mkdir()
+    run_cli(capsys, ["init", "--dir", str(layer), "--yes", "--name", "demo"])
+    code, out, err = run_cli(capsys, ["start", "--root", str(layer)])
     assert code == 0, out + err
     assert "To enter this context layer" in out
 

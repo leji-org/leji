@@ -1,8 +1,8 @@
 import * as crypto from 'node:crypto';
 import fs from './diskfs.js';
 import * as path from 'node:path';
-import { type TargetVerdict, LEJI_DIR, LEJI_IGNORE_REL, lejiRole, writableTarget } from './layout.js';
-import { byteCompare } from './text.js';
+import { type TargetVerdict, LEJI_DIR, LEJI_IGNORE_REL, lejiRole, servablePath, writableTarget } from './layout.js';
+import { byteCompare, trimTrailing } from './text.js';
 
 export function toPosix(p: string): string {
    return p.split(path.sep).join('/');
@@ -195,7 +195,7 @@ export function resolvedPath(abs: string, seen?: Set<string>, hops = 0): string 
  * `..`. Only `/` separates on POSIX, where `\` is a name character. */
 function bareSpelling(abs: string): string {
    const windows = path.sep === '\\';
-   const volume = windows ? path.parse(abs).root.replace(/[\\/]+$/, '') : '';
+   const volume = windows ? trimTrailing(path.parse(abs).root, '\\/') : '';
    const folded = volume + abs.slice(volume.length).replace(windows ? /[\\/]+/g : /\/+/g, path.sep);
    return folded.length > volume.length + 1 && folded.endsWith(path.sep) ? folded.slice(0, -1) : folded;
 }
@@ -283,15 +283,25 @@ export function resolvedUnderRoot(root: string, abs: string): string | null {
  * with the location {@link resolvedUnderRoot} gives and whether nothing stands there;
  * or, with no location, `escapes` when the walk leaves the root, `unplaceable` when it
  * loops or runs past the hop budget (it reaches no file), and `unsettled` when a step
- * or a listing fails or the root cannot be resolved. */
+ * or a listing fails or the root cannot be resolved. A step below a file is unsettled too,
+ * and `absent`: nothing can stand there. */
 export type Placement =
    | { outcome: 'inside'; location: string; absent: boolean }
    | { outcome: 'escapes' }
    | { outcome: 'unplaceable' }
-   | { outcome: 'unsettled' };
+   | { outcome: 'unsettled'; absent?: true };
 
 /** The walk's stops that prove it reaches no file. */
 const UNPLACEABLE_STOPS = new Set(['a loop', 'the hop budget']);
+
+/** The walk's stop at a name below a file. */
+const BELOW_A_FILE = 'under a non-directory';
+
+/** True when the walk stopped because it could not look something up, so what stands at the
+ * path cannot be told: any stop but the ones that prove nothing can be reached there. */
+function lookupFailed(walk: Walk): boolean {
+   return walk.outcome === 'unsettled' && walk.stop !== BELOW_A_FILE && !UNPLACEABLE_STOPS.has(walk.stop);
+}
 
 /**
  * {@link resolvedUnderRoot}'s walk, with the reason it gives no location when it gives
@@ -304,8 +314,77 @@ export function placedUnderRoot(root: string, abs: string): Placement {
    if (R === null) return { outcome: 'unsettled' };
    const walk = locatedWithinRoot(root, R, abs);
    if (walk.outcome === 'escapes') return { outcome: 'escapes' };
-   if (walk.outcome === 'unsettled') return { outcome: UNPLACEABLE_STOPS.has(walk.stop) ? 'unplaceable' : 'unsettled' };
+   if (walk.outcome === 'unsettled') {
+      if (walk.stop === BELOW_A_FILE) return { outcome: 'unsettled', absent: true };
+      return { outcome: UNPLACEABLE_STOPS.has(walk.stop) ? 'unplaceable' : 'unsettled' };
+   }
    return { outcome: 'inside', location: walk.location, absent: walk.kind === 'absent' };
+}
+
+/** What stands at a path's own name, as {@link entryUnderRoot} reads it: the entry's kind
+ * and location, and for a link those of what it leads to, `absent` where nothing stands at
+ * its end. A link with no such end is `escapes` when it leaves the root, `unreachable` when
+ * it can reach nothing whatever is written under the root (a loop, the hop budget, a name
+ * below a file, a target text the walk refuses), and `unsettled` when a lookup fails. */
+export type EntryUnderRoot =
+   { kind: 'file' | 'dir' | 'other' | 'absent'; location: string } | { kind: 'escapes' | 'unreachable' | 'unsettled' };
+
+/**
+ * What stands at `abs`'s own name, a link there followed by the walk a guarded write
+ * resolves its target by. Null when nothing stands at the name, and when its folder is
+ * absent, leaves the root or cannot be settled, so the name cannot be looked at. Nothing is
+ * opened to be read.
+ */
+export function entryUnderRoot(root: string, abs: string): EntryUnderRoot | null {
+   const R = standingRoot(root);
+   if (R === null) return null;
+   const own = walkWithinRoot(root, R, abs, false);
+   if (own.outcome !== 'inside' || own.kind === 'absent') return null;
+   if (own.kind !== 'link') return { kind: own.kind, location: own.location };
+   const walk = locatedWithinRoot(root, R, abs);
+   if (walk.outcome === 'escapes') return { kind: 'escapes' };
+   if (walk.outcome === 'unsettled') {
+      const refusedText = walk.stop === REREAD || walk.stop === DOTDOT_AFTER_NAME;
+      return { kind: lookupFailed(walk) && !refusedText ? 'unsettled' : 'unreachable' };
+   }
+   // A link that is followed ends at what it leads to, so never at a link.
+   return { kind: walk.kind as Exclude<WalkKind, 'link'>, location: walk.location };
+}
+
+/** Where the disk takes a path: the file or folder that stands there, nothing, or a lookup
+ * on the way that failed, so it cannot be told. */
+export type DiskPlace = { outcome: 'stands'; location: string } | { outcome: 'nothing' } | { outcome: 'unknown' };
+
+/**
+ * {@link placedUnderRoot}, and where a link leads out of the root, where the disk takes it
+ * ({@link wayOnDisk}). For a caller that asks which file a path is, and acts on no path it
+ * is given back outside the root.
+ */
+export function placedOnDisk(root: string, abs: string): DiskPlace {
+   const placed = placedUnderRoot(root, abs);
+   if (placed.outcome === 'inside') {
+      return placed.absent ? { outcome: 'nothing' } : { outcome: 'stands', location: placed.location };
+   }
+   if (placed.outcome === 'unplaceable' || (placed.outcome === 'unsettled' && placed.absent)) {
+      return { outcome: 'nothing' };
+   }
+   const R = standingRoot(root);
+   if (placed.outcome === 'unsettled' || R === null) return { outcome: 'unknown' };
+   const way = wayOnDisk(R, abs);
+   if (way.failed) return { outcome: 'unknown' };
+   return way.location === null ? { outcome: 'nothing' } : { outcome: 'stands', location: way.location };
+}
+
+/** True when the two locations are one file, by its device and number. A file that cannot be
+ * asked counts as the same: this decides what is withheld. */
+export function sameFile(a: string, b: string): boolean {
+   try {
+      const at = fs.lstatSync(a, { bigint: true });
+      const other = fs.lstatSync(b, { bigint: true });
+      return at.dev === other.dev && at.ino === other.ino;
+   } catch {
+      return true;
+   }
 }
 
 /** Windows reads paths by its own rules (volumes, prefixes, device names, lexical
@@ -439,8 +518,15 @@ const RESERVED_DEVICE_NAMES: ReadonlySet<string> = new Set([
  * Windows version. */
 function reservedDeviceName(name: string): boolean {
    const cut = name.search(/[.:]/);
-   const base = (cut === -1 ? name : name.slice(0, cut)).replace(/ +$/, '');
+   const base = trimTrailing(cut === -1 ? name : name.slice(0, cut), ' ');
    return RESERVED_DEVICE_NAMES.has(base.toUpperCase());
+}
+
+/** True when Win32 would read `name` as something other than what is written: a device
+ * ({@link reservedDeviceName}), or, when it ends in a dot or a space, the name without
+ * that ending. `.` and `..` are read as written. */
+function rereadByWin32(name: string): boolean {
+   return (name !== '.' && name !== '..' && /[. ]$/.test(name)) || reservedDeviceName(name);
 }
 
 /**
@@ -470,8 +556,8 @@ export function splitRootWin(text: string): [string, string, string] {
    return ['', '', text];
 }
 
-/** The candidate's names Win32 would read as devices, tested before any call sees
- * the candidate: what follows its drive or UNC root, except the leading names that
+/** Whether the candidate holds a name Win32 would not read as written, tested before any
+ * call sees the candidate: what follows its drive or UNC root, except the leading names that
  * spell the root argument itself, which are the root's own and resolved with it. */
 export function reservedBeforeNormalizing(rootArg: string, candidate: string): boolean {
    const [drive, rooted, tail] = splitRootWin(candidate);
@@ -481,7 +567,7 @@ export function reservedBeforeNormalizing(rootArg: string, candidate: string): b
       const rest = enterRoot({ volume: '', names }, [{ volume: '', names: componentsOf(rootTail) }]);
       if (rest !== null) names = rest;
    }
-   return names.some(reservedDeviceName);
+   return names.some(rereadByWin32);
 }
 
 /** A Windows path with its extended-length or NT prefix rewritten to the plain form
@@ -498,6 +584,12 @@ function rewritePrefix(text: string): string | null {
    }
    return norm.startsWith('\\\\.\\') ? null : text;
 }
+
+/** The stop at a name Win32 would not read as written, at a target text with a `..` after a
+ * name, and at a name that no single entry of its directory can be said to answer to. */
+const REREAD = 'a name Win32 rereads';
+const DOTDOT_AFTER_NAME = 'a .. after a name in a target text';
+const NO_SINGLE_ENTRY = 'a name no single entry answers to';
 
 /** How one name at the walk's location reads, without following it. */
 type Classified =
@@ -531,10 +623,15 @@ function classifyPosix(dir: string, name: string): Classified {
 /**
  * `name` at `dir` on Windows, from the directory's listing, which types an entry from
  * its attributes without opening it. `lstat` of a reparse point libuv cannot read as a
- * link follows it, so it is never called here: an entry the listing types as a link
+ * link follows it, so no entry is typed by it: an entry the listing types as a link
  * is read with `readlink`, and one that cannot be read is refused. A name the listing
  * does not hold is absent only when a non-following probe says so; otherwise it is an
  * alias the walk cannot judge, such as an 8.3 short name.
+ *
+ * A name the listing holds only in another letter case is judged by the one entry equal
+ * to it, and two or more are unsettled. A directory can tell letter case apart, so once
+ * that entry is typed the name itself is asked: absent when nothing stands there, that
+ * entry when {@link entryWalked} finds it is the one reached, and otherwise unsettled.
  */
 function classifyWindows(dir: string, name: string, listings: Map<string, fs.Dirent[]>): Classified {
    let listing = listings.get(dir);
@@ -546,8 +643,11 @@ function classifyWindows(dir: string, name: string, listings: Map<string, fs.Dir
       }
       listings.set(dir, listing);
    }
+   const exact = listing.find((d) => d.name === name);
    const lower = name.toLowerCase();
-   const entry = listing.find((d) => d.name === name) ?? listing.find((d) => d.name.toLowerCase() === lower);
+   const equal = exact !== undefined ? [exact] : listing.filter((d) => d.name.toLowerCase() === lower);
+   if (equal.length > 1) return { kind: 'stop', stop: NO_SINGLE_ENTRY };
+   const entry = equal[0];
    if (entry === undefined) {
       try {
          fs.readlinkSync(under(dir, [name]));
@@ -556,6 +656,20 @@ function classifyWindows(dir: string, name: string, listings: Map<string, fs.Dir
       }
       return { kind: 'stop', stop: 'an alias the listing does not hold' };
    }
+   if (rereadByWin32(entry.name)) return { kind: 'stop', stop: REREAD };
+   const typed = typedWindows(dir, entry);
+   if (typed.kind === 'stop' || exact !== undefined) return typed;
+   try {
+      fs.readlinkSync(under(dir, [name]));
+   } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'absent', name };
+   }
+   const reached = entryWalked(dir, name, [entry.name], typed.kind === 'link');
+   return reached === null ? { kind: 'stop', stop: NO_SINGLE_ENTRY } : typed;
+}
+
+/** `entry`, which the listing of `dir` holds, typed as {@link classifyWindows} says. */
+function typedWindows(dir: string, entry: fs.Dirent): Classified {
    if (entry.isSymbolicLink()) {
       try {
          return { kind: 'link', name: entry.name, target: fs.readlinkSync(under(dir, [entry.name])) };
@@ -600,19 +714,30 @@ function dotdotAfterName(names: string[]): boolean {
  *   relative text is read from the link's directory, an absolute one must enter the
  *   root by text again or it is the escape. At most 255 links are followed, and a
  *   state the walk has already entered is a loop: both unsettled.
- * - **On Windows**, a name Win32 reads as a device is unsettled before any call names
- *   it, a target text with a `..` after one of its own names is unsettled when read,
- *   and a prefix form no root spelling can begin with is the escape.
+ * - **On Windows**, a name Win32 does not read as written (a device, or one ending in a
+ *   dot or a space) is unsettled before any call names it, one past a missing folder or
+ *   in a link's target text included; a target text with a `..` after one of its own
+ *   names is unsettled when read; and a prefix form no root spelling can begin with is
+ *   the escape.
  *
  * `followFinal` false stops at the candidate's own final component when it is a link,
  * for the exclusive create, which is decided on the standing entry.
+ *
+ * `onName` is told each name's place, as the names from the root to it, before the name is
+ * read.
  */
-function walkWithinRoot(rootArg: string, R: string, candidate: string, followFinal: boolean): Walk {
+function walkWithinRoot(
+   rootArg: string,
+   R: string,
+   candidate: string,
+   followFinal: boolean,
+   onName?: (names: string[]) => void,
+): Walk {
    let abs: string;
    if (WINDOWS) {
       // Before any call sees the candidate: the normalization below would turn a final
-      // device name into the device path.
-      if (reservedBeforeNormalizing(rootArg, candidate)) return unsettled('a reserved device name');
+      // device name into the device path, and drop a name's final dots and spaces.
+      if (reservedBeforeNormalizing(rootArg, candidate)) return unsettled(REREAD);
       const rewritten = rewritePrefix(candidate);
       if (rewritten === null) return ESCAPES;
       abs = oneSpelling(rewritten);
@@ -630,7 +755,7 @@ function walkWithinRoot(rootArg: string, R: string, candidate: string, followFin
    const held = [heldSpelling(rootArg), heldSpelling(R)].filter((h): h is Spelling => h !== null);
    const spelled = spellingOf(abs);
    const remainder = enterRoot(spelled, held);
-   if (WINDOWS && (remainder ?? spelled.names).some(reservedDeviceName)) return unsettled('a reserved device name');
+   if (WINDOWS && (remainder ?? spelled.names).some(rereadByWin32)) return unsettled(REREAD);
    if (remainder === null) return ESCAPES;
 
    const names: string[] = [];
@@ -651,7 +776,7 @@ function walkWithinRoot(rootArg: string, R: string, candidate: string, followFin
       const name = pending.pop()!;
       const ownFinal = pending.length < own && pending.length === 0;
       if (pending.length < own) own = pending.length;
-      if (missing.length === 0 && locKind !== 'dir') return unsettled('under a non-directory');
+      if (missing.length === 0 && locKind !== 'dir') return unsettled(BELOW_A_FILE);
       if (name === '.') continue;
       if (name === '..') {
          if (missing.length > 0) missing.pop();
@@ -667,6 +792,7 @@ function walkWithinRoot(rootArg: string, R: string, candidate: string, followFin
          continue;
       }
       const dir = under(R, names);
+      onName?.([...names, name]);
       const found = WINDOWS ? classifyWindows(dir, name, listings) : classifyPosix(dir, name);
       if (found.kind === 'stop') return unsettled(found.stop);
       if (found.kind === 'absent') {
@@ -700,18 +826,18 @@ function walkWithinRoot(rootArg: string, R: string, candidate: string, followFin
          if (drive !== '' && rooted === '') return ESCAPES; // `C:x`: another drive's working directory
          if (drive === '' && rooted === '') {
             next = componentsOf(rewritten);
-            if (next.some(reservedDeviceName)) return unsettled('a reserved device name');
+            if (next.some(rereadByWin32)) return unsettled(REREAD);
          } else {
             const volume = drive === '' ? spellingOf(R).volume : drive;
             const spelledTarget = { volume: volume.replace(/\//g, '\\'), names: componentsOf(tail) };
             const entered = enterRoot(spelledTarget, held);
-            if ((entered ?? spelledTarget.names).some(reservedDeviceName)) return unsettled('a reserved device name');
+            if ((entered ?? spelledTarget.names).some(rereadByWin32)) return unsettled(REREAD);
             if (entered === null) return ESCAPES;
             next = entered;
             names.length = 0;
             locKind = 'dir';
          }
-         if (dotdotAfterName(next)) return unsettled('a .. after a name in a target text');
+         if (dotdotAfterName(next)) return unsettled(DOTDOT_AFTER_NAME);
       } else if (path.isAbsolute(target)) {
          const entered = enterRoot(spellingOf(target), held);
          if (entered === null) return ESCAPES;
@@ -784,9 +910,34 @@ function heldAsGiven(dir: string, name: string, swapped: string): boolean {
 }
 
 /**
+ * The entry of `listing`, which `dir` holds, that the walk reached at `name`: every
+ * entry is asked, without following it, and exactly one may be no link and have the
+ * device and file number `name` has, since two that look the same cannot be told apart.
+ * `link` lets that one be a link, for a caller that has typed it as one.
+ * Null when none or several do, when the one is not equal to `name` ignoring letter case,
+ * or when a lookup fails. An entry gone since the listing is passed over. A listed name
+ * that is not valid UTF-8 carries its own bytes (`lib/diskname.ts`), so it is asked by
+ * them, and it equals no other entry's name.
+ */
+function entryWalked(dir: string, name: string, listing: string[], link = false): string | null {
+   try {
+      const at = fs.lstatSync(under(dir, [name]), { bigint: true });
+      const same = listing.filter((entry) => {
+         const st = fs.lstatSync(under(dir, [entry]), { bigint: true, throwIfNoEntry: false });
+         return st !== undefined && (link || !st.isSymbolicLink()) && st.dev === at.dev && st.ino === at.ino;
+      });
+      return same.length === 1 && same[0]!.toLowerCase() === name.toLowerCase() ? same[0]! : null;
+   } catch {
+      return null;
+   }
+}
+
+/**
  * The walk, with each existing component of the location below `R` spelled as its
- * directory holds it: the name itself when the listing holds it exactly, else the
- * first entry equal to it ignoring letter case, else the name as given. Only `R` and
+ * directory holds it: the name itself when the listing holds it exactly, or when no
+ * entry is equal to it ignoring letter case; else the one entry the walk reached
+ * ({@link entryWalked}), and unsettled when that cannot be told: an entry equal only in
+ * letters can be another one, a link out of the root included. Only `R` and
  * directories under it are listed, and a listing that fails is unsettled: a spelling
  * that cannot be known is not one to decide on. On Windows the walk's own listing has
  * already given each name.
@@ -798,9 +949,17 @@ function heldAsGiven(dir: string, name: string, swapped: string): boolean {
 function locatedWithinRoot(rootArg: string, R: string, candidate: string): Walk {
    const walk = walkWithinRoot(rootArg, R, candidate, true);
    if (walk.outcome !== 'inside' || WINDOWS) return walk;
-   const names = [...walk.names];
+   const names = spelledBelow(R, walk.names, walk.existing);
+   return typeof names === 'string' ? unsettled(names) : { ...walk, names, location: under(R, names) };
+}
+
+/** `walked`, names below `R`, with the first `existing` of them spelled as
+ * {@link locatedWithinRoot} says, or the stop when one cannot be told. `link` lets the
+ * entry reached be a link. */
+function spelledBelow(R: string, walked: string[], existing: number, link = false): string[] | string {
+   const names = [...walked];
    let asking = LINUX;
-   for (let i = 0; i < walk.existing; i++) {
+   for (let i = 0; i < existing; i++) {
       if (asking) {
          const swapped = swappedSpelling(names[i]!);
          if (swapped !== null) {
@@ -808,18 +967,211 @@ function locatedWithinRoot(rootArg: string, R: string, candidate: string): Walk 
             asking = false;
          }
       }
+      const dir = under(R, names.slice(0, i));
       let listing: string[];
       try {
-         listing = fs.readdirSync(under(R, names.slice(0, i)));
+         listing = fs.readdirSync(dir);
       } catch {
-         return unsettled('an unlistable directory');
+         return 'an unlistable directory';
       }
       const name = names[i]!;
       if (listing.includes(name)) continue;
       const lower = name.toLowerCase();
-      names[i] = listing.find((n) => n.toLowerCase() === lower) ?? name;
+      if (!listing.some((n) => n.toLowerCase() === lower)) continue;
+      const held = entryWalked(dir, name, listing, link);
+      if (held === null) return NO_SINGLE_ENTRY;
+      names[i] = held;
    }
-   return { ...walk, names, location: under(R, names) };
+   return names;
+}
+
+/** A place a walk read: its names below the root, and how many of them stand. */
+interface WalkedPlace {
+   names: string[];
+   existing: number;
+}
+
+/**
+ * The way the disk takes from the root `R` to `candidate`, for the one question the walk
+ * cannot answer: where a link that leads out of the root goes. Each name is looked up where
+ * it stands, outside the root too, and each link is followed by its text, as the kernel does;
+ * at the top of a volume a `..` stays there. A folder is the root when it has the root's
+ * device and number, so a way back in is seen under any spelling. `places` are the places
+ * read in the root, as {@link walkWithinRoot} names them to its `onName`, and its last one.
+ *
+ * Nothing is opened and no folder is listed: a name outside the root is only looked up, and
+ * the answer is for a comparison, never to be read, written or named. `failed` when a lookup
+ * fails for another reason than absence. `location` is null where nothing stands, a name
+ * below a file, a loop and a way past the hop budget included.
+ */
+function wayOnDisk(R: string, candidate: string): { places: WalkedPlace[]; failed: boolean; location: string | null } {
+   const places: WalkedPlace[] = [];
+   const ended = (failed: boolean) => ({ places, failed, location: null });
+   const rest = enterRoot(spellingOf(oneSpelling(candidate)), [spellingOf(R)]);
+   if (rest === null) return ended(false);
+   try {
+      const own = fs.lstatSync(R, { bigint: true });
+      const isRoot = (st: { dev: bigint; ino: bigint }): boolean => st.dev === own.dev && st.ino === own.ino;
+      let { volume, names } = spellingOf(R);
+      // The names from the top of the volume, and the depths at which the root stands.
+      const at = (extra: string[] = []): string => volume + path.sep + [...names, ...extra].join(path.sep);
+      let roots = [names.length];
+      let standing: 'dir' | 'file' = 'dir';
+      const missing: string[] = [];
+      const pending = [...rest].reverse();
+      const seen = new Set<string>();
+      let hops = 0;
+      const inRoot = (extra: string[]): void => {
+         const depth = roots.at(-1);
+         if (depth === undefined) return;
+         places.push({ names: [...names.slice(depth), ...extra], existing: names.length - depth });
+      };
+      while (pending.length > 0) {
+         const name = pending.pop()!;
+         if (missing.length === 0 && standing !== 'dir') return ended(false);
+         if (name === '.') continue;
+         if (name === '..') {
+            if (missing.length > 0) missing.pop();
+            else {
+               names = names.slice(0, -1);
+               roots = roots.filter((depth) => depth <= names.length);
+               standing = 'dir';
+            }
+            continue;
+         }
+         if (missing.length > 0) {
+            missing.push(name);
+            continue;
+         }
+         inRoot([name]);
+         const st = fs.lstatSync(at([name]), { bigint: true, throwIfNoEntry: false });
+         if (st === undefined) {
+            missing.push(name);
+            continue;
+         }
+         if (!st.isSymbolicLink()) {
+            names = [...names, name];
+            standing = st.isDirectory() ? 'dir' : 'file';
+            if (isRoot(st)) roots.push(names.length);
+            continue;
+         }
+         if (++hops > MAX_LINK_HOPS) return ended(false);
+         let text = fs.readlinkSync(at([name]));
+         let rooted = path.isAbsolute(text);
+         let tail = text;
+         if (WINDOWS) {
+            // A volume named by its identifier is kept so; every other prefix is rewritten.
+            text = rewritePrefix(text) ?? text.replace(/^[\\/]\?\?[\\/]/, '\\\\?\\');
+            const [drive, separator, below] = splitRootWin(text);
+            rooted = drive !== '' || separator !== '';
+            tail = below;
+            // Where the working directory of a drive decides, or Win32 would not read the
+            // text as written, the walk cannot tell the way.
+            if (/^[a-z]:$/i.test(drive) && separator === '') return ended(true);
+            if (componentsOf(tail).some(rereadByWin32) || dotdotAfterName(componentsOf(tail))) return ended(true);
+            if (drive !== '') volume = drive.replace(/\//g, '\\');
+         }
+         if (rooted) {
+            names = [];
+            roots = isRoot(fs.lstatSync(at(), { bigint: true })) ? [0] : [];
+         }
+         pending.push(...componentsOf(tail).reverse());
+         const state = JSON.stringify([volume, names, pending]);
+         if (seen.has(state)) return ended(false);
+         seen.add(state);
+      }
+      inRoot(missing);
+      return { places, failed: false, location: missing.length > 0 ? null : at() };
+   } catch {
+      return ended(true);
+   }
+}
+
+/**
+ * The question whether a path under `root` leads into leji's private folder: yes where
+ * {@link servablePath} refuses the path as asked, or at the place it is located. A reader
+ * whose result leji publishes asks it before it takes anything from the path. A path that
+ * leaves the root or that the walk cannot settle is not private: its reader refuses it for
+ * its own reason. The walk is the readers' own, handed the root as they are handed it, so
+ * a link that names the root by that spelling is followed here as it is there. The root is
+ * resolved once, so one answer costs a walk.
+ *
+ * The walk's own location decides first, and one that `servablePath` allows is not
+ * private: no directory is listed for it, so a folder that cannot be listed reads as it
+ * did. It can differ from the located one only in the spelling of a name. `.leji` is
+ * known under any spelling, and where a disk takes another letter case of
+ * `.leji/viewer` for that name, the two are one folder, leji's viewer. A refused location
+ * is located by listing, since `.leji/viewer` may be spelled another way there. Where
+ * that listing fails, the refusal stands.
+ *
+ * `stored` asks it of a path that a stored index holds and the layer does not index today,
+ * where an earlier run may have read a private document. It is private when the walk read
+ * any name in the private folder, however the walk went on and whatever stands at its end,
+ * and when a lookup failed, since what the path leads to cannot be told then. Where a link
+ * leads out of the root, both are asked of the way the disk takes from there
+ * ({@link wayOnDisk}), since an earlier release followed it: so a link that names the root
+ * by any spelling gives one answer, whichever spelling the root is asked by.
+ * Each name is judged by the spelling the disk holds, the path as asked included. Nothing at
+ * the path is opened. {@link storedPlaces} says which of the two it was.
+ */
+export function privatePaths(root: string, stored = false): (relPath: string) => boolean {
+   if (stored) {
+      const placed = storedPlaces(root);
+      return (relPath) => placed(relPath) !== null;
+   }
+   const asked = privatePlace(root);
+   return (relPath) => asked(relPath) === true;
+}
+
+/** {@link privatePaths}, with null where it found no place to judge: the root cannot be
+ * resolved, or the walk leaves it or cannot settle, a failed lookup included. For a reader
+ * that refuses such a path rather than leave that to a later read, whose lookups may work. */
+export function privatePlace(root: string): (relPath: string) => boolean | null {
+   const rootAbs = path.resolve(root);
+   const R = standingRoot(rootAbs);
+   return (relPath) => {
+      if (R === null) return null;
+      const abs = path.join(R, relPath);
+      if (!servablePath(R, abs)) return true;
+      const walk = walkWithinRoot(rootAbs, R, abs, true);
+      if (walk.outcome !== 'inside') return null;
+      if (servablePath(R, walk.location)) return false;
+      const located = locatedWithinRoot(rootAbs, R, abs);
+      return located.outcome !== 'inside' || !servablePath(R, located.location);
+   };
+}
+
+/** Why a stored path counts as private: it leads into the private folder, or a lookup on its
+ * way failed. */
+export type StoredPlace = 'private' | 'unknown';
+
+/** {@link privatePaths} asked of a stored path, with the reason; null when it is not private. */
+export function storedPlaces(root: string): (relPath: string) => StoredPlace | null {
+   const rootAbs = path.resolve(root);
+   const R = standingRoot(rootAbs);
+   return (relPath) => {
+      if (R === null) return null;
+      const entered = (places: WalkedPlace[]): boolean =>
+         places.some(({ names, existing }, i) => {
+            // A folder the walk only went through is judged by the next name, which stands
+            // below it: `.leji` holds the viewer too.
+            const next = places[i + 1] === undefined ? '' : under(R, places[i + 1]!.names);
+            const open = (at: string): boolean => servablePath(R, at) || next.startsWith(at + path.sep);
+            if (open(under(R, names))) return false;
+            const spelled = spelledBelow(R, names, existing, true);
+            return typeof spelled === 'string' || !open(under(R, spelled));
+         });
+      const abs = path.join(R, relPath);
+      const places: WalkedPlace[] = [];
+      const walk = walkWithinRoot(rootAbs, R, abs, true, (names) => places.push({ names, existing: names.length }));
+      if (walk.outcome === 'inside') places.push(walk);
+      if (places.length === 0 ? !servablePath(R, abs) : entered(places)) return 'private';
+      if (lookupFailed(walk)) return 'unknown';
+      if (walk.outcome !== 'escapes' || places.length === 0) return null;
+      const way = wayOnDisk(R, abs);
+      if (entered(way.places)) return 'private';
+      return way.failed ? 'unknown' : null;
+   };
 }
 
 /**
@@ -911,7 +1263,12 @@ export function guardedWrite(
  * write itself happens (a refused run establishes nothing). `opts.mode` sets the
  * mode at creation; `opts.exclusive` creates with O_EXCL, so a target that already
  * exists comes back as the `exists` verdict rather than being overwritten or
- * followed through a planted symlink.
+ * followed through a planted symlink. `opts.location` is where a verified read found
+ * the target: a target this write's own walk resolves anywhere else is refused before
+ * anything is created or opened, so bytes decided from one file never replace another.
+ * `opts.within` is a resolved directory: a target that resolves anywhere but below it is
+ * refused the same way, for a caller that writes only in a directory of its own, where the
+ * rule alone would let a link inside it lead to ordinary content.
  *
  * An exclusive create is decided on the ORIGINAL directory entry before anything is
  * resolved: ANY standing entry (a regular file, a directory, a symlink whether it
@@ -930,7 +1287,7 @@ export function writeFileGuarded(
    targetAbs: string,
    ownRoleRel: string | null,
    bytes: string | Buffer,
-   opts: { mode?: number; exclusive?: boolean } = {},
+   opts: { mode?: number; exclusive?: boolean; location?: string; within?: string } = {},
 ): TargetVerdict {
    if (opts.exclusive === true) {
       const standing = walkWithinRoot(rootAbs, rootAbs, targetAbs, false);
@@ -939,7 +1296,16 @@ export function writeFileGuarded(
       if (standing.kind !== 'absent') return { ok: false, exists: true };
    }
    let exists = false;
+   let moved = false;
    const verdict = guardedWrite(rootAbs, targetAbs, ownRoleRel, (resolved) => {
+      if (opts.location !== undefined && resolved !== opts.location) {
+         moved = true;
+         return;
+      }
+      if (opts.within !== undefined && !resolved.startsWith(opts.within + path.sep)) {
+         moved = true;
+         return;
+      }
       const options: { mode?: number; flag?: string } = {};
       if (opts.mode !== undefined) options.mode = opts.mode;
       if (opts.exclusive === true) options.flag = 'wx';
@@ -954,6 +1320,7 @@ export function writeFileGuarded(
          throw e;
       }
    });
+   if (moved) return { ok: false, unresolvable: true };
    return exists ? { ok: false, exists: true } : verdict;
 }
 
@@ -1023,7 +1390,6 @@ function linksBelow(target: string): string[] | null {
          // Two listed names that read back as one string leave one of the two unread.
          if (seen.has(entry.name)) return null;
          seen.add(entry.name);
-         if (WINDOWS && (/[. ]$/.test(entry.name) || reservedDeviceName(entry.name))) return null;
          const found = WINDOWS
             ? classifyWindows(dir, entry.name, new Map([[dir, [entry]]]))
             : classifyPosix(dir, entry.name);
@@ -1038,15 +1404,70 @@ function linksBelow(target: string): string[] | null {
    return links;
 }
 
+/** What stands at a path, its link not followed: the device and file number that tell the
+ * entry from another one, and what kind it is. */
+export interface StandingEntry {
+   dev: bigint;
+   ino: bigint;
+   directory: boolean;
+   link: boolean;
+}
+
+/** The entry at `abs`, or null when nothing stands there, which only "no such file" shows.
+ * A lookup that fails for another reason, or gives no file number, throws: what stands
+ * there is not known. */
+export function standingEntry(abs: string): StandingEntry | null {
+   try {
+      const st = fs.lstatSync(abs, { bigint: true });
+      if (st.ino === 0n) throw new Error(`no file number for ${JSON.stringify(abs)}`);
+      return { dev: st.dev, ino: st.ino, directory: st.isDirectory(), link: st.isSymbolicLink() };
+   } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw e;
+   }
+}
+
+/** A target a caller has judged by a rule of its own: where it was, and what stood there. */
+export interface JudgedTarget {
+   location: string;
+   entry: StandingEntry | null;
+}
+
+/** True when a clear at `resolved` would meet what `judged` names: the same location, and
+ * the entry that stood there or nothing. */
+function asJudged(judged: JudgedTarget, resolved: string): boolean {
+   if (resolved !== judged.location) return false;
+   try {
+      const found = standingEntry(resolved);
+      return found === null || (found.dev === judged.entry?.dev && found.ino === judged.entry.ino);
+   } catch {
+      return false;
+   }
+}
+
 /** Clear a guarded target: recursive, and absent is success (the clean-rebuild
  * form every generator uses). Nothing below the target is followed: an entry that
  * cannot be classified, or one that is not where its listing put it, refuses the clear
  * before anything is removed, and on Windows each link directly in the target goes as
  * itself first, judged again as it goes, while a link deeper down refuses the clear, so
- * the recursion that follows meets none. */
-export function rmGuarded(rootAbs: string, targetAbs: string, ownRoleRel: string | null): TargetVerdict {
+ * the recursion that follows meets none.
+ *
+ * `judged` is the target as a caller has already judged it by a rule of its own. Where the
+ * walk lands elsewhere, or another entry stands there, or one where there was none, that
+ * rule did not allow what stands at the target now, so the clear is refused before anything
+ * is listed or removed. */
+export function rmGuarded(
+   rootAbs: string,
+   targetAbs: string,
+   ownRoleRel: string | null,
+   judged?: JudgedTarget,
+): TargetVerdict {
    let refused = false;
    const verdict = guardedWrite(rootAbs, targetAbs, ownRoleRel, (resolved) => {
+      if (judged !== undefined && !asJudged(judged, resolved)) {
+         refused = true;
+         return;
+      }
       const links = linksBelow(resolved);
       if (links === null) {
          refused = true;
@@ -1271,12 +1692,12 @@ export function openVerifiedSource(
 }
 
 /** What stood at a read-then-act target, judged by the same rule the write will be:
- * nothing (`absent`), a regular file whose verified bytes are carried along
- * (`regular`), or a standing entry this run refuses to act through (`refused`, with
- * the reason and where it resolved, when it resolved at all). */
+ * nothing (`absent`), a regular file whose verified bytes are carried along with whether
+ * the walk followed a link to it (`regular`), or a standing entry this run refuses to act
+ * through (`refused`, with the reason and where it resolved, when it resolved at all). */
 export type VerifiedTargetRead =
    | { status: 'absent'; real: string }
-   | { status: 'regular'; real: string; bytes: Buffer }
+   | { status: 'regular'; real: string; linked: boolean; bytes: Buffer }
    | {
         status: 'refused';
         real: string | null;
@@ -1335,7 +1756,7 @@ export function verifiedTargetRead(rootAbs: string, targetAbs: string, ownRoleRe
    );
    if (fd !== null && real !== null) {
       try {
-         return { status: 'regular', real, bytes: fs.readFileSync(fd) };
+         return { status: 'regular', real, linked: walk.links > 0, bytes: fs.readFileSync(fd) };
       } finally {
          fs.closeSync(fd);
       }
@@ -1356,21 +1777,27 @@ export function verifiedTargetRead(rootAbs: string, targetAbs: string, ownRoleRe
  * by the walk too; a link child is neither collected nor descended. Output paths are
  * the declared path plus each child's place below it, so they read as declared.
  *
+ * `leaveOut`, when given, is asked the declared path and then each directory before it is
+ * entered, by its output path; what it says yes to contributes nothing. A collected file
+ * below them is a plain file in its directory, so it leads nowhere else and is not asked.
+ *
  * Byte order, never `sort()`'s UTF-16 code units: this order reaches generated
  * output (the agent-profile scan hands it straight to the viewer's Agents group),
  * and the Python and Go walks sort by code point and by bytes, which agree with each
  * other and disagree with UTF-16 above the BMP.
  */
-export function walkMd(root: string, relPath: string): string[] {
+export function walkMd(root: string, relPath: string, leaveOut?: (relPath: string) => boolean): string[] {
    const rootAbs = path.resolve(root);
    const abs = path.join(root, relPath);
    const R = standingRoot(rootAbs);
    if (R === null) return [];
    const declared = walkWithinRoot(rootAbs, R, abs, true);
    if (declared.outcome !== 'inside') return [];
+   if (declared.kind !== 'file' && declared.kind !== 'dir') return [];
+   if (leaveOut?.(relPath)) return [];
    if (declared.kind === 'file') return relPath.endsWith('.md') ? [toPosix(relPath)] : [];
-   if (declared.kind !== 'dir') return [];
    const within = (full: string): boolean => walkWithinRoot(rootAbs, R, full, true).outcome === 'inside';
+   const placed = (below: string[]): string => toPosix(path.relative(root, path.join(abs, ...below)));
    const out: string[] = [];
    // Each directory as the location it is listed at and its place below the declared path.
    const stack: [string, string[]][] = [[declared.location, []]];
@@ -1381,11 +1808,11 @@ export function walkMd(root: string, relPath: string): string[] {
          const full = path.join(dir, entry.name);
          if (entry.isDirectory()) {
             if (entry.name === 'node_modules') continue;
-            if (!within(full)) continue;
+            if (!within(full) || leaveOut?.(placed([...below, entry.name]))) continue;
             stack.push([full, [...below, entry.name]]);
          } else if (entry.isFile() && entry.name.endsWith('.md')) {
             if (!within(full)) continue;
-            out.push(toPosix(path.relative(root, path.join(abs, ...below, entry.name))));
+            out.push(placed([...below, entry.name]));
          }
       }
    }
@@ -1397,8 +1824,8 @@ export function walkMd(root: string, relPath: string): string[] {
  * the viewer sidebar; shares walkMd's dotfile/node_modules skip and symlink
  * containment, so the `.leji` viewer dir is never traversed.
  */
-export function walkTree(root: string, relPath: string): string[] {
-   return walkMd(root, relPath);
+export function walkTree(root: string, relPath: string, leaveOut?: (relPath: string) => boolean): string[] {
+   return walkMd(root, relPath, leaveOut);
 }
 
 /** Normalize a declared directory path for prefix comparison: no trailing slash. */

@@ -12,6 +12,7 @@ from __future__ import annotations
 import errno
 import importlib
 import json
+import ntpath
 import os
 import shutil
 import socket
@@ -19,9 +20,12 @@ import stat
 import subprocess
 import sys
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -31,6 +35,7 @@ import leji
 import leji.fsx as fsx_module
 from leji.cli import main
 from leji.fsx import (
+    JudgedTarget,
     chmod_guarded,
     guard_root,
     is_contained,
@@ -40,6 +45,7 @@ from leji.fsx import (
     resolved_path,
     resolved_within_root,
     rm_guarded,
+    standing_entry,
     verified_target_read,
     walk_md,
     write_file_atomic_guarded,
@@ -838,6 +844,49 @@ def test_a_refused_write_establishes_no_directory(
 # --- the verified read ---------------------------------------------------------
 
 
+def test_a_guarded_write_with_an_expected_location_refuses_a_target_that_resolves_elsewhere(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    root = _repo(tmp_path_factory)
+    at, file, other = root / "entry.md", root / "file.md", root / "other.md"
+    file.write_bytes(b"file\n")
+    other.write_bytes(b"other\n")
+    at.symlink_to("file.md")
+    read = verified_target_read(str(root), str(at), None)
+    plain = verified_target_read(str(root), str(file), None)
+    assert (read.status, read.linked) == ("regular", True), "the walk followed a link"
+    assert (plain.status, plain.linked) == ("regular", False), "and here it followed none"
+    assert read.real == plain.real, "one location, however it is reached"
+
+    assert write_file_guarded(str(root), str(at), None, "new\n", location=read.real).ok
+    assert file.read_bytes() == b"new\n", "written where it was read"
+
+    stays = sorted(p.name for p in root.iterdir())
+    for target in ("other.md", "made/none.md"):
+        at.unlink()
+        at.symlink_to(target)
+        verdict = write_file_guarded(str(root), str(at), None, "x", location=read.real)
+        assert (verdict.ok, verdict.unresolvable) == (False, True), target
+    assert (other.read_bytes(), file.read_bytes()) == (b"other\n", b"new\n")
+    assert sorted(p.name for p in root.iterdir()) == stays, "no folder was made for the refusal"
+
+
+def test_verified_target_read_a_linked_folder_is_a_link_and_the_root_s_own_is_not(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    root = _repo(tmp_path_factory)
+    (root / "real").mkdir()
+    (root / "real" / "a.md").write_bytes(b"a\n")
+    (root / "folder").symlink_to("real", target_is_directory=True)
+    through = verified_target_read(str(root), str(root / "folder" / "a.md"), None)
+    assert (through.status, through.linked) == ("regular", True)
+    link = tmp_path_factory.mktemp("beside") / "root"
+    link.symlink_to(root, target_is_directory=True)
+    base = guard_root(str(link))
+    under = verified_target_read(base, os.path.join(base, "real", "a.md"), None)
+    assert (under.status, under.linked) == ("regular", False)
+
+
 def test_verified_target_read_kinds(tmp_path_factory: pytest.TempPathFactory) -> None:
     root = _repo(tmp_path_factory)
     target = root / "leji-badge.svg"
@@ -1365,12 +1414,15 @@ def _beside_repo(factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
 
 def _link_as_written(text: str, at: Path, directory: bool = False) -> None:
     """A symbolic link ``at`` that stores ``text`` as written. On POSIX the plain call
-    does. On Windows the plain call folds an absolute target's ``..``, and stores a final
-    device name as the device, so the text is handed over in its extended-length form,
-    which the system stores as given. The stored target is read back and must be the
-    text, a leading extended-length or NT prefix aside on both, its ``..`` included."""
-    if not _WINDOWS:
+    does, and on Windows it does for a relative text: the stored target is read back and
+    must be the text exactly. On Windows the plain call folds an absolute target's ``..``,
+    and stores a final device name as the device, so an absolute text is handed over in
+    its extended-length form, which the system stores as given. The stored target is then
+    the text, a leading extended-length or NT prefix aside on both, its ``..`` included."""
+    if not _WINDOWS or not os.path.isabs(text):
         os.symlink(text, at, target_is_directory=directory)
+        got = os.readlink(at)
+        assert got == text, f"{at}: the stored target is the text as written: {got!r}"
         return
 
     def bare(p: str) -> str:
@@ -2506,7 +2558,9 @@ def test_containment_walk_the_metadata_exception_reads_only_the_walk(
             "judged where it leads"
         )
         assert Path(inner).read_text(encoding="utf-8") == "written\n", "the write lands there"
-        assert not any(c.path == leji_dir for c in rec.calls), "nothing names the root .leji"
+        # The role rule asks which entry the root's .leji is, and follows no link to do it.
+        named = {c.fn for c in rec.calls if c.path == leji_dir}
+        assert named == {"lstat"}, "only the role rule names the root .leji"
     for c in rec.calls:
         assert c.meta is False, f"a call from the metadata exception: {c.fn}({c.path})"
         assert not _is_under(c.path, leji_dir) or c.path == leji_dir, f"{c.fn}({c.path})"
@@ -2689,6 +2743,302 @@ def test_a_root_spelled_with_a_dotdot_after_a_name_is_read_as_its_cleaned_spelli
         assert is_contained(spelled, candidate) is True, f"{spelled}: inside, the lenient form"
 
 
+# --- names Win32 reads as another, and letter case it can tell apart --------------------
+#
+# The Windows branch of the walk, run on every host: the module is handed the Windows path
+# rules and a planted disk. The planted disk answers as Win32 does: a name loses its final
+# dots and spaces unless the path is an extended-length one, and a directory ignores letter
+# case unless it is marked to tell it apart. The Windows job runs the same rules on real
+# directories, in the tests named for Windows below.
+
+
+@dataclass
+class _Planted:
+    """One planted entry: a file, a link by its text, or a directory. A directory can tell
+    letter case apart, hold entries only a lookup finds, and fail lookups by name."""
+
+    held: dict[str, _Planted] | None = None
+    link: str | None = None
+    exact: bool = False
+    unlisted: dict[str, _Planted] = field(default_factory=dict)
+    fails: dict[str, OSError] = field(default_factory=dict)
+    numbers: tuple[int, int] | None = None
+    tag: int = 0
+
+    def stat(self) -> Any:
+        kind = stat.S_IFLNK if self.link is not None else stat.S_IFREG
+        dev, ino = self.numbers if self.numbers is not None else (1, id(self))
+        return SimpleNamespace(
+            st_mode=stat.S_IFDIR if self.held is not None else kind,
+            st_dev=dev,
+            st_ino=ino,
+            st_reparse_tag=self.tag,
+            st_file_attributes=0,
+        )
+
+
+def _file(**given: Any) -> _Planted:
+    return _Planted(**given)
+
+
+def _dir(held: dict[str, _Planted] | None = None, **given: Any) -> _Planted:
+    return _Planted(held=held or {}, **given)
+
+
+class _Win32:
+    """The planted disk, standing at `C:\\repo`, in place of the `os` the walk calls."""
+
+    sep = "\\"
+    fsencode = staticmethod(os.fsencode)
+
+    def __init__(self, tree: _Planted, cwd: str) -> None:
+        self.disk = _dir({"repo": tree})
+        self.cwd = cwd
+        self.calls: list[str] = []
+        self.path = SimpleNamespace(
+            abspath=self.abspath, isabs=ntpath.isabs, join=ntpath.join, dirname=ntpath.dirname
+        )
+
+    def abspath(self, text: str) -> str:
+        """The full-path reading, which drops the final dots and spaces of each name."""
+        full = ntpath.normpath(ntpath.join(self.cwd, text))
+        return "\\".join(n.rstrip(". ") for n in full.split("\\"))
+
+    def at(self, path: str) -> _Planted:
+        self.calls.append(path)
+        extended = path.startswith("\\\\?\\")
+        node = self.disk
+        for raw in (path[4:] if extended else path).split("\\")[1:]:
+            name = raw if extended else raw.rstrip(". ")
+            if name in node.fails:
+                raise node.fails[name]
+            entries = {**(node.held or {}), **node.unlisted}
+            found = entries.get(name)
+            if found is None and not node.exact:
+                found = next((e for n, e in entries.items() if n.lower() == name.lower()), None)
+            if found is None:
+                raise FileNotFoundError(path)
+            node = found
+        return node
+
+    def lstat(self, path: str) -> Any:
+        return self.at(path).stat()
+
+    def readlink(self, path: str) -> str:
+        link = self.at(path).link
+        assert link is not None
+        return link
+
+    @contextmanager
+    def scandir(self, path: str) -> Iterator[Any]:
+        held = self.at(path).held or {}
+        yield [SimpleNamespace(name=n, stat=lambda e=e, **_: e.stat()) for n, e in held.items()]
+
+
+@pytest.fixture
+def win32(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[str | None, list[str]]]:
+    """The location the walk gives for a path with a tree planted at `C:\\repo`, None when
+    it is unsettled, and the paths it named."""
+
+    def walk(tree: _Planted, asked: str, cwd: str = "C:\\repo") -> tuple[str | None, list[str]]:
+        disk = _Win32(tree, cwd)
+        with monkeypatch.context() as planted:
+            planted.setattr(fsx_module, "_WINDOWS", True)
+            planted.setattr(fsx_module, "os", disk)
+            found = fsx_module._located_within_root("C:\\repo", "C:\\repo", asked)
+        assert found.outcome in ("inside", "unsettled"), f"{asked}: {found.outcome}"
+        return (found.location if found.outcome == "inside" else None), disk.calls
+
+    return walk
+
+
+def test_win32_names_planted_an_ending_dot_or_space_is_unsettled_wherever_it_is_met(
+    win32: Callable[..., tuple[str | None, list[str]]],
+) -> None:
+    tree = _dir(
+        {
+            "docs": _dir({"kept": _file(), "kept.": _file()}),
+            "sub": _dir(),
+            "cwd.": _dir(),
+            "relative": _file(link="sub."),
+            "past": _file(link="sub\\new\\x "),
+            "rooted": _file(link="C:\\repo\\sub."),
+            "outside": _file(link="C:\\repo.\\sub"),
+        }
+    )
+    given = [
+        "docs\\kept.",
+        "docs\\kept ",
+        "docs\\kept. .",
+        "docs.\\kept",
+        "gone\\x.",
+        "gone.\\x",
+        "docs\\...",
+    ]
+    for asked in [
+        *given,
+        *(f"C:\\repo\\{g}" for g in given),
+        "C:/repo/docs/kept.",
+        "\\\\?\\C:\\repo\\docs\\kept.",
+        # Judged before any normalizing: a `..` after the name would cancel it unread.
+        "docs.\\..\\docs\\kept",
+        "C:\\repo\\gone \\..\\docs\\kept",
+    ]:
+        assert win32(tree, asked) == (None, []), f"{asked}: no call names it"
+    for asked in ["relative", "past", "rooted", "outside"]:
+        assert win32(tree, asked)[0] is None, asked
+    # `.` and `..` are read as written, and so is a dot or a space elsewhere in a name.
+    for asked, want in [
+        ("docs\\.\\kept", "docs\\kept"),
+        ("sub\\..\\docs\\kept", "docs\\kept"),
+        ("docs\\a. b", "docs\\a. b"),
+        (".x", ".x"),
+    ]:
+        assert win32(tree, asked)[0] == f"C:\\repo\\{want}", asked
+
+
+def test_win32_names_planted_a_name_met_after_entry_is_judged_too(
+    win32: Callable[..., tuple[str | None, list[str]]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The working directory's own names are met once the candidate is spelled whole, by a
+    # full-path reading that keeps them.
+    monkeypatch.setattr(_Win32, "abspath", lambda self, text: ntpath.join(self.cwd, text))
+    tree = _dir({"cwd.": _dir()})
+    assert win32(tree, "x", "C:\\repo\\cwd.") == (None, [])
+
+
+def test_win32_names_planted_a_listed_name_is_judged_before_it_is_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ["kept.", "kept ", "NUL"]:
+        disk = _Win32(_dir({"out": _dir({"sub": _dir({name: _file()})})}), "C:\\repo")
+        with monkeypatch.context() as planted:
+            planted.setattr(fsx_module, "_WINDOWS", True)
+            planted.setattr(fsx_module, "os", disk)
+            listings = {"C:\\repo\\out\\sub": [name]}
+            got = fsx_module._classify_windows("C:\\repo\\out\\sub", name, listings)
+            assert (got[0], disk.calls) == ("stop", []), f"{name}: the walk"
+            assert fsx_module._clearable_below("C:\\repo\\out") is False, f"{name}: the clear"
+
+
+def test_win32_names_planted_another_letter_case_is_that_entry_absent_or_unsettled(
+    win32: Callable[..., tuple[str | None, list[str]]],
+) -> None:
+    def taken(box: _Planted, asked: str = "name") -> str | None:
+        return win32(_dir({"box": box, "away": _dir()}), f"box\\{asked}")[0]
+
+    one = _file(numbers=(1, 7))
+    held = {"NAME": one}
+    box = "C:\\repo\\box\\"
+    assert taken(_dir(held)) == box + "NAME", "one entry, reached under the name"
+    assert taken(_dir(held, exact=True)) == box + "name", "one entry, the name absent"
+    assert taken(_dir({"NAME": _dir()}), "name\\x") == box + "NAME\\x", "a directory"
+    link = _dir({"NAME": _file(link="..\\away")})
+    assert taken(link, "name\\x") == "C:\\repo\\away\\x", "a link"
+    for what, numbers in [("number", (1, 8)), ("device", (2, 7))]:
+        other = _dir(held, unlisted={"name": _file(numbers=numbers)})
+        assert taken(other) is None, f"another file reached: {what}"
+    unread = _file(numbers=(1, 0))
+    assert taken(_dir({"NAME": unread})) is None, "no file number to tell it by"
+    for error in [PermissionError(13, "planted"), OSError(5, "planted")]:
+        assert taken(_dir(held, fails={"name": error})) is None, f"the lookup fails: {error}"
+    surrogate = _dir({"NAME": _file(tag=0x20000001)}, exact=True)
+    assert taken(surrogate) is None, "an entry that cannot be typed"
+    two = {"NAME": _file(), "Name": _file()}
+    assert taken(_dir(two, exact=True)) is None, "two entries equal to it"
+    both = {"NAME": _file(), "name": _file()}
+    assert taken(_dir(both, exact=True)) == box + "name", "the exact one"
+    assert taken(_dir({"other": _file()})) == box + "name", "no entry equal to it"
+
+
+@_WINDOWS_ONLY
+def test_containment_walk_windows_refuses_a_name_ending_in_a_dot_or_a_space(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    root = _repo(tmp_path_factory)
+    docs = root / "docs"
+    docs.mkdir()
+    plain = docs / "kept.md"
+    plain.write_text("plain\n", encoding="utf-8")
+    ended = ["kept.md.", "kept.md "]
+    for name in ended:
+        with open(_verbatim(docs, name), "w", encoding="utf-8") as f:
+            f.write("ended\n")
+    os.mkdir(_verbatim(root, "docs."))
+    try:
+        # The tree is what the test needs: each name is an entry of its own, and an
+        # ordinary path to it opens the plain name's file.
+        assert sorted(os.listdir(docs)) == sorted(["kept.md", *ended]), "the entries stand apart"
+        assert sorted(os.listdir(root)) == ["docs", "docs."]
+        for name in ended:
+            with open(f"{docs}\\{name}", encoding="utf-8") as f:
+                assert f.read() == "plain\n", f"{name!r}: opened as the plain name"
+        # Two links made the same way, whose target texts differ in the final dot alone.
+        _link_as_written("kept.md.", docs / "link")
+        plain_link = docs / "plain-link"
+        _link_as_written("kept.md", plain_link)
+        assert _locate(str(root), str(plain_link)) == str(plain), "the link to the plain name"
+        through = verified_target_read(str(root), str(plain_link), None)
+        assert (through.status, through.real) == ("regular", str(plain))
+        assert through.data == plain.read_bytes(), "the plain file's own bytes"
+        for target in [
+            *(f"{docs}\\{name}" for name in ended),
+            f"{root}\\docs.\\kept.md",
+            f"{docs}\\gone\\new.",
+            f"{docs}\\link",
+        ]:
+            assert _locate(str(root), target) is None, f"{target}: the location form"
+            wrote = write_file_guarded(str(root), target, None, "x")
+            assert wrote == _UNRESOLVABLE, f"{target}: the write"
+            assert _read(str(root), target) == _READ_UNVERIFIABLE, f"{target}: the read"
+        assert plain.read_text(encoding="utf-8") == "plain\n", "the plain file is unchanged"
+        for name in ended:
+            with open(_verbatim(docs, name), encoding="utf-8") as f:
+                assert f.read() == "ended\n"
+        assert write_file_guarded(str(root), str(plain), None, "written\n").ok
+    finally:
+        for name in ended:
+            os.unlink(_verbatim(docs, name))
+        os.rmdir(_verbatim(root, "docs."))
+
+
+@_WINDOWS_ONLY
+def test_containment_walk_windows_creates_an_absent_name_beside_one_in_another_letter_case(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    root = _repo(tmp_path_factory)
+    apart, plain = root / "apart", root / "plain"
+    for directory in (apart, plain):
+        directory.mkdir()
+    made = subprocess.run(
+        ["fsutil", "file", "setCaseSensitiveInfo", str(apart), "enable"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert made.returncode == 0, f"fsutil tells letter case apart: {made.stdout}{made.stderr}"
+    for directory in (apart, plain):
+        (directory / ".GITIGNORE").write_bytes(b"upper\n")
+    # The tree is what the test needs: the name is absent in one directory only.
+    assert not os.path.lexists(f"{apart}\\.gitignore"), "letter case is told apart"
+    assert os.path.lexists(f"{plain}\\.gitignore"), "letter case is ignored"
+
+    own = f"{apart}\\.gitignore"
+    assert _locate(str(root), own) == own, "the name as asked"
+    assert verified_target_read(str(root), own, None).status == "absent"
+    assert write_file_guarded(str(root), own, None, "lower\n") == TargetVerdict(ok=True)
+    assert sorted(os.listdir(apart)) == [".GITIGNORE", ".gitignore"], "a file of its own"
+    assert Path(own).read_bytes() == b"lower\n"
+    assert (apart / ".GITIGNORE").read_bytes() == b"upper\n", "the other keeps its bytes"
+    assert _locate(str(root), f"{apart}\\.GitIgnore") is None, "two equal to a third spelling"
+
+    same = f"{plain}\\.gitignore"
+    assert _locate(str(root), same) == f"{plain}\\.GITIGNORE", "the one entry, as held"
+    assert write_file_guarded(str(root), same, None, "lower\n") == TargetVerdict(ok=True)
+    assert os.listdir(plain) == [".GITIGNORE"], "no second file"
+    assert (plain / ".GITIGNORE").read_bytes() == b"lower\n"
+
+
 # --- the guarded clear ------------------------------------------------------------
 #
 # A clear removes what lies under its judged target without following anything there:
@@ -2839,6 +3189,70 @@ def test_guarded_clear_removes_a_symbolic_link_below_the_target_as_itself(
     assert rm_guarded(str(root), str(target), None) == _OK, "a target holding links"
     assert not os.path.lexists(target), "the target is gone"
     _assert_sentinel(away, "the links")
+
+
+def test_guarded_clear_a_target_that_is_not_the_location_and_the_entry_judged_is_not_cleared(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path_factory)
+    # The last stands below a folder, since the role rule reads the first name under the root
+    # itself.
+    docs, out, below = root / "docs", root / "out", root / "in" / "docs"
+    link = root / "link"
+    for directory in (docs, out, below):
+        directory.mkdir(parents=True)
+        (directory / "kept.txt").write_text("kept\n", encoding="utf-8")
+    os.symlink("docs", link, target_is_directory=True)
+
+    def at(location: Path) -> JudgedTarget:
+        return JudgedTarget(str(location), standing_entry(str(location)))
+
+    def numbered(dev: int, ino: int) -> Any:
+        return SimpleNamespace(st_dev=dev, st_ino=ino)
+
+    own = standing_entry(str(out))
+    assert own is not None
+    here = str(out)
+    for what, target, judged in [
+        ("a link to another location", link, at(out)),
+        ("another location", docs, at(out)),
+        ("another location with the entry judged", out, JudgedTarget(str(docs), own)),
+        ("another entry", out, JudgedTarget(here, standing_entry(str(docs)))),
+        ("another device", out, JudgedTarget(here, numbered(own.st_dev + 1, own.st_ino))),
+        ("another number", out, JudgedTarget(here, numbered(own.st_dev, own.st_ino + 1))),
+        ("an entry where there was none", out, JudgedTarget(here, None)),
+    ]:
+        assert rm_guarded(str(root), str(target), None, judged) == _UNRESOLVABLE, what
+        for directory in (docs, out):
+            assert (directory / "kept.txt").exists(), f"{what}: {directory.name} stands"
+    assert rm_guarded(str(root), here, None, at(out)) == _OK, "the location and entry judged"
+    assert not out.exists()
+    assert rm_guarded(str(root), here, None, JudgedTarget(here, own)) == _OK, "gone since"
+    assert rm_guarded(str(root), here, None, at(out)) == _OK, "nothing, then and now"
+    # A lookup of the entry that fails, or gives no number, leaves what stands there unread.
+    was = at(below)
+    assert was.entry is not None
+    for error in (OSError(5, "planted"), None):
+
+        def unread(_path: str, error: OSError | None = error) -> Any:
+            if error is not None:
+                raise error
+            return numbered(1, 0)
+
+        def standing(path: str, unread: Callable[[str], Any] = unread) -> Any:
+            with monkeypatch.context() as planted:
+                planted.setattr(os, "lstat", unread)
+                return standing_entry(path)
+
+        with pytest.raises(OSError):
+            standing(str(below))
+        with monkeypatch.context() as outer:
+            outer.setattr(fsx_module, "standing_entry", standing)
+            for judged in (was, JudgedTarget(str(below), numbered(1, 0))):
+                assert rm_guarded(str(root), str(below), None, judged) == _UNRESOLVABLE, "unread"
+        assert (below / "kept.txt").exists(), "what could not be read stands"
+    assert rm_guarded(str(root), str(link), None, at(docs)) == _OK, "reached through a link"
+    assert not docs.exists()
 
 
 @_WINDOWS_ONLY
@@ -3100,6 +3514,62 @@ def test_location_form_a_step_the_walk_cannot_take_is_unsettled(
         (root / "shut").chmod(0o700)
 
 
+def test_location_form_what_stands_at_a_paths_own_name_a_link_there_followed(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    root, away = _repo(tmp_path_factory), _outside(tmp_path_factory)
+    docs = root / "docs"
+    docs.mkdir()
+    (docs / "a.md").write_text("a\n", encoding="utf-8")
+    for rel, target in {
+        "out": away,
+        "to-file.md": Path("docs", "a.md"),
+        "to-folder.md": Path("docs"),
+        "to-nothing.md": Path("docs", "gone.md"),
+        "to-outside.md": away / "gone.md",
+        "to-itself.md": Path("to-itself.md"),
+        "below-a-file.md": Path("docs", "a.md", "b.md"),
+    }.items():
+        (root / rel).symlink_to(target)
+    for rel, want in {
+        "docs/gone.md": None,
+        "gone/a.md": None,
+        "out/a.md": None,
+        "docs/a.md": ("file", str(docs / "a.md")),
+        "docs": ("dir", str(docs)),
+        "to-file.md": ("file", str(docs / "a.md")),
+        "to-folder.md": ("dir", str(docs)),
+        "to-nothing.md": ("absent", str(docs / "gone.md")),
+        "to-outside.md": ("escapes", ""),
+        "to-itself.md": ("unreachable", ""),
+        "below-a-file.md": ("unreachable", ""),
+    }.items():
+        found = fsx_module.entry_under_root(str(root), str(root / rel))
+        assert (found and (found.kind, found.location)) == want, rel
+    nowhere = root / "nowhere"
+    assert fsx_module.entry_under_root(str(nowhere), str(nowhere / "a.md")) is None
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or getattr(os, "getuid", lambda: 0)() == 0,
+    reason="POSIX, and not as the superuser",
+)
+def test_location_form_a_link_that_a_failed_lookup_stops_is_told_apart_from_one_that_can_reach_nothing(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    root = _repo(tmp_path_factory)
+    shut = root / "shut"
+    shut.mkdir()
+    (root / "via.md").symlink_to(Path("shut", "hop.md"))
+    shut.chmod(0)
+    try:
+        found = fsx_module.entry_under_root(str(root), str(root / "via.md"))
+        assert found == fsx_module.EntryUnderRoot("unsettled")
+        assert fsx_module.entry_under_root(str(root), str(shut / "hop.md")) is None
+    finally:
+        shut.chmod(0o700)
+
+
 def test_location_form_a_loop_or_a_chain_past_the_hop_budget_is_unplaceable(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
@@ -3345,3 +3815,201 @@ def test_confirming_a_name_elsewhere_than_linux_the_location_form_opens_nothing_
     walked = ["", "/docs", "/docs/sub", "/docs/sub/Note.md"]
     want = [f"lstat {root}{p}" for p in walked] + [f"listdir {root}{p}" for p in walked[:3]]
     assert [f"{c.fn} {c.path}" for c in rec.calls if not c.root] == want
+
+
+# --- spelling a name its directory does not hold exactly -------------------------------
+#
+# A name whose directory holds only an entry equal to it ignoring letter case is spelled as
+# the one entry the walk reached, and is unsettled when that cannot be told. The listing and
+# the lookups are stood in for: each row says what the directory lists and which file behind
+# it each name reads as, so no row depends on how the disk reads names.
+
+#: What a name reads as: a file made for the row, the answer itself, or the code its lookup
+#: fails with.
+_Behind = str | os.stat_result | int
+
+
+@dataclass
+class _StandIns:
+    """``box`` lists the names of ``held``, each lookup of a name there reads what ``held``
+    puts behind it, and ``NAME`` reads the ``walked`` ones in turn, the last one from then
+    on. ``lookups`` is the names looked up."""
+
+    box: str
+    behind: str
+    held: dict[str, _Behind] = field(default_factory=dict)
+    walked: list[_Behind] = field(default_factory=list)
+    lookups: list[str] = field(default_factory=list)
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        lstat, listdir = os.lstat, os.listdir
+
+        def stand_in(path: Any, **kwargs: Any) -> os.stat_result:
+            at: _Behind | None = None
+            name = os.path.basename(path) if os.path.dirname(path) == self.box else ""
+            if name == "NAME":
+                at = self.walked[min(self.lookups.count(name), len(self.walked) - 1)]
+            elif name:
+                at = self.held.get(name)
+            if at is None:
+                return lstat(path, **kwargs)
+            self.lookups.append(name)
+            if isinstance(at, int):
+                raise OSError(at, os.strerror(at), path)
+            return lstat(os.path.join(self.behind, at)) if isinstance(at, str) else at
+
+        monkeypatch.setattr(os, "lstat", stand_in)
+        monkeypatch.setattr(
+            os, "listdir", lambda path: [*self.held] if path == self.box else listdir(path)
+        )
+
+    def during(
+        self, walked: list[_Behind], held: dict[str, _Behind], act: Callable[[], object]
+    ) -> object:
+        self.walked, self.held, self.lookups = walked, held, []
+        return act()
+
+
+def _boxed(
+    factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, _StandIns]:
+    """A root holding an empty directory ``box``, and beside the root what names can read
+    as: two files, a second name of the first, two directories and a link."""
+    root, behind = _repo(factory), _outside(factory)
+    for directory in (root / "box", behind / "dir", behind / "otherdir"):
+        directory.mkdir()
+    for name in ("file", "another"):
+        (behind / name).write_text(name, encoding="utf-8")
+    os.link(behind / "file", behind / "second")
+    os.symlink("dir", behind / "link")
+    stand_ins = _StandIns(str(root / "box"), str(behind))
+    stand_ins.install(monkeypatch)
+    return root, stand_ins
+
+
+@pytest.mark.skipif(_WINDOWS, reason="POSIX only")
+def test_spelling_a_name_the_one_entry_the_walk_reached_is_taken_and_anything_else_is_unsettled(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, box = _boxed(tmp_path_factory, monkeypatch)
+    r, target, gone, broken = str(root), str(root / "box" / "NAME"), errno.ENOENT, errno.EIO
+    mode, number, device, *rest = os.lstat(os.path.join(box.behind, "file"))
+    elsewhere = os.stat_result((mode, number, device + 1, *rest))
+    rows: list[tuple[str, list[_Behind], dict[str, _Behind], str | None]] = [
+        ("one entry, its file named elsewhere too", ["file"], {"name": "file"}, "name"),
+        ("after another equal one", ["file"], {"Name": "another", "name": "file"}, "name"),
+        ("a directory beside a link", ["dir"], {"Name": "link", "name": "dir"}, "name"),
+        ("an entry gone since the listing", ["file"], {"left": gone, "name": "file"}, "name"),
+        ("a number of another device", ["file"], {"name": "file", "other": elsewhere}, "name"),
+        ("a link", ["dir"], {"name": "link"}, None),
+        ("another directory", ["dir"], {"name": "otherdir"}, None),
+        ("reached under other letters", ["dir"], {"name": "otherdir", "other": "dir"}, None),
+        ("a link beside other letters", ["dir"], {"name": "link", "other": "dir"}, None),
+        ("two names of one file", ["file"], {"name": "file", "other": "second"}, None),
+        ("two equal names of one file", ["file"], {"Name": "file", "name": "second"}, None),
+        ("two that read as one directory", ["dir"], {"name": "dir", "other": "dir"}, None),
+        ("an entry whose lookup fails", ["file"], {"name": "file", "other": broken}, None),
+        ("the name failing after the walk", ["file", broken], {"name": "file"}, None),
+        ("the name gone after the walk", ["file", gone], {"name": "file"}, None),
+        ("a link put at the name after the walk", ["dir", "link"], {"name": "link"}, None),
+    ]
+    for what, walked, held, want in rows:
+        found = box.during(walked, held, lambda: _locate(r, target))
+        assert found == (None if want is None else str(root / "box" / want)), what
+        if want is None:
+            wrote = box.during(walked, held, lambda: write_file_guarded(r, target, None, "x"))
+            assert wrote == _UNRESOLVABLE, f"{what}: the write"
+            read = box.during(walked, held, lambda: _read(r, target))
+            assert read == _READ_UNVERIFIABLE, f"{what}: the read"
+    assert _listing(root / "box") == [], "nothing was written"
+
+    # A name held exactly, or with no entry equal to it, is taken with no lookup more.
+    given: list[dict[str, _Behind]] = [{"name": broken, "NAME": "file"}, {"other": broken}]
+    for held in given:
+        assert box.during(["file"], held, lambda: _locate(r, target)) == target, f"as given: {held}"
+        assert box.lookups == ["NAME"], f"as given: {held}"
+
+
+@pytest.mark.skipif(_WINDOWS, reason="POSIX only")
+def test_spelling_a_name_of_a_root_the_one_entry_reached_is_taken_and_anything_else_is_unresolved(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A root is spelled by every folder from the volume root down. Its entry may have any
+    # letters: it is where the system goes. A root that is not resolved keeps the path as
+    # typed, and nothing under it is judged inside.
+    _, box = _boxed(tmp_path_factory, monkeypatch)
+    typed, broken = f"{box.box}/NAME", errno.EIO
+    realpath, listdir = os.path.realpath, os.listdir
+    monkeypatch.setattr(os.path, "realpath", lambda p, **kw: p if p == typed else realpath(p, **kw))
+    rows: list[tuple[str, dict[str, _Behind], str | None]] = [
+        ("beside a link equal only in letters", {"Name": "link", "name": "dir"}, "name"),
+        ("under other letters, a link", {"name": "link", "other": "dir"}, "other"),
+        ("under other letters, a directory", {"name": "otherdir", "other": "dir"}, "other"),
+        ("two that read as one directory", {"name": "dir", "other": "dir"}, None),
+        ("a link alone", {"name": "link"}, None),
+        ("another directory alone", {"name": "otherdir"}, None),
+        ("an entry whose lookup fails", {"name": "dir", "other": broken}, None),
+        ("held exactly", {"name": broken, "NAME": "dir"}, "NAME"),
+        ("no entry equal", {"other": broken}, "NAME"),
+    ]
+    for what, held, want in rows:
+        found = box.during(["dir"], held, lambda: guard_root(typed))
+        assert found == f"{box.box}/{want or 'NAME'}", what
+        assert (box.lookups == []) is (want == "NAME"), f"{what}: the names looked up"
+        own = Path(f"{box.box}/{want or 'NAME'}")
+        inside = box.during(["dir"], held, partial(resolved_within_root, typed, own))
+        assert inside is (want is not None), f"{what}: judged inside"
+
+    def unlistable(path: Any) -> list[str]:
+        if path == box.box:
+            raise PermissionError(errno.EACCES, "stood in", path)
+        return listdir(path)
+
+    monkeypatch.setattr(os, "listdir", unlistable)
+    assert box.during(["dir"], {"name": "dir"}, lambda: guard_root(typed)) == typed
+    assert not resolved_within_root(typed, Path(typed)), "a parent that cannot be listed"
+    assert box.lookups == [], "a parent that cannot be listed: the names looked up"
+
+
+def test_spelling_a_name_of_a_root_in_another_letter_case_gives_the_stored_one(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    root = _repo(tmp_path_factory)
+    (root / "Up" / "Layer").mkdir(parents=True)
+    if not (root / "uP").exists():
+        pytest.skip("needs a disk that ignores letter case")
+    held = guard_root(str(root / "uP" / "LAYER"))
+    assert held == str(root / "Up" / "Layer")
+    assert write_file_guarded(held, os.path.join(held, "x.md"), None, "x").ok
+    assert _listing(root / "Up" / "Layer") == ["x.md"]
+
+
+def test_spelling_a_name_a_link_out_of_the_root_equal_only_in_letters_is_never_written_or_read_through(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    # `docs` leads to a directory stored in decomposed form through its composed spelling;
+    # the entry equal to that spelling ignoring letter case leads out of the root.
+    root = _repo(tmp_path_factory)
+    away = _sentinel_dir(tmp_path_factory)
+    (root / "e\u0301").mkdir()
+    try:
+        os.symlink(away, root / "\u00c9", target_is_directory=True)
+        alike = stat.S_ISDIR(os.lstat(root / "\u00e9").st_mode)
+    except OSError:
+        alike = False
+    if not alike:
+        pytest.skip("needs a disk that tells letter case apart and Unicode forms alike")
+    os.symlink("\u00e9", root / "docs", target_is_directory=True)
+    r, fresh, sentinel = str(root), str(root / "docs" / "x.md"), str(root / "docs" / "sentinel.txt")
+    assert _locate(r, fresh) is None, "the location form"
+    assert write_file_guarded(r, fresh, None, "x") == _UNRESOLVABLE, "the plain write"
+    assert write_file_atomic_guarded(r, fresh, None, "x") == _UNRESOLVABLE, "the atomic write"
+    assert rm_guarded(r, str(root / "docs"), None) == _UNRESOLVABLE, "the clear"
+    assert _read(r, sentinel) == _READ_UNVERIFIABLE, "the verified read"
+    # As a root, the same path is the directory the system reaches.
+    held = guard_root(str(root / "docs"))
+    assert held == str(root / "e\u0301"), "the root"
+    assert write_file_guarded(held, os.path.join(held, "x.md"), None, "x").ok, "under the root"
+    assert _listing(root / "e\u0301") == ["x.md"], "under the root"
+    assert resolved_within_root(str(root / "docs"), Path(held, "x.md")), "its own spelling"
+    _assert_sentinel(away, "the link out of the root")

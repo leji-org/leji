@@ -327,6 +327,11 @@ def test_drive_path_viewer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
 
 
 def test_drive_path_init_adopt_and_agent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # The manifest schema refuses a path with a leading separator or a backslash, though not
+    # `C:/x`, and the command checks its edited manifest against it before it writes. The
+    # item under test is the path join, so that check is set aside.
+    monkeypatch.setattr("leji.init_cmd.check_agent_binding", lambda *_: None)
+
     def driver(root: Path, v: str) -> object:
         return add_agent(str(root), _with_machine(root, agentProfilesPath=v), None, "probe")
 
@@ -450,21 +455,23 @@ INCLUDED: dict[tuple[str, str], int] = {
     ("fsx.py", "walk_md"): 1,
     ("gitutil.py", "git_show_head"): 1,
     ("indexgen.py", "_content_hash"): 1,
+    ("indexgen.py", "_stored_index_bytes"): 1,
     ("indexgen.py", "check_index"): 2,
-    ("indexgen.py", "load_stored_index"): 1,
     ("indexgen.py", "write_index"): 1,
     ("init_cmd.py", "_archive_path"): 1,
     ("init_cmd.py", "_resolve_scaffold_path.free"): 1,
+    ("init_cmd.py", "_is_default_profile_path"): 2,
+    ("init_cmd.py", "_readable_file_stands"): 1,
     ("init_cmd.py", "add_agent"): 1,
     ("init_cmd.py", "adopt_layer"): 1,
     ("init_cmd.py", "boot_profile_ready"): 1,
     ("layer.py", "_collect_selectors"): 3,
+    ("layer.py", "_read_bound_profile"): 1,
     ("layer.py", "_scan_frontmatter_artifacts"): 1,
     ("layer.py", "entry_standing"): 1,
     ("layer.py", "read_json_artifact"): 1,
     ("layer.py", "scan_categories"): 1,
     ("layer.py", "scan_decision_records"): 1,
-    ("layer.py", "scan_profile_set_with"): 1,
     ("layout.py", "role_abs"): 1,
     ("mounts.py", "_join"): 1,
     ("serve_cmd.py", "serve_viewer"): 1,
@@ -563,9 +570,16 @@ EXCLUDED: dict[tuple[str, str, str], str] = {
     ("init_cmd.py", "ensure_local_hook", "hooks_dir.parent / 'pre-commit'"): _CONSTANT,
     ("init_cmd.py", "ensure_local_hook", "hooks_dir / 'pre-commit'"): _CONSTANT,
     ("init_cmd.py", "ensure_local_hook", "Path(guard_root_abs) / rel"): _UNDER,
+    ("init_cmd.py", "_missing_below", "os.path.join(folder, name)"): _UNDER,
+    ("init_cmd.py", "_refused_as_written", "os.path.join(root_real, *names[:i + 1])"): _UNDER,
+    ("init_cmd.py", "_assert_index_apart.document", "os.path.join(root_real, '')"): _CONSTANT,
+    ("init_cmd.py", "_handed_text", "Path(root_real) / target.relative_to(root_abs)"): _UNDER,
+    ("init_cmd.py", "_runs_own_checks", "hook_abs.parent / '_' / 'pre-commit'"): _CONSTANT,
+    ("init_cmd.py", "_runs_own_checks", "hook_abs.parent / '_'"): _CONSTANT,
     ("init_cmd.py", "ensure_ci_workflow.whole_file", "Path(root_real) / rel"): _CONSTANT,
     ("init_cmd.py", "ensure_ci_workflow", "Path(root_real) / GITLAB_CI_PATH"): _CONSTANT,
     ("init_cmd.py", "add_agent", "Path(root_real) / 'leji.json'"): _CONSTANT,
+    ("init_cmd.py", "assert_manifest_utf8", "Path(root_real) / 'leji.json'"): _CONSTANT,
     ("init_cmd.py", "init_layer", "root / 'leji.json'"): _CONSTANT,
     ("init_cmd.py", "init_layer", "root / PORTABLE_ADAPTER"): _CONSTANT,
     ("init_cmd.py", "init_layer", "root / rel"): _CONSTANT,
@@ -604,6 +618,8 @@ EXCLUDED: dict[tuple[str, str, str], str] = {
     ("localcli.py", "_installed_version", "os.path.join(candidate, 'METADATA')"): _CONSTANT,
     ("localcli.py", "_installed_console_script", "Path(env_dir) / parts[0] / parts[1]"): _CONSTANT,
     ("localcli.py", "_installed_console_script", "Path(env_dir) / parts[0]"): _CONSTANT,
+    ("manifest.py", "linked_manifest_refusal", "os.path.join(root, MANIFEST_FILENAME)"): _CONSTANT,
+    ("manifest.py", "linked_manifest_refusal", "os.path.join(root, LEJI_DIR)"): _CONSTANT,
     ("manifest.py", "load_manifest", "root_abs / MANIFEST_FILENAME"): _CONSTANT,
     (
         "mounts.py",

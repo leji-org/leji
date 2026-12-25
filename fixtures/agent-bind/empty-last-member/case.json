@@ -1,0 +1,6 @@
+{
+  "note": "an empty map as the last top-level member",
+  "name": "reviewer",
+  "profile": "docs/agents/reviewer.md",
+  "outcome": "bound"
+}

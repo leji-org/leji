@@ -1,5 +1,226 @@
 # Changelog
 
+## 1.5.4 · 2026-12-26
+
+### Changed
+
+- **Conformance, validate and freshness read the whole profile set**: every profile under
+  `machine.agentProfilesPath` and every file the `agents` map names. `leji conformance`
+  counts a core profile bound from elsewhere, and `leji validate` no longer reports
+  `profile-required` when the only valid profiles are bound from elsewhere. A bound file in
+  the profiles directory that the directory scan skips, a link or a README, is read the same
+  way, so `leji validate` now reports one that is not a valid profile. Two other results
+  change. **In the Python and Go CLIs, a context layer that claims `governed` and has no
+  valid profile with `role: core` no longer verifies as `governed`**, as already in the Node
+  CLI: it verifies as `indexed` when its other items pass, and `leji conformance` exits 1.
+  **`leji freshness` reports a passed horizon on a profile bound outside the profiles
+  directory**: such a context layer may see new `freshness-expired` warnings, which
+  `leji freshness --strict` turns into errors. In the Python CLI, `leji validate` and
+  `leji conformance` now report a profile bound outside the profiles directory whose path is
+  too long for the file system, as in Node and Go; before, they stopped with exit 2 and no
+  report. Requested in #40.
+- **`leji init` starts with topic pages.** A new context layer has five index pages named for
+  topics, fewer where you leave categories out at the questions of `leji init`: 📦 Product (💼
+  Business in solo mode), 🔧 Engineering, 🗂️ Work, 🛡️ Guardrails and 🧭 Decisions, each assigned
+  to its category in `leji.json`. `leji adopt` writes the same pages. Enter at the practice or
+  the governance question of `leji init` now means yes; before, it meant no. Where a plain
+  folder `docs/governance/` already exists, its documents join the context layer when you
+  press Enter or answer yes at the governance question, and when `leji adopt` imports an
+  entrypoint, as before. With `leji init --yes`, or where `leji adopt` imports nothing, the
+  folder is left out of the index, no Guardrails page is written, and one line says so. Where
+  a link, a file or a folder in another letter case, such as `docs/Governance/`, stands there
+  instead and there is an entrypoint to import, the `leji adopt` that would create the context
+  layer now ends before it writes. Existing context layers are not changed. Requested in #37.
+- **`leji init` and `leji adopt` leave your existing folders and files alone.** They still add
+  the line `.leji/` to `.gitignore`, and `--wire-adapters` still converts entrypoints and
+  updates the context layer's own `leji.json` and generated index. They now choose the names
+  they place under the context root against what stands there, letter case ignored for all but
+  the boot profile's name. An existing folder with a topic's name (`product/`, or `business/`
+  in solo mode, `engineering/`, `work/` or `decisions/`) is left out of the context layer's
+  index, though `leji export` still publishes its pages as before, and the first free name of
+  `leji-<topic>/`, `<topic>-2/` and so on is used. For a topic the new context layer has, one
+  line says so, and how to include the folder. A command that cannot tell what stands at those
+  names ends before it writes. Where a page's name is taken by a folder, or by a link that is
+  broken or leads outside the repository, the command and its `--dry-run` now report it in
+  most cases before anything is written; before, the command stopped partway. `leji init` no
+  longer declares an existing page under `docs/context/`, or overwrites an existing
+  `docs/context-index.json`. A context layer whose records are not in `decisions/` under its
+  context root declares `machine.decisionRecordsPath`. `leji init` still keeps a boot profile
+  that stands, and the onboarding brief now says it is the team's. The description you give is
+  written as typed, and where the system category is declined the boot profile no longer names
+  `invariants.md`. In the Python and Go CLIs, a byte order mark at the start of an entrypoint
+  no longer counts as its text, as already in the Node CLI: one that holds only `leji`'s
+  redirect after it, or nothing, is not imported. Requested in #41.
+- **`leji init` uses the folder that is there.** Where the repository has a `Docs/` folder and
+  no `docs/`, the context layer goes under `Docs/`, as with `leji adopt`. It stays under
+  `docs/` where a known entrypoint names `docs/boot-profile.md` and does not name
+  `Docs/boot-profile.md`; one that leads to a file in `.leji/` does not count. The same holds
+  for a context root you name, where it is a single folder. `.leji` and `.git` are never
+  respelled. Requested in #41.
+- **`leji init` and `leji adopt` write a new onboarding brief where one is left from an
+  earlier run,** as `.leji/work/onboarding-brief-2.md` or the next free number, and point the
+  agent to it. One line names both. A name that a broken entrypoint link leads to is not used.
+  A run ends before it writes where the earlier brief shares its file with one that `leji`
+  edits, or where that cannot be told. The onboarding guard is not written over a brief.
+  Before, the agent was given the earlier one, or the command stopped after it had written
+  `leji.json`. Requested in #41.
+- **The viewer's overview map and page label name a category as the sidebar does.** A category
+  whose index pages show one label in the sidebar has that label in the map and at the top of
+  its pages, its emoji included: an index page titled `# 📦 Product` gives `📦 Product · 3 docs`
+  and `📦 Product`. A category with several labels keeps its fixed name, such as `📖 Domain`,
+  and so does one with an entry in `viewer.categoryEmojis`, an empty one included. The map
+  leaves out brackets, backticks and `|`, which a diagram cannot hold, and shows the fixed
+  name where nothing else is left of a title, or only one `?`. Two limits: the page label
+  shows a title's Markdown marks as typed, and one very long word with no break shrinks the
+  map. The sidebar itself is unchanged. After the update, and after you change such a title,
+  start `leji view` again, and run `leji export` again for a site you host. Requested in #42.
+- **The viewer's page label stays on one line, clear of the heading when text is enlarged.** A
+  title too long for it ends in an ellipsis. With an emoji in the title, the label can still
+  touch the space around the heading on a narrow screen. Requested in #42.
+- **Dependencies refreshed**, as `docs/decisions/0008-dependency-pinning-and-refresh.md`
+  requires: `@modelcontextprotocol/sdk` to 1.32.3 in `@leji-org/mcp`; `regexp2` to v1.12.0,
+  `jsonschema/v6` to v6.0.3 and `golang.org/x/text` to v0.45.0 in the Go SDK; `ruff` to 0.17.8
+  and `mypy` to 2.5.0 in the Python package's `dev` extra. The MCP server now stops checking a
+  list in a malformed request once it has found ten faults there, so its error can name fewer of
+  them; the error code and its form are the same. For a `roles` list in `leji.json` that holds
+  both `"1"` and `1`, the Go CLI no longer reports a duplicate beside the wrong type; the three
+  CLIs now agree.
+
+### Fixed
+
+- **A command stops when it cannot tell which file or folder a path means.** On some disks,
+  `leji` could take another entry of the same folder for the one a path below the root named.
+  It now stops before it writes or reads there. If that stops a path of your own, spell its
+  names as the folder holds them. For the root itself, `leji` uses the folder its path opens.
+  Affected: the Node CLI 1.5.3, and the Python and Go CLIs 1.4.0 to 1.5.3.
+- **On Windows, a name that ends in a dot or a space is refused, and letter case is read as
+  the folder reads it.** A command asked for such a path now stops, and `leji export` leaves
+  such a page out. In a folder set to tell letter case apart, a file that is not there is now
+  created under its own name, and one whose name differs only in letter case keeps its
+  content; where two or more such names stand already, the command stops. Affected: the three
+  SDKs, through 1.5.3 for a name that ends in a dot or a space, and 1.5.3 alone for letter
+  case.
+- **`.leji/` is recognized under another spelling.** A command now checks whether the disk
+  takes another spelling for `leji`'s private folder. If it does, the command refuses to write
+  or clear there, and the viewer and the export leave the folder out. If a command refuses for
+  this reason, rename the folder to `.leji`. On a disk that tells the two names apart, a
+  folder of your own such as `.LEJI/` works as before, but `leji` no longer creates one
+  itself. Affected: the three SDKs through 1.5.3.
+- **What `leji` publishes no longer names documents in its private folder.** Everything under
+  `.leji/` but `.leji/viewer/` is private, and its files were never served or exported.
+  Details of such a document, such as its title, could still reach the index, the viewer and
+  the export. They are now left out. `leji index` reports what it leaves out with the warning
+  `index-entry-missing`, and an export stops with exit 2, before it clears anything, when the
+  stored index it would copy still holds such an entry. **After the update, run `leji index`,
+  remove `.leji/viewer` once, and export again**: pages an earlier release generated stay on
+  your machine until then. An index you committed, or an export you host, keeps what it holds
+  until you replace it, so look through both for titles and summaries you did not mean to
+  publish. If you removed or changed such an entry, or what it leads to, before the update, an
+  old summary or id can still pass to a page of your own: write `id` and `summary` in that
+  page's frontmatter, or remove the stored index before you run `leji index`. A document of
+  your own can get a new id or summary in this step; to keep the old ones, write them in its
+  frontmatter. To publish a document that is under `.leji/`, move it out. Affected: the three
+  SDKs through 1.5.3.
+- **`leji.json` is not read from `leji`'s private folder.** Every command that reads
+  `leji.json` now stops and writes nothing where it leads there, as it does where it leads out
+  of the repository. The error is `leji.json leads into leji's private folder`, or, where a
+  failed read leaves that unknown, `the place of leji.json could not be checked`; `leji adopt`
+  answers in its own words. The Node and Python CLIs also do not hand such a repository to the
+  `leji` installed in it. **If you see this error, put a `leji.json` that may be published in
+  its place, run `leji index`, and export again.** What was published before stays until you
+  replace it: check `overview.md` in your context root too, which no command rewrites. Update
+  a `leji` installed in the repository as well. A `leji.json` that is a file, or a link to
+  another file of the repository, works as before. Affected: the three SDKs through 1.5.3.
+- **`leji export` checks its output folder more closely before it clears it.** It refuses a
+  folder that is your context root, holds it or is inside it, however the path is written, for
+  `--out` and for a `.leji/dist` that is a link, and checks again just before it clears. It is
+  also stricter about which folder it takes for an earlier export, and refuses one it cannot
+  read. If your `.leji/dist` is a link and is now refused, remove the link, or pass `--out`
+  with a folder outside the context root. Where the context root is the whole repository there
+  is no such folder: remove the link, leave out `--out`, and the export writes to `.leji/dist`
+  itself, as before. When only the last check refuses, the output folder is left as it was in
+  most cases, but the viewer in `.leji/viewer/` has been generated again, with `overview.md`
+  if the context layer had none. Affected: the three SDKs through 1.5.3; for the folder that
+  cannot be read, the Python CLI only on Python 3.14 and later.
+- **`leji viewer` generates its files only in its own folder, `.leji/viewer/`.** As before, it
+  also adds `.leji/.gitignore`, and `overview.md` in your context root, where there is none.
+  The viewer and the export, which generates it first, now stop with an error where that
+  folder, or a file they write in it, leads to another place, and write nothing there. If you
+  see this error, remove the link. The first check comes before anything is written; where a
+  single file leads elsewhere, the rest of the viewer is generated, but the command still
+  fails. Affected: the three SDKs from 1.2.0 to 1.5.3.
+- **`leji adopt --wire-adapters` no longer replaces your document when an entrypoint links to
+  it.** An entrypoint, such as `CLAUDE.md`, that is a link to a document of your own, or is
+  reached through one, is now not converted, and the run does not add it to `vendorAdapters`;
+  one already listed there stays. Unless the document is already the redirect, one line, under
+  `--dry-run` too but not with `--json`, names it and says how to wire the entrypoint. Where
+  the document does not name the boot profile, the closing text says the context layer is not
+  yet core-conformant. A link to another entrypoint, a known one or one `leji.json` lists in
+  `vendorAdapters`, is converted as before, and so is every entrypoint reached through no
+  link. In some other cases where a run would replace such a document, or cannot tell whether
+  it would, it now stops with an error. If an earlier release replaced a document of yours,
+  look for its text under `governance/` in your context root and in your git history. In a
+  repository that already has a context layer, a `leji.json` that cannot be edited in place
+  ends the run where an entrypoint would be left with that line, as where one is converted.
+  `leji adopt --wire-adapters` no longer says `originals untouched` of the entrypoints it
+  converted. Affected: the three SDKs through 1.5.3.
+- **The Node CLI keeps the text of an entrypoint that is not UTF-8.** `leji adopt` archived
+  such an entrypoint with a replacement character (U+FFFD) where it could not read a byte, so
+  those characters were lost once `--wire-adapters` replaced the entrypoint. The archive now
+  holds the entrypoint's own bytes, as already in the Go CLI. The Python CLI stops on such a
+  file with exit 2, as before. Affected: the Node CLI through 1.5.3.
+- **`leji agent` binds the agent whatever the layout of `agents`.** An empty `agents`
+  (`{}`), or one with an entry on the line of its opening brace, got the binding outside the
+  map or in a second `agents` member, so the command printed `Bound agent` over a
+  `leji.json` that did not parse, failed the schema, or did not hold the binding. The edit now
+  finds the member itself, so a minified manifest binds too, and nothing is written unless
+  the new manifest parses, passes the schema and reads the binding. **A manifest that repeats
+  `agents` and otherwise loads is now refused with exit 2**, also where the last one already
+  holds the binding: `"agents" appears more than once; keep one and run leji agent again`.
+  Affected: the three SDKs through 1.5.3.
+- **`leji agent` writes no second profile for a name `leji.json` binds to another file.** It
+  wrote one at the default path and said there was nothing to do, and `leji validate` then
+  failed on the repeated profile id. The command now names the bound file and writes
+  nothing. **Where no readable file stands at the bound path, it exits 2**, and nothing is
+  written. A name bound to the default path still gets its missing profile. Affected: the
+  three SDKs through 1.5.3.
+- **`leji agent` refuses a `leji.json` that is not valid UTF-8**, with exit 2 and nothing
+  written: `leji.json is not valid UTF-8; nothing was written`. The Node CLI wrote the file
+  back with the byte replaced, and the Go CLI edited a file it could not fully read.
+  Affected: the Node and Go SDKs through 1.5.3; the Python CLI stopped with its own message.
+- **`leji doctor`, `leji start`, `leji init` and `leji adopt` no longer wait on a host that
+  does not answer.** A host's own registration query (`claude mcp get leji`, `codex mcp get
+  leji`) had no time limit, so a host that never answered held the command. The query now has
+  10 seconds. A host that does not answer is reported as such, never as unregistered: the MCP
+  row reads `claude mcp get leji did not answer within 10 s`, with status `unresolved` and no
+  fix, and `leji doctor` then exits 1. Where another host registers the server, or, for Claude
+  Code, a `.mcp.json` at the repository root does, the row stays `ok` and also names the host
+  that did not answer. `leji init` and `leji adopt` print the same line and skip the
+  registration offer.
+- **`leji ci` asks for a Go version that can install leji.** The job written for a Go project
+  asked for Go 1.24, and the leji module needs Go 1.26.6 since 1.4.1 and Go 1.26.12 since
+  1.5.3. The GitLab and CircleCI images, and `actions/setup-go@v7` in the GitHub job since
+  1.5.2, keep Go from downloading a newer version, so a job that installs leji 1.4.1 or later
+  failed. The three jobs now ask for the current stable Go: `go-version: 'stable'` on GitHub,
+  the `golang:1` image on GitLab and CircleCI. **A Go project runs `leji ci` again**, with
+  its `--provider`, to refresh the file; a GitHub or CircleCI file you edited is left alone,
+  with the job printed to add by hand. A project on a pre-release Go, or whose runner keeps an
+  old copy of the image, sets its own version. The Azure job is unchanged. Affected: the
+  GitHub job written by 1.5.2 and 1.5.3, and the GitLab and CircleCI jobs written by 1.4.0 to
+  1.5.3.
+- **`leji init --dir` and `leji adopt --dir` name the owner from the repository they set
+  up.** The three CLIs read `user.name` and `user.email` from the repository the command ran
+  in, so a context layer made from another repository could name the wrong owner in
+  `leji.json`, the core agent profile and the first decision record. A directory that does
+  not exist yet takes the identity of the repository it will be in. Outside any repository
+  the global git identity is still used.
+- **`leji ci --hooks` adds no second block** to a pre-commit that already runs
+  `leji validate` and `leji index --check` from its own lines: the hook is left as it is
+  (`--json`: `unchanged`, `managed` `none`, `reason` `runs-checks`), and `leji doctor` and
+  `leji start` read it as ready. Before, both checks could run twice on a commit. The rule
+  compares exact commands, in the three SDKs; `leji ci --help` states it. On Windows, a
+  second run no longer reports an unchanged hook as `updated`. Requested in #36.
+
 ## 1.5.3 · 2026-12-18
 
 ### Added

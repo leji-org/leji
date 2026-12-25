@@ -17,7 +17,7 @@ const strings = translationStrings('vi');
 
 const scaffoldCode = `leji adopt --dry-run       # kế hoạch ghi của phần khung; chưa ghi gì
 leji adopt                 # kho mã nguồn hiện có: dựng khung quanh nội dung đang có
-leji init                  # kho mã nguồn mới: dựng leji.json, boot profile, mầm danh mục và quyết định đầu tiên
+leji init                  # kho mã nguồn mới: dựng leji.json, boot profile, các trang theo chủ đề và quyết định đầu tiên
 leji adopt --wire-adapters # hoàn tất áp dụng trên điểm vào của nhà cung cấp (CLAUDE.md, AGENTS.md)`;
 
 const startCode = `leji start                                  # phát hiện host rồi mở trong lớp ngữ cảnh
@@ -63,9 +63,8 @@ leji viewer build      # xuất thư mục tĩnh độc lập để host nội b
          <code>owners</code> lấy từ một danh tính git có sẵn.
       </li>
       <li>
-         Một boot profile, các index danh mục, một brief onboarding, và một bản ghi quyết định đầu tiên hoàn chỉnh với <code
-            >status: accepted</code
-         >.
+         Một boot profile, các trang theo chủ đề, một brief onboarding, và một bản ghi quyết định đầu tiên hoàn chỉnh
+         với <code>status: accepted</code>.
       </li>
       <li>Một con trỏ <code>AGENTS.md</code> khi chưa có tệp nào như vậy.</li>
    </ul>
@@ -87,10 +86,42 @@ leji viewer build      # xuất thư mục tĩnh độc lập để host nội b
 
    <h2><span class="step-num">02</span>Biến nó thành của bạn</h2>
    <p>
-      Trước hết, hãy phân loại những tài liệu hiện có. Mỗi tệp index tạo sẵn chọn nguyên thư mục danh mục của nó, nên
-      bất cứ thứ gì đã nằm sẵn trong đó đều được quản trị ngay khi bản dựng khung xuất hiện; những gì bạn viết ở nơi
-      khác thì vẫn nằm ngoài lớp ngữ cảnh cho tới khi có người liệt kê chúng vào. Hãy đưa brief onboarding cho agent của
-      bạn rồi phê duyệt cách ánh xạ mà nó đề xuất, hoặc tự tay sửa các tệp index.
+      Trước hết, hãy phân loại những tài liệu hiện có. Danh mục dùng để phân loại, còn trang theo chủ đề dùng để sắp
+      xếp: danh mục cho biết tài liệu dùng để làm gì, còn trang theo chủ đề là một tệp index liệt kê các tài liệu của
+      một chủ đề. Một lớp ngữ cảnh mới bắt đầu với một trang theo chủ đề cho mỗi danh mục mà nó có: Product (Business ở
+      chế độ <code>solo</code>) cho <code>domain</code>, Engineering cho <code>system</code>, Work cho <code
+         >practice</code
+      >, Guardrails cho <code>governance</code>, và Decisions cho <code>decisions</code>. Khi trả lời các câu hỏi của <code
+         >leji init</code
+      >, bạn có thể bỏ bớt một số danh mục.
+   </p>
+   <p>
+      Hãy thêm trang khi xuất hiện chủ đề mới và liệt kê từng trang trong <code>indexes</code> của danh mục tương ứng trong{
+         ' '
+      }
+      <code>leji.json</code>. Một chủ đề thuộc nhiều danh mục thì có một trang cho mỗi danh mục: ví dụ, <code
+         >engineering.md</code
+      > cho <code>system</code> bên cạnh <code>engineering-practice.md</code> cho <code>practice</code>. Trang theo chủ
+      đề không phải là <code>topics</code> của một mount, vốn dùng để định tuyến một tác vụ tới một lớp ngữ cảnh ngang hàng.
+   </p>
+   <p>
+      Những gì bạn đã viết từ trước vẫn nằm ngoài index của lớp ngữ cảnh cho tới khi có người liệt kê chúng vào, kể cả
+      khi chúng nằm trong một thư mục trùng tên với một chủ đề. Dù vậy, <code>leji export</code> vẫn xuất bản các trang đó.
+      Nếu <code>docs/engineering/</code> đã có sẵn và lớp ngữ cảnh có danh mục <code>system</code>, bản dựng khung sẽ
+      dùng{' '}
+      <code>docs/leji-engineering/</code>, hoặc tên còn trống tiếp theo, và in ra cách đưa thư mục của bạn vào.
+   </p>
+   <p>
+      <code>docs/governance/</code> là ngoại lệ, vì <code>leji adopt</code> đặt các điểm vào được nhập ở đó. Nếu đó là một
+      thư mục thông thường đã có sẵn, các tài liệu trong đó sẽ thuộc lớp ngữ cảnh khi <code>leji adopt</code> nhập một điểm
+      vào, hoặc khi bạn nhấn Enter hay trả lời có ở câu hỏi về quản trị của <code>leji init</code>. Trong các trường hợp
+      khác, thư mục này vẫn nằm ngoài index và không có trang Guardrails nào được ghi. Nếu ở đó lại là một liên kết, một
+      tệp, hoặc một thư mục có tên chỉ khác ở chữ hoa, chữ thường, như <code>docs/Governance/</code>, và có điểm vào cần
+      nhập, thì lần chạy <code>leji adopt</code> để tạo lớp ngữ cảnh sẽ dừng trước khi ghi.
+   </p>
+   <p>
+      Hãy đưa brief onboarding cho agent của bạn rồi phê duyệt cách ánh xạ mà nó đề xuất, hoặc tự tay sửa các trang theo
+      chủ đề.
    </p>
    <p>
       Không cần di chuyển bất kỳ tệp nào. Mỗi danh mục ánh xạ tới các tệp index đã được biên tập, và mỗi mục trong đó
@@ -100,7 +131,11 @@ leji viewer build      # xuất thư mục tĩnh độc lập để host nội b
    <p>
       Hãy đưa cả lịch sử quyết định vào lớp ngữ cảnh. Thư mục ADR hiện có có thể dùng nguyên trạng khi các bản ghi mang
       đủ phần frontmatter mà <a href="/vi/schemas/decision-record/">schema bản ghi quyết định</a> đòi hỏi; bản dựng khung
-      thì đã viết sẵn <code>&lt;rootPath&gt;/decisions/0001-adopt-leji.md</code> làm bản ghi đầu tiên.
+      thì đã viết sẵn <code>0001-adopt-leji.md</code> làm bản ghi đầu tiên, trong <code
+         >&lt;rootPath&gt;/decisions/</code
+      > hoặc trong thư mục mà <code>machine.decisionRecordsPath</code> chỉ ra trong <code>leji.json</code>. Nếu một
+      trong các bản ghi của bạn đã mang số 1, hãy đặt số khác cho một trong hai bản ghi: <code>leji validate</code> chỉ chấp
+      nhận mỗi số một lần.
    </p>
    <p>
       Tiếp theo, hãy nối phần khám phá. Việc áp dụng lên một tệp <code>CLAUDE.md</code>, <code>GEMINI.md</code>,{' '}
@@ -116,7 +151,10 @@ leji viewer build      # xuất thư mục tĩnh độc lập để host nội b
          >Read ./&lt;bootProfilePath&gt; first. It is the canonical context entrypoint for this repository. If this
          conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before
          any other step.</code
-      > Sau đó phép kiểm sẽ qua được ở mức <code>core</code>.
+      > Sau đó phép kiểm sẽ qua được ở mức <code>core</code>. Leji không chuyển đổi một điểm vào mà nó nhận biết khi
+      điểm vào đó dẫn qua một liên kết tới một tệp không phải là điểm vào của agent; lần chạy kết thúc không có lỗi sẽ
+      cho biết cách nối nó, trừ khi tệp đó đã là dòng chuyển hướng của chính Leji. Nếu một điểm vào mà Leji nhận biết
+      không phải là văn bản UTF-8, CLI Python dừng lại với một lỗi và không thay đổi gì.
    </p>
    <p>
       <code>AGENTS.md</code> là adapter dùng chung được, nhiều host đọc được nó một cách tự nhiên. <code>init</code> và <code
@@ -134,8 +172,9 @@ leji viewer build      # xuất thư mục tĩnh độc lập để host nội b
       >, tạo các index, rồi dùng{' '}
       <a href="https://github.com/leji-org/leji/blob/main/templates/decision-record.md" target="_blank" rel="noopener"
          ><code>templates/decision-record.md</code></a
-      >. Hãy bỏ hết mọi nội dung mẫu mà <code>leji validate</code> nêu tên trước khi tuyên bố mức <code>core</code>; và
-      bỏ đi những mục <code>agents</code> hay những danh mục không cần tới.
+      >. Hãy bỏ hết mọi nội dung mẫu mà <code>leji validate --content</code> nêu tên trước khi tuyên bố mức <code
+         >core</code
+      >; và bỏ đi những mục <code>agents</code> hay những danh mục không cần tới.
    </p>
 
    <span id="put-it-to-work"></span>

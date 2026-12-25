@@ -1,0 +1,15 @@
+{
+  "validate": {
+    "exit": 0,
+    "findings": []
+  },
+  "conformance": {
+    "exit": 1,
+    "claimedLevel": "governed",
+    "verifiedLevel": "indexed"
+  },
+  "indexCheck": {
+    "exit": 0,
+    "stale": false
+  }
+}

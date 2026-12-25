@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "leji"
-version = "1.5.3"
+version = "1.5.4"
 description = "Reference SDK and CLI for Leji, the open specification for the shared context layer of AI-native teams: validate, index, changelog, freshness, conformance, status, route, badge, federation mounts, viewer, view, export, init, adopt, detect, start, doctor, ci, and agent."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,8 +34,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest==9.2.0",
-    "ruff==0.17.7",
-    "mypy==2.4.1",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
     "coverage==7.16.2",
     "build==1.6.1",
 ]

@@ -6,6 +6,7 @@ package manifest
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/leji-org/leji/packages/sdk-go/internal/findings"
 	"github.com/leji-org/leji/packages/sdk-go/internal/fsx"
+	"github.com/leji-org/leji/packages/sdk-go/internal/layout"
 	"github.com/leji-org/leji/packages/sdk-go/internal/schemas"
 )
 
@@ -186,15 +188,73 @@ type Load struct {
 
 var lineRe = regexp.MustCompile(`^\d+\.\d+$`)
 
+// lstat and isDir are replaced only by a test that plants a lookup that fails.
+var (
+	lstat = os.Lstat
+	isDir = fsx.IsDir
+)
+
+// linkedManifestRefusal is why the leji.json of root may not be read, or "" when it may: it
+// is a link, and the file it leads to, all links followed, is in leji's private folder, or
+// its place could not be checked. Every field of the manifest can reach a page leji
+// publishes, so nothing of such a file is taken. A leji.json that is no link is never asked
+// where it is. root is the root as the containment walk is handed it, so a link that names
+// the root by that spelling is followed here as it is there. A link that leaves the root has
+// no place here either: the caller has its own answer for it and asks first.
+func linkedManifestRefusal(root string) string {
+	const unchecked = "the place of " + Filename + " could not be checked"
+	entry, err := lstat(filepath.Join(root, Filename))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		return unchecked
+	}
+	// A junction is a link too, as the walk reads one: Windows gives it as irregular.
+	if entry.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+		return ""
+	}
+	// The answer does not say that a lookup of `.leji` failed under it, so `.leji` is looked
+	// up before the question and after it, and must answer both times.
+	lejiDir := filepath.Join(root, layout.LejiDir)
+	_, before := lstat(lejiDir)
+	private, placed := fsx.PrivatePlace(root, Filename)
+	_, after := lstat(lejiDir)
+	for _, err := range []error{before, after} {
+		if err != nil && !os.IsNotExist(err) {
+			return unchecked
+		}
+	}
+	if !placed {
+		return unchecked
+	}
+	if private {
+		return Filename + " leads into leji's private folder"
+	}
+	return ""
+}
+
 // LoadManifest reads and structurally validates leji.json at root.
 func LoadManifest(root string) Load {
+	// One spelling for every question and for the read.
+	root = filepath.Clean(root)
 	abs := filepath.Join(root, Filename)
 	// Containment first, so a leji.json linked out of the tree is the escape even when
 	// its target is missing. Only over a root that is a directory: containment fails
 	// closed on a root it cannot resolve, and nothing stands in a root that is not one.
-	if fsx.IsDir(root) && !fsx.ResolvedWithinRoot(root, abs) {
+	standing := isDir(root)
+	if standing && !fsx.ResolvedWithinRoot(root, abs) {
 		return Load{Manifest: nil, Findings: []findings.Finding{
 			findings.New("manifest-parse", findings.Error, Filename+" resolves outside the layer root", Filename),
+		}}
+	}
+	// Before the file is asked for, so a link into the private folder reads the same
+	// whether or not its target stands. It is asked whatever the root was read as, and a
+	// refusal is dropped only where the root is twice no directory: one failed lookup of the
+	// root never lets such a link through.
+	if refusal := linkedManifestRefusal(root); refusal != "" && (standing || isDir(root)) {
+		return Load{Manifest: nil, Findings: []findings.Finding{
+			findings.New("manifest-parse", findings.Error, refusal, Filename),
 		}}
 	}
 	if !fsx.IsFile(abs) {
@@ -216,6 +276,13 @@ func LoadManifest(root string) Load {
 			findings.New("manifest-parse", findings.Error, "invalid JSON: "+err.Error(), Filename),
 		}}
 	}
+	return LoadManifestText(text)
+}
+
+// LoadManifestText is the judgment LoadManifest makes over the text of leji.json once it
+// is read: JSON parse, declared spec line, manifest schema. For a caller that already
+// holds the text.
+func LoadManifestText(text string) Load {
 	var data any
 	if err := json.Unmarshal([]byte(text), &data); err != nil {
 		return Load{Manifest: nil, Findings: []findings.Finding{
@@ -574,56 +641,74 @@ func (m *Manifest) MappedCategories() []string {
 // In-place manifest text edits: `leji agent` and similar edit the raw manifest
 // text rather than parse + re-serialize, to preserve the user's field order,
 // formatting, and unmodeled keys, and because it is the only way the three SDKs
-// produce byte-identical output (Go alphabetizes map keys). The edits assume the
-// canonical two-space layout and use `owners` (required) as the anchor for
-// inserting a new top-level key in schema position.
-
-// insertAfterMarkerLine inserts line (already indented) as the first member after
-// the line opening marker (e.g. `"agents": {`). Prepending sidesteps fixing up the
-// previous last member's trailing comma.
-func insertAfterMarkerLine(text, marker, line string) (string, error) {
-	at := strings.Index(text, marker)
-	if at < 0 {
-		return "", fmt.Errorf("leji.json: cannot locate %q to anchor the edit", marker)
-	}
-	nl := strings.Index(text[at:], "\n")
-	if nl < 0 {
-		return "", fmt.Errorf("leji.json: malformed %q block", marker)
-	}
-	nl += at
-	return text[:nl+1] + line + "\n" + text[nl+1:], nil
-}
-
-// insertBeforeOwners inserts a multi-line top-level block immediately before the
-// `owners` key, so a newly created `agents` key lands in schema position.
-func insertBeforeOwners(text string, lines []string) (string, error) {
-	anchor := "\n  \"owners\":"
-	at := strings.Index(text, anchor)
-	if at < 0 {
-		return "", fmt.Errorf("leji.json: cannot locate the \"owners\" key to anchor the edit")
-	}
-	return text[:at+1] + strings.Join(lines, "\n") + "\n" + text[at+1:], nil
-}
+// produce byte-identical output (Go alphabetizes map keys). The manifest schema
+// fixes no layout, so the edits find their place with the member scanner in
+// pinspan.go, never by matching lines. A new `agents` key goes in schema position,
+// before `owners` (required).
 
 // BindAgentInManifestText binds a named agent to its profile path in the `agents`
-// map, creating it (before `owners`) when absent. Idempotent.
+// map, creating it (before `owners`) when absent, filling an empty one, and
+// otherwise prepending the entry. Idempotent: an already-bound name leaves the text
+// untouched. A manifest that repeats `agents` is refused: every parser keeps the last
+// one, so an entry in another binds nothing.
 func BindAgentInManifestText(text, name, profileRel string) (string, bool, error) {
-	var parsed struct {
-		Agents map[string]json.RawMessage `json:"agents"`
-	}
-	if err := json.Unmarshal([]byte(LastMemberText(text)), &parsed); err != nil {
+	// Parsed first: the scanner reads past a trailing comma, so a text that is not JSON
+	// could otherwise read as already bound.
+	var parsed any
+	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
 		return "", false, err
 	}
-	if parsed.Agents != nil {
-		if _, ok := parsed.Agents[name]; ok {
-			return text, false, nil
+	root, _, err := jsonMembers(text, 0)
+	if err != nil {
+		return "", false, err
+	}
+	var agents, owners *jsonMember
+	for i := range root {
+		switch m := &root[i]; {
+		case m.key == "agents" && agents != nil:
+			return "", false, fmt.Errorf("%s: \"agents\" appears more than once; keep one and run leji agent again", Filename)
+		case m.key == "agents":
+			agents = m
+		case m.key == "owners" && owners == nil:
+			owners = m
 		}
 	}
 	entry := quoteJSONString(name) + ": " + quoteJSONString(profileRel)
-	if parsed.Agents == nil {
-		out, err := insertBeforeOwners(text, []string{"  \"agents\": {", "    " + entry, "  },"})
-		return out, true, err
+	newMap := "{\n    " + entry + "\n  }"
+	if agents == nil {
+		if owners == nil {
+			return "", false, pinScanError{`expected "owners"`}
+		}
+		at := owners.keyAt
+		return text[:at] + "\"agents\": " + newMap + ",\n  " + text[at:], true, nil
 	}
-	out, err := insertAfterMarkerLine(text, "\"agents\": {", "    "+entry+",")
-	return out, true, err
+	members, end, err := jsonMembers(text, agents.valueAt)
+	if err != nil {
+		return "", false, err
+	}
+	if len(members) == 0 {
+		return text[:agents.valueAt] + newMap + text[end:], true, nil
+	}
+	for _, m := range members {
+		if m.key == name {
+			return text, false, nil
+		}
+	}
+	// The whitespace before the first member is repeated after the new one, so the entry
+	// takes the map's own layout: a line of its own, or a place on the map's one line.
+	first := members[0].keyAt
+	return text[:first] + entry + "," + text[agents.valueAt+1:first] + text[first:], true, nil
+}
+
+// CheckAgentBinding refuses an edited manifest text unless it parses, passes the
+// manifest schema, and reads name in `agents` as profileRel. `leji agent` writes
+// nothing before this.
+func CheckAgentBinding(text, name, profileRel string) error {
+	var data map[string]any
+	err := json.Unmarshal([]byte(text), &data)
+	agents, _ := data["agents"].(map[string]any)
+	if err != nil || len(schemas.SchemaErrors("context-manifest", data)) > 0 || agents[name] != profileRel {
+		return fmt.Errorf("%s: binding %s to %s would leave an invalid manifest; nothing was written", Filename, quoteJSONString(name), quoteJSONString(profileRel))
+	}
+	return nil
 }

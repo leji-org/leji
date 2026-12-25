@@ -13,8 +13,8 @@ import { parseFrontmatter } from '../dist/lib/frontmatter.js';
 // their `<`: CommonMark then reads them as text, which the rendering lint accepts and a
 // viewer shows, and the placeholder pattern still matches them in the raw file.
 //
-// The scaffold reads the owner from `git config user.name` in the process's working
-// directory, so a machine with a git identity never sees the fallback owner. Each case
+// The scaffold reads the owner from `git config user.name` in the directory it sets
+// up, so a machine with a git identity never sees the fallback owner. Each case
 // sets the identity it needs through git's environment configuration, and restores it.
 
 const temps: string[] = [];
@@ -154,8 +154,8 @@ test('the scaffolded boot profile writes each placeholder with a backslash befor
       const lines = boot.split('\n');
       const routes = solo
          ? [
-              '- identity, positioning, or public claims \u2192 `docs/domain/identity.md`',
-              '- writing or outward-facing communication \u2192 `docs/practice/writing-style.md`',
+              '- identity, positioning, or public claims \u2192 `docs/business/identity.md`',
+              '- writing or outward-facing communication \u2192 `docs/work/writing-style.md`',
               ROUTE_STUB,
            ]
          : [ROUTE_STUB, ROUTE_STUB];

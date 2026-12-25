@@ -330,7 +330,9 @@ def test_cli_docs_serve_starts_and_stops(tmp_path, monkeypatch, capsys) -> None:
 
     fake = FakeServer()
     monkeypatch.setattr(
-        cli, "serve_viewer", lambda _root, _port, _root_rel="", log=None, entries=None: fake
+        cli,
+        "serve_viewer",
+        lambda _root, _port, _root_rel="", log=None, entries=None, names=None: fake,
     )
     code = cli.main(["viewer", "serve", "--root", str(layer)])
     out = capsys.readouterr().out
@@ -356,7 +358,7 @@ def test_cli_view_command_opens_browser(tmp_path, monkeypatch, capsys) -> None:
     monkeypatch.setattr(
         cli,
         "serve_viewer",
-        lambda _root, _port, _root_rel="", log=None, entries=None: FakeServer(),
+        lambda _root, _port, _root_rel="", log=None, entries=None, names=None: FakeServer(),
     )
     opened: list[str] = []
     monkeypatch.setattr(cli, "open_browser", lambda url: opened.append(url))
@@ -389,7 +391,7 @@ def test_cli_serve_json_keeps_standard_output_to_its_document(
     monkeypatch.setattr(
         cli,
         "serve_viewer",
-        lambda _root, _port, _root_rel="", log=None, entries=None: FakeServer(),
+        lambda _root, _port, _root_rel="", log=None, entries=None, names=None: FakeServer(),
     )
     monkeypatch.setattr(cli, "open_browser", lambda _url: None)
     code = cli.main([*argv, "--root", str(layer)])
@@ -436,7 +438,7 @@ def test_the_serving_line_a_viewer_title_holding_control_characters_prints_them_
     monkeypatch.setattr(
         cli,
         "serve_viewer",
-        lambda _root, _port, _root_rel="", log=None, entries=None: _ServingServer(),
+        lambda _root, _port, _root_rel="", log=None, entries=None, names=None: _ServingServer(),
     )
     serving = "Acme\\u001b[2J\\u007f\\u009b viewer → http://localhost:5354/   (Ctrl+C to stop)"
     for flags in ([], ["--json"]):
@@ -457,7 +459,9 @@ def test_python_view_opens_the_browser_and_serves_when_the_serving_line_holds_a_
     layer = _copy(EXAMPLE, tmp_path)
     server = _ServingServer()
     monkeypatch.setattr(
-        cli, "serve_viewer", lambda _root, _port, _root_rel="", log=None, entries=None: server
+        cli,
+        "serve_viewer",
+        lambda _root, _port, _root_rel="", log=None, entries=None, names=None: server,
     )
     opened: list[str] = []
     monkeypatch.setattr(cli, "open_browser", lambda url: opened.append(url))

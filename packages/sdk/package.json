@@ -1,6 +1,6 @@
 {
   "name": "@leji-org/leji",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "description": "Reference SDK and CLI for Leji, the open specification for the shared context layer of AI-native teams: validate, index, changelog, freshness, conformance, status, route, badge, federation mounts, viewer, view, export, init, adopt, detect, start, doctor, ci, and agent.",
   "keywords": [
     "leji",
@@ -67,7 +67,7 @@
     "yaml": "2.9.1"
   },
   "devDependencies": {
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "c8": "12.0.0",
     "typescript": "6.0.3"
   }

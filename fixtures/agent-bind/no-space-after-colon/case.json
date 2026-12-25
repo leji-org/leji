@@ -1,0 +1,6 @@
+{
+  "note": "no space between the agents colon and its brace",
+  "name": "reviewer",
+  "profile": "docs/agents/reviewer.md",
+  "outcome": "bound"
+}

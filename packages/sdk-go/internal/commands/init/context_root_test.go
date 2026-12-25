@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,7 +16,7 @@ import (
 
 // hiddenRootSpellings are what joining "." and a name without JoinUnderRoot would
 // write for a layer at the repository root: the hidden `.context/`, not `context/`.
-var hiddenRootSpellings = regexp.MustCompile(`\.context-index\.json|\.context-changelog\.json|\.boot-profile\.md|\.agents/|\.domain/|\.system/|\.practice/|\.governance/|\.decisions/|\.context/|\.\.leji/`)
+var hiddenRootSpellings = regexp.MustCompile(`\.context-index\.json|\.context-changelog\.json|\.boot-profile\.md|\.agents/|\.product/|\.business/|\.engineering/|\.work/|\.governance/|\.decisions/|\.context/|\.\.leji/`)
 
 // targetIn makes the directory init is pointed at as the only entry of a fresh
 // parent, so a test can see that nothing was written beside it.
@@ -45,21 +46,26 @@ func assertOnlyTheTarget(t *testing.T, parent string) {
 // the layer lands at the top of the target directory.
 func TestInitLayerTakesTheRepositoryRootAsItsContextRoot(t *testing.T) {
 	base := []string{"leji.json", "boot-profile.md", "AGENTS.md", "agents/core.md", "context-index.json",
-		"context/domain.md", "context/system.md", "context/decisions.md", "decisions/0001-adopt-leji.md",
-		"domain/glossary.md", "system/invariants.md", ".leji/work/onboarding-brief.md"}
+		"context/engineering.md", "context/decisions.md", "decisions/0001-adopt-leji.md", "engineering/invariants.md",
+		".leji/work/onboarding-brief.md"}
+	// Each mode has its own domain page and folder, and both have a page for work and one for
+	// guardrails where the answers map them.
+	rest := []string{"context/work.md", "context/guardrails.md", "work/conventions.md", "governance/operating-rules.md"}
+	team := append([]string{"context/product.md", "product/glossary.md"}, rest...)
+	solo := append([]string{"context/business.md", "business/glossary.md", "business/identity.md", "work/writing-style.md"}, rest...)
 	for _, row := range []struct {
 		name, mode, answers string
 		also                []string
 		requiredRead        string
 	}{
-		{"every other answer blank", "", "\n\n.\n\n\n\n\n\n\n\n", nil, "  - boot-profile.md\n  - decisions/\n"},
-		{"the root typed as ./", "", "\n\n./\n\n\n\n\n\n\n\n", nil, "  - boot-profile.md\n  - decisions/\n"},
+		{"every other answer blank", "", "\n\n.\n\n\n\n\n\n\n\n", team, "  - boot-profile.md\n  - governance/\n"},
+		{"the root typed as ./", "", "\n\n./\n\n\n\n\n\n\n\n", team, "  - boot-profile.md\n  - governance/\n"},
 		{"every category at the indexed level", "", "acme\nA layer.\n.\nJo\njo@example.com\ny\ny\ny\ny\ny\n",
-			[]string{"context-changelog.json", "context/practice.md", "context/governance.md", "practice/conventions.md", "governance/operating-rules.md"},
+			append([]string{"context-changelog.json"}, team...),
 			"  - boot-profile.md\n  - governance/\n"},
 		{"solo mode", "solo", "acme\nA layer.\n.\nJo\n\n\n\n\n",
-			[]string{"context/practice.md", "domain/identity.md", "practice/writing-style.md"},
-			"  - boot-profile.md\n  - decisions/\n"},
+			solo,
+			"  - boot-profile.md\n  - governance/\n"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			parent, dir := targetIn(t)
@@ -83,8 +89,9 @@ func TestInitLayerTakesTheRepositoryRootAsItsContextRoot(t *testing.T) {
 			if err := json.Unmarshal(raw, &onDisk); err != nil {
 				t.Fatal(err)
 			}
-			if onDisk.RootPath != "." || len(onDisk.Categories["domain"].Indexes) != 1 || onDisk.Categories["domain"].Indexes[0] != "context/domain.md" {
-				t.Fatalf("leji.json should declare the root . and context/domain.md, got %s", raw)
+			page := row.also[slices.IndexFunc(row.also, func(rel string) bool { return strings.HasPrefix(rel, "context/") })]
+			if onDisk.RootPath != "." || !slices.Equal(onDisk.Categories["domain"].Indexes, []string{page}) {
+				t.Fatalf("leji.json should declare the root . and %s, got %s", page, raw)
 			}
 			for _, rel := range append(append([]string{}, base...), row.also...) {
 				info, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(rel)))
@@ -109,6 +116,10 @@ func TestInitLayerTakesTheRepositoryRootAsItsContextRoot(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatal(err)
+			}
+			brief := readText(t, filepath.Join(dir, filepath.FromSlash(BriefPath)))
+			if want := "by default one topic page each in `context/`"; !strings.Contains(brief, want) {
+				t.Fatalf("the brief should hold %q", want)
 			}
 			core, err := os.ReadFile(filepath.Join(dir, "agents", "core.md"))
 			if err != nil {
@@ -158,17 +169,24 @@ func TestInitLayerStillRefusesAnUnsafeContextRoot(t *testing.T) {
 }
 
 // Under a "." root the scaffold's directories sit at the top of the target, so a
-// link standing at one of their names is what a write would go through. It is
-// refused where every init write is judged, and nothing lands outside.
-func TestInitAtTheRepositoryRootRefusesADirectoryLinkedOutside(t *testing.T) {
+// link standing at one of their names is what a write would go through. It is an entry
+// like any other: the name is passed over, the next one is used, the link stays, and
+// nothing lands outside.
+func TestInitAtTheRepositoryRootPassesOverADirectoryLinkedOutside(t *testing.T) {
 	parent, dir := targetIn(t)
 	outside := t.TempDir()
-	if err := os.Symlink(outside, filepath.Join(dir, "context")); err != nil {
+	link := filepath.Join(dir, "context")
+	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
-	_, err := InitLayer(Options{Dir: dir, In: strings.NewReader("\n\n.\n\n\n\n\n\n\n\n"), Out: io.Discard})
-	if err == nil || !strings.Contains(err.Error(), "escapes the target") {
-		t.Fatalf("init should refuse to write through the link, got: %v", err)
+	if _, err := InitLayer(Options{Dir: dir, In: strings.NewReader("\n\n.\n\n\n\n\n\n\n\n"), Out: io.Discard}); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	if target, err := os.Readlink(link); err != nil || target != outside {
+		t.Fatalf("the link should stand as it was, got %q, %v", target, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "leji-context", "product.md")); err != nil {
+		t.Fatalf("the index pages should be in the next folder: %v", err)
 	}
 	entries, rerr := os.ReadDir(outside)
 	if rerr != nil {

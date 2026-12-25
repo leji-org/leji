@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { run, serveViewer, generateViewer, loadManifest } from '../../dist/index.js';
 import { displayVersion } from '../../dist/lib/schemas.js';
 import { copyTree } from '../helpers/copytree.ts';
+import { withStubHosts } from '../helpers/stub-host.ts';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const exampleDir = path.join(repoRoot, 'examples', 'monorepo');
@@ -261,7 +262,7 @@ test('run init --yes then validate through the dispatcher', async () => {
    temps.push(dir);
    const init = await runInProcess(['init', '--dir', dir, '--yes', '--name', 'demo-context']);
    assert.equal(init.code, 0);
-   assert.match(init.out, /Wrote 12 files/);
+   assert.match(init.out, /Wrote 16 files/);
    const again = await runInProcess(['init', '--dir', dir, '--yes']);
    assert.equal(again.code, 2);
    assert.match(again.err, /refuses to overwrite/);
@@ -309,11 +310,13 @@ test('a default scaffold satisfies the CI the generator writes', async () => {
 test('a scaffold that cannot be indexed reports it and fails', async () => {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-unindexable-'));
    temps.push(dir);
-   fs.mkdirSync(path.join(dir, 'docs', 'domain'), { recursive: true });
-   fs.writeFileSync(path.join(dir, 'README.md'), '# P\n');
+   // An entrypoint to import, which maps docs/governance/ whole, what it already holds
+   // included.
+   fs.mkdirSync(path.join(dir, 'docs', 'governance'), { recursive: true });
+   fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'Ask before a deploy.\n');
    // A frontmatter id that is not lowercase-hyphen: generation rejects it.
    fs.writeFileSync(
-      path.join(dir, 'docs', 'domain', 'glossary.md'),
+      path.join(dir, 'docs', 'governance', 'glossary.md'),
       '---\nid: Not_Valid_ID\n---\n\n# Glossary\n\nTenant: an account.\n',
    );
 
@@ -833,7 +836,7 @@ test('start: no manifest exits 1; on a layer (non-TTY) it falls back to the boot
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-run-start-'));
    temps.push(dir);
    await runInProcess(['init', '--dir', dir, '--yes', '--name', 'demo']);
-   const ok = await runInProcess(['start', '--root', dir]);
+   const ok = await withStubHosts(() => runInProcess(['start', '--root', dir]));
    assert.equal(ok.code, 0, ok.out + ok.err);
    assert.match(ok.out, /To enter this context layer/);
 });
@@ -918,14 +921,14 @@ test('init interactive with a "." context root yields context/ (not ./ reject, n
    assert.equal(result.code, 0, 'a "." root is accepted, not rejected as unsafe');
    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'leji.json'), 'utf8'));
    assert.equal(manifest.rootPath, '.', 'root is canonical "."');
-   assert.equal(manifest.categories.domain.indexes[0], 'context/domain.md', 'index dir is context/, not .context/');
+   assert.equal(manifest.categories.domain.indexes[0], 'context/product.md', 'index dir is context/, not .context/');
    assert.equal(fs.existsSync(path.join(dir, '.context')), false, 'no hidden .context/ directory');
-   assert.ok(fs.existsSync(path.join(dir, 'context', 'domain.md')), 'the context/ index file exists');
+   assert.ok(fs.existsSync(path.join(dir, 'context', 'product.md')), 'the context/ index file exists');
 
    // The GENERATED TEXT must reference correct repo-root paths, never the hidden
    // forms a raw "docs/"->"." replacement would produce.
    const broken =
-      /\.context-index\.json|\.context-changelog\.json|\.agents\/|\.domain\/|\.decisions\/|\.context\/|\.\.leji\//;
+      /\.context-index\.json|\.context-changelog\.json|\.agents\/|\.(?:product|engineering|work|governance)\/|\.decisions\/|\.context\/|\.\.leji\//;
    const boot = fs.readFileSync(path.join(dir, 'boot-profile.md'), 'utf8');
    assert.doesNotMatch(boot, broken, 'boot profile has no hidden .agents/ / .decisions/ etc.');
    assert.match(boot, /`agents\//, 'boot profile references agents/');
@@ -936,7 +939,7 @@ test('init interactive with a "." context root yields context/ (not ./ reject, n
    const brief = fs.readFileSync(path.join(dir, '.leji', 'work', 'onboarding-brief.md'), 'utf8');
    assert.doesNotMatch(brief, broken, 'brief has no ..leji/ or .context/');
    assert.match(brief, /\.leji\/work\/onboarding-brief\.md/, 'brief references .leji/work/onboarding-brief.md');
-   assert.match(brief, /context\/<id>\.md/, 'brief references context/<id>.md');
+   assert.match(brief, /by default one topic page each in `context\/`/, 'brief places the topic pages in context/');
 
    const v = await runInProcess(['validate', '--root', dir]);
    assert.equal(v.code, 0, 'the "."-root layer validates clean');
@@ -955,8 +958,8 @@ test('init/adopt --mode: invalid and missing values fail with usage exit 2; solo
 
    const dry = await runInProcess(['init', '--dir', dir, '--yes', '--mode', 'solo', '--dry-run']);
    assert.equal(dry.code, 0);
-   assert.match(dry.out, /create\s+docs\/domain\/identity\.md/);
-   assert.match(dry.out, /create\s+docs\/practice\/writing-style\.md/);
+   assert.match(dry.out, /create\s+docs\/business\/identity\.md/);
+   assert.match(dry.out, /create\s+docs\/work\/writing-style\.md/);
    assert.equal(fs.readdirSync(dir).length, 0, 'dry-run writes nothing');
 });
 

@@ -24,13 +24,13 @@ const body = `Adoptar Leji convierte el andamiaje de un repositorio en una capa 
 \`leji adopt\` reutiliza \`docs/\`, \`doc/\` o \`documentation/\` sin mover su trabajo. Escribe:
 
 - Un \`leji.json\` con \`name\` tomado del directorio, \`rootPath\` establecido y \`owners\` a partir de una identidad de git disponible.
-- Un perfil de arranque, los índices de categoría, un brief de incorporación y una primera decisión completa con \`status: accepted\`.
+- Un perfil de arranque, las páginas temáticas, un brief de incorporación y una primera decisión completa con \`status: accepted\`.
 - Un puntero \`AGENTS.md\` cuando no existe ninguno.
 
 \`\`\`bash
 leji adopt --dry-run       # el plan de escritura del andamiaje; no escribe nada
 leji adopt                 # repositorio existente: genera el andamiaje alrededor de lo que ya tiene
-leji init                  # repositorio nuevo: genera leji.json, un perfil de arranque, categorías iniciales y una primera decisión
+leji init                  # repositorio nuevo: genera leji.json, un perfil de arranque, páginas temáticas y una primera decisión
 leji adopt --wire-adapters # completa la adopción sobre un punto de entrada de proveedor (CLAUDE.md, AGENTS.md)
 \`\`\`
 
@@ -44,19 +44,27 @@ Mapee las rutas tal como se usan, en lugar de cambiarles el nombre. \`docs/engin
 
 ## <span class="step-num">02</span>Hágalo suyo
 
-Empiece por clasificar la documentación existente. Cada archivo de índice sembrado selecciona todo su directorio de categoría, así que lo que ya esté dentro de uno queda gobernado en cuanto se genera el andamiaje; lo que haya escrito en cualquier otro sitio permanece fuera de la capa de contexto hasta que alguien lo incluya. Pase el brief de incorporación a su agente y apruebe el mapeo que le proponga, o edite usted mismo los archivos de índice.
+Empiece por clasificar la documentación existente. Las categorías clasifican y las páginas temáticas organizan: una categoría indica para qué sirve un documento, y una página temática es un archivo de índice que enumera los documentos de un tema. Una capa de contexto nueva empieza con una página temática por cada categoría que tiene: Product (Business en modo \`solo\`) para \`domain\`, Engineering para \`system\`, Work para \`practice\`, Guardrails para \`governance\` y Decisions para \`decisions\`. En las preguntas de \`leji init\` puede dejar fuera algunas categorías.
+
+Añada páginas a medida que surjan temas e incluya cada una en los \`indexes\` de su categoría, en \`leji.json\`. Un tema que abarca varias categorías lleva una página por categoría: por ejemplo, \`engineering.md\` para \`system\` junto a \`engineering-practice.md\` para \`practice\`. Una página temática no es lo mismo que los \`topics\` de un montaje, que enrutan una tarea hacia una capa de contexto hermana.
+
+Lo que haya escrito antes permanece fuera del índice de la capa de contexto hasta que alguien lo incluya, aunque esté en una carpeta con el nombre de un tema. Aun así, \`leji export\` publica esas páginas. Si ya existe \`docs/engineering/\` y la capa de contexto tiene la categoría \`system\`, el andamiaje usa \`docs/leji-engineering/\`, o el siguiente nombre libre, e indica en pantalla cómo incluir la suya.
+
+\`docs/governance/\` es la excepción, porque ahí coloca \`leji adopt\` los puntos de entrada importados. Si ya existe como carpeta normal, sus documentos pasan a formar parte de la capa de contexto cuando \`leji adopt\` importa un punto de entrada, o cuando usted pulsa Intro o responde que sí a la pregunta sobre gobernanza de \`leji init\`. En los demás casos queda fuera del índice y no se escribe ninguna página Guardrails. Si en su lugar hay un enlace, un archivo o una carpeta cuyo nombre difiere en mayúsculas y minúsculas, como \`docs/Governance/\`, y hay un punto de entrada que importar, la ejecución de \`leji adopt\` que crearía la capa de contexto se detiene antes de escribir.
+
+Pase el brief de incorporación a su agente y apruebe el mapeo que le proponga, o edite usted mismo las páginas temáticas.
 
 No hace falta mover nada. Una categoría se asigna a archivos de índice mantenidos a mano, y una entrada de ahí selecciona o bien un solo archivo o bien un directorio entero, de modo que un árbol \`docs/\` existente puede quedarse exactamente donde está ([categorías de contenido](/es/spec/content-categories/)).
 
-Conserve también su historial de decisiones. Puede reutilizar un directorio de ADR existente en cuanto sus registros incluyan el frontmatter que exige el [esquema de registro de decisión](/es/schemas/decision-record/); el andamiaje ya habrá creado \`<rootPath>/decisions/0001-adopt-leji.md\` como primer registro.
+Conserve también su historial de decisiones. Puede reutilizar un directorio de ADR existente en cuanto sus registros incluyan el frontmatter que exige el [esquema de registro de decisión](/es/schemas/decision-record/); el andamiaje ya habrá creado \`0001-adopt-leji.md\` como primer registro, en \`<rootPath>/decisions/\` o en la carpeta que indique \`machine.decisionRecordsPath\` en \`leji.json\`. Si uno de sus registros ya tiene el número 1, asigne otro número a uno de los dos: \`leji validate\` acepta cada número una sola vez.
 
 A continuación, conecte el mecanismo de descubrimiento. Por diseño, si adopta Leji sobre un \`CLAUDE.md\`, \`GEMINI.md\`, \`.cursor/rules\` o \`AGENTS.md\` existente, ese archivo no se modifica. La adopción, por tanto, sigue siendo un borrador: el punto de entrada anterior aún no redirige, \`leji validate\` informa de \`vendor-adapter-redirect\` y \`leji conformance\` verifica \`none\` frente al \`core\` declarado.
 
-\`leji adopt --wire-adapters\` migra ese contenido a la capa de contexto y reemplaza el punto de entrada por: \`Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\` La validación puede pasar entonces en \`core\`.
+\`leji adopt --wire-adapters\` migra ese contenido a la capa de contexto y reemplaza el punto de entrada por: \`Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\` La validación puede pasar entonces en \`core\`. Leji no convierte un punto de entrada que conoce cuando este lleva, a través de un enlace, a un archivo que no es un punto de entrada de agente; una ejecución que termina sin errores indica cómo conectarlo, salvo que ese archivo ya sea la propia redirección de Leji. Si un punto de entrada conocido no es texto UTF-8, la CLI de Python se detiene con un error y no cambia nada.
 
 \`AGENTS.md\` es el adaptador portable, que muchos hosts leen de forma nativa. \`init\` y \`adopt\` crean un archivo de solo puntero cuando no existe; \`--no-agents\` lo omite. Los puntos de entrada de un solo proveedor no se crean nunca.
 
-Para una adopción manual, copie [\`templates/leji.json\`](https://github.com/leji-org/leji/blob/main/templates/leji.json) y [\`templates/boot-profile.md\`](https://github.com/leji-org/leji/blob/main/templates/boot-profile.md), cree los índices y use [\`templates/decision-record.md\`](https://github.com/leji-org/leji/blob/main/templates/decision-record.md). Elimine todos los marcadores de posición que nombre \`leji validate\` antes de declarar \`core\`; descarte las entradas de \`agents\` o las categorías que no necesite.
+Para una adopción manual, copie [\`templates/leji.json\`](https://github.com/leji-org/leji/blob/main/templates/leji.json) y [\`templates/boot-profile.md\`](https://github.com/leji-org/leji/blob/main/templates/boot-profile.md), cree los índices y use [\`templates/decision-record.md\`](https://github.com/leji-org/leji/blob/main/templates/decision-record.md). Elimine todos los marcadores de posición que nombre \`leji validate --content\` antes de declarar \`core\`; descarte las entradas de \`agents\` o las categorías que no necesite.
 
 <span id="put-it-to-work"></span>
 

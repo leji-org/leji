@@ -13,8 +13,10 @@
 package layout
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 // LejiDir is the unified tree at the repository root.
@@ -54,17 +56,105 @@ func under(dir, abs string) bool {
 	return abs == dir || strings.HasPrefix(abs, dir+string(filepath.Separator))
 }
 
+// lstat is the lookup of an entry, its link not followed, that lejiAlias makes. A test
+// plants its answers; nothing else rebinds it.
+var lstat = os.Lstat
+
+// ignorable is the characters a lookup can ignore in a name: Unicode's
+// Default_Ignorable_Code_Point, which a Linux folder that folds letter case ignores. HFS+
+// ignores fewer: the list git's core.protectHFS uses is a subset.
+var ignorable = &unicode.RangeTable{
+	R16: []unicode.Range16{
+		{Lo: 0x00ad, Hi: 0x00ad, Stride: 1},
+		{Lo: 0x034f, Hi: 0x034f, Stride: 1},
+		{Lo: 0x061c, Hi: 0x061c, Stride: 1},
+		{Lo: 0x115f, Hi: 0x1160, Stride: 1},
+		{Lo: 0x17b4, Hi: 0x17b5, Stride: 1},
+		{Lo: 0x180b, Hi: 0x180f, Stride: 1},
+		{Lo: 0x200b, Hi: 0x200f, Stride: 1},
+		{Lo: 0x202a, Hi: 0x202e, Stride: 1},
+		{Lo: 0x2060, Hi: 0x206f, Stride: 1},
+		{Lo: 0x3164, Hi: 0x3164, Stride: 1},
+		{Lo: 0xfe00, Hi: 0xfe0f, Stride: 1},
+		{Lo: 0xfeff, Hi: 0xfeff, Stride: 1},
+		{Lo: 0xffa0, Hi: 0xffa0, Stride: 1},
+		{Lo: 0xfff0, Hi: 0xfff8, Stride: 1},
+	},
+	R32: []unicode.Range32{
+		{Lo: 0x1bca0, Hi: 0x1bca3, Stride: 1},
+		{Lo: 0x1d173, Hi: 0x1d17a, Stride: 1},
+		{Lo: 0xe0000, Hi: 0xe0fff, Stride: 1},
+	},
+	LatinOffset: 1,
+}
+
+// lejiAlias is the first name of abs under the root when it is another name for the
+// tool's private tree, otherwise "". The exact name `.leji` is judged by the exact
+// comparisons below, so it is "" here.
+//
+// The disk decides: a name that is the same entry as `.leji`, by device and file number
+// with neither link followed, is that tree, and one that is another entry, or that stands
+// where no `.leji` does, is a folder of its own. A lookup that fails for another reason
+// than absence counts as the private tree, one whose numbers cannot be read included:
+// os.SameFile reads them on Windows when it compares, and answers false when it cannot.
+// Where neither stands, the name is the private tree when it equals `.leji` without
+// letter case and without the characters a lookup can ignore, so a first write cannot make
+// the tree under another name.
+func lejiAlias(rootAbs, abs string) string {
+	sep := string(filepath.Separator)
+	base := rootAbs
+	if !strings.HasSuffix(base, sep) {
+		base += sep
+	}
+	rest, below := strings.CutPrefix(abs, base)
+	if !below {
+		return ""
+	}
+	name, _, _ := strings.Cut(rest, sep)
+	if name == "" || name == LejiDir {
+		return ""
+	}
+	own, ownErr := lstat(base + LejiDir)
+	named, namedErr := lstat(base + name)
+	if ownErr != nil && !os.IsNotExist(ownErr) || namedErr != nil && !os.IsNotExist(namedErr) {
+		return name
+	}
+	switch {
+	case ownErr == nil && namedErr == nil:
+		if os.SameFile(own, named) || !os.SameFile(own, own) || !os.SameFile(named, named) {
+			return name
+		}
+		return ""
+	case ownErr == nil || namedErr == nil:
+		return ""
+	}
+	plain := strings.Map(func(r rune) rune {
+		if unicode.Is(ignorable, r) {
+			return -1
+		}
+		return r
+	}, name)
+	if strings.EqualFold(plain, LejiDir) {
+		return name
+	}
+	return ""
+}
+
 // ServablePath is the servable-roots whitelist: a path may be served or exported
 // only when it lies outside root `.leji/` entirely, or inside `.leji/viewer/`.
 // Every other role under `.leji/` (the private mounts domain, the export output,
 // the onboarding workspace, and any role added later) is denied by name, so a
 // new role is born unservable and no relaxation of the dot-segment refusal (kept
-// as defense in depth) can open the trust domain as a side effect.
+// as defense in depth) can open the trust domain as a side effect. The tree reached
+// under another name (lejiAlias) is denied whole.
 //
 // rootAbs must be a resolved (realpath'd) repository root, and abs is judged both
 // as requested and after symlink resolution: the name is what decides, not how the
 // caller spelled it.
 func ServablePath(rootAbs, abs string) bool {
+	if lejiAlias(rootAbs, abs) != "" {
+		return false
+	}
 	leji := Abs(rootAbs, LejiDir)
 	if !under(leji, abs) {
 		return true
@@ -75,9 +165,14 @@ func ServablePath(rootAbs, abs string) bool {
 // LejiRole is the private `.leji/` role a resolved path falls into: the first path
 // segment under `.leji/` (`mounts`, `work`, `dist`, `viewer`, or any future role
 // name), or "" when the path is `.leji/` itself. Callers establish that abs is
-// under `.leji/` before asking; used to name the role in a boundary message.
+// under `.leji/`, under that name or another (lejiAlias), before asking; used to name
+// the role in a boundary message.
 func LejiRole(rootAbs, abs string) string {
-	rest, err := filepath.Rel(Abs(rootAbs, LejiDir), abs)
+	tree := LejiDir
+	if alias := lejiAlias(rootAbs, abs); alias != "" {
+		tree = alias
+	}
+	rest, err := filepath.Rel(filepath.Join(rootAbs, tree), abs)
 	if err != nil || rest == "." {
 		return ""
 	}
@@ -110,7 +205,9 @@ type TargetVerdict struct {
 //     `.leji/` role symlinked out of the tree is refused rather than followed. A
 //     user who wants the export somewhere else copies the finished folder there.
 //  2. A target under root `.leji/` is refused (that tree is the tool's own trust
-//     domain) UNLESS ownRoleRel is given and the target lies under that one role.
+//     domain) UNLESS ownRoleRel is given and the target lies under that one role. A
+//     target in that tree under another name (lejiAlias) is refused whatever role is
+//     given.
 //  3. Anything else inside the repository is ordinary content and is allowed.
 //
 // Both rootAbs and resolvedAbs must be realpath-resolved, so a redirecting symlink
@@ -124,6 +221,9 @@ type TargetVerdict struct {
 func WritableTarget(rootAbs, resolvedAbs, ownRoleRel string) TargetVerdict {
 	if !under(rootAbs, resolvedAbs) {
 		return TargetVerdict{OutsideRoot: true}
+	}
+	if lejiAlias(rootAbs, resolvedAbs) != "" {
+		return TargetVerdict{Role: LejiRole(rootAbs, resolvedAbs)}
 	}
 	if !under(Abs(rootAbs, LejiDir), resolvedAbs) {
 		return TargetVerdict{OK: true} // inside the repository, outside .leji/

@@ -25,7 +25,9 @@ Details:
      printed as an exact command otherwise; shared state (the dependency
      declaration, a committed `.mcp.json`, a hooks directory inside the working
      tree) is only ever reported, with the command a maintainer runs and
-     commits. A gap never blocks entry: the agent still boots.
+     commits. A gap never blocks entry: the agent still boots. A host's
+     registration query has 10 seconds to answer; one that does not is reported
+     as not checked, with no fix.
    - `--json` makes it report-only: one document, no prompts and no launch. With
      no `leji.json` that loads, the document is the findings report other
      commands print, with no `ready` or `checks`, and the exit is 1. When the

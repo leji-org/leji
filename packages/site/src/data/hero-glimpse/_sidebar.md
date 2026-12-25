@@ -5,11 +5,13 @@
 
 - **🤖 Agents**
   - [Agent Core](/agents/core.md)
-- **📖 Domain**
-  - [Glossary](/domain/glossary.md)
-- **⚙️ System**
-  - [Invariants](/system/invariants.md)
-- **🛡️ Governance**
+- **📦 Product**
+  - [Glossary](/product/glossary.md)
+- **🔧 Engineering**
+  - [Invariants](/engineering/invariants.md)
+- **🗂️ Work**
+  - [Conventions](/work/conventions.md)
+- **🛡️ Guardrails**
   - [Imported Agents](/governance/imported-agents.md)
   - [Operating Rules](/governance/operating-rules.md)
 - **🧭 Decisions**

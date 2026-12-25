@@ -204,7 +204,8 @@ ALLOWED_SUBPROCESSES: dict[str, str] = {
         "child runs (reads are unbuffered and sized to what the cap still allows, so passing the "
         "cap terminates the child promptly, whole session and all), and an environment that "
         "REPLACES this process's rather than extending it; it never invokes a package manager's "
-        "script runner, and it writes nothing"
+        "script runner, and it writes nothing. With `capture` off, the host's own registration "
+        "query under the same deadline, every stream closed, in this process's environment"
     ),
     "init_cmd.py#_default_handoff_io.launch": (
         "the handoff IO: launches the agent host the user chose; its writes are that program, "

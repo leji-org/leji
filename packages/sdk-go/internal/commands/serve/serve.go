@@ -25,6 +25,7 @@ import (
 	"github.com/leji-org/leji/packages/sdk-go/internal/commands/viewer"
 	"github.com/leji-org/leji/packages/sdk-go/internal/findings"
 	"github.com/leji-org/leji/packages/sdk-go/internal/fsx"
+	"github.com/leji-org/leji/packages/sdk-go/internal/layer"
 	"github.com/leji-org/leji/packages/sdk-go/internal/layout"
 	"github.com/leji-org/leji/packages/sdk-go/internal/manifest"
 )
@@ -95,7 +96,10 @@ var contentTypes = map[string]string{
 // marks the content mount, where a spelling the manifest claims as a profile whose file
 // lies outside the mount is answered with its own profile's page rather than refused;
 // any route added later that sends a file makes the same judgment.
-func serveFrom(w http.ResponseWriter, rootAbs, mountRoot, mountRel, sub string, inert, claimed bool) {
+//
+// `withheld` is asked of the bytes just read and the location they were read at, and those it
+// says yes to are answered as a file that is not there.
+func serveFrom(w http.ResponseWriter, rootAbs, mountRoot, mountRel, sub string, inert, claimed bool, withheld func(real string, body []byte) bool) {
 	var abs string
 	if sub == "" {
 		abs = filepath.Join(mountRoot, "index.html")
@@ -160,6 +164,11 @@ func serveFrom(w http.ResponseWriter, rootAbs, mountRoot, mountRel, sub string, 
 		_, _ = w.Write([]byte("not found"))
 		return
 	}
+	if withheld(real, body) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("not found"))
+		return
+	}
 	if page, ok := viewer.ServedProfilePage(rootAbs, load, real, body, repoRel); ok {
 		sendPage(w, page)
 		return
@@ -197,16 +206,16 @@ type sidebarCache struct {
 	routesJSON string
 	hasIndex   bool
 	hasRoutes  bool
-	manifest   *manifest.Manifest
-	entries    []indexgen.IndexEntry
+	index      *layerIndex
 }
 
 // layerIndex is one clean generation of the layer: the manifest and the entries the
-// overview map is rendered from. Kept as process state (the last one that generated
-// cleanly), never as a file.
+// overview map is rendered from, and the names that generation's sidebar gives the
+// categories. Kept as process state (the last one that generated cleanly), never as a file.
 type layerIndex struct {
 	manifest *manifest.Manifest
 	entries  []indexgen.IndexEntry
+	names    viewer.CategoryNames
 }
 
 // Options are what a direct caller already knows and the server would otherwise
@@ -219,8 +228,12 @@ type layerIndex struct {
 // suppresses the startup generation exactly as a full one does. `GenerateViewer`
 // never returns a nil `IndexEntries`, so a caller that passes what it projected
 // always passes a snapshot.
+//
+// Names are the category names of that same generation; Entries without Names give the
+// initial map the fixed ones.
 type Options struct {
 	Entries []indexgen.IndexEntry
+	Names   viewer.CategoryNames
 }
 
 // testHookAfterAuthorize, when set by a test in this package, runs inside the overview
@@ -234,6 +247,17 @@ var testHookAfterAuthorize func()
 // happen (the supplied snapshot suppressing the startup one), which no response can
 // show, and is nil in every other run.
 var testHookIndexGenerated func()
+
+// opens reports whether the file at loc opens for reading now. Asked by opening it, the one
+// question that answers alike for a mode, an access list and Windows; nothing is read.
+func opens(loc string) bool {
+	f, err := os.Open(loc)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
 
 // statusWriter records the status code written so the access log can report it.
 type statusWriter struct {
@@ -272,26 +296,33 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 	if base == "." {
 		contentRel = ""
 	}
-	// Live-sidebar cache, invalidated by a tree fingerprint: one stat pass over
-	// leji.json, every markdown file the live route list walks under the content root,
-	// and every `agents`-bound profile path, each keyed by its location and by what
-	// stands there (paths, mtimes, sizes, no content reads). That covers every input of the route
-	// list, whose walk is wider than the sidebar's, and of the sidebar with it. The
-	// common unchanged-tree reload serves the cached string at stat cost; any create,
-	// delete, or edit still lands on the very next fetch. The walk skips dot entries,
-	// so the viewer's own artifacts never invalidate the cache.
+	// Live-sidebar cache, invalidated by a tree fingerprint: one pass over leji.json, every
+	// markdown file the live route list walks under the content root, the stored index, every
+	// category index file and document the index is made from wherever it stands, and every
+	// `agents`-bound profile path, each keyed by its location and by what stands there
+	// (paths, mtimes, sizes, and whether the file opens). For that it reads leji.json and every
+	// category index file, on each request, and no document. These are the inputs of the live
+	// index, of the route list, whose walk is wider than the sidebar's, and of the sidebar with
+	// it. The common unchanged-tree reload serves the cached string at that cost; a create, a
+	// delete, or an edit lands on the very next fetch, and so does a change of permissions that
+	// takes a file away from this process or gives it back. The key does not see an edit that
+	// keeps a file's size and mtime, a commit that dates a document again, or any change behind
+	// a path the walk cannot place, such as a link that leaves the root or one through a folder
+	// that cannot be listed: that path is keyed as gone, whatever stands there. The route walk
+	// skips dot entries, so the viewer's own artifacts never invalidate the cache.
 	var mu sync.Mutex
 	var cache *sidebarCache
 	treeFingerprint := func() string {
 		var parts []string
 		// meta is the metadata of a location the route walk gave, read without following
-		// anything.
+		// anything, and whether the file there opens: closing one changes neither its mtime
+		// nor its size.
 		meta := func(loc string) string {
 			st, err := os.Lstat(loc)
 			if err != nil {
 				return "gone"
 			}
-			return fmt.Sprintf("%d\x00%d", st.ModTime().UnixNano(), st.Size())
+			return fmt.Sprintf("%d\x00%d\x00%t", st.ModTime().UnixNano(), st.Size(), st.Mode().IsRegular() && opens(loc))
 		}
 		// add keys a path the layer spells (the manifest, a bound profile), which may be a
 		// link, as a listed name is keyed: by its spelling, the location the walk from the
@@ -324,6 +355,26 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 			}
 			if capped {
 				parts = append(parts, "capped")
+			}
+			// What the index is made from and the route walk does not list: the stored index,
+			// whose ids and summaries are carried, and an index file or a document outside the
+			// content root, or behind a link the server refuses. In a fixed order.
+			listed := map[string]bool{}
+			for _, e := range entries {
+				listed[fsx.JoinUnderRoot(m.RootPath, e.Rel)] = true
+			}
+			inputs := []string{manifest.EffectiveIndexPath(m)}
+			for _, mapping := range m.Categories {
+				inputs = append(inputs, mapping.Indexes...)
+			}
+			for rel := range layer.ResolveCategoryAssignments(rootAbs, m, false).Assignments {
+				inputs = append(inputs, rel)
+			}
+			sort.Strings(inputs)
+			for _, rel := range inputs {
+				if !listed[rel] {
+					add(rel)
+				}
 			}
 			// In a fixed order: a map's iteration order varies, and a key that moves
 			// with it would never match the cache.
@@ -366,11 +417,11 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 			entries = idx.Index.Entries
 		}
 		var discard []findings.Finding
+		body, names := viewer.AssembleSidebar(rootAbs, load.Manifest, entries, &discard)
 		c := &sidebarCache{
-			key:      key,
-			body:     viewer.AssembleSidebar(rootAbs, load.Manifest, entries, &discard),
-			manifest: load.Manifest,
-			entries:  entries,
+			key:   key,
+			body:  body,
+			index: &layerIndex{manifest: load.Manifest, entries: entries, names: names},
 		}
 		if idx.Index != nil {
 			c.indexJSON = indexgen.SerializeIndex(idx.Index)
@@ -398,6 +449,42 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 		}
 		return c
 	}
+	// declaredIndex is the declared index, as the manifest names it: its repository path, and
+	// its own route, "" when it is outside the content root. Both are cleaned, as a request's
+	// path is. A manifest that cannot be read right now leaves what was last known, and before
+	// the first one was read, the default.
+	var indexMu sync.Mutex
+	lastIndexRel, lastIndexRoute := path.Join(contentRel, "context-index.json"), "content/context-index.json"
+	declaredIndex := func() (rel, route string) {
+		indexMu.Lock()
+		defer indexMu.Unlock()
+		if m := manifest.LoadManifest(rootAbs).Manifest; m != nil {
+			lastIndexRel, lastIndexRoute = path.Clean(manifest.EffectiveIndexPath(m)), ""
+			if below, ok := viewer.RelativeToRoot(lastIndexRel, path.Clean(m.RootPath)); ok {
+				lastIndexRoute = "content/" + below
+			}
+		}
+		return lastIndexRel, lastIndexRoute
+	}
+	declaredIndex()
+	// withheldIndex reports whether body, read at the location real, is the stored index and
+	// it lists a document in leji's private folder: what an earlier release read there is not
+	// sent, and the request is answered as one for a file that is not there. The file decides
+	// it, by its place or its device and number, whatever spelling the request and the manifest
+	// use. A declared path at which nothing stands, a link loop included, is no other file; one
+	// that cannot be looked up for another reason cannot be told apart, and counts as this file.
+	withheldIndex := func(real string, body []byte) bool {
+		load := func() *manifest.Manifest { return manifest.LoadManifest(rootAbs).Manifest }
+		if indexgen.IndexBytesListPrivate(rootAbs, body, load) == fsx.StoredElsewhere {
+			return false
+		}
+		rel, _ := declaredIndex()
+		declared := fsx.PlacedUnderRoot(rootAbs, filepath.Join(rootAbs, rel))
+		if declared.Outcome == fsx.PlacedUnplaceable || declared.Absent {
+			return false
+		}
+		return declared.Outcome != fsx.PlacedInside || declared.Location == real || fsx.SameFile(declared.Location, real)
+	}
 	// The layer map is process state, not a file. The overview route renders it into
 	// the page's markers per fetch, from the live index above; the last index that
 	// generated cleanly is kept, so a tree caught mid-edit still shows the map it last
@@ -408,10 +495,10 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 	var lastGoodMap *layerIndex
 	if opts.Entries == nil {
 		if c := liveIndex(); c != nil {
-			lastGoodMap = &layerIndex{manifest: c.manifest, entries: c.entries}
+			lastGoodMap = c.index
 		}
 	} else if load := manifest.LoadManifest(rootAbs); load.Manifest != nil {
-		lastGoodMap = &layerIndex{manifest: load.Manifest, entries: opts.Entries}
+		lastGoodMap = &layerIndex{manifest: load.Manifest, entries: opts.Entries, names: opts.Names}
 	}
 	serveText := func(w http.ResponseWriter, contentType, body string) {
 		w.Header().Set("content-type", contentType)
@@ -467,7 +554,7 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 				serveText(w, "text/markdown; charset=utf-8", c.body)
 				return
 			}
-			serveFrom(w, rootAbs, viewerAbs, layout.ViewerRel, "_sidebar.md", false, false)
+			serveFrom(w, rootAbs, viewerAbs, layout.ViewerRel, "_sidebar.md", false, false, withheldIndex)
 			return
 		}
 		// The route list the boot script reads before each document fetch: the live list,
@@ -496,16 +583,12 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 			return
 		}
 		// The stored context index is served live (same fingerprint cache as the
-		// sidebar), so per-page classification badges never disagree with the tree.
-		if strings.HasPrefix(rel, "content/") {
-			load := manifest.LoadManifest(rootAbs)
-			if load.Manifest != nil {
-				if idxRel, ok := viewer.RelativeToRoot(manifest.EffectiveIndexPath(load.Manifest), load.Manifest.RootPath); ok && rel == "content/"+idxRel {
-					if c := liveIndex(); c != nil && c.hasIndex {
-						serveText(w, "application/json; charset=utf-8", c.indexJSON)
-						return
-					}
-				}
+		// sidebar), so per-page classification badges never disagree with the tree. When
+		// there is no live one, the stored artifact is sent below as any file is.
+		if _, route := declaredIndex(); strings.HasPrefix(rel, "content/") && rel == route {
+			if c := liveIndex(); c != nil && c.hasIndex {
+				serveText(w, "application/json; charset=utf-8", c.indexJSON)
+				return
 			}
 		}
 		// The generated Manifest, Decisions, and not-found pages live in the viewer dir
@@ -513,7 +596,7 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 		// Reserved underscore names; served from the last generation, so a layer that
 		// generated no Decisions page 404s here.
 		if rel == "content/_manifest.md" || rel == "content/"+viewer.DecisionsRel || rel == "content/"+viewer.NotFoundRel {
-			serveFrom(w, rootAbs, viewerAbs, layout.ViewerRel, rel[len("content/"):], false, false)
+			serveFrom(w, rootAbs, viewerAbs, layout.ViewerRel, rel[len("content/"):], false, false, withheldIndex)
 			return
 		}
 		// The overview homepage is served RENDERED: the source bytes with the layer map
@@ -583,6 +666,11 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 				_, _ = w.Write([]byte("not found"))
 				return
 			}
+			if withheldIndex(landed, source) {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte("not found"))
+				return
+			}
 			// A start page that declares `inherits` is never sent as authored unless it is
 			// no profile of the layer: the verified bytes are judged by
 			// viewer.ServedProfilePage after every check and refusal here, before the map
@@ -602,7 +690,7 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 			// A source without markers is served unchanged whatever the index says.
 			var index *layerIndex
 			if c := liveIndex(); c != nil {
-				index = &layerIndex{manifest: c.manifest, entries: c.entries}
+				index = c.index
 			}
 			lastGoodMu.Lock()
 			if index != nil {
@@ -618,7 +706,7 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 				// Decoded the way Node's Buffer.toString('utf8') decodes, so a source that
 				// is not valid UTF-8 renders to the same bytes in all three SDKs. Only the
 				// rendered branch decodes; a markerless page is served raw below.
-				if text, markersFound := viewer.RenderOverview(viewer.DecodeUTF8(source), mapIndex.manifest, mapIndex.entries); markersFound {
+				if text, markersFound := viewer.RenderOverview(viewer.DecodeUTF8(source), mapIndex.manifest, mapIndex.entries, mapIndex.names); markersFound {
 					body = []byte(text)
 				}
 			}
@@ -632,11 +720,11 @@ func newHandler(rootAbs, base, contentAbs, contentReal, viewerAbs string, logf f
 			if rel != "content" {
 				sub = rel[len("content/"):]
 			}
-			serveFrom(w, rootAbs, contentAbs, contentRel, sub, true, true)
+			serveFrom(w, rootAbs, contentAbs, contentRel, sub, true, true, withheldIndex)
 			return
 		}
 		// Everything else (`/`, /index.html, /assets/*) is viewer chrome.
-		serveFrom(w, rootAbs, viewerAbs, layout.ViewerRel, rel, false, false)
+		serveFrom(w, rootAbs, viewerAbs, layout.ViewerRel, rel, false, false, withheldIndex)
 	})
 	if logf == nil {
 		return inner

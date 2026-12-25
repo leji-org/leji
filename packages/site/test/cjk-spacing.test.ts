@@ -187,7 +187,7 @@ function templateUnits(source: string): Unit[] {
    let line = 1;
    const push = (ch: string) => units.push({ ch, line, code: codes.at(-1) ?? 0 });
    const pushText = (start: number, end: number) => {
-      for (let i = start; i < end; ) {
+      for (let i = start; i < end;) {
          const space = /\s+/y;
          space.lastIndex = i;
          const run = space.exec(text);
@@ -242,7 +242,7 @@ function markdownUnits(source: string): Unit[] {
       }
       const push = (ch: string, code = 0, pad = false) => units.push({ ch, line, code, pad });
       const text = raw.replace(/^\s*(?:>\s*)*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)?/, '');
-      for (let i = 0; i < text.length; ) {
+      for (let i = 0; i < text.length;) {
          const rest = text.slice(i);
          const ticks = /^`+/.exec(rest)?.[0];
          const close = ticks ? rest.indexOf(ticks, ticks.length) : -1;

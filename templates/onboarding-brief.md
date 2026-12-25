@@ -15,7 +15,7 @@ from. Do this **with the owner, not around them.**
 
 In `solo` mode this layer represents a team of one: the owner's identity, audience, and
 writing voice are first-class context, and starters for them are scaffolded
-(`<root>/domain/identity.md`, `<root>/practice/writing-style.md`). In `team` mode those
+(<identity-from-repository>, <writing-style-from-repository>). In `team` mode those
 starters are not scaffolded, but the interview below still applies when the repository has
 little to extract.
 
@@ -34,7 +34,7 @@ files (`leji.json`, index, changelog) only help tooling locate and check that me
 ## How categories map to content (read this first)
 
 A category does not own a directory. The manifest maps each category to one or more **index
-files** (`categories.<id>.indexes`, by default `<root>/context/<id>.md`). An index file is
+files** (`categories.<id>.indexes`, by default one topic page each in `<root>/<context-dir>/`). An index file is
 curated markdown carrying a fenced `leji-index` block whose entries list the directories or
 files that belong to that category:
 
@@ -47,6 +47,14 @@ Content stays wherever the team already keeps it; the index file declares inclus
 not move anything. Your job is to decide what each document *is* and list it in the right index
 file. A document listed in no index file is fine: it stays in the repository as reference,
 browsable but not governed. One directory may contribute documents to more than one category.
+
+Categories classify and topic pages organize: a category says what a document is for, and a
+topic page is an index file that lists the documents of one topic. A new context layer
+starts with one topic page per mapped category. Add pages as topics appear, and list each one
+under its category's `indexes` in `leji.json`. A topic that spans categories takes one page per
+category: for example, an engineering page for `system` beside an engineering-practice page for
+`practice`. A topic page is not a mount's `topics`, which route a task to a sibling context
+layer.
 
 Every governed document is also either **intent** or a **record**. **Intent** is maintained present truth
 (glossaries, invariants, conventions, guardrails): when reality moves, the document is
@@ -64,21 +72,21 @@ horizon on a record fails validation).
 `leji.json` at the repository root declares the context root (default `docs/`) and the owner.
 Read it first. Then, under the root:
 
-- **boot-profile.md**: the entrypoint: **Identity** (what this repo is, who it serves, its
+- **<boot-profile>**: the entrypoint: **Identity** (what this repo is, who it serves, its
   stage), **Loading** (the small always-read set + task routing), **Posture** (proceed / ask / never).
-- **context/<id>.md** (one per mapped category): the index files you curate. The five
+- **The topic pages in `<context-dir>/`** (one per mapped category): the index files you curate. The five
   categories are `domain` (what core terms mean here, including what they do not mean),
   `system` (the hard invariants every change lives with), `practice` (conventions proven at
   least twice), `governance` (what an agent may do unprompted, what needs a human gate, what is
   sensitive), and `decisions` (one short record per real decision; copy the shape of
-  `0001-adopt-leji.md`, which is a real document the index lists, not just a pointer).
+  `<first-decision>`, which is a real document the index lists, not just a pointer).
 - **The agent-profiles directory** (declared by `machine.agentProfilesPath`; scaffolded with a
   placeholder `core.md`): the shared posture profile every agent inherits (`role: core`), plus
   optional role profiles bound by name in the manifest's `agents` map. If the repository
   already has lived agent operating docs, reconcile them per Phase 1 instead of filling the
   placeholder.
-- **In solo mode:** `domain/identity.md` (who is behind this, audience, offering, positioning,
-  claim boundaries) and `practice/writing-style.md` (voice, tone by channel, formatting rules,
+- **In solo mode:** <identity> (who is behind this, audience, offering, positioning,
+  claim boundaries) and <writing-style> (voice, tone by channel, formatting rules,
   patterns to avoid, examples, pre-send checks). Populate them from the interview and the
   owner's artifacts below, never from guesswork.
 
@@ -168,7 +176,7 @@ human-readable terms (for example "owner-provided 2025 brand guide"), nothing mo
    decision, defines an interface or ownership boundary, stops a repeated mistake, or preserves
    operational evidence the team acts on (statuses, assessments, ledgers: records). Curate the
    governing slice; do **not** absorb the whole tree.
-3. **Populate the index files.** Add each governed document to the right `context/<id>.md`:
+3. **Populate the index files.** Add each governed document to its category's index file:
    intent content in plain ```` ```leji-index ```` blocks, records in ```` ```leji-index record ````
    blocks, by directory where a whole folder is one kind, by file where a folder is mixed
    (specificity lets a file entry override its directory's block). A document belongs to
@@ -210,7 +218,7 @@ human-readable terms (for example "owner-provided 2025 brand guide"), nothing mo
 
    **The same rule covers a lived boot document.** If the repository already boots agents
    through its own entry doc (an `Agent.md` with an initialization sequence is the common
-   shape), that doc and the scaffolded `boot-profile.md` are competing for one job. Propose
+   shape), that doc and the scaffolded `<boot-profile>` are competing for one job. Propose
    one of two resolutions, never both halves: declare the lived doc as `bootProfilePath` at
    its existing path (delete the scaffolded file), or absorb what still holds into the new
    boot profile and retire the old doc explicitly (govern it as a record of the old flow, or
@@ -258,14 +266,14 @@ and its stage (boot-profile Identity); the core domain terms in the owner's own 
 (domain); the hard constraints every change lives with (system); what an agent may do
 unprompted versus what needs a human gate (posture).
 
-**Solo mode, round 1 (identity and business voice)** for `domain/identity.md`: whether this
+**Solo mode, round 1 (identity and business voice)** for <identity>: whether this
 layer represents an individual, a business, or both; who is served and what outcomes the work
 addresses; the offerings in scope; positioning, differentiators, and the claims agents may
 use; what must never be claimed; how personal and business channels separate; which facts are
 safe to commit to this repository (confirm before writing anything personal or commercially
 sensitive).
 
-**Solo mode, round 2 (writing behavior)** for `practice/writing-style.md`: what the writing
+**Solo mode, round 2 (writing behavior)** for <writing-style>: what the writing
 should feel like, in positive and negative terms; how tone changes by channel; the formatting
 and mechanical rules that always apply; words, constructions, and habits to avoid;
 representative writing samples (invite the file-drop); 2-3 "write this / not that" pairs; the
@@ -332,7 +340,7 @@ Ask only what you could not verify. A few sharp questions beat a long interview.
   locally on 127.0.0.1, and opens it in the browser. Offer to run it (or hand them the
   command); seeing the layer is what closes the loop for the humans who will rely on it.
 - As your last step, once everything above passes, delete the transient onboarding files:
-  this brief (`.leji/work/onboarding-brief.md`), `.leji/work/onboarding-inputs/`,
+  this brief (`<brief>`), `.leji/work/onboarding-inputs/`,
   `.leji/work/onboarding-work/`, and `.leji/work/onboarding-sources.json`. They are
   scaffolding and private evidence, not context. Never delete or modify the owner's external
   originals. Leave the rest of `.leji/` in place (it holds the generated viewer and the

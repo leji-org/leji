@@ -5,7 +5,7 @@
 
 **An open specification for the shared context layer of AI-native teams.** Leji (from the word *legible*, pronounced LEH-jee) defines a versioned, repo-owned context layer of how a team thinks: domain language, constraints, decision records, conventions and agent guardrails. It is one reviewed body of context that people and AI agents both read, and it changes through the same review gate as the code.
 
-> **Status: 1.5.3.** The reference SDKs (`@leji-org/leji` on npm and JSR, `leji` on PyPI, and the Go module) are at 1.5.3. The specification and schemas are on the v1.0 line, **GA and frozen at the v1.3.0 reference-tooling release**: any incompatible change ships as a new line. See [spec/versioning.md](spec/versioning.md).
+> **Status: 1.5.4.** The reference SDKs (`@leji-org/leji` on npm and JSR, `leji` on PyPI, and the Go module) are at 1.5.4. The specification and schemas are on the v1.0 line, **GA and frozen at the v1.3.0 reference-tooling release**: any incompatible change ships as a new line. See [spec/versioning.md](spec/versioning.md).
 
 ## Principles
 
@@ -64,7 +64,7 @@ To hand the upgrade to an agent, give it this prompt:
 ```
 Upgrade this repository's Leji context layer from 1.3.x to the current version. Work on a branch, commit nothing, and end with a report of what changed and what `leji validate` says.
 
-1. Install and pin the current version through this repository's package manager: npm `@leji-org/leji`, PyPI `leji`, or Go `github.com/leji-org/leji/packages/sdk-go/cmd/leji@v1.5.3`. If it is only installed globally, declare it locally too. The installed Node and Python CLIs hand off to the repository-declared copy, so everyone runs one version (`LEJI_NO_LOCAL` opts out); Go does not hand off, so use `go tool leji`. Python: reinstall the console script so the hand-off applies. Building the Go CLI from source needs Go 1.26.12 or newer; the release binaries do not.
+1. Install and pin the current version through this repository's package manager: npm `@leji-org/leji`, PyPI `leji`, or Go `github.com/leji-org/leji/packages/sdk-go/cmd/leji@v1.5.4`. If it is only installed globally, declare it locally too. The installed Node and Python CLIs hand off to the repository-declared copy, so everyone runs one version (`LEJI_NO_LOCAL` opts out); Go does not hand off, so use `go tool leji`. Python: reinstall the console script so the hand-off applies. Building the Go CLI from source needs Go 1.26.12 or newer; the release binaries do not.
 2. The tool's own tree moved to a single root `.leji/` in 1.4. Delete `docs/.leji/`; if it is tracked, run `git rm -r --cached docs/.leji` first. Make sure the root `.gitignore` carries the bare line `.leji/`. If `.leji/mounts.local.json` was ever committed, `git rm --cached` it: it is a per-machine file the CLI reads and never writes, and once it is gone a fresh clone needs every pinned commit reachable on its remote.
 3. Run `leji validate`. Version 1.5 added two errors, `link-unresolved` and `decision-number-duplicate`, so a context layer that was green on 1.3.x can go red on a dangling link or a duplicated record number. Fix the sources; do not suppress. A `boot-profile-sections` warning means the boot profile lacks one of its identity, loading, or posture headings.
 4. Run `leji index` to regenerate the index. Since 1.5 the viewer's sidebar follows the order in the index files, so reorder or alphabetize them if the old order mattered.

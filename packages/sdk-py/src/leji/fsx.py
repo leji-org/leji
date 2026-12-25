@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -20,6 +21,7 @@ from .layout import (
     leji_role,
     role_abs,
     rooted_text,
+    servable_path,
     writable_target,
 )
 
@@ -113,10 +115,39 @@ def _held_as_given(directory: str, name: str, swapped: str) -> bool:
             pass  # the answer is already decided; closing cannot change it
 
 
-def _real_name(directory: str, name: str) -> str:
+def _entry_reached(directory: str, name: str, entries: list[str], link: bool = False) -> str:
+    """The entry of ``entries``, which ``directory`` holds, that the system reaches at
+    ``name``: every entry is asked, without following it, and exactly one may be no link
+    and have the device and file number ``name`` has, since two that look the same cannot
+    be told apart. ``link`` lets that one be a link, for a caller that has typed it as
+    one. Raises ``OSError`` when none or several do, or when a lookup fails or gives no
+    file number, which Windows does for an entry it cannot open. An entry gone since the
+    listing is passed over."""
+    at = os.lstat(_below(directory, [name]))
+    if at.st_ino == 0:
+        raise OSError(f"no file number for {name!r}")
+    same = []
+    for entry in entries:
+        try:
+            st = os.lstat(_below(directory, [entry]))
+        except FileNotFoundError:
+            continue
+        if (link or not stat.S_ISLNK(st.st_mode)) and (st.st_dev, st.st_ino) == (
+            at.st_dev,
+            at.st_ino,
+        ):
+            same.append(entry)
+    if len(same) != 1:
+        raise OSError(f"no single entry answers to {name!r}")
+    return same[0]
+
+
+def _real_name(directory: str, name: str, link: bool = False) -> str:
     """The filesystem's own spelling of ``name`` inside ``directory``: ``name``
-    itself when the directory holds it verbatim, otherwise the entry that differs
-    from it only in case.
+    itself when the directory holds it verbatim or holds no entry that differs from it
+    only in case, otherwise the entry the system reaches at it (:func:`_entry_reached`):
+    an entry equal only in letters can be another one, a link elsewhere included. On
+    Windows it is the first entry that differs only in case.
 
     This is what closes case-variant role aliasing, which Node closes with
     ``realpathSync.native``: on a case-insensitive volume ``.LEJI/mounts`` opens the
@@ -129,7 +160,7 @@ def _real_name(directory: str, name: str) -> str:
     allowing traversal and writes through it, and falling back to the caller's
     spelling would let a ``.LEJI/`` alias be judged as a location outside the roles it
     actually opens. Mere nonexistence is not a failure: that is the not-yet-created
-    target the caller rebuilds lexically."""
+    target the caller rebuilds lexically. ``link`` lets the entry reached be a link."""
     try:
         entries = os.listdir(directory)
     except FileNotFoundError:
@@ -140,6 +171,8 @@ def _real_name(directory: str, name: str) -> str:
             return name  # the volume holds this exact spelling
         if folded == "" and entry.casefold() == name.casefold():
             folded = entry
+    if folded and not _WINDOWS:
+        return _entry_reached(directory, name, entries, link)
     return folded or name
 
 
@@ -449,7 +482,8 @@ class Placement:
     ``inside``, with the location :func:`resolved_under_root` gives and whether nothing
     stands there; or, with no location, ``escapes`` when the walk leaves the root,
     ``unplaceable`` when it loops or runs past the hop budget (it reaches no file), and
-    ``unsettled`` when a step or a listing fails or the root cannot be resolved."""
+    ``unsettled`` when a step or a listing fails or the root cannot be resolved. A step
+    below a file is unsettled too, and ``absent``: nothing can stand there."""
 
     outcome: Literal["inside", "escapes", "unplaceable", "unsettled"]
     location: str | None = None
@@ -458,6 +492,17 @@ class Placement:
 
 #: The walk's stops that prove it reaches no file.
 _UNPLACEABLE_STOPS = frozenset({"a loop", "the hop budget"})
+
+#: The walk's stop at a name below a file.
+_BELOW_A_FILE = "under a non-directory"
+
+
+def _lookup_failed(walk: _Walk) -> bool:
+    """True when the walk stopped because it could not look something up, so what stands at
+    the path cannot be told: any stop but the ones that prove nothing can be reached
+    there."""
+    proved = walk.stop == _BELOW_A_FILE or walk.stop in _UNPLACEABLE_STOPS
+    return walk.outcome == "unsettled" and not proved
 
 
 def placed_under_root(root: str, abs_path: str) -> Placement:
@@ -472,8 +517,82 @@ def placed_under_root(root: str, abs_path: str) -> Placement:
     if walk.outcome == "escapes":
         return Placement("escapes")
     if walk.outcome == "unsettled":
-        return Placement("unplaceable" if walk.stop in _UNPLACEABLE_STOPS else "unsettled")
+        if walk.stop in _UNPLACEABLE_STOPS:
+            return Placement("unplaceable")
+        return Placement("unsettled", absent=walk.stop == _BELOW_A_FILE)
     return Placement("inside", walk.location, walk.kind == "absent")
+
+
+@dataclass(frozen=True)
+class EntryUnderRoot:
+    """What stands at a path's own name, as :func:`entry_under_root` reads it: the entry's
+    kind and location, and for a link those of what it leads to, ``absent`` where nothing
+    stands at its end. A link with no such end is ``escapes`` when it leaves the root,
+    ``unreachable`` when it can reach nothing whatever is written under the root (a loop, the
+    hop budget, a name below a file, a target text the walk refuses), and ``unsettled`` when
+    a lookup fails; none of the three has a location."""
+
+    kind: Literal["file", "dir", "other", "absent", "link", "escapes", "unreachable", "unsettled"]
+    location: str = ""
+
+
+def entry_under_root(root: str, abs_path: str) -> EntryUnderRoot | None:
+    """What stands at ``abs_path``'s own name, a link there followed by the walk a guarded
+    write resolves its target by, so never given as a ``link``. None when nothing stands at
+    the name, and when its folder is absent, leaves the root or cannot be settled, so the
+    name cannot be looked at. Nothing is opened to be read."""
+    root_real = _standing_root(root)
+    if root_real is None:
+        return None
+    own = _walk_within_root(root, root_real, abs_path, False)
+    if own.outcome != "inside" or own.kind == "absent":
+        return None
+    if own.kind != "link":
+        return EntryUnderRoot(own.kind, own.location)
+    walk = _located_within_root(root, root_real, abs_path)
+    if walk.outcome == "escapes":
+        return EntryUnderRoot("escapes")
+    if walk.outcome == "unsettled":
+        refused_text = walk.stop in (_REREAD, _DOTDOT_AFTER_NAME)
+        failed = _lookup_failed(walk) and not refused_text
+        return EntryUnderRoot("unsettled" if failed else "unreachable")
+    return EntryUnderRoot(walk.kind, walk.location)
+
+
+@dataclass(frozen=True)
+class DiskPlace:
+    """Where the disk takes a path: the file or folder that stands there, with its location,
+    nothing, or a lookup on the way that failed, so it cannot be told."""
+
+    outcome: Literal["stands", "nothing", "unknown"]
+    location: str | None = None
+
+
+def placed_on_disk(root: str, abs_path: str) -> DiskPlace:
+    """:func:`placed_under_root`, and where a link leads out of the root, where the disk
+    takes it (:func:`_way_on_disk`). For a caller that asks which file a path is, and acts on
+    no path it is given back outside the root."""
+    placed = placed_under_root(root, abs_path)
+    if placed.outcome == "unplaceable" or placed.absent:
+        return DiskPlace("nothing")
+    if placed.outcome == "inside":
+        return DiskPlace("stands", placed.location)
+    root_real = _standing_root(root)
+    if placed.outcome == "unsettled" or root_real is None:
+        return DiskPlace("unknown")
+    _, failed, location = _way_on_disk(root_real, abs_path)
+    if failed:
+        return DiskPlace("unknown")
+    return DiskPlace("nothing") if location is None else DiskPlace("stands", location)
+
+
+def same_file(a: str, b: str) -> bool:
+    """True when the two locations are one file, by its device and number. A file that cannot
+    be asked counts as the same: this decides what is withheld."""
+    try:
+        return os.path.samestat(os.lstat(a), os.lstat(b))
+    except OSError:
+        return True
 
 
 #: Windows reads paths by its own rules (volumes, prefixes, device names, lexical
@@ -621,6 +740,14 @@ def _reserved_device_name(name: str) -> bool:
     return base.upper() in _RESERVED_DEVICE_NAMES
 
 
+def _reread_by_win32(name: str) -> bool:
+    """True when Win32 would read ``name`` as something other than what is written: a
+    device (:func:`_reserved_device_name`), or, when it ends in a dot or a space, the name
+    without that ending. ``.`` and ``..`` are read as written."""
+    ended = name not in (".", "..") and name.endswith((".", " "))
+    return ended or _reserved_device_name(name)
+
+
 def _split_root_win(text: str) -> tuple[str, str, str]:
     """A Windows path text split into its drive, its root and the rest, by text alone, as
     CPython's ``ntpath.splitroot`` splits it, which is 3.12 and later: a UNC or device
@@ -646,8 +773,8 @@ def _split_root_win(text: str) -> tuple[str, str, str]:
 
 
 def _reserved_before_normalizing(root_arg: str, candidate: str) -> bool:
-    """The candidate's names Win32 would read as devices, tested before any call sees
-    the candidate: what follows its drive or UNC root, except the leading names that
+    """Whether the candidate holds a name Win32 would not read as written, tested before
+    any call sees the candidate: what follows its drive or UNC root, except the leading names that
     spell the root argument itself, which are the root's own and resolved with it."""
     drive, rooted_sep, tail = _split_root_win(candidate)
     names = _components(tail)
@@ -656,7 +783,7 @@ def _reserved_before_normalizing(root_arg: str, candidate: str) -> bool:
         rest = _enter_root(("", names), [("", _components(root_tail))])
         if rest is not None:
             names = rest
-    return any(_reserved_device_name(n) for n in names)
+    return any(_reread_by_win32(n) for n in names)
 
 
 def _rewrite_prefix(text: str) -> str | None:
@@ -689,6 +816,12 @@ def _stop_kind(error: OSError, name: str) -> str:
     return "an input or output error"
 
 
+#: The stop at a name Win32 would not read as written, at a target text with a ``..`` after
+#: a name, and at a name that no single entry of its directory can be said to answer to.
+_REREAD = "a name Win32 rereads"
+_DOTDOT_AFTER_NAME = "a .. after a name in a target text"
+_NO_SINGLE_ENTRY = "a name no single entry answers to"
+
 #: How one name at the walk's location reads, without following it: the kind and the
 #: name as the directory holds it, or a stop.
 _Classified = tuple[Literal["absent", "dir", "file", "other", "link", "stop"], str]
@@ -719,7 +852,13 @@ def _classify_windows(directory: str, name: str, listings: dict[str, list[str]])
     name-surrogate bit names another location the walk cannot judge; a name the listing
     does not hold is absent only when ``lstat`` says so, a name too long when the kernel
     refuses a name past the longest one, and otherwise an alias the walk cannot judge,
-    such as an 8.3 short name."""
+    such as an 8.3 short name.
+
+    A name the listing holds only in another letter case is judged by the one entry equal
+    to it, and two or more are unsettled. A directory can tell letter case apart, so once
+    that entry is typed the name itself is asked: absent when nothing stands there, that
+    entry when :func:`_entry_reached` finds it is the one reached, and otherwise
+    unsettled."""
     listing = listings.get(directory)
     if listing is None:
         try:
@@ -728,12 +867,12 @@ def _classify_windows(directory: str, name: str, listings: dict[str, list[str]])
         except OSError:
             return "stop", "permission"
         listings[directory] = listing
-    if name in listing:
-        held = name
-    else:
-        lower = name.lower()
-        held = next((n for n in listing if n.lower() == lower), "")
-    if held == "":
+    exact = name in listing
+    lower = name.lower()
+    equal = [name] if exact else [n for n in listing if n.lower() == lower]
+    if len(equal) > 1:
+        return "stop", _NO_SINGLE_ENTRY
+    if not equal:
         try:
             os.lstat(_below(directory, [name]))
         except FileNotFoundError:
@@ -744,6 +883,24 @@ def _classify_windows(directory: str, name: str, listings: dict[str, list[str]])
             if getattr(e, "winerror", None) == 123 and units > _NAME_MAX:
                 return "stop", "a name too long"
         return "stop", "an alias the listing does not hold"
+    held = equal[0]
+    if _reread_by_win32(held):
+        return "stop", _REREAD
+    typed = _typed_windows(directory, held)
+    if typed[0] == "stop" or exact:
+        return typed
+    try:
+        _entry_reached(directory, name, [held], link=typed[0] == "link")
+    except FileNotFoundError:
+        return "absent", name
+    except OSError:
+        return "stop", _NO_SINGLE_ENTRY
+    return typed
+
+
+def _typed_windows(directory: str, held: str) -> _Classified:
+    """``held``, which the listing of ``directory`` holds, typed as
+    :func:`_classify_windows` says."""
     try:
         st = os.lstat(_below(directory, [held]))
     except OSError as e:
@@ -778,7 +935,13 @@ def _dotdot_after_name(names: list[str]) -> bool:
 _MAX_WALK_HOPS = _MAX_LINK_HOPS
 
 
-def _walk_within_root(root_arg: str, root_real: str, candidate: str, follow_final: bool) -> _Walk:
+def _walk_within_root(
+    root_arg: str,
+    root_real: str,
+    candidate: str,
+    follow_final: bool,
+    on_name: Callable[[list[str]], object] | None = None,
+) -> _Walk:
     """Resolve ``candidate`` by walking it from the resolved root ``root_real``, with
     text, ``lstat`` and ``readlink`` (and, on Windows, a listing of a directory at or
     under the root), never a native resolver. It reads nothing outside the root:
@@ -795,17 +958,22 @@ def _walk_within_root(root_arg: str, root_real: str, candidate: str, follow_fina
       relative text is read from the link's directory, an absolute one must enter the
       root by text again or it is the escape. At most 255 links are followed, and a
       state the walk has already entered is a loop: both unsettled.
-    - **On Windows**, a name Win32 reads as a device is unsettled before any call names
-      it, a target text with a ``..`` after one of its own names is unsettled when read,
-      and a prefix form no root spelling can begin with is the escape.
+    - **On Windows**, a name Win32 does not read as written (a device, or one ending in a
+      dot or a space) is unsettled before any call names it, one past a missing folder or
+      in a link's target text included; a target text with a ``..`` after one of its own
+      names is unsettled when read; and a prefix form no root spelling can begin with is
+      the escape.
 
     ``follow_final`` False stops at the candidate's own final component when it is a
-    link, for the exclusive create, which is decided on the standing entry."""
+    link, for the exclusive create, which is decided on the standing entry.
+
+    ``on_name`` is told each name's place, as the names from the root to it, before the name
+    is read."""
     if _WINDOWS:
         # Before any call sees the candidate: the normalization below would turn a final
-        # device name into the device path.
+        # device name into the device path, and drop a name's final dots and spaces.
         if _reserved_before_normalizing(root_arg, candidate):
-            return _unsettled("a reserved device name", entered=False)
+            return _unsettled(_REREAD, entered=False)
         rewritten = _rewrite_prefix(candidate)
         if rewritten is None:
             return _escapes()
@@ -826,9 +994,9 @@ def _walk_within_root(root_arg: str, root_real: str, candidate: str, follow_fina
     spelled = _spelling_of(abs_path)
     remainder = _enter_root(spelled, held)
     if _WINDOWS and any(
-        _reserved_device_name(n) for n in (remainder if remainder is not None else spelled[1])
+        _reread_by_win32(n) for n in (remainder if remainder is not None else spelled[1])
     ):
-        return _unsettled("a reserved device name", entered=False)
+        return _unsettled(_REREAD, entered=False)
     if remainder is None:
         return _escapes()
 
@@ -849,7 +1017,7 @@ def _walk_within_root(root_arg: str, root_real: str, candidate: str, follow_fina
         own_final = len(pending) < own and not pending
         own = min(own, len(pending))
         if not missing and loc_kind != "dir":
-            return _unsettled("under a non-directory")
+            return _unsettled(_BELOW_A_FILE)
         if name == ".":
             continue
         if name == "..":
@@ -865,6 +1033,8 @@ def _walk_within_root(root_arg: str, root_real: str, candidate: str, follow_fina
             missing.append(name)
             continue
         directory = _below(root_real, names)
+        if on_name is not None:
+            on_name([*names, name])
         kind, held_name = (
             _classify_windows(directory, name, listings)
             if _WINDOWS
@@ -901,24 +1071,24 @@ def _walk_within_root(root_arg: str, root_real: str, candidate: str, follow_fina
                 return _escapes()  # `C:x`: another drive's working directory
             if drive == "" and rooted_sep == "":
                 nxt = _components(plain)
-                if any(_reserved_device_name(n) for n in nxt):
-                    return _unsettled("a reserved device name")
+                if any(_reread_by_win32(n) for n in nxt):
+                    return _unsettled(_REREAD)
             else:
                 volume = drive if drive != "" else _spelling_of(root_real)[0]
                 target_spelling = (volume.replace("/", "\\"), _components(tail))
                 entered = _enter_root(target_spelling, held)
                 if any(
-                    _reserved_device_name(n)
+                    _reread_by_win32(n)
                     for n in (entered if entered is not None else target_spelling[1])
                 ):
-                    return _unsettled("a reserved device name")
+                    return _unsettled(_REREAD)
                 if entered is None:
                     return _escapes()
                 nxt = entered
                 names.clear()
                 loc_kind = "dir"
             if _dotdot_after_name(nxt):
-                return _unsettled("a .. after a name in a target text")
+                return _unsettled(_DOTDOT_AFTER_NAME)
         elif os.path.isabs(target):
             entered = _enter_root(_spelling_of(target), held)
             if entered is None:
@@ -961,17 +1131,22 @@ def _walk_within_root(root_arg: str, root_real: str, candidate: str, follow_fina
 def _canonical_below(root_real: str, abs_path: str) -> str:
     """``abs_path`` (existing, link-free, at or under ``root_real``) with each component
     below the root spelled as its directory holds it (:func:`_canonical_case` from the
-    root): only the root and directories under it are listed. A path outside the root
-    is a caller's error, never a reason to list from the volume root."""
+    root): only the root and directories under it are listed. Raises ``OSError`` when an
+    entry reached is not equal to the name walked ignoring letter case. A path outside the
+    root is a caller's error, never a reason to list from the volume root."""
     if abs_path != root_real and not abs_path.startswith(_below(root_real, [""])):
         raise ValueError(f"{abs_path} is not under {root_real}")
-    return _canonical_case(root_real, abs_path)
+    spelled = _canonical_case(root_real, abs_path)
+    if spelled.casefold() != abs_path.casefold():
+        raise OSError(f"{abs_path} is reached under other letters")
+    return spelled
 
 
 def _located_within_root(root_arg: str, root_real: str, candidate: str) -> _Walk:
     """The walk, with each existing component of the location below the root spelled
-    as its directory holds it: the name itself when the listing holds it exactly, else
-    the first entry equal to it ignoring letter case, else the name as given. A listing
+    as its directory holds it: the name itself when the listing holds it exactly, or
+    when no entry is equal to it ignoring letter case; else the one entry the walk
+    reached (:func:`_entry_reached`), and unsettled when that cannot be told. A listing
     that fails is unsettled: a spelling that cannot be known is not one to decide on. On
     Windows the walk's own listing has already given each name."""
     walk = _walk_within_root(root_arg, root_real, candidate, True)
@@ -980,9 +1155,262 @@ def _located_within_root(root_arg: str, root_real: str, candidate: str) -> _Walk
     try:
         prefix = _canonical_below(root_real, _below(root_real, walk.names[: walk.existing]))
     except OSError:
-        return _unsettled("an unlistable directory")
+        return _unsettled("an unlistable directory, or a name no single entry answers to")
     walk.location = _below(prefix, walk.names[walk.existing :])
     return walk
+
+
+def _spelled_below(root_real: str, names: list[str], known: int) -> str:
+    """The place of ``names`` below the root, spelled as its directories hold it: the first
+    ``known`` of them stand and are no links, and the next one, when there is one, may be a
+    link or nothing. Raises ``OSError`` when a spelling cannot be told."""
+    at = _canonical_below(root_real, _below(root_real, names[:known]))
+    for name in names[known : known + 1]:
+        held = _real_name(at, name, link=True)
+        if held.casefold() != name.casefold():
+            raise OSError(f"{name!r} is reached under other letters")
+        at = _below(at, [held])
+    return _below(at, names[known + 1 :])
+
+
+#: A place a walk read: its names below the root, the first known of which stand and are no
+#: links. The next one, when there is one, may be a link or nothing.
+_WalkedPlace = tuple[list[str], int]
+
+
+def _way_on_disk(root_real: str, candidate: str) -> tuple[list[_WalkedPlace], bool, str | None]:
+    """The way the disk takes from the root to ``candidate``, for the one question the walk
+    cannot answer: where a link that leads out of the root goes. Each name is looked up where
+    it stands, outside the root too, and each link is followed by its text, as the kernel
+    does; at the top of a volume a ``..`` stays there. A folder is the root when it has the
+    root's device and number, so a way back in is seen under any spelling.
+
+    Gives the places read in the root, as :func:`_walk_within_root` names them to its
+    ``on_name``, and its last one; whether a lookup failed for another reason than absence;
+    and the location, None where nothing stands, a name below a file, a loop and a way past
+    the hop budget included.
+
+    Nothing is opened and no folder is listed: a name outside the root is only looked up, and
+    the answer is for a comparison, never to be read, written or named."""
+    places: list[_WalkedPlace] = []
+    rest = _enter_root(_spelling_of(_one_spelling(candidate)), [_spelling_of(root_real)])
+    if rest is None:
+        return places, False, None
+    try:
+        own = os.lstat(root_real)
+        volume, names = _spelling_of(root_real)
+
+        def at(*extra: str) -> str:
+            return volume + os.sep + os.sep.join([*names, *extra])
+
+        # The depths at which the root stands, as counts of names from the volume's top.
+        roots = [len(names)]
+        is_dir = True
+        missing: list[str] = []
+        pending = rest[::-1]
+        seen: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
+        hops = 0
+        while pending:
+            name = pending.pop()
+            if not missing and not is_dir:
+                return places, False, None
+            if name == ".":
+                continue
+            if name == "..":
+                if missing:
+                    missing.pop()
+                else:
+                    names = names[:-1]
+                    roots = [depth for depth in roots if depth <= len(names)]
+                    is_dir = True
+                continue
+            if missing:
+                missing.append(name)
+                continue
+            if roots:
+                below = names[roots[-1] :]
+                places.append(([*below, name], len(below)))
+            try:
+                st = os.lstat(at(name))
+            except FileNotFoundError:
+                missing.append(name)
+                continue
+            # A junction is a link too: Windows types it as a folder.
+            tag = getattr(st, "st_reparse_tag", 0)
+            if not stat.S_ISLNK(st.st_mode) and tag != _IO_REPARSE_TAG_MOUNT_POINT:
+                if tag & _NAME_SURROGATE:
+                    return places, True, None
+                names = [*names, name]
+                is_dir = stat.S_ISDIR(st.st_mode)
+                if os.path.samestat(st, own):
+                    roots.append(len(names))
+                continue
+            hops += 1
+            if hops > _MAX_WALK_HOPS:
+                return places, False, None
+            text = os.readlink(at(name))
+            is_rooted = os.path.isabs(text)
+            tail = text
+            if _WINDOWS:
+                # A volume named by its identifier is kept so; every other prefix is rewritten.
+                plain = _rewrite_prefix(text)
+                text = re.sub(r"^[\\/]\?\?[\\/]", r"\\\\?\\", text) if plain is None else plain
+                drive, separator, tail = _split_root_win(text)
+                is_rooted = bool(drive or separator)
+                # Where the working directory of a drive decides, or Win32 would not read the
+                # text as written, the walk cannot tell the way.
+                if len(drive) == 2 and drive[1] == ":" and not separator:
+                    return places, True, None
+                following = _components(tail)
+                if any(_reread_by_win32(n) for n in following) or _dotdot_after_name(following):
+                    return places, True, None
+                if drive:
+                    volume = drive.replace("/", "\\")
+            if is_rooted:
+                names = []
+                roots = [0] if os.path.samestat(os.lstat(at()), own) else []
+            pending.extend(reversed(_components(tail)))
+            state = (volume, tuple(names), tuple(pending))
+            if state in seen:
+                return places, False, None
+            seen.add(state)
+        if roots:
+            below = names[roots[-1] :]
+            places.append(([*below, *missing], len(below)))
+        return places, False, None if missing else at()
+    except (OSError, ValueError):
+        return places, True, None
+
+
+def private_paths(root: str, stored: bool = False) -> Callable[[str], bool]:
+    """The question whether a path under ``root`` leads into leji's private folder: yes
+    where :func:`~leji.layout.servable_path` refuses the path as asked, or at the place it
+    is located. A reader whose result leji publishes asks it before it takes anything from
+    the path. A path that leaves the root or that the walk cannot settle is not private: its
+    reader refuses it for its own reason. The walk is the readers' own, handed the root as
+    they are handed it, so a link that names the root by that spelling is followed here as
+    it is there. The root is resolved once, so one answer costs a walk.
+
+    The walk's own location decides first, and one that ``servable_path`` allows is not
+    private: no directory is listed for it, so a folder that cannot be listed reads as it
+    did. It can differ from the located one only in the spelling of a name. ``.leji`` is
+    known under any spelling, and where a disk takes another letter case of
+    ``.leji/viewer`` for that name, the two are one folder, leji's viewer. A refused
+    location is located by listing, since ``.leji/viewer`` may be spelled another way there.
+    Where that listing fails, the refusal stands.
+
+    ``stored`` asks it of a path that a stored index holds and the layer does not index
+    today, where an earlier run may have read a private document. It is private when the walk
+    read any name in the private folder, however the walk went on and whatever stands at its
+    end, and when a lookup failed, since what the path leads to cannot be told then. Where a
+    link leads out of the root, both are asked of the way the disk takes from there
+    (:func:`_way_on_disk`), since an earlier release followed it: so a link that names the
+    root by any spelling gives one answer, whichever spelling the root is asked by. Each
+    name is judged by the spelling the disk holds, the path as asked included. Nothing at the
+    path is opened. :func:`stored_places` says which of the two it was."""
+    if stored:
+        placed = stored_places(root)
+        return lambda rel_path: placed(rel_path) is not None
+    asked = private_place(root)
+    return lambda rel_path: asked(rel_path) is True
+
+
+def private_place(root: str) -> Callable[[str], bool | None]:
+    """:func:`private_paths`, with None where it found no place to judge: the root cannot be
+    resolved, or the walk leaves it or cannot settle, a failed lookup included. For a reader
+    that refuses such a path rather than leave that to a later read, whose lookups may
+    work."""
+    root_abs = os.path.abspath(root)
+    root_real = _standing_root(root_abs)
+
+    def is_private(rel_path: str) -> bool | None:
+        if root_real is None:
+            return None
+        abs_path = str(rooted(root_real, rel_path))
+        try:
+            if not servable_path(root_real, abs_path):
+                return True
+            walk = _walk_within_root(root_abs, root_real, abs_path, True)
+            if walk.outcome != "inside":
+                return None
+            if servable_path(root_real, walk.location):
+                return False
+            located = _located_within_root(root_abs, root_real, abs_path)
+            return located.outcome != "inside" or not servable_path(root_real, located.location)
+        except ValueError:
+            # A spelling the runtime cannot hand to the operating system (a NUL) names no
+            # file, so its reader reads nothing.
+            return None
+
+    return is_private
+
+
+#: Why a stored path counts as private: it leads into the private folder, or a lookup on its
+#: way failed.
+StoredPlace = Literal["private", "unknown"]
+
+
+def stored_places(root: str) -> Callable[[str], StoredPlace | None]:
+    """:func:`private_paths` asked of a stored path, with the reason; None when it is not
+    private."""
+    root_abs = os.path.abspath(root)
+    root_real = _standing_root(root_abs)
+
+    def entered(R: str, places: list[_WalkedPlace]) -> bool:
+        for i, (names, known) in enumerate(places):
+            # A folder the walk only went through is judged by the next name, which stands
+            # below it: `.leji` holds the viewer too.
+            after = _below(R, places[i + 1][0]) if i + 1 < len(places) else ""
+
+            def is_open(at: str, after: str = after) -> bool:
+                return servable_path(R, at) or after.startswith(at + os.sep)
+
+            if is_open(_below(R, names)):
+                continue
+            try:
+                if not is_open(_spelled_below(R, names, known)):
+                    return True
+            except OSError:
+                return True
+        return False
+
+    def placed(rel_path: str) -> StoredPlace | None:
+        if root_real is None:
+            return None
+        abs_path = str(rooted(root_real, rel_path))
+        refused = False
+        places: list[_WalkedPlace] = []
+        walk: _Walk | None = None
+        try:
+            refused = not servable_path(root_real, abs_path)
+            walk = _walk_within_root(
+                root_abs,
+                root_real,
+                abs_path,
+                True,
+                lambda names: places.append((names, len(names) - 1)),
+            )
+            if walk.outcome == "inside":
+                places.append((walk.names, walk.existing))
+        except ValueError:
+            # A spelling the runtime cannot hand to the operating system names no file; the
+            # names before it were read. A NUL is a failed lookup, as the other two SDKs'
+            # runtimes refuse it at the lookup.
+            pass
+        if entered(root_real, places) if places else refused:
+            return "private"
+        if walk is None:
+            return "unknown" if "\0" in rel_path else None
+        if _lookup_failed(walk):
+            return "unknown"
+        if walk.outcome != "escapes" or not places:
+            return None
+        way, failed, _ = _way_on_disk(root_real, abs_path)
+        if entered(root_real, way):
+            return "private"
+        return "unknown" if failed else None
+
+    return placed
 
 
 def _metadata_file_verdict(
@@ -1084,12 +1512,19 @@ def write_file_guarded(
     content: str | bytes,
     mode: int | None = None,
     exclusive: bool = False,
+    location: str | None = None,
+    within: str | None = None,
 ) -> TargetVerdict:
     """Write ``content`` to a guarded target, creating its parent directories only
     when the write itself happens (a refused run establishes nothing). ``mode`` sets
     the mode at creation; ``exclusive`` creates with ``O_EXCL``, so a target that
     already exists comes back as the ``exists`` verdict rather than being overwritten
-    or followed through a planted symlink.
+    or followed through a planted symlink. ``location`` is where a verified read found
+    the target: a target this write's own walk resolves anywhere else is refused before
+    anything is created or opened, so bytes decided from one file never replace another.
+    ``within`` is a resolved directory: a target that resolves anywhere but below it is
+    refused the same way, for a caller that writes only in a directory of its own, where
+    the rule alone would let a link inside it lead to ordinary content.
 
     An exclusive create is decided on the ORIGINAL directory entry before anything is
     resolved: ANY standing entry (a regular file, a directory, a symlink whether it
@@ -1112,9 +1547,16 @@ def write_file_guarded(
             return TargetVerdict(exists=True)
     data = text_bytes(content) if isinstance(content, str) else content
     already_there = False
+    moved = False
 
     def op(resolved: str) -> None:
-        nonlocal already_there
+        nonlocal already_there, moved
+        if location is not None and resolved != location:
+            moved = True
+            return
+        if within is not None and not resolved.startswith(within + os.sep):
+            moved = True
+            return
         os.makedirs(os.path.dirname(resolved), exist_ok=True)
         flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC)
         try:
@@ -1126,6 +1568,8 @@ def write_file_guarded(
             f.write(data)
 
     verdict = guarded_write(root_abs, target_abs, own_role_rel, op)
+    if moved:
+        return TargetVerdict(unresolvable=True)
     return TargetVerdict(exists=True) if already_there else verdict
 
 
@@ -1175,7 +1619,7 @@ def _clearable_below(target: str) -> bool:
         for entry in entries:
             name = entry.name
             if _WINDOWS:
-                if name.endswith((".", " ")) or _reserved_device_name(name):
+                if _reread_by_win32(name):
                     return False
                 st = entry.stat(follow_symlinks=False)
                 tag = getattr(st, "st_reparse_tag", 0)
@@ -1196,15 +1640,65 @@ def _clearable_below(target: str) -> bool:
     return True
 
 
-def rm_guarded(root_abs: str, target_abs: str, own_role_rel: str | None) -> TargetVerdict:
+def standing_entry(abs_path: str) -> os.stat_result | None:
+    """The entry at ``abs_path``, its link not followed, or None when nothing stands there,
+    which only "no such file" shows. A lookup that fails for another reason, or gives no file
+    number, raises ``OSError``: what stands there is not known."""
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        return None
+    if st.st_ino == 0:
+        raise OSError(f"no file number for {abs_path!r}")
+    return st
+
+
+@dataclass(frozen=True)
+class JudgedTarget:
+    """A target a caller has judged by a rule of its own: where it was, and what stood
+    there."""
+
+    location: str
+    entry: os.stat_result | None
+
+
+def _as_judged(judged: JudgedTarget, resolved: str) -> bool:
+    """True when a clear at ``resolved`` would meet what ``judged`` names: the same location,
+    and the entry that stood there or nothing."""
+    if resolved != judged.location:
+        return False
+    try:
+        found = standing_entry(resolved)
+    except OSError:
+        return False
+    if found is None:
+        return True
+    was = judged.entry
+    return was is not None and (found.st_dev, found.st_ino) == (was.st_dev, was.st_ino)
+
+
+def rm_guarded(
+    root_abs: str,
+    target_abs: str,
+    own_role_rel: str | None,
+    judged: JudgedTarget | None = None,
+) -> TargetVerdict:
     """Clear a guarded target: recursive, and absent is success (the clean-rebuild
     form every generator uses). Nothing below the target is followed: an entry that
     cannot be classified refuses the clear before anything is removed, and a removal
-    that fails is raised, never ignored."""
+    that fails is raised, never ignored.
+
+    ``judged`` is the target as a caller has already judged it by a rule of its own. Where the
+    walk lands elsewhere, or another entry stands there, or one where there was none, that
+    rule did not allow what stands at the target now, so the clear is refused before anything
+    is listed or removed."""
     refused = False
 
     def op(resolved: str) -> None:
         nonlocal refused
+        if judged is not None and not _as_judged(judged, resolved):
+            refused = True
+            return
         try:
             entry = os.lstat(resolved)
         except FileNotFoundError:
@@ -1479,14 +1973,16 @@ RefusalReason = Literal["outside-root", "other-role", "not-regular", "unverifiab
 @dataclass
 class VerifiedTargetRead:
     """What stood at a read-then-act target, judged by the same rule the write will
-    be: nothing (``absent``), a regular file whose verified bytes are carried along
-    (``regular``), or a standing entry this run refuses to act through (``refused``,
-    with the reason and where it resolved, when it resolved at all)."""
+    be: nothing (``absent``), a regular file whose verified bytes are carried along with
+    whether the walk followed a link to it (``regular``), or a standing entry this run
+    refuses to act through (``refused``, with the reason and where it resolved, when it
+    resolved at all)."""
 
     status: Literal["absent", "regular", "refused"]
     real: str | None = None
     data: bytes = b""
     reason: RefusalReason | None = None
+    linked: bool = False
 
     def text(self) -> str:
         """The verified bytes as UTF-8 text (``regular`` only)."""
@@ -1546,7 +2042,9 @@ def verified_target_read(
     src = open_verified_source(target_abs, lambda real: real == walk.location, resolve=walked)
     if src.fd is not None and src.real is not None:
         try:
-            return VerifiedTargetRead(status="regular", real=src.real, data=read_all(src.fd))
+            return VerifiedTargetRead(
+                status="regular", real=src.real, data=read_all(src.fd), linked=walk.links > 0
+            )
         finally:
             os.close(src.fd)
     # What the walk judged did not stay put long enough to be read: a refusal, never a
@@ -1558,7 +2056,7 @@ def verified_target_read(
     )
 
 
-def walk_md(root: str, rel_path: str) -> list[str]:
+def walk_md(root: str, rel_path: str, leave_out: Callable[[str], bool] | None = None) -> list[str]:
     """Markdown files under a declared path (file or directory), sorted.
 
     The declared path is judged by the walk before anything is listed, and a directory
@@ -1567,7 +2065,12 @@ def walk_md(root: str, rel_path: str) -> list[str]:
     listing's own data, without following it: a symbolic-link child is neither
     collected nor descended, and every other child is judged by the walk before it is
     kept. Output paths are the declared path plus each child's place below it, so they
-    read as declared."""
+    read as declared.
+
+    ``leave_out``, when given, is asked the declared path and then each directory before it
+    is entered, by its output path; what it says yes to contributes nothing. A collected
+    file below them is a plain file in its directory, so it leads nowhere else and is not
+    asked."""
     abs_path = rooted(root, rel_path)
     root_abs = os.path.abspath(root)
     root_real = _standing_root(root_abs)
@@ -1576,10 +2079,12 @@ def walk_md(root: str, rel_path: str) -> list[str]:
     declared = _walk_within_root(root_abs, root_real, str(abs_path), True)
     if declared.outcome != "inside":
         return []
+    if declared.kind not in ("file", "dir"):
+        return []
+    if leave_out is not None and leave_out(rel_path):
+        return []
     if declared.kind == "file":
         return [to_posix(rel_path)] if rel_path.endswith(".md") else []
-    if declared.kind != "dir":
-        return []
 
     def within(full: str) -> bool:
         return _walk_within_root(root_abs, root_real, full, True).outcome == "inside"
@@ -1599,23 +2104,30 @@ def walk_md(root: str, rel_path: str) -> list[str]:
             if name.startswith(".") or entry.is_symlink():
                 continue
             full = os.path.join(directory, name)
-            if entry.is_dir(follow_symlinks=False):
-                if name != "node_modules" and within(full):
-                    stack.append((full, [*below, name]))
-            elif entry.is_file(follow_symlinks=False) and name.endswith(".md") and within(full):
-                out.append(
-                    to_posix(str(Path(abs_path, *below, name).relative_to(os.path.normpath(root))))
-                )
+            folder = entry.is_dir(follow_symlinks=False)
+            if folder and name == "node_modules":
+                continue
+            if not folder and not (entry.is_file(follow_symlinks=False) and name.endswith(".md")):
+                continue
+            if not within(full):
+                continue
+            placed = to_posix(str(Path(abs_path, *below, name).relative_to(os.path.normpath(root))))
+            if not folder:
+                out.append(placed)
+            elif leave_out is None or not leave_out(placed):
+                stack.append((full, [*below, name]))
     return sorted(out, key=name_key)
 
 
-def walk_tree(root: str, rel_path: str) -> list[str]:
+def walk_tree(
+    root: str, rel_path: str, leave_out: Callable[[str], bool] | None = None
+) -> list[str]:
     """All markdown files under a context path, repo-relative POSIX, sorted.
 
     The viewer uses this to build the directory browse zone of the sidebar; it
     shares walk_md's dotfile/node_modules skip and symlink containment, so the
     ``.leji`` viewer dir is never traversed."""
-    return walk_md(root, rel_path)
+    return walk_md(root, rel_path, leave_out)
 
 
 def strip_slash(p: str) -> str:

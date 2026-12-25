@@ -10,6 +10,7 @@ package initcmd
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -327,8 +328,8 @@ func TestTheNumberedChoiceAndLejiInitsOwnQuestionsKeepTheirDefaults(t *testing.T
 		t.Errorf("hints = %q, want [skip]", menu.hints)
 	}
 
-	// `leji init`'s own questions take their defaults on empty lines: domain and system
-	// are mapped, and those two questions still show [Y/n]. Standard input is not a
+	// `leji init`'s own questions take their defaults on empty lines: every category
+	// is mapped, and each of those questions shows [Y/n]. Standard input is not a
 	// terminal, so there are ten questions and no working-mode question.
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
@@ -340,6 +341,8 @@ func TestTheNumberedChoiceAndLejiInitsOwnQuestionsKeepTheirDefaults(t *testing.T
 	for _, want := range []string{
 		"Map domain (business language, product semantics)? [Y/n]: ",
 		"Map system (architecture, invariants)? [Y/n]: ",
+		"Map practice (conventions, proven patterns)? [Y/n]: ",
+		"Map governance (agent guardrails, operating rules)? [Y/n]: ",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in:\n%s", want, out.String())
@@ -355,8 +358,8 @@ func TestTheNumberedChoiceAndLejiInitsOwnQuestionsKeepTheirDefaults(t *testing.T
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	if got := jsonKeysInOrder(t, manifest.Categories); !reflect.DeepEqual(got, []string{"domain", "system", "decisions"}) {
-		t.Errorf("categories = %q, want [domain system decisions]", got)
+	if got := jsonKeysInOrder(t, manifest.Categories); !reflect.DeepEqual(got, []string{"domain", "system", "practice", "governance", "decisions"}) {
+		t.Errorf("categories = %q, want all five in order", got)
 	}
 }
 
@@ -380,6 +383,18 @@ func jsonKeysInOrder(t *testing.T, raw json.RawMessage) []string {
 		}
 	}
 	return keys
+}
+
+func TestTheRealLineReaderEndsAnAnswerAtLFAloneAndTrimsItAsNodeDoes(t *testing.T) {
+	for typed, answers := range map[string][2]string{
+		"\ufeffy\n": {"y", ""}, "\u0085y\n": {"\u0085y", ""}, "\ry\n": {"y", ""}, "\u2028y\n": {"y", ""},
+		"n\u2029y\n": {"n\u2029y", ""}, "y\r\nn\n": {"y", "n"}, "y": {"y", ""},
+	} {
+		read := DefaultHandoffIO(strings.NewReader(typed), io.Discard).ReadLine
+		if got := [2]string{read("Which?", "skip"), read("Which?", "skip")}; got != answers {
+			t.Errorf("%+q: %+q, want %+q", typed, got, answers)
+		}
+	}
 }
 
 func TestTheRealLineReaderGivesAnOfferNoAnswerAtTheEndOfInputAndTheNextOfferToo(t *testing.T) {

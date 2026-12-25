@@ -62,7 +62,14 @@ type Result struct {
 	// from the same generation (the export's overview map) reads one snapshot rather
 	// than making a second one. Empty when the run refused to project anything.
 	IndexEntries []indexgen.IndexEntry
+	// CategoryNames are the names this run's sidebar gives the categories, for the same
+	// callers. Nil when the run refused to project anything.
+	CategoryNames CategoryNames
 }
+
+// CategoryNames is the name of each category the sidebar gives one; a category without an
+// entry keeps its fixed name (fixedCategoryName).
+type CategoryNames map[string]string
 
 // categoryLabels label the layer-map (mermaid) category nodes; the sidebar
 // groups by index-file H1 instead.
@@ -91,6 +98,18 @@ var categoryEmoji = map[string]string{
 	"practice":   "🛠️",
 	"governance": "🛡️",
 	"decisions":  "🧭",
+}
+
+// fixedCategoryName is a category's name where the sidebar gives none: its emoji, the
+// configured one where it is set, and its label.
+func fixedCategoryName(m *manifest.Manifest, category string) string {
+	emoji := categoryEmoji[category]
+	if m.Viewer != nil {
+		if e, ok := m.Viewer.CategoryEmojis[category]; ok {
+			emoji = e
+		}
+	}
+	return emoji + " " + categoryLabels[category]
 }
 
 // defaultThemeColor is the default accent (Leji brand green) when no
@@ -739,8 +758,12 @@ func BuildSidebar(m *manifest.Manifest, groups []SidebarGroup, tree []TreeNode, 
 }
 
 // groupLabel is an index file's group label: its first H1 (frontmatter title
-// wins), else a prettified filename. The author's H1 carries any emoji or phrasing.
+// wins), else a prettified filename. The author's H1 carries any emoji or phrasing. An
+// index file in leji's private folder is labelled as one with neither.
 func groupLabel(root, indexRel string) string {
+	if fsx.PrivatePaths(root)(indexRel) {
+		return stemTitle(indexRel)
+	}
 	return docTitle(root, indexRel)
 }
 
@@ -835,6 +858,49 @@ func buildGroupTree(entries []SidebarEntry, label string) []string {
 	return lines
 }
 
+// indexPage is what one index file put in the sidebar's groups: the category that declares
+// it, its label, and the rootPath-relative paths of the documents its selectors won.
+type indexPage struct {
+	category string
+	label    string
+	rels     []string
+}
+
+// sidebarNames are the names the printed sidebar gives the categories. An index file counts
+// when at least one of its own documents is still listed in a group, so one whose documents
+// are all pinned gives nothing, also where another file keeps a group of the same label in
+// print. A category takes the one label its counting index files share; with several labels,
+// or with an emoji set for it in `viewer.categoryEmojis`, an empty one included, it takes
+// none.
+func sidebarNames(m *manifest.Manifest, pages []indexPage, pinned map[string]bool) CategoryNames {
+	names := CategoryNames{}
+	for _, category := range manifest.CategoryIDs {
+		if m.Viewer != nil {
+			if _, configured := m.Viewer.CategoryEmojis[category]; configured {
+				continue
+			}
+		}
+		labels := map[string]bool{}
+		for _, page := range pages {
+			if page.category != category {
+				continue
+			}
+			for _, rel := range page.rels {
+				if !pinned[rel] {
+					labels[page.label] = true
+					break
+				}
+			}
+		}
+		if len(labels) == 1 {
+			for label := range labels {
+				names[category] = label
+			}
+		}
+	}
+	return names
+}
+
 // BuildSidebarGroups computes the spine groups: one per curated index file, in
 // manifest order (categories in canonical order, index files in their declared
 // array order), containing the governed documents whose winning selector that
@@ -844,6 +910,13 @@ func buildGroupTree(entries []SidebarEntry, label string) []string {
 // are not servable and are skipped. An agent profile is labeled by its
 // frontmatter `name` in whichever group lists it.
 func BuildSidebarGroups(root string, m *manifest.Manifest, entries []indexgen.IndexEntry) []SidebarGroup {
+	groups, _ := groupsAndPages(root, m, entries)
+	return groups
+}
+
+// groupsAndPages is BuildSidebarGroups, and what each index file put in the groups before
+// those of one label were merged.
+func groupsAndPages(root string, m *manifest.Manifest, entries []indexgen.IndexEntry) ([]SidebarGroup, []indexPage) {
 	res := layer.ResolveCategoryAssignments(root, m, false)
 	byPath := map[string]bool{}
 	for _, e := range entries {
@@ -859,6 +932,7 @@ func BuildSidebarGroups(root string, m *manifest.Manifest, entries []indexgen.In
 	}
 	sort.Strings(paths)
 	var groups []SidebarGroup
+	var pages []indexPage
 	seen := map[string]bool{}
 	for _, category := range manifest.CategoryIDs {
 		mapping, ok := m.Categories[category]
@@ -907,17 +981,21 @@ func BuildSidebarGroups(root string, m *manifest.Manifest, entries []indexgen.In
 				return claimed[i].entry.Rel < claimed[j].entry.Rel
 			})
 			members := make([]SidebarEntry, 0, len(claimed))
+			rels := make([]string, 0, len(claimed))
 			for _, c := range claimed {
 				members = append(members, c.entry)
+				rels = append(rels, c.entry.Rel)
 			}
 			if len(members) == 0 {
 				continue
 			}
+			label := groupLabel(root, indexRel)
 			groups = append(groups, SidebarGroup{
-				Label:     groupLabel(root, indexRel),
+				Label:     label,
 				Entries:   members,
 				Decisions: category == "decisions",
 			})
+			pages = append(pages, indexPage{category: category, label: label, rels: rels})
 		}
 	}
 	// Agent profiles are artifacts outside category content, so the sidebar
@@ -1004,7 +1082,7 @@ func BuildSidebarGroups(root string, m *manifest.Manifest, entries []indexgen.In
 	for _, g := range mergedGroups {
 		out = append(out, *g)
 	}
-	return out
+	return out, pages
 }
 
 // docTitle is a reference doc's title: frontmatter title, else first body heading,
@@ -1022,6 +1100,11 @@ func docTitle(root, relPath string) string {
 	if heading := indexgen.FirstHeading(fm.Body); heading != "" {
 		return heading
 	}
+	return stemTitle(relPath)
+}
+
+// stemTitle is the display title of a document that gives none: its prettified filename.
+func stemTitle(relPath string) string {
 	stem := strings.TrimSuffix(path.Base(relPath), ".md")
 	if stem == "" {
 		stem = path.Base(relPath)
@@ -1156,7 +1239,7 @@ func referenceTree(root string, m *manifest.Manifest, governedPaths map[string]b
 		decisionsPageRel = rootDirRel + "/" + DecisionsRel
 	}
 	var nodes []TreeNode
-	for _, rel := range fsx.WalkTree(root, rootDirRel) {
+	for _, rel := range fsx.WalkTree(root, rootDirRel, fsx.PrivatePaths(root)) {
 		if governedPaths[rel] {
 			continue
 		}
@@ -1196,8 +1279,14 @@ const (
 // buildLayerMap renders a deterministic mermaid map of the layer: boot profile ->
 // populated categories with document counts. Deliberately category-altitude:
 // per-document nodes turn unreadable past a handful of docs, so the map never
-// lists documents (the sidebar already does that legibly).
-func buildLayerMap(m *manifest.Manifest, entries []indexgen.IndexEntry) string {
+// lists documents (the sidebar already does that legibly). A category is named as names has
+// it, made safe for a node label; one it does not name, or whose name has nothing left
+// there, keeps its fixed name. No names is the fixed one for every category.
+func buildLayerMap(m *manifest.Manifest, entries []indexgen.IndexEntry, names ...CategoryNames) string {
+	var given CategoryNames
+	if len(names) > 0 {
+		given = names[0]
+	}
 	lines := []string{"flowchart LR", "  boot[\"" + bootEmoji + " Boot profile\"]"}
 	for _, category := range manifest.CategoryIDs {
 		count := 0
@@ -1209,26 +1298,24 @@ func buildLayerMap(m *manifest.Manifest, entries []indexgen.IndexEntry) string {
 		if count == 0 {
 			continue
 		}
-		emoji := categoryEmoji[category]
-		if m.Viewer != nil {
-			if e, ok := m.Viewer.CategoryEmojis[category]; ok {
-				emoji = e
-			}
+		name := mermaidName(given[category])
+		if name == noMermaidLabel {
+			name = fixedCategoryName(m, category)
 		}
 		catID := "cat_" + category
 		docs := strconv.Itoa(count) + " docs"
 		if count == 1 {
 			docs = "1 doc"
 		}
-		lines = append(lines, "  "+catID+"[\""+emoji+" "+categoryLabels[category]+" · "+docs+"\"]")
+		lines = append(lines, "  "+catID+"[\""+name+" · "+docs+"\"]")
 		lines = append(lines, "  boot --> "+catID)
 	}
 	return strings.Join(lines, "\n")
 }
 
 // mapBlock wraps the layer map in the regen markers and a mermaid fence.
-func mapBlock(m *manifest.Manifest, entries []indexgen.IndexEntry) string {
-	return mapStart + "\n```mermaid\n" + buildLayerMap(m, entries) + "\n```\n" + mapEnd
+func mapBlock(m *manifest.Manifest, entries []indexgen.IndexEntry, names ...CategoryNames) string {
+	return mapStart + "\n```mermaid\n" + buildLayerMap(m, entries, names...) + "\n```\n" + mapEnd
 }
 
 // DecodeUTF8 is Node's `Buffer.toString('utf8')`, which is what the reference SDK hands
@@ -1318,13 +1405,16 @@ func DecodeUTF8(b []byte) string {
 // the index, so the file is never rewritten to hold it. Without the marker pair there
 // is nowhere to put the map, and the source is returned unchanged (markersFound
 // false) for the caller to warn about.
-func RenderOverview(source string, m *manifest.Manifest, entries []indexgen.IndexEntry) (text string, markersFound bool) {
+//
+// names, at most one, are the names the same generation's sidebar gives the categories;
+// without them the map has the fixed ones.
+func RenderOverview(source string, m *manifest.Manifest, entries []indexgen.IndexEntry, names ...CategoryNames) (text string, markersFound bool) {
 	start := strings.Index(source, mapStart)
 	end := strings.Index(source, mapEnd)
 	if start < 0 || end <= start {
 		return source, false
 	}
-	return source[:start] + mapBlock(m, entries) + source[end+len(mapEnd):], true
+	return source[:start] + mapBlock(m, entries, names...) + source[end+len(mapEnd):], true
 }
 
 // buildOverviewSeed is the starter home page: a short owner-editable explainer plus
@@ -1430,6 +1520,9 @@ func pinDriftLabel(r mounts.PinReport) string {
 	}
 }
 
+// noMermaidLabel is what mermaidLabel answers for a string with nothing left to show.
+const noMermaidLabel = "?"
+
 // mermaidLabel escapes a string for a quoted mermaid node label `["..."]`: collapse
 // control/whitespace, map `"` to the mermaid entity, and replace the structural
 // characters that break mermaid parsing. Empty maps to `?`.
@@ -1440,9 +1533,81 @@ func mermaidLabel(s string) string {
 	t = manifestSpaceRe.ReplaceAllString(t, " ")
 	t = jsTrim(t)
 	if t == "" {
-		return "?"
+		return noMermaidLabel
 	}
 	return t
+}
+
+// split is what a notation is replaced by: its two parts, and between them U+2060, which
+// shows nothing and allows no line break.
+const split = "${1}\u2060${2}"
+
+// bareEntities are the HTML entities a browser reads without their semicolon too.
+const bareEntities = "AElig|AMP|COPY|ETH|GT|LT|QUOT|REG|THORN|[AEIOUYaeiouy]acute|[AEIOUaeiou]circ" +
+	"|[AEIOUaeiou]grave|[ANOano]tilde|[AEIOUaeiouy]uml|[Aa]ring|[Cc]cedil|[Oo]slash|acute" +
+	"|aelig|amp|brvbar|cedil|cent|copy|curren|deg|divide|eth|frac12|frac14|frac34|gt|iexcl" +
+	"|iquest|laquo|lt|macr|micro|middot|nbsp|not|ordf|ordm|para|plusmn|pound|quot|raquo|reg" +
+	"|sect|shy|sup[123]|szlig|thorn|times|uml|yen"
+
+// spaces are the space characters a browser's `\s` matches in a name with no control
+// character, as a set.
+const spaces = ` \x{00a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}`
+
+// notations are what mermaid reads in a node label or, for the last three, anywhere in the
+// source of a diagram, each in the two parts it stops being read as when they are split: an
+// icon, a line break, an HTML entity, the two marks mermaid writes for an entity of its own,
+// a comment after a line separator, a direction line, and the name of another kind of
+// diagram.
+var notations = []*regexp.Regexp{
+	regexp.MustCompile(`(fa[bklrs]?:)(fa-)`),
+	regexp.MustCompile(`(\\)(n)`),
+	regexp.MustCompile(`(&)(#[0-9]|#[Xx][0-9A-Fa-f]|[A-Za-z][A-Za-z0-9]*;|` + bareEntities + `)`),
+	regexp.MustCompile(`(\x{fb02})(\x{00b0})`),
+	regexp.MustCompile(`(\x{00b6})(\x{00df})`),
+	regexp.MustCompile(`([\x{2028}\x{2029}][` + spaces + `]*%)(%)`),
+	regexp.MustCompile(`(d)(irection[` + spaces + `]+(?:TB|BT|RL|LR|TD))`),
+	regexp.MustCompile(`(C4)(Container|Component|Dynamic|Deployment)`),
+}
+
+// placeholders are what docsify turns into a backtick and into a colon before mermaid has the
+// diagram, each with where it is split. It writes the second for a name's own colons too, so
+// a name can hold the start of one and a colon. Two of them can share characters, so a name
+// with one is split at every start.
+var placeholders = []struct{ whole, start *regexp.Regexp }{
+	{regexp.MustCompile(`@DOCSIFY_QM@`), regexp.MustCompile(`(@)(DOCSIFY_QM)`)},
+	{regexp.MustCompile(`__colon(?:__|_?:)`), regexp.MustCompile(`(__)(colon)`)},
+}
+
+var (
+	// mermaidEntityRe is mermaid's own form of a character entity.
+	mermaidEntityRe = regexp.MustCompile(`(#)([A-Za-z0-9_]+;)`)
+	// styleLineRe is what mermaid takes for a style line, and drops the last semicolon of;
+	// styleWordRe is what makes it one.
+	styleLineRe = regexp.MustCompile(`(?:style|classDef)[^\x{2028}\x{2029}]*:[^` + spaces + `]*#[^\x{2028}\x{2029}]*;`)
+	styleWordRe = regexp.MustCompile(`(sty|class)(le|Def)`)
+)
+
+// mermaidName is a category's name as a node label: mermaidLabel, with every notation
+// docsify or mermaid would read in it split, so the map shows the characters the title holds.
+// A name with no notation is mermaidLabel's. Mirrors the Node SDK's mermaidName.
+func mermaidName(s string) string {
+	// Mermaid's own entities go first: the label writes one for a quote.
+	t := mermaidLabel(mermaidEntityRe.ReplaceAllString(s, split))
+	for _, p := range placeholders {
+		if p.whole.MatchString(t) {
+			t = p.start.ReplaceAllString(t, split)
+		}
+	}
+	for _, notation := range notations {
+		t = notation.ReplaceAllString(t, split)
+	}
+	// A formula stands between two pairs of dollar signs.
+	if strings.Count(t, "$$") >= 2 {
+		t = strings.ReplaceAll(t, "$", "$\u2060")
+	}
+	return styleLineRe.ReplaceAllStringFunc(t, func(line string) string {
+		return styleWordRe.ReplaceAllString(line, split)
+	})
 }
 
 // buildManifestPage renders the generated "Manifest" page: a human-friendly view of
@@ -2567,8 +2732,9 @@ func scriptSafeJSON(b []byte) string {
 // docsifyConfigJSON serializes the Docsify config blob in the Node SDK's exact
 // key order (JSON.stringify of the object literal), then script-escapes it.
 // Appends the homepage viewer-path-missing warning to fnds when the configured
-// homepage does not resolve. tones are the ones the context layer's primary derives, or nil.
-func docsifyConfigJSON(root string, m *manifest.Manifest, nameHTML, base string, tones *themeTones, fnds *[]findings.Finding) (string, error) {
+// homepage does not resolve. tones are the ones the context layer's primary derives, or nil;
+// names are the ones the sidebar gives the categories.
+func docsifyConfigJSON(root string, m *manifest.Manifest, nameHTML, base string, tones *themeTones, names CategoryNames, fnds *[]findings.Finding) (string, error) {
 	var b bytes.Buffer
 	writeStr := func(s string) error {
 		enc, err := jsonenc.Marshal(s)
@@ -2634,13 +2800,11 @@ func docsifyConfigJSON(root string, m *manifest.Manifest, nameHTML, base string,
 			return "", err
 		}
 		b.WriteString(":")
-		emoji := categoryEmoji[c]
-		if m.Viewer != nil {
-			if e, ok := m.Viewer.CategoryEmojis[c]; ok {
-				emoji = e
-			}
+		name, named := names[c]
+		if !named {
+			name = fixedCategoryName(m, c)
 		}
-		if err := writeStr(emoji + " " + categoryLabels[c]); err != nil {
+		if err := writeStr(name); err != nil {
 			return "", err
 		}
 	}
@@ -2693,8 +2857,9 @@ func docsifyConfigJSON(root string, m *manifest.Manifest, nameHTML, base string,
 // pins (with boot-pin replacement), pin-filtered groups, and the
 // homepage-excluded reference tree. Used by generation and by the serve path,
 // which rebuilds it per fetch so a long-running viewer never shows a deleted or
-// moved document.
-func AssembleSidebar(root string, m *manifest.Manifest, entries []indexgen.IndexEntry, fnds *[]findings.Finding) string {
+// moved document. With it, the names it gives the categories, so nothing reads a title a
+// second time.
+func AssembleSidebar(root string, m *manifest.Manifest, entries []indexgen.IndexEntry, fnds *[]findings.Finding) (string, CategoryNames) {
 	governedPaths := map[string]bool{}
 	for _, e := range entries {
 		governedPaths[e.Path] = true
@@ -2706,6 +2871,7 @@ func AssembleSidebar(root string, m *manifest.Manifest, entries []indexgen.Index
 	// profile replaces its default line, so its label is the team's to curate.
 	var pins []SidebarEntry
 	pinnedRootRel := map[string]bool{}
+	isPrivate := fsx.PrivatePaths(root)
 	bootPinned := false
 	if m.Viewer != nil {
 		for _, pin := range m.Viewer.Pins {
@@ -2745,8 +2911,11 @@ func AssembleSidebar(root string, m *manifest.Manifest, entries []indexgen.Index
 				bootPinned = true
 			}
 			pinnedRootRel[rel] = true
+			// A pin into leji's private folder is labelled as a page with no title is.
 			title := pin.Label
-			if title == "" {
+			if title == "" && isPrivate(repoRel) {
+				title = filenameLabel(rel)
+			} else if title == "" {
 				title = sidebarLabel(root, repoRel, rel, false)
 			}
 			pins = append(pins, SidebarEntry{Rel: rel, Title: title})
@@ -2764,7 +2933,7 @@ func AssembleSidebar(root string, m *manifest.Manifest, entries []indexgen.Index
 
 	// A pin replaces the doc's default sidebar position: pinned docs render in
 	// the top zone only, dropped from their group listing like the tree below.
-	groups := BuildSidebarGroups(root, m, entries)
+	groups, pages := groupsAndPages(root, m, entries)
 	for i := range groups {
 		var kept []SidebarEntry
 		for _, e := range groups[i].Entries {
@@ -2784,7 +2953,7 @@ func AssembleSidebar(root string, m *manifest.Manifest, entries []indexgen.Index
 			tree = append(tree, n)
 		}
 	}
-	return BuildSidebar(m, groups, tree, pins, bootPinned)
+	return BuildSidebar(m, groups, tree, pins, bootPinned), sidebarNames(m, pages, pinnedRootRel)
 }
 
 // BuildIndexHTML is the SPA shell for one flavor of the chrome: the template with
@@ -2792,8 +2961,9 @@ func AssembleSidebar(root string, m *manifest.Manifest, entries []indexgen.Index
 // flavor ("/") and the export flavor ("") come from this one function, so the export
 // never gets its HTML rewritten after the fact. fnds collects the two resolution
 // warnings (homepage, accent) in their established order; the export invocation
-// discards them, having already reported the generation run's.
-func BuildIndexHTML(root string, m *manifest.Manifest, base string, fnds *[]findings.Finding) (string, error) {
+// discards them, having already reported the generation run's. names are the ones the
+// generation's sidebar gave the categories.
+func BuildIndexHTML(root string, m *manifest.Manifest, base string, names CategoryNames, fnds *[]findings.Finding) (string, error) {
 	htmlBytes, err := assets.FS.ReadFile("templates/viewer/index.html")
 	if err != nil {
 		return "", err
@@ -2842,7 +3012,7 @@ func BuildIndexHTML(root string, m *manifest.Manifest, base string, fnds *[]find
 			tones = &t
 		}
 	}
-	config, err := docsifyConfigJSON(root, m, nameHTML, base, tones, fnds)
+	config, err := docsifyConfigJSON(root, m, nameHTML, base, tones, names, fnds)
 	if err != nil {
 		return "", err
 	}
@@ -3005,12 +3175,16 @@ func GenerateViewer(root string, m *manifest.Manifest, ignoreContext ...*lejiign
 	}
 	var findingsEarly []findings.Finding
 
+	// The sidebar first, since the page takes its category names; the page's warnings are
+	// still reported ahead of the sidebar's.
+	var sidebarFindings []findings.Finding
+	sidebar, categoryNames := AssembleSidebar(root, m, entries, &sidebarFindings)
 	// The served flavor: the chrome under `.leji/viewer/` is never export-flavored.
-	page, err := BuildIndexHTML(root, m, servedBase, &findingsEarly)
+	page, err := BuildIndexHTML(root, m, servedBase, categoryNames, &findingsEarly)
 	if err != nil {
 		return Result{}, err
 	}
-	sidebar := AssembleSidebar(root, m, entries, &findingsEarly)
+	findingsEarly = append(findingsEarly, sidebarFindings...)
 
 	rootDir := fsx.StripSlash(m.RootPath)
 	if rootDir == "" {
@@ -3059,13 +3233,14 @@ func GenerateViewer(root string, m *manifest.Manifest, ignoreContext ...*lejiign
 	// Check-before-act: the generation target (the `.leji/viewer/` role) is
 	// realpath-resolved and validated BEFORE a single byte is written. A `.leji/viewer`
 	// that resolves into a DIFFERENT private role (`.leji/work/`, `.leji/mounts/`, a
-	// future role), or out of the repository altogether, is refused here, so a symlinked
-	// viewer can never be written through into the trust domain or out of the tree; only
-	// its own directory passes. Unresolvable (permission/I/O error, not mere absence)
-	// fails the check rather than being rebuilt lexically. The target is walked from the
-	// resolved root; a walk that leaves the root or cannot settle has no location, and
-	// the guarded write, handed the same root and the same path, says which of the two it
-	// was, its operation never running.
+	// future role), out of the repository altogether, or to any other place inside it, is
+	// refused here, so a symlinked viewer can never be written through into the trust
+	// domain, out of the tree, or over the repository's own files; only its own directory
+	// passes, by its own path. Unresolvable (permission/I/O error, not mere absence) fails
+	// the check rather than being rebuilt lexically. The target is walked from the resolved
+	// root; a walk that leaves the root or cannot settle has no location, and the guarded
+	// write, handed the same root and the same path, says which of the two it was, its
+	// operation never running.
 	resolvedRoot := fsx.GuardRoot(rootAbs)
 	viewerCandidate := layout.Abs(resolvedRoot, layout.ViewerRel)
 	viewerTarget, located := fsx.ResolvedUnderRoot(resolvedRoot, viewerCandidate)
@@ -3075,16 +3250,19 @@ func GenerateViewer(root string, m *manifest.Manifest, ignoreContext ...*lejiign
 	} else {
 		verdict, _ = fsx.GuardedWrite(resolvedRoot, viewerCandidate, layout.ViewerRel, func(string) error { return nil })
 	}
-	if !located || !verdict.OK {
+	if !located || !verdict.OK || viewerTarget != viewerCandidate {
 		message := "refusing to generate the viewer: " + layout.ViewerRel + "/ resolves into " +
 			layout.LejiDir + "/" + verdict.Role + " (private); remove the symlink"
 		switch {
 		case verdict.OutsideRoot:
 			message = "refusing to generate the viewer: " + layout.ViewerRel +
 				"/ resolves outside the repository; remove the symlink"
-		case !located || verdict.OK:
+		case !located:
 			message = "refusing to generate the viewer: " + layout.ViewerRel +
 				"/ cannot be resolved (permission or I/O error); remove the symlink"
+		case verdict.OK:
+			message = "refusing to generate the viewer: " + layout.ViewerRel +
+				"/ resolves outside " + layout.ViewerRel + "/; remove the symlink"
 		}
 		findingList = append(findingList, findings.New("viewer-target-refused", findings.Error, message, layout.ViewerRel))
 		return Result{Written: written, Findings: findingList, Entries: 0,
@@ -3094,13 +3272,15 @@ func GenerateViewer(root string, m *manifest.Manifest, ignoreContext ...*lejiign
 	// The chrome's role in the unified root `.leji/` (gitignored): outside the context
 	// root whatever rootPath is, so it never collides with the user's own files and
 	// never rides a content walk. Every write goes back through the chokepoint with the
-	// viewer's own role, so each file is judged on its RESOLVED path immediately before
-	// it is written and lands there: the role was validated as a whole above, and this
-	// keeps a symlink planted inside the tree from redirecting a single file elsewhere.
+	// viewer's own role and directory, so each file is judged on its RESOLVED path
+	// immediately before it is written and lands there: the role was validated as a whole
+	// above, and this keeps a symlink planted inside the tree from redirecting a single
+	// file elsewhere, to the repository's own files included.
 	viewerDir := layout.ViewerRel
 	writeViewerFile := func(rel string, content []byte) error {
 		abs := filepath.Join(resolvedRoot, filepath.FromSlash(rel))
-		verdict, err := fsx.WriteFileGuarded(resolvedRoot, abs, layout.ViewerRel, content, fsx.WriteOptions{})
+		verdict, err := fsx.WriteFileGuarded(resolvedRoot, abs, layout.ViewerRel, content,
+			fsx.WriteOptions{Within: viewerCandidate})
 		if err != nil {
 			return err
 		}
@@ -3219,7 +3399,8 @@ func GenerateViewer(root string, m *manifest.Manifest, ignoreContext ...*lejiign
 		return Result{}, err
 	}
 
-	return Result{Written: written, Findings: findingList, Entries: len(entries), IndexEntries: entries}, nil
+	return Result{Written: written, Findings: findingList, Entries: len(entries),
+		IndexEntries: entries, CategoryNames: categoryNames}, nil
 }
 
 // ActiveExtensions are the extensions a browser would run as an active,

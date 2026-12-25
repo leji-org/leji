@@ -11,9 +11,9 @@ and by `leji export`; this file is never rewritten.
 ```mermaid
 flowchart LR
   boot["🤖 Boot profile"]
-  cat_domain["📖 Domain · 1 doc"]
+  cat_domain["Domain context · 1 doc"]
   boot --> cat_domain
-  cat_decisions["🧭 Decisions · 5 docs"]
+  cat_decisions["Decisions context · 5 docs"]
   boot --> cat_decisions
 ```
 <!-- leji:generated-map:end -->

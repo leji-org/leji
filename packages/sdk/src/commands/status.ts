@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { joinUnderRoot, stripSlash, underPath, walkTree } from '../lib/fsx.js';
+import { joinUnderRoot, privatePaths, stripSlash, underPath, walkTree } from '../lib/fsx.js';
 import { resolveCategoryAssignments } from '../lib/layer.js';
 import {
    type Manifest,
@@ -67,12 +67,13 @@ function isChrome(manifest: Manifest, rel: string): boolean {
    );
 }
 
-/** Markdown under rootPath that no category index lists, given the governed set.
+/** Markdown under rootPath that no category index lists, given the governed set, with
+ * what leads into leji's private folder left out.
  * The one definition of "unindexed"; callers that already resolved the
  * assignments pass them in rather than resolving the tree twice. */
 function unindexedIn(root: string, manifest: Manifest, governed: Set<string>): string[] {
    const rootDir = stripSlash(manifest.rootPath) || '.';
-   return walkTree(root, rootDir)
+   return walkTree(root, rootDir, privatePaths(root))
       .filter((rel) => !governed.has(rel) && !isChrome(manifest, rel))
       .sort(byteCompare);
 }

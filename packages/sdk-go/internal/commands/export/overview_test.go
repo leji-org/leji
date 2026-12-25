@@ -61,7 +61,7 @@ func TestExportedOverviewCarriesTheRenderedMapAndTheLintJudgesTheSource(t *testi
 	if err != nil {
 		t.Fatalf("GenerateViewer: %v", err)
 	}
-	rendered, markersFound := viewer.RenderOverview(source, m, gen.IndexEntries)
+	rendered, markersFound := viewer.RenderOverview(source, m, gen.IndexEntries, gen.CategoryNames)
 	if !markersFound {
 		t.Fatal("the authored page carries the markers")
 	}
@@ -146,7 +146,7 @@ func TestExportedOverviewDecodesInvalidUTF8LikeTheReference(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateViewer: %v", err)
 	}
-	want, markersFound := viewer.RenderOverview(viewer.DecodeUTF8(source), m, gen.IndexEntries)
+	want, markersFound := viewer.RenderOverview(viewer.DecodeUTF8(source), m, gen.IndexEntries, gen.CategoryNames)
 	if !markersFound {
 		t.Fatal("the authored page carries the marker pair")
 	}

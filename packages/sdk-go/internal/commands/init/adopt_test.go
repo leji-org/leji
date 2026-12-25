@@ -1,6 +1,7 @@
 package initcmd
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -172,6 +173,80 @@ func TestAdoptReusesDocsRootAndMigrates(t *testing.T) {
 	}
 }
 
+// Mirrors onboarding.test.ts "init and adopt --dir: the owner is the git identity of the
+// repository set up, not of the one the command runs in".
+func TestInitAndAdoptDirOwnerIsTheGitIdentityOfTheRepositorySetUp(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not on PATH")
+	}
+	inner := manifest.Owner{Name: "Inner", Contact: "inner@example.invalid"}
+	global := manifest.Owner{Name: "Global Owner", Contact: "global@example.invalid"}
+	home := t.TempDir()
+	mustWrite(t, filepath.Join(home, "gitconfig"), "[user]\n\tname = Global Owner\n\temail = global@example.invalid\n")
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, "gitconfig"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	initYes := func(dir string) error {
+		_, err := InitLayer(Options{Dir: dir, Yes: true, Name: "inner"})
+		return err
+	}
+	// Every question answered with its default.
+	initAsked := func(dir string) error {
+		_, err := InitLayer(Options{Dir: dir, Name: "inner", In: strings.NewReader(strings.Repeat("\n", 20)), Out: io.Discard})
+		return err
+	}
+	adoptYes := func(dir string) error {
+		_, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true})
+		return err
+	}
+	for _, c := range []struct {
+		name   string
+		run    func(dir string) error
+		target string
+		owner  manifest.Owner
+	}{
+		{"init --yes", initYes, "B", inner},
+		{"init", initAsked, "B", inner},
+		{"adopt --yes", adoptYes, "B", inner},
+		// Directories the command makes: under the repository, and under none.
+		{"init --yes, a missing directory in the repository", initYes, "B/new/sub", inner},
+		{"adopt --yes, a missing directory in the repository", adoptYes, "B/new/sub", inner},
+		{"init --yes, a missing directory in no repository", initYes, "missing/sub", global},
+		{"adopt --yes, a missing directory in no repository", adoptYes, "missing/sub", global},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			top := t.TempDir()
+			for _, r := range [][3]string{{"A", "Outer", "outer@example.invalid"}, {"B", inner.Name, inner.Contact}} {
+				dir := filepath.Join(top, r[0])
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				gitInit(t, dir)
+				gitConfigAt(t, dir, "user.name", r[1])
+				gitConfigAt(t, dir, "user.email", r[2])
+			}
+			t.Chdir(filepath.Join(top, "A"))
+			root := filepath.Join(top, filepath.FromSlash(c.target))
+			if err := c.run(root); err != nil {
+				t.Fatal(err)
+			}
+			load := manifest.LoadManifest(root)
+			if load.Manifest == nil {
+				t.Fatal("manifest did not load")
+			}
+			if got := load.Manifest.Owners.Primary; got != c.owner {
+				t.Fatalf("owners.primary = %+v, want %+v", got, c.owner)
+			}
+			for _, rel := range []string{"docs/agents/core.md", "docs/decisions/0001-adopt-leji.md"} {
+				if body := readFile(t, filepath.Join(root, filepath.FromSlash(rel))); !strings.Contains(body, c.owner.Name) {
+					t.Fatalf("%s does not name %s:\n%s", rel, c.owner.Name, body)
+				}
+			}
+		})
+	}
+}
+
 // Mirrors onboarding.test.ts "adopt: the owner's name from git is written the same way in
 // both decision records".
 func TestAdoptTheOwnersNameFromGitIsWrittenTheSameWayInBothDecisionRecords(t *testing.T) {
@@ -191,8 +266,6 @@ func TestAdoptTheOwnersNameFromGitIsWrittenTheSameWayInBothDecisionRecords(t *te
 	}
 	gitCommitAll(t, dir)
 
-	// The owner's name is read from git where the command runs, so it runs in the repository.
-	t.Chdir(dir)
 	if _, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true}); err != nil {
 		t.Fatalf("adopt: %v", err)
 	}
@@ -585,7 +658,7 @@ func TestAdoptOverATakenBootProfileNameCoreProfileListsTheDeclaredBootProfile(t 
 		t.Fatalf("agentProfilesPath = %q", got)
 	}
 	wantEntries(t, requiredReadOf(t, filepath.Join(dir, "docs", "agent-profiles", "core.md")),
-		"docs/leji-boot-profile.md", "docs/decisions/")
+		"docs/leji-boot-profile.md", "docs/governance/")
 	if got := readText(t, filepath.Join(dir, "docs", "boot-profile.md")); got != olderBoot {
 		t.Fatalf("the older boot document changed: %q", got)
 	}
@@ -635,10 +708,10 @@ func TestAdoptOnFreeNamesBootProfileIsTheOneItAlwaysWrote(t *testing.T) {
 		t.Fatalf("adopt: %v", err)
 	}
 
-	if got := sha256Of(t, filepath.Join(dir, "docs", "boot-profile.md")); got != "ef962f80748dd48728860000d28fdd4200dacbe41667152ac717ef5df7160d65" {
+	if got := sha256Of(t, filepath.Join(dir, "docs", "boot-profile.md")); got != "6c8114e3a0c5de01dbff098c00286262a82ae84ec5f88578850debfe4f4b1962" {
 		t.Fatalf("boot profile sha256 = %s", got)
 	}
-	wantEntries(t, requiredReadOf(t, agentsFile(dir, "core.md")), "docs/boot-profile.md", "docs/decisions/")
+	wantEntries(t, requiredReadOf(t, agentsFile(dir, "core.md")), "docs/boot-profile.md", "docs/governance/")
 }
 
 // Mirrors onboarding.test.ts "adopt --wire-adapters: a vendor file that redirects to the

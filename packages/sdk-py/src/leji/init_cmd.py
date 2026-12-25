@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import os
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 from .cigen import (
     GITLAB_MARKER_END,
@@ -32,6 +35,7 @@ from .cigen import (
     husky_block,
     is_leji_generated,
     resolve_ci_job,
+    sh_quote,
 )
 from .dependency import read_answer
 from .detect import (
@@ -44,36 +48,43 @@ from .detect import (
     is_leji_redirect,
     resolve_host_id,
     short_adapter_content,
+    spec_by_id,
 )
-from .ecosystem import EcosystemReport, detect_ecosystem, runner_argv
+from .ecosystem import EcosystemReport, detect_ecosystem, manager_runner_argv, runner_argv
 from .findings import Finding, has_errors
 from .fsx import (
+    _reserved_before_normalizing,
     chmod_guarded,
+    entry_under_root,
     guard_root,
     join_under_root,
     nothing_stands_at,
+    placed_under_root,
+    resolved_under_root,
     resolved_within_root,
     rooted,
+    same_file,
     strip_slash,
     to_posix,
     verified_target_read,
     write_file_atomic_guarded,
     write_file_guarded,
 )
-from .gitutil import GIT_NO_ANSWER, git_answer, tracked_under, working_tree_clean
-from .indexgen import check_index, generate_index, write_index
+from .gitutil import GIT_NO_ANSWER, dir_for_git, git_answer, tracked_under, working_tree_clean
+from .indexgen import JS_WHITESPACE, _js_trim, check_index, generate_index, write_index
 from .layer import _normalize_entry_path, scan_profile_set_with
-from .layout import LEJI_DIR, LEJI_IGNORE_REL, WORK_REL, TargetVerdict
+from .layout import LEJI_DIR, LEJI_IGNORE_REL, WORK_REL, TargetVerdict, writable_target
 from .leji_ignore import LejiIgnoreContext, ensure_leji_ignore_file
 from .manifest import (
     Manifest,
-    all_strings_scalar,
     bind_agent_in_manifest_text,
+    check_agent_binding,
     effective_agent_profiles_path,
     effective_changelog_path,
     effective_decision_records_path,
     effective_index_path,
     load_manifest,
+    load_manifest_text,
 )
 from .schemas import templates_dir
 from .validate import KNOWN_VENDOR_FILES
@@ -168,7 +179,7 @@ def _safe_target(root: Path, rel: str, what: str) -> Path:
 
 def _index_can_name_root(root_path: str) -> bool:
     """Whether a ``leji-index`` entry can name a path under this context root. ``init``
-    writes one entry per category, ``- path: <root><category>/``, and the index grammar
+    writes one entry per category, ``- path: <root><folder>/``, and the index grammar
     has no quoted form: a ``#`` after a space or a tab begins a comment, so the entry's
     path ends there. Under such a root every category index names some other path, and
     the new layer fails its own validation. Space and tab are the grammar's whole
@@ -180,7 +191,7 @@ def _index_can_name_root(root_path: str) -> bool:
 @dataclass
 class ScaffoldLayout:
     """The repository-relative paths the scaffolder writes. Defaults derive from
-    rootPath; ``adopt`` resolves each against the existing tree to avoid clobbering."""
+    rootPath; ``init`` and ``adopt`` resolve them against the existing tree."""
 
     boot_profile_path: str
     # Directory holding the category index files, trailing slash.
@@ -189,6 +200,9 @@ class ScaffoldLayout:
     agents_dir: str
     index_path: str
     changelog_path: str
+    # The folder of each category the run placed, trailing slash. A category with no
+    # entry has its topic's folder, as governance always has.
+    category_dirs: dict[str, str] = field(default_factory=dict)
 
 
 def default_layout(root_path: str) -> ScaffoldLayout:
@@ -202,17 +216,302 @@ def default_layout(root_path: str) -> ScaffoldLayout:
     )
 
 
+@dataclass(frozen=True)
+class _Topic:
+    """The topic a new layer's index page is named for."""
+
+    # The page's file name, without `.md`.
+    page: str
+    # The page's H1, which is also the viewer's group label.
+    title: str
+    # What the topic holds, in one sentence. None for decisions, whose page keeps the text
+    # of `_category_index_page`.
+    sentence: str | None
+    # The folder of its documents under the context root.
+    folder: str
+
+
+#: The names a new layer starts with. Read through :func:`_topic_of` alone. The titles of
+#: work and guardrails end their emoji with U+FE0F, and the other titles hold none.
+_TOPICS = {
+    "domain": _Topic(
+        "product",
+        "📦 Product",
+        "What the product is and what its words mean: the terms, the people it serves, and "
+        "what it promises them.",
+        "product",
+    ),
+    "domain:solo": _Topic(
+        "business",
+        "💼 Business",
+        "Who is behind this work and what it offers: the identity, the audience, the "
+        "positioning and the words used for them.",
+        "business",
+    ),
+    "system": _Topic(
+        "engineering",
+        "🔧 Engineering",
+        "How it is built: the architecture and the constraints every change lives with.",
+        "engineering",
+    ),
+    "practice": _Topic(
+        "work",
+        "🗂️ Work",
+        "How work gets done here: the conventions and patterns that have proven out.",
+        "work",
+    ),
+    "governance": _Topic(
+        "guardrails",
+        "🛡️ Guardrails",
+        "What an agent may do on its own, what needs a person, and how this layer itself changes.",
+        # The folder every release archives an imported entrypoint in, and looks for it in.
+        "governance",
+    ),
+    "decisions": _Topic("decisions", "🧭 Decisions", None, "decisions"),
+}
+
+
+def _topic_of(category: str, mode: str) -> _Topic:
+    """The topic a category starts with, which for domain depends on the working mode."""
+    return _TOPICS["domain:solo" if category == "domain" and mode == "solo" else category]
+
+
+def _category_dir(answers: InitAnswers, category: str) -> str:
+    """The folder a category's documents are in, trailing slash: the one the run chose, or
+    its topic's. The one place a category folder is derived."""
+    chosen = answers.layout.category_dirs.get(category) if answers.layout else None
+    folder = _topic_of(category, answers.mode).folder
+    return chosen or join_under_root(answers.root_path, f"{folder}/")
+
+
+def _category_page_path(layout: ScaffoldLayout, category: str, mode: str) -> str:
+    """A category's index page. The one place a page name is derived."""
+    return f"{layout.context_dir}{_topic_of(category, mode).page}.md"
+
+
+def _last_name(rel: str) -> str:
+    """The last name of a path, a trailing slash ignored."""
+    return strip_slash(rel).rpartition("/")[2]
+
+
+_ASCII_FOLD = {upper: upper + 32 for upper in range(ord("A"), ord("Z") + 1)}
+
+
+def _ascii_folded(name: str) -> str:
+    """ASCII letters in lower case and nothing else changed: a runtime's own lower-casing
+    also folds letters outside ASCII, such as the Kelvin sign."""
+    return name.translate(_ASCII_FOLD)
+
+
+#: The folders no context root is respelled to, in any letter case: leji's own and git's.
+_PRIVATE_FOLDERS = (LEJI_DIR, ".git")
+
+
+def pick_root_spelling(asked: str, entries: list[tuple[str, bool]]) -> str | None:
+    """The standing directory whose name is the context root ``asked`` in another letter
+    case, or None when the root stays as asked: an entry of any kind has the exact name, no
+    real directory has it when ASCII letters are compared without case, or the name is one
+    of :data:`_PRIVATE_FOLDERS`. Of several, the lowest in byte order. Each entry is its name
+    and whether it is a real directory. A pure function of the listing, as
+    :func:`pick_docs_root` is."""
+    if any(name == asked for name, _ in entries):
+        return None
+    folded = _ascii_folded(asked)
+    if folded in _PRIVATE_FOLDERS:
+        return None
+    # Such names differ in ASCII letters alone, where the order of text is byte order.
+    return min(
+        (name for name, directory in entries if directory and _ascii_folded(name) == folded),
+        default=None,
+    )
+
+
+def _root_as_standing(root: str, root_path: str) -> str:
+    """The context root as the repository spells it: where nothing stands at the one name
+    asked and a real directory has it in another letter case, that directory, so ``init``
+    never makes a second root beside it. A root of ``.`` or of several names is no entry's
+    name, so it stays as asked, and so does one in a repository folder that cannot be listed.
+    A known entrypoint that needs the spelling asked keeps it
+    (:func:`_entrypoint_names_only`)."""
+    try:
+        with os.scandir(root) as listing:
+            listed = [(entry.name, _real_directory(entry)) for entry in listing]
+    except OSError:
+        return root_path
+    standing = pick_root_spelling(strip_slash(root_path), listed)
+    if standing is None:
+        return root_path
+    asked_boot = default_layout(root_path).boot_profile_path
+    standing_boot = default_layout(standing).boot_profile_path
+    return root_path if _entrypoint_names_only(root, asked_boot, standing_boot) else f"{standing}/"
+
+
+def _entrypoint_names_only(root: str, boot_rel: str, other_rel: str) -> bool:
+    """Whether a known entrypoint names the boot profile at ``boot_rel`` and not at
+    ``other_rel``, so that `leji validate` passes it in a layer that declares the first and
+    reports it in one that declares the second. The bytes come from the verified read an
+    entrypoint is converted by, which opens nothing outside the repository. A file there says
+    nothing, and neither does one that cannot be read, nor any in leji's own folder, whose
+    ``.gitignore`` that read would open. The read is given the location the walk returned: it
+    holds the root's resolved spelling alone, and a link may be spelled through the one that
+    was typed."""
+    root_real = guard_root(root)
+
+    def names_only(rel: str) -> bool:
+        try:
+            placed = placed_under_root(root, str(rooted(root, rel)))
+            if placed.location is None or not writable_target(root_real, placed.location, None).ok:
+                return False
+            read = verified_target_read(root_real, placed.location, None)
+            asked, other = (r.encode("utf-8", "surrogateescape") for r in (boot_rel, other_rel))
+        except (OSError, ValueError):  # ValueError: a name that has no bytes
+            return False
+        return read.status == "regular" and asked in read.data and other not in read.data
+
+    return any(names_only(rel) for rel in KNOWN_VENDOR_FILES)
+
+
+@dataclass
+class _LayoutRequest:
+    """What a run asks of :func:`_resolve_layout`."""
+
+    # The context root as asked or detected.
+    root_path: str
+    # The categories the run maps, in canonical order.
+    categories: Sequence[str]
+    mode: str
+    # ``init`` keeps a boot profile that stands; ``adopt`` places its own beside it.
+    keep_boot_profile: bool
+
+
+@dataclass
+class _PassedOver:
+    """One standing entry whose name the run did not take."""
+
+    # The category whose folder was being placed; None for the other names.
+    category: str | None
+    # The entry, repository-relative, with a trailing slash when it is includable.
+    rel: str
+    # The listing shows a real directory, which an index entry can select.
+    includable: bool
+
+
+@dataclass
+class _StandingGovernance:
+    """What stands at ``<root>governance``, which is never placed:
+    :func:`_settle_governance` decides what becomes of it. No entries where the run does
+    not ask for the category."""
+
+    # `<root>governance/`.
+    dir: str
+    # Every entry of that name, ASCII letter case ignored, whatever it is.
+    entries: list[_PassedOver] = field(default_factory=list)
+    # One of them is a real directory with exactly that name.
+    whole: bool = False
+
+
+@dataclass
+class _ResolvedLayout:
+    layout: ScaffoldLayout
+    passed_over: list[_PassedOver]
+    # A boot profile already stands where ``init`` puts its own. Always False for
+    # ``adopt``.
+    kept_boot_profile: bool
+    governance: _StandingGovernance
+
+
+#: The entries of the context root, under their names as :func:`_ascii_folded` gives them.
+#: Entries that share one folded name are in byte order.
+_RootEntries = Mapping[str, "list[os.DirEntry[str]]"]
+
+
+def _context_root_entries(root: str, root_path: str) -> _RootEntries | None:
+    """The names standing in the context root, or None when no name may be looked up there
+    and each takes its default: the repository's directory does not exist yet, nothing
+    stands at the context root, or it is not inside the repository, in which case the first
+    write under it is refused. The folder is listed once, at the location the containment
+    walk returned. One that cannot be listed gives no names, and the lookup of each name
+    then decides alone.
+
+    Only "no such file or directory" says that something is absent. Any other failure
+    leaves unknown what stands there, and a default name could then be a standing file's,
+    so the command ends here, before any write."""
+    unknown = f'cannot tell what stands at "{root_path}"; nothing was written'
+    try:
+        os.stat(root)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError(unknown) from exc
+    placed = placed_under_root(root, str(rooted(root, strip_slash(root_path))))
+    if placed.outcome == "unsettled":
+        raise RuntimeError(unknown)
+    if placed.location is None or placed.absent:
+        return None
+    entries: dict[str, list[os.DirEntry[str]]] = {}
+    try:
+        with os.scandir(placed.location) as listing:
+            listed = list(listing)
+    except OSError:
+        return entries
+    for entry in listed:
+        entries.setdefault(_ascii_folded(entry.name), []).append(entry)
+    for same in entries.values():
+        same.sort(key=lambda entry: os.fsencode(entry.name))
+    return entries
+
+
+def _real_directory(entry: os.DirEntry[str]) -> bool:
+    """Whether the listing types an entry as a directory. A junction is typed as one, so on
+    Windows an entry that is any reparse point is told apart by its attributes."""
+    if not entry.is_dir(follow_symlinks=False):
+        return False
+    if os.name != "nt":
+        return True
+    attributes = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+    return not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def _standing_entries(
+    root_path: str, entries: _RootEntries, name: str, category: str | None = None
+) -> list[_PassedOver]:
+    """The listed entries that have ``name``, letter case ignored, as the listing spells
+    them."""
+    standing: list[_PassedOver] = []
+    for entry in entries.get(_ascii_folded(name), []):
+        includable = _real_directory(entry)
+        spelled = join_under_root(root_path, entry.name + ("/" if includable else ""))
+        standing.append(_PassedOver(category, spelled, includable))
+    return standing
+
+
 def _resolve_scaffold_path(
-    root: str, root_path: str, name: str, alternates: list[str], is_dir: bool
+    root: str,
+    root_path: str,
+    entries: _RootEntries,
+    passed_over: list[_PassedOver],
+    name: str,
+    alternates: list[str],
+    is_dir: bool,
+    category: str | None = None,
 ) -> str:
-    """Pick the first candidate name (under root_path) that is free, so ``adopt``
-    never writes its scaffold over a repo's existing content. Occupancy is decided on
-    the standing entry rather than by ``Path.exists()``, so a dangling candidate link
-    is occupied and the next name is tried, exactly as an existing file has always
-    been."""
+    """Pick the first candidate name (under root_path) that is free, so the scaffold never
+    takes a repository's existing content. A name is taken when an entry of the listing has
+    it, letter case ignored and whatever the entry is, or when the filesystem's own lookup
+    finds one the listing did not show. That lookup is decided on the standing entry rather
+    than by ``Path.exists()``, so a dangling candidate link is occupied. Each entry passed
+    over is added to ``passed_over``, as the listing spells it, or as the candidate where
+    only the lookup found it."""
 
     def free(rel: str) -> bool:
-        return nothing_stands_at(str(rooted(root, strip_slash(rel))))
+        standing = _standing_entries(root_path, entries, _last_name(rel), category)
+        passed_over.extend(standing)
+        if standing:
+            return False
+        if nothing_stands_at(str(rooted(root, strip_slash(rel)))):
+            return True
+        passed_over.append(_PassedOver(category, strip_slash(rel), False))
+        return False
 
     suffix = "/" if is_dir else ""
     for candidate in [name, *alternates]:
@@ -234,26 +533,154 @@ def _resolve_scaffold_path(
         n += 1
 
 
-def _resolve_layout(root: str, root_path: str) -> ScaffoldLayout:
-    """Resolve a full scaffold layout against an existing repository: each default
-    path that collides with existing content falls back to a safe alternate."""
-    return ScaffoldLayout(
-        boot_profile_path=_resolve_scaffold_path(
-            root, root_path, "boot-profile.md", ["leji-boot-profile.md"], False
-        ),
-        context_dir=_resolve_scaffold_path(
-            root, root_path, "context", ["leji-context", "context-layer"], True
-        ),
-        agents_dir=_resolve_scaffold_path(
-            root, root_path, "agents", ["agent-profiles", "leji-agents"], True
-        ),
-        index_path=_resolve_scaffold_path(
-            root, root_path, "context-index.json", ["leji-context-index.json"], False
-        ),
-        changelog_path=_resolve_scaffold_path(
-            root, root_path, "context-changelog.json", ["leji-context-changelog.json"], False
-        ),
+def _resolve_layout(root: str, request: _LayoutRequest) -> _ResolvedLayout:
+    """Choose every folder and generated file name a run places directly under the context
+    root, against what stands there. A name that is taken falls back to the next one, and
+    what was passed over is recorded in the order the names are chosen. Reads and never
+    writes. ``<root>governance/`` is never placed here: what stands there is reported, by
+    the same test as every other name, for :func:`_settle_governance`."""
+    root_path, mode = request.root_path, request.mode
+    layout = default_layout(root_path)
+    passed_over: list[_PassedOver] = []
+    governance = _StandingGovernance(
+        join_under_root(root_path, f"{_topic_of('governance', mode).folder}/")
     )
+    entries = _context_root_entries(root, root_path)
+    if entries is None:
+        return _ResolvedLayout(layout, passed_over, False, governance)
+    listed = entries
+
+    def place(name: str, alternates: list[str], is_dir: bool, category: str | None = None) -> str:
+        return _resolve_scaffold_path(
+            root, root_path, listed, passed_over, name, alternates, is_dir, category
+        )
+
+    # The boot profile's name is looked up exactly and never compared with the listing: an
+    # entrypoint that redirects to `boot-profile.md` stays a redirect to this layer's boot
+    # profile where another spelling of that name stands.
+    kept_boot_profile = False
+    if request.keep_boot_profile:
+        kept_boot_profile = not nothing_stands_at(str(rooted(root, layout.boot_profile_path)))
+    else:
+        layout.boot_profile_path = _resolve_scaffold_path(
+            root, root_path, {}, passed_over, "boot-profile.md", ["leji-boot-profile.md"], False
+        )
+    layout.context_dir = place("context", ["leji-context", "context-layer"], True)
+    layout.agents_dir = place("agents", ["agent-profiles", "leji-agents"], True)
+    layout.index_path = place("context-index.json", ["leji-context-index.json"], False)
+    layout.changelog_path = place("context-changelog.json", ["leji-context-changelog.json"], False)
+    for category in request.categories:
+        folder = _topic_of(category, mode).folder
+        if category != "governance":
+            layout.category_dirs[category] = place(folder, [f"leji-{folder}"], True, category)
+            continue
+        rel = strip_slash(governance.dir)
+        governance.entries = _standing_entries(root_path, listed, folder, category)
+        governance.whole = any(e.rel == governance.dir for e in governance.entries)
+        exact = any(strip_slash(e.rel) == rel for e in governance.entries)
+        # Looked up where only another spelling is listed too, so that a lookup that fails
+        # ends the command there as well.
+        found = not exact and not nothing_stands_at(str(rooted(root, rel)))
+        if found and not governance.entries:
+            governance.entries.append(_PassedOver(category, rel, False))
+    return _ResolvedLayout(layout, passed_over, kept_boot_profile, governance)
+
+
+@dataclass
+class _SettledGovernance:
+    """What a run does with the governance category."""
+
+    # The category is mapped, over `<root>governance/` whole.
+    mapped: bool
+    lines: list[str] = field(default_factory=list)
+    # What stands under that name and stays outside the layer.
+    outside: list[_PassedOver] = field(default_factory=list)
+
+
+def _settle_governance(
+    resolved: _ResolvedLayout, mode: str, wanted: Literal["default", "asked", "import"]
+) -> _SettledGovernance:
+    """Whether a run that asks for governance maps it, decided before any write. A page
+    always lists its folder whole, and every release archives an imported entrypoint in
+    ``<root>governance/``, so the category never takes another name. Where nothing stands
+    there it is mapped. A standing folder may hold documents nobody has read, so it is
+    mapped only where the person said yes (``asked``) or an entrypoint is imported into it
+    (``import``), and only where it is a real directory of exactly that name. An import over
+    anything else ends the command: the archive would be written through a link, or into a
+    folder that one disk takes for the standing one and another does not."""
+    dir_, entries = resolved.governance.dir, resolved.governance.entries
+    if not entries:
+        return _SettledGovernance(True)
+    if resolved.governance.whole and wanted != "default":
+        page = _category_page_path(resolved.layout, "governance", mode)
+        selected = (
+            f"{dir_} already exists and is selected for the governance category; "
+            "check what it holds."
+        )
+        return _SettledGovernance(
+            True,
+            [selected if e.rel == dir_ else _passed_over_line(e, dir_, page) for e in entries],
+            [e for e in entries if e.rel != dir_],
+        )
+    if wanted == "import":
+        exact = (e for e in entries if strip_slash(e.rel) == strip_slash(dir_))
+        raise RuntimeError(
+            f"{strip_slash(next(exact, entries[0]).rel)} already exists, and leji adopt puts "
+            f"imported entrypoints in {dir_}. Rename or move it, then run the command again. "
+            "Nothing was written."
+        )
+    include = (
+        " To include it, list it in an index page and map that page to governance in leji.json."
+    )
+    lines = [
+        f"{e.rel} already exists and is left outside the layer; no Guardrails page is written."
+        + (include if e.includable else "")
+        for e in entries
+    ]
+    return _SettledGovernance(False, lines, entries)
+
+
+def _passed_over_line(passed: _PassedOver, used: str, page: str) -> str:
+    """The line for an entry that stood where a category's folder would go."""
+    line = f"{passed.rel} already exists and is left outside the layer; {used} is used instead."
+    if passed.includable:
+        line += f" To include it, add it to {page}"
+        if passed.category == "decisions":
+            line += "; its records need leji's frontmatter and numbers of their own"
+        line += "."
+    return line
+
+
+def _layout_notices(
+    resolved: _ResolvedLayout, mode: str, governance: _SettledGovernance | None
+) -> list[str]:
+    """What a run tells the person about the names it passed over, one string per line: one
+    for each entry that stood where a category's folder would go, those of governance in
+    that category's place, and, where ``init`` keeps a boot profile, a last one naming
+    everything that boot profile may still point to. ``governance`` is None where the run
+    does not ask for the category."""
+    layout = resolved.layout
+
+    def lines_for(entries: list[_PassedOver]) -> list[str]:
+        return [
+            _passed_over_line(
+                e, layout.category_dirs[e.category], _category_page_path(layout, e.category, mode)
+            )
+            for e in entries
+            if e.category is not None
+        ]
+
+    before = [e for e in resolved.passed_over if e.category != "decisions"]
+    decisions = [e for e in resolved.passed_over if e.category == "decisions"]
+    settled = governance or _SettledGovernance(False)
+    lines = [*lines_for(before), *settled.lines, *lines_for(decisions)]
+    named = [*before, *settled.outside, *decisions]
+    if resolved.kept_boot_profile and named:
+        lines.append(
+            f"{layout.boot_profile_path} already exists and is kept as the boot profile. "
+            f"It may point to files outside the layer: {', '.join(e.rel for e in named)}."
+        )
+    return lines
 
 
 @dataclass
@@ -266,9 +693,12 @@ class InitAnswers:
     categories: list[str]
     level: str
     mode: str = "team"
-    # Resolved scaffold paths. None means the spec defaults under rootPath;
-    # ``adopt`` fills this with collision-resolved alternates.
+    # The scaffold paths the run chose against what stands in the repository. None means
+    # the spec defaults under rootPath.
     layout: ScaffoldLayout | None = None
+    # The person said yes to the governance question, Enter included. False where nobody
+    # was asked.
+    governance_asked: bool = False
 
 
 @dataclass
@@ -288,12 +718,35 @@ class InitResult:
     # Absolute layer root (resolved directory); the cwd for the handoff launch and
     # the MCP-install offer.
     root: str = ""
+    # What the run says about the standing folders and files whose names it did not take,
+    # and, under `--wire-adapters`, about each entrypoint it left because it leads through a
+    # link to a file that is no entrypoint, one string per printed line.
+    notices: list[str] = field(default_factory=list, kw_only=True)
+    # The onboarding brief, repository-relative: the file this run created, or, under
+    # dry_run, the name it would take. A run that wires an existing layer writes no brief
+    # and gives the fixed name.
+    brief_path: str = field(default_factory=lambda: _brief_name(1), kw_only=True)
 
 
-def _git_config(key: str) -> str | None:
+def _existing_dir(directory: str) -> str:
+    """The nearest directory at or above ``directory`` that exists: ``directory`` itself,
+    or, before the command has made it, the directory that already says which repository it
+    will be in."""
+    at = os.path.abspath(directory)
+    while not os.path.isdir(at) and os.path.dirname(at) != at:
+        at = os.path.dirname(at)
+    return at
+
+
+def _git_config(directory: str, key: str) -> str | None:
+    """One git setting as the repository at ``directory`` reads it, wherever the command
+    runs."""
     try:
         out = subprocess.run(
-            ["git", "config", "--get", key], capture_output=True, text=True, check=True
+            ["git", "-C", dir_for_git(directory), "config", "--get", key],
+            capture_output=True,
+            text=True,
+            check=True,
         ).stdout.strip()
         return out or None
     except (subprocess.CalledProcessError, OSError):
@@ -318,13 +771,14 @@ def _default_answers(
     base = re.sub(
         r"^-|-$", "", re.sub(r"[^a-z0-9]+", "-", Path(guard_root(directory)).name.lower())
     )
+    git_dir = _existing_dir(guard_root(directory))
     return InitAnswers(
         name=name or f"{base}-context",
         description="Shared context layer for this repository.",
         root_path="docs/",
-        owner_name=_git_config("user.name") or _UNNAMED_OWNER,
-        owner_contact=_git_config("user.email") or "",
-        categories=["domain", "system", "decisions"],
+        owner_name=_git_config(git_dir, "user.name") or _UNNAMED_OWNER,
+        owner_contact=_git_config(git_dir, "user.email") or "",
+        categories=list(_CATEGORY_ORDER),
         level=level or "core",
         mode=_assert_mode(mode) if mode else "team",
     )
@@ -351,17 +805,17 @@ def _prompt(
     def ask(q: str, fallback: str) -> str:
         suffix = f" ({fallback}): " if fallback else ": "
         text = f"{q}{suffix}"
-        return read_answer(question_text(text) if question_text else text).strip() or fallback
+        return _js_trim(read_answer(question_text(text) if question_text else text)) or fallback
 
     def ask_yes_no(q: str, fallback: bool) -> bool:
-        a = read_answer(f"{q} [{'Y/n' if fallback else 'y/N'}]: ").strip().lower()
+        a = _js_trim(read_answer(f"{q} [{'Y/n' if fallback else 'y/N'}]: ")).lower()
         if a == "":
             return fallback
         return a in ("y", "yes")
 
     answers_name = ask("Layer name", defaults.name)
     description = ask("One-line description", defaults.description)
-    root_path = ask("Context root", defaults.root_path).strip()
+    root_path = _js_trim(ask("Context root", defaults.root_path))
     # Repo-root layer is canonical "." (not "./", which the path guard rejects, nor
     # "", which later concatenation turns into a hidden ".context/"). Subdir root gets
     # a trailing slash.
@@ -387,16 +841,16 @@ def _prompt(
         if ask_yes_no("Map system (architecture, invariants)?", True):
             categories.append("system")
         categories.append("practice")
-        if ask_yes_no("Map governance (agent guardrails, operating rules)?", False):
+        if ask_yes_no("Map governance (agent guardrails, operating rules)?", True):
             categories.append("governance")
     else:
         if ask_yes_no("Map domain (business language, product semantics)?", True):
             categories.append("domain")
         if ask_yes_no("Map system (architecture, invariants)?", True):
             categories.append("system")
-        if ask_yes_no("Map practice (conventions, proven patterns)?", False):
+        if ask_yes_no("Map practice (conventions, proven patterns)?", True):
             categories.append("practice")
-        if ask_yes_no("Map governance (agent guardrails, operating rules)?", False):
+        if ask_yes_no("Map governance (agent guardrails, operating rules)?", True):
             categories.append("governance")
     categories.append("decisions")
     if "domain" not in categories and "system" not in categories:
@@ -416,6 +870,7 @@ def _prompt(
         categories=categories,
         level="indexed" if indexed else "core",
         mode=mode,
+        governance_asked="governance" in categories,
     )
 
 
@@ -457,7 +912,17 @@ def _guarded_or_refuse(rel: str, verdict: TargetVerdict) -> None:
         raise InitPathError(f'refusing to write through a symlink that escapes the target: "{rel}"')
 
 
-def _verified_vendor_files(root: Path) -> dict[str, str]:
+@dataclass(frozen=True)
+class _VendorFile:
+    """A present vendor entrypoint as its verified read found it: its text, the location
+    the bytes were read at, and whether the path to it follows a link."""
+
+    text: str
+    real: str
+    linked: bool
+
+
+def _verified_vendor_files(root: Path) -> dict[str, _VendorFile]:
     """The present vendor entrypoints and their VERIFIED bytes, read once. The same
     bytes decide whether an entrypoint is converted, are archived under
     ``governance/``, and are compared for the draft report, so no act rests on a second
@@ -465,12 +930,171 @@ def _verified_vendor_files(root: Path) -> dict[str, str]:
     verified as a regular file inside the repository is treated as absent, exactly as
     an escaping symlink already was."""
     root_real = guard_root(str(root))
-    present: dict[str, str] = {}
+    present: dict[str, _VendorFile] = {}
     for rel in KNOWN_VENDOR_FILES:
         read = verified_target_read(root_real, str(Path(root_real) / rel), None)
-        if read.status == "regular":
-            present[rel] = read.text()
+        if read.status == "regular" and read.real is not None:
+            present[rel] = _VendorFile(read.text(), read.real, read.linked)
     return present
+
+
+def _leads_to_a_document(
+    root: Path, vendor: dict[str, _VendorFile], declared: list[str]
+) -> list[str]:
+    """The present entrypoints ``--wire-adapters`` may not convert: each is reached
+    through a link, and the file it leads to is not itself an agent entrypoint, so a
+    redirect written there would replace one of the team's documents.
+
+    A file is an entrypoint where a known one, or one ``declared`` in ``vendorAdapters``,
+    is read at that location through no link. Locations are compared, never names. A
+    declared file that cannot be read permits nothing."""
+    linked = [rel for rel, file in vendor.items() if file.linked]
+    if not linked:
+        return []
+    root_real = guard_root(str(root))
+    entrypoints: set[str] = set()
+    for rel in [*vendor, *declared]:
+        try:
+            known = vendor.get(rel)
+            if known is not None:
+                real, through_link = known.real, known.linked
+            else:
+                declared_abs = str(rooted(root_real, strip_slash(rel)))
+                read = verified_target_read(root_real, declared_abs, None)
+                if read.status != "regular" or read.real is None:
+                    continue
+                real, through_link = read.real, read.linked
+            if not through_link:
+                entrypoints.add(real)
+        except (OSError, ValueError):  # ValueError: a null character in a declared path
+            # Not known to be an entrypoint, so nothing is written through a link to it.
+            continue
+    return [rel for rel in linked if vendor[rel].real not in entrypoints]
+
+
+def _left_linked_notices(root: Path, vendor: dict[str, _VendorFile], left: list[str]) -> list[str]:
+    """What a wiring run says about the entrypoints it left, one line for each."""
+    root_real = guard_root(str(root))
+    lines: list[str] = []
+    for rel in left:
+        document = to_posix(os.path.relpath(vendor[rel].real, root_real))
+        lines.append(
+            f"{rel} leads through a link to {document}, so leji does not convert it. "
+            + f"To wire it, replace the link so that {rel} is a file of its own, then run "
+            + "leji adopt --wire-adapters in this repository."
+        )
+    return lines
+
+
+def _is_generated_index(data: bytes) -> bool:
+    """Whether ``data`` is a context index as leji generates one: a JSON object, in valid
+    UTF-8, that holds ``generator``, ``generatedAt`` and a list of ``entries``. The context
+    changelog has no ``generator``, so it is not one. Read as the Node SDK reads it: a number
+    of any size is one, and ``NaN`` and ``Infinity`` are not JSON."""
+    try:
+        text = data.decode("utf-8")
+        held = json.loads(text, parse_int=float, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(held, dict)
+        and "generator" in held
+        and "generatedAt" in held
+        and isinstance(held.get("entries"), list)
+    )
+
+
+def _one_file(a: str, b: str) -> bool | None:
+    """Whether the two places are one file, by its device and number, or None when either
+    cannot be asked. :func:`~leji.fsx.same_file` counts that as one file; here it is told
+    apart."""
+    try:
+        return os.path.samestat(os.lstat(a), os.lstat(b))
+    except OSError:
+        return None
+
+
+def _refused_as_written(root_real: str, abs_path: str) -> bool:
+    """Whether ``abs_path``, a path under the root that
+    :func:`~leji.fsx.placed_under_root` left unsettled, has no place because of how it is
+    written, so that nothing can be written there either: a name is longer than any disk
+    takes, and on Windows a name, or the text of a link on the way, is one the walk refuses
+    to read. Otherwise a lookup failed."""
+    names = [name for name in abs_path.removeprefix(root_real).split(os.sep) if name]
+    if any(len(name.encode("utf-16-le", "surrogatepass")) // 2 > 255 for name in names):
+        return True
+    if os.name != "nt":
+        return False
+    if _reserved_before_normalizing(root_real, abs_path):
+        return True
+    for i in range(len(names)):
+        entry = entry_under_root(root_real, os.path.join(root_real, *names[: i + 1]))
+        if entry is not None and entry.kind == "unreachable":
+            return True
+    return False
+
+
+def _assert_index_apart(
+    root: Path, index_rel: str, vendor: dict[str, _VendorFile], left: list[str]
+) -> None:
+    """End a wiring run before its first write where the context index would replace a
+    document that an entrypoint in ``left`` leads to, or where that cannot be told. The walk
+    that the index is written by says what stands at ``index_rel``, and the disk's file
+    numbers say whether that is the document, so one file under two spellings of its name is
+    seen, and so is a hard link between the two: the index is written into the file that
+    stands. Only a generated index may be written over there, so a file that cannot be read
+    ends the run too.
+
+    A lookup that fails is no answer, so it ends the run with a sentence of its own, unless
+    another document is shown to be the file. A path the walk refuses, for where it leads or
+    for how it is written, or at which nothing stands, ends nothing here."""
+    if not left:
+        return
+    root_real = guard_root(str(root))
+    index_abs = str(rooted(root_real, index_rel))
+    try:
+        placed = placed_under_root(root_real, index_abs)
+    except ValueError:  # a null character in the declared path
+        return
+
+    def document(rel: str) -> str:
+        # Its own name alone where a failed answer for the root left the two spelled apart,
+        # so that no place outside the repository is named.
+        real, under = vendor[rel].real, os.path.join(root_real, "")
+        return to_posix(real[len(under) :]) if real.startswith(under) else os.path.basename(real)
+
+    same: str | None = None
+    untold: str | None = None
+    if placed.location is not None and not placed.absent:
+        place = placed.location
+        answers = {rel: _one_file(vendor[rel].real, place) for rel in left}
+        same = next((rel for rel in left if answers[rel] is True), None)
+        untold = next((rel for rel in left if answers[rel] is None), None)
+    elif (
+        placed.outcome == "unsettled"
+        and not placed.absent
+        and not _refused_as_written(root_real, index_abs)
+    ):
+        untold = left[0]
+    if same is not None:
+        try:
+            standing = verified_target_read(root_real, index_abs, None)
+            if standing.status == "regular" and _is_generated_index(standing.data):
+                return
+        except OSError:
+            # Not known to be an index, so it is not written over.
+            pass
+        raise InitPathError(
+            f'wiring writes the context index to "{index_rel}", and the file there is '
+            f'"{document(same)}", the document "{same}" leads to through a link; '
+            "give the index or the document a file of its own and run again; nothing was written"
+        )
+    if untold is not None:
+        raise InitPathError(
+            f'wiring writes the context index to "{index_rel}", and leji could not tell whether '
+            f'the file there is "{document(untold)}", the document "{untold}" leads to through a link; '
+            "check that both can be read and run again; nothing was written"
+        )
 
 
 _REDIRECT_UPDATE_NOTE = "update Leji's boot-profile redirect (nothing to migrate)"
@@ -506,10 +1130,10 @@ def _carries_resume_section(data: bytes) -> bool:
     return any(line.removesuffix(b"\r").rstrip(b" \t") == heading for line in body.split(b"\n"))
 
 
-def _plan_creates(root: Path, rel: str) -> bool:
+def _plan_creates(root: str, rel: str) -> bool:
     """Whether this run's write plan creates the file at ``rel``, rather than keeping
     one that stands there."""
-    return build_write_plan(str(root), [PlannedWrite(rel, "")])[0].status == "create"
+    return build_write_plan(root, [PlannedWrite(rel, "")])[0].status == "create"
 
 
 def _read_merge_source(root_real: str, abs_path: Path, rel: str) -> str | None:
@@ -590,17 +1214,24 @@ def _ensure_leji_gitignored(root_abs: Path) -> None:
     absent, appends the line only when not already present. Matches the line exactly,
     with CRLF read as LF, so a comment or `docs/.leji/` is not treated as equivalent."""
     root_real = guard_root(str(root_abs))
-    abs_path = Path(root_real) / ".gitignore"
-    entry = f"{LEJI_DIR}/"
-    text = _read_merge_source(root_real, abs_path, ".gitignore") or ""
-    if entry in _crlf_as_lf(text).split("\n"):
+    nxt = _gitignore_with_leji(root_real)
+    if nxt is None:
         return
-    nxt = (
-        entry + "\n" if text == "" else text + ("" if text.endswith("\n") else "\n") + entry + "\n"
-    )
+    abs_path = Path(root_real) / ".gitignore"
     _guarded_or_refuse(
         ".gitignore", write_file_guarded(root_real, str(abs_path), None, nxt.encode("latin-1"))
     )
+
+
+def _gitignore_with_leji(root_real: str) -> str | None:
+    """The root .gitignore with the `.leji/` line added, or None when it has the line."""
+    entry = f"{LEJI_DIR}/"
+    text = _read_merge_source(root_real, rooted(root_real, ".gitignore"), ".gitignore") or ""
+    if entry in _crlf_as_lf(text).split("\n"):
+        return None
+    if text == "":
+        return entry + "\n"
+    return text + ("" if text.endswith("\n") else "\n") + entry + "\n"
 
 
 def _assert_leji_workspace_private(root: str) -> None:
@@ -635,6 +1266,282 @@ def _write_file_once(root: Path, rel: str, content: str, written: list[str]) -> 
     written.append(rel)
 
 
+def _assert_pages_writable(root: str, writes: list[PlannedWrite], others: list[str]) -> None:
+    """End the run before its first write where what stands at a planned page's own name means
+    that :func:`_write_file_once` refuses the page whatever the run writes first. A page in
+    ``others`` is written another way, or after the index, and is not judged.
+
+    What cannot be told here is left to the write, which judges again: a name whose folder is
+    absent, leaves the repository or cannot be settled, but for :func:`_cannot_be_made`, and
+    a link on whose way a lookup fails. So is a link to a file that this run writes before the
+    page (:func:`_may_be_written_at`)."""
+    root_real = guard_root(root)
+    before: list[str] = []
+    made: list[str] = []
+    # Whether the write already ends the run at an earlier page, one that stands in leji's
+    # private folder, so a later one is not named in its place.
+    ended = False
+    for rel in (".gitignore", *(write.rel for write in writes)):
+        abs_path = str(rooted(root_real, rel))
+        entry = entry_under_root(root_real, abs_path)
+        placed = placed_under_root(root_real, abs_path) if entry is None else None
+        place = placed.location if placed is not None and placed.absent else None
+        if rel != ".gitignore" and rel not in others:
+            if entry is None:
+                left_to_the_write = (
+                    place is None or ended or not _cannot_be_made(root_real, rel, place, made)
+                )
+            else:
+                left_to_the_write = entry.kind in ("file", "unsettled") or (
+                    entry.kind == "absent"
+                    and any(_may_be_written_at(root_real, entry.location, r) for r in before)
+                )
+            if not left_to_the_write:
+                _guarded_or_refuse(rel, TargetVerdict(ok=False))
+        before.append(rel)
+        if place is not None:
+            made.append(place)
+        if entry is not None and entry.kind == "file" and entry.location is not None:
+            ended = ended or not writable_target(root_real, entry.location, _init_role(rel)).ok
+
+
+def _cannot_be_made(root_real: str, rel: str, place: str, made: list[str]) -> bool:
+    """Whether it is certain that the run cannot make the page ``rel`` at ``place``, where its
+    folder is, each link followed, and nothing stands: the write's own guard refuses it there,
+    in leji's private folder, or it lies below a file that the run makes first, the names
+    spelled exactly alike. ``made`` is the places of what the run makes before the page, in
+    order: one that an earlier one lies below is a folder by then, and no file is made
+    there."""
+    if not writable_target(root_real, place, _init_role(rel)).ok:
+        return True
+    return any(
+        place.startswith(file + os.sep)
+        and not any(earlier.startswith(file + os.sep) for earlier in made[:i])
+        for i, file in enumerate(made)
+    )
+
+
+def _may_be_written_at(root_real: str, location: str, rel: str) -> bool:
+    """Whether writing the file ``rel`` may put a file at ``location``, where nothing stands.
+    The run creates ``rel`` only where nothing stands at its own name, a broken link
+    included. A disk can take two spellings of a letter outside ASCII for one name, so where
+    either place holds such a letter it may, and so it may where the two cannot be
+    compared."""
+    abs_path = str(rooted(root_real, rel))
+    if entry_under_root(root_real, abs_path) is not None:
+        return False
+    placed = placed_under_root(root_real, abs_path)
+    if placed.outcome == "unsettled":
+        return not placed.absent
+    if placed.location is None or not placed.absent:
+        return False
+    places = (location, placed.location)
+    return not all(place.removeprefix(root_real).isascii() for place in places) or (
+        _one_missing_place(root_real, *places) is not False
+    )
+
+
+def _brief_folder(root: str) -> str | None:
+    """The folder this run's brief is created in, judged as the write judges it: None where
+    the write would be refused there. The write holds the root's resolved spelling alone, so
+    this does too."""
+    root_real = guard_root(root)
+    work = placed_under_root(root_real, str(rooted(root_real, WORK_REL))).location
+    if work is None or not writable_target(root_real, work, WORK_REL).ok:
+        return None
+    return work
+
+
+def _awaited_briefs(root: str) -> set[str]:
+    """The brief's names a known entrypoint waits for: it is a link to one of them, with
+    nothing there, so a brief at that name would become the entrypoint's text. Each link is
+    followed as the containment walk follows it, by the root as typed as well as resolved, so
+    a destination outside the repository matches no name, and nothing behind one is read.
+    Letter case is ignored, as a disk may ignore it. A name at which something stands is taken
+    already, so it is not among them."""
+    awaited: set[str] = set()
+    folder = _brief_folder(root)
+    if folder is None:
+        return awaited
+    for vendor in KNOWN_VENDOR_FILES:
+        end = placed_under_root(root, str(rooted(root, vendor)))
+        if end.location is None or not end.absent:
+            continue
+        parent, base = os.path.split(end.location)
+        if _ascii_folded(parent) != _ascii_folded(folder):
+            continue
+        name = _ascii_folded(base)
+        if nothing_stands_at(str(rooted(folder, name))):
+            awaited.add(f"{WORK_REL}/{name}")
+    return awaited
+
+
+def _create_brief(
+    root: str, awaited: set[str], content: Callable[[str], str], written: list[str]
+) -> str:
+    """Create this run's onboarding brief at the first of its names where nothing stands and
+    which is not ``awaited`` (:func:`_awaited_briefs`), and return that name. Whatever
+    stands at a name, a dangling link or a directory included, comes back from the exclusive
+    create as ``exists``, so an earlier brief is neither read nor written. Every other
+    refusal is the one a scaffold write raises. ``content`` is given the name, which the
+    brief itself holds."""
+    root_real = guard_root(root)
+    n = 0
+    while True:
+        n += 1
+        rel = _brief_name(n)
+        if rel in awaited:
+            continue
+        verdict = write_file_guarded(
+            root_real, str(rooted(root_real, rel)), _init_role(rel), content(rel), exclusive=True
+        )
+        if verdict.exists:
+            continue
+        _guarded_or_refuse(rel, verdict)
+        written.append(rel)
+        return rel
+
+
+def _planned_brief(root: str, awaited: set[str]) -> str:
+    """The brief's name in a write plan: the one :func:`_create_brief` would take. What
+    stands at a name decides it, never what a link there leads to. Where the write would be
+    refused in the folder (:func:`_brief_folder`), nothing behind it is looked at and the
+    name is the first one. A name that cannot be looked up ends the search, as it ends the
+    run."""
+    folder = _brief_folder(root)
+    if folder is None:
+        return _brief_name(1)
+    n = 0
+    while True:
+        n += 1
+        rel = _brief_name(n)
+        if rel in awaited:
+            continue
+        try:
+            if nothing_stands_at(str(rooted(folder, PurePosixPath(rel).name))):
+                return rel
+        except OSError:  # the run stops at this name too
+            return rel
+
+
+def _earlier_brief_notices(brief_path: str, awaited: set[str]) -> list[str]:
+    """What a run says when its brief could not take the fixed name because something
+    stands there. Where an entrypoint waits for that name, nothing does."""
+    if brief_path == BRIEF_PATH or BRIEF_PATH in awaited:
+        return []
+    return [f"The name {BRIEF_PATH} is taken; this run's brief is {brief_path}."]
+
+
+#: The brief's names, as a listing spells them without letter case.
+_BRIEF_NAME_RE = re.compile(r"onboarding-brief(-[0-9]+)?\.md")
+
+
+@dataclass(frozen=True)
+class _StandingBriefs:
+    """What :func:`_standing_briefs` found."""
+
+    #: Where the work folder is, or None where nothing in it may be looked at.
+    folder: str | None
+    #: Each brief's name, in byte order, with its file by device and file number.
+    briefs: list[tuple[str, tuple[int, int]]]
+    #: False where the folder may hold a brief that is not among them.
+    all: bool
+
+
+def _standing_briefs(root: str, reached: str) -> _StandingBriefs:
+    """The briefs that stand: the ones the work folder lists and the ones this run passed
+    over to reach ``reached``. The folder is found by the root as typed as well as resolved,
+    and one outside the repository or in another part of leji's own folder is not looked
+    at."""
+    placed = placed_under_root(root, str(rooted(root, WORK_REL)))
+    if placed.outcome == "unsettled":
+        return _StandingBriefs(None, [], False)
+    folder = placed.location
+    if folder is None or not writable_target(guard_root(root), folder, WORK_REL).ok:
+        return _StandingBriefs(None, [], True)
+    if placed.absent or not os.path.isdir(folder):
+        return _StandingBriefs(folder, [], True)
+    names: set[str] = set()
+    n = 1
+    while _brief_name(n) != reached:
+        names.add(PurePosixPath(_brief_name(n)).name)
+        n += 1
+    every = True
+    try:
+        names.update(n for n in os.listdir(folder) if _BRIEF_NAME_RE.fullmatch(_ascii_folded(n)))
+    except OSError:
+        every = False  # the names passed over can still be asked
+    briefs = []
+    for name in sorted(names):
+        try:
+            st = os.lstat(rooted(folder, name))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            every = False
+        else:
+            briefs.append((name, (st.st_dev, st.st_ino)))
+    return _StandingBriefs(folder, briefs, every)
+
+
+def _assert_briefs_apart(root: str, planned_rel: str, converted: list[tuple[str, str]]) -> None:
+    """End the run before its first write where that write would also go into an earlier
+    brief: ``.gitignore``, where it lacks the ``.leji/`` line, and each entrypoint in
+    ``converted`` (its name and its location) are written in place, so a brief that is the
+    same file on disk changes with them. Where not every brief can be looked at, a file with
+    more than one name on disk may be one of them, so it ends the run too."""
+    found = _standing_briefs(root, planned_rel)
+
+    def conflict(rel: str, real: str, act: str) -> str | None:
+        try:
+            written = os.lstat(real)
+        except OSError:
+            return None  # no brief's file that can be told, and the write reports it
+        for name, file in found.briefs:
+            if file == (written.st_dev, written.st_ino):
+                return (
+                    f'"{rel}" and "{WORK_REL}/{name}" are one file on disk, so {act} would '
+                    "change the brief too; make them separate files and run again; "
+                    "nothing was written"
+                )
+        if found.all or written.st_nlink < 2:
+            return None
+        return (
+            f'"{rel}" has more than one name on disk and not every file in "{WORK_REL}" can be '
+            f"looked at, so {act} could change an earlier brief; make that folder readable and "
+            "run again; nothing was written"
+        )
+
+    ignore = placed_under_root(root, str(rooted(root, ".gitignore")))
+    if ignore.location is not None and not ignore.absent:
+        why = conflict(".gitignore", ignore.location, f'adding the "{LEJI_DIR}/" line')
+        if why is not None and _gitignore_with_leji(guard_root(root)) is not None:
+            raise InitPathError(why)
+    for rel, real in converted:
+        why = conflict(rel, real, "writing the redirect")
+        if why is not None:
+            raise InitPathError(why)
+
+
+def _guard_against_briefs(root: str, abs_path: str, rel: str) -> None:
+    """Refuse a write by rename that would land on a brief: the target's path leads, through
+    a link, to one of the brief's names in the work folder or to the file a brief there is a
+    link to."""
+    end = placed_under_root(root, abs_path).location
+    found = _standing_briefs(root, BRIEF_PATH)
+    if end is None or found.folder is None:
+        return
+    parent, base = os.path.split(end)
+    named = parent == found.folder and _BRIEF_NAME_RE.fullmatch(_ascii_folded(base)) is not None
+    folder = found.folder
+    if named or any(
+        resolved_under_root(root, str(rooted(folder, name))) == end for name, _ in found.briefs
+    ):
+        raise InitPathError(
+            f'refusing to write through a symlink that leads to an onboarding brief: "{rel}"'
+        )
+
+
 def _category_stub(title: str, summary: str, body: str) -> str:
     return f"---\nsummary: {summary}\n---\n\n# {title}\n\n{body}"
 
@@ -646,25 +1553,45 @@ _SOLO_STARTERS = (
     ("practice", "writing-style.md", "writing-style.md"),
 )
 
+# The titles of the two pages that keep the text of the releases before topic pages: the
+# governance page a wiring run adds, and the decisions page.
 _CATEGORY_INDEX_TITLES = {
-    "domain": "📖 Domain",
-    "system": "⚙️ System",
-    "practice": "🛠️ Practice",
     "governance": "🛡️ Governance",
     "decisions": "🧭 Decisions",
 }
 
 
-def _category_index_file(root_path: str, category: str) -> str:
-    """Stub category index: a ``leji-index`` block declaring the category's source
-    directory as the governed content."""
+def _category_index_page(category: str, dir_: str) -> str:
+    """Stub category index: a ``leji-index`` block declaring ``dir_``, the category's
+    source directory, as the governed content."""
     title = _CATEGORY_INDEX_TITLES.get(category, category)
     return (
         f"# {title}\n\n"
         f"This index lists the {category} content of the layer. Content lives where it sits; "
         f"this file declares what counts as {category} context.\n\n"
         "```leji-index\n"
-        f"- path: {join_under_root(root_path, category + '/')}\n"
+        f"- path: {dir_}\n"
+        "```\n"
+    )
+
+
+def _category_index_file(root_path: str, category: str) -> str:
+    """:func:`_category_index_page` over the category's default folder."""
+    return _category_index_page(category, join_under_root(root_path, category + "/"))
+
+
+def _topic_page(category: str, mode: str, dir_: str) -> str:
+    """A new layer's index page: the topic, the category it is assigned to, and a
+    ``leji-index`` block with one entry, the topic's folder."""
+    topic = _topic_of(category, mode)
+    if topic.sentence is None:
+        return _category_index_page(category, dir_)
+    return (
+        f"# {topic.title}\n\n{topic.sentence}\n\n"
+        f"This topic page is assigned to the `{category}` category in `leji.json`. Content "
+        "lives where it sits; the index block below declares what belongs to this topic.\n\n"
+        "```leji-index\n"
+        f"- path: {dir_}\n"
         "```\n"
     )
 
@@ -693,9 +1620,9 @@ def _build_manifest(answers: InitAnswers) -> Manifest:
             "claimedAt": dt.datetime.now(dt.timezone.utc).date().isoformat(),
         },
     }
-    # Emit a machine block only for paths that differ from their spec default (a
-    # collision-resolved alternate from `adopt`); otherwise resolvers find files at the
-    # defaults. A fresh init, or an adopt with no collisions, emits none.
+    # Emit a machine block only for paths that differ from their spec default (a name
+    # chosen beside a standing one); otherwise the manifest stays minimal and resolvers
+    # find files at the defaults.
     default = default_layout(r)
     machine: dict[str, str] = {}
     if layout.index_path != default.index_path:
@@ -704,60 +1631,80 @@ def _build_manifest(answers: InitAnswers) -> Manifest:
         machine["changelogPath"] = layout.changelog_path
     if layout.agents_dir != default.agents_dir:
         machine["agentProfilesPath"] = layout.agents_dir
+    decisions_dir = _category_dir(answers, "decisions")
+    if decisions_dir != join_under_root(r, "decisions/"):
+        machine["decisionRecordsPath"] = decisions_dir
     if machine:
         manifest["machine"] = machine
     for category in answers.categories:
-        manifest["categories"][category] = {"indexes": [f"{layout.context_dir}{category}.md"]}
+        page = _category_page_path(layout, category, answers.mode)
+        manifest["categories"][category] = {"indexes": [page]}
     return manifest
 
 
 def _build_boot_profile(answers: InitAnswers) -> str:
-    text = _read_template("boot-profile.md")
-    text = text.replace(
-        "<One paragraph: what this repository/product is, who it serves, what stage it is at.>",
-        answers.description,
-    )
     r = answers.root_path
-
-    # Rewrite the template's docs/ prefixes for the chosen root (join_under_root('.', '')
-    # is '', so a "." root yields context-index.json, not .context-index.json).
-    text = text.replace("docs/", join_under_root(r, ""))
-    # The template names the default profiles directory and index. A layout that moved
-    # either must name the moved path, so the boot profile and the manifest agree. Only
-    # the code spans are matched, so a longer path that contains a default is never
-    # touched, and the swap runs after the root rewrite, which would mangle a chosen
-    # path under a root whose name contains `docs/`.
-    chosen = answers.layout or default_layout(r)
-    default = default_layout(r)
-    for before, after in (
-        (default.agents_dir, chosen.agents_dir),
-        (default.index_path, chosen.index_path),
-    ):
-        if before != after:
-            text = text.replace(f"`{before}`", f"`{after}`")
-
+    text = _read_template("boot-profile.md")
     if answers.level == "core":
         # The index ships at every level, so its routing sentence and its regenerate
         # duty both stay: a core scaffold that denied the index would leave the
         # adopter no instruction for the `leji index --check` gate `leji ci` writes.
-        # Only the changelog line goes, since the changelog is an `indexed` artifact.
+        # Only the changelog line goes, since the changelog is an `indexed` artifact. It is
+        # found in the template's own text: a context root may hold a backtick.
         text = re.sub(r"- Append an entry to `[^`]*context-changelog\.json`[^\n]*\n", "", text)
+    # Rewrite the template's docs/ prefixes for the chosen root (join_under_root('.', '')
+    # is '', so a "." root yields context-index.json, not .context-index.json).
+    text = text.replace("docs/", join_under_root(r, ""))
+
+    # The template names the default folders and files. A layout that moved one must name
+    # the moved path, so the boot profile and the manifest agree. Only the code spans are
+    # matched, so a longer path that contains a default is never touched, and the swap runs
+    # after the root rewrite, which would mangle a chosen path under a root whose name
+    # contains `docs/`.
+    chosen = answers.layout or default_layout(r)
+    default = default_layout(r)
+    invariants = join_under_root(r, f"{_topic_of('system', answers.mode).folder}/invariants.md")
+    if "system" not in answers.categories:
+        # No system category, so no invariants file to read first.
+        text = text.replace(
+            f"- `{invariants}`: the constraints every change lives with",
+            "- \\<path>: \\<why every task needs it>",
+            1,
+        )
+    for before, after in (
+        (invariants, f"{_category_dir(answers, 'system')}invariants.md"),
+        (join_under_root(r, "decisions/"), _category_dir(answers, "decisions")),
+        (default.agents_dir, chosen.agents_dir),
+        (default.index_path, chosen.index_path),
+        (default.changelog_path, chosen.changelog_path),
+    ):
+        if before != after:
+            text = text.replace(f"`{before}`", f"`{after}`")
+
     if answers.mode == "solo":
         # Route identity and writing work to the solo starters. Inserted after the
         # root rewrite (the routes carry final paths); one placeholder line stays
         # for the task types the onboarding discovers. Count 1 mirrors Node's
         # first-occurrence String.replace.
-        identity_route = f"- identity, positioning, or public claims → `{join_under_root(r, 'domain/')}identity.md`"
+        identity_route = (
+            "- identity, positioning, or public claims → "
+            f"`{_category_dir(answers, 'domain')}identity.md`"
+        )
         style_route = (
             "- writing or outward-facing communication → "
-            f"`{join_under_root(r, 'practice/')}writing-style.md`"
+            f"`{_category_dir(answers, 'practice')}writing-style.md`"
         )
         text = text.replace(
             "- \\<task type> → \\<paths or category>\n- \\<task type> → \\<paths or category>\n",
             f"{identity_route}\n{style_route}\n- \\<task type> → \\<paths or category>\n",
             1,
         )
-    return text
+    # The person's own words go in last, so no rewrite above runs over them.
+    return text.replace(
+        "<One paragraph: what this repository/product is, who it serves, what stage it is at.>",
+        answers.description,
+        1,
+    )
 
 
 # A string written into YAML frontmatter must read back as the same string. A plain
@@ -829,8 +1776,8 @@ def _build_core_profile(answers: InitAnswers) -> str:
     # Every role reads the boot profile the layer declares, so a layout that moved it
     # lists the moved one.
     layout = answers.layout or default_layout(answers.root_path)
-    second = join_under_root(
-        answers.root_path, "governance/" if "governance" in answers.categories else "decisions/"
+    second = _category_dir(
+        answers, "governance" if "governance" in answers.categories else "decisions"
     )
     reads = f"  - {_yaml_scalar(layout.boot_profile_path)}\n  - {_yaml_scalar(second)}\n"
 
@@ -843,6 +1790,10 @@ def _build_core_profile(answers: InitAnswers) -> str:
         return part.replace("<ownerName>", _owner_in_prose(answers.owner_name))
 
     return reads.join(fill(part) for part in _read_template("agents/core.md").split(_CORE_READS))
+
+
+#: The file name of the first decision record, which the brief also names.
+_FIRST_DECISION = "0001-adopt-leji.md"
 
 
 def _build_first_decision(answers: InitAnswers) -> str:
@@ -896,23 +1847,75 @@ def _build_changelog(answers: InitAnswers, written: list[str]) -> str:
     return json.dumps(changelog, indent=2, ensure_ascii=False) + "\n"
 
 
-def _build_brief(answers: InitAnswers) -> str:
-    """The transient onboarding brief, rewritten for the chosen root
-    (join_under_root('.', '') is '', so a "." root yields `context/...`, never
-    `.context/`) and stamped with the working mode so the agent runs the right
-    interview without re-asking. The workspace paths it names are root-relative
-    already and need no rewriting."""
-    return (
-        _read_template("onboarding-brief.md")
-        .replace("<root>/", join_under_root(answers.root_path, ""))
-        .replace("<mode>", answers.mode)
+# What the brief calls the two solo pages where the run wrote neither.
+_IDENTITY_IN_WORDS = "the identity page"
+_STYLE_IN_WORDS = "the writing-style page"
+
+
+def _build_brief(answers: InitAnswers, kept_boot_profile: bool, rel: str) -> str:
+    """The transient onboarding brief, stamped with the working mode so the agent runs the
+    right interview without re-asking, and filled with the names this run chose, each
+    relative to the context root (join_under_root('.', '') is '', so a "." root yields
+    `context/...`, never `.context/`). The template is filled in one pass, so a context
+    root that holds a placeholder's text is written as it is. The workspace paths the brief
+    names are root-relative already and need no rewriting. ``rel`` is the brief's own
+    path, which it tells the agent to delete at the end.
+
+    The two solo pages are named by path where this run wrote them, and in words in team
+    mode, which writes neither.
+
+    The brief tells the agent when to delete the scaffolded boot profile. Where the run
+    kept one that stood before it, a paragraph says that file is the team's."""
+    layout = answers.layout or default_layout(answers.root_path)
+    decisions_dir = _category_dir(answers, "decisions")
+    moved = decisions_dir != join_under_root(answers.root_path, "decisions/")
+    solo = answers.mode == "solo"
+    identity_dir = _category_dir(answers, "domain")
+    style_dir = _category_dir(answers, "practice")
+    fills = {
+        "<mode>": answers.mode,
+        "<brief>": rel,
+        "<context-dir>": _last_name(layout.context_dir),
+        "<first-decision>": (
+            f"{_last_name(decisions_dir)}/{_FIRST_DECISION}" if moved else _FIRST_DECISION
+        ),
+        "<boot-profile>": _last_name(layout.boot_profile_path),
+        "<identity>": (f"`{_last_name(identity_dir)}/identity.md`" if solo else _IDENTITY_IN_WORDS),
+        "<writing-style>": (
+            f"`{_last_name(style_dir)}/writing-style.md`" if solo else _STYLE_IN_WORDS
+        ),
+        "<root>/": join_under_root(answers.root_path, ""),
+        "<identity-from-repository>": (
+            f"`{identity_dir}identity.md`" if solo else _IDENTITY_IN_WORDS
+        ),
+        "<writing-style-from-repository>": (
+            f"`{style_dir}writing-style.md`" if solo else _STYLE_IN_WORDS
+        ),
+    }
+    text = re.sub("|".join(fills), lambda m: fills[m[0]], _read_template("onboarding-brief.md"))
+    if not kept_boot_profile:
+        return text
+    stamp = f"**Working mode:** {answers.mode}\n"
+    return text.replace(
+        stamp,
+        f"{stamp}\n`{layout.boot_profile_path}` was here before this layer and is the team's own. "
+        "This run scaffolded no boot profile, so what this brief says about the scaffolded boot "
+        "profile does not apply to it: never delete or replace it without the owner's yes.\n",
+        1,
     )
 
 
 #: Path of the transient onboarding brief: the workspace role of the unified root
 #: ``.leji/``, under a dot-directory so it is excluded from the index, the viewer,
-#: and the changelog. Root-relative whatever rootPath is.
+#: and the changelog. Root-relative whatever rootPath is. Where something stands there, a
+#: run takes the next name (:func:`_brief_name`).
 BRIEF_PATH = f"{WORK_REL}/onboarding-brief.md"
+
+
+def _brief_name(n: int) -> str:
+    """The brief's name at the ``n``th try: :data:`BRIEF_PATH`, then
+    ``onboarding-brief-2.md``."""
+    return BRIEF_PATH if n == 1 else f"{WORK_REL}/onboarding-brief-{n}.md"
 
 
 #: The CI workflow paths, relative to the repository root.
@@ -942,16 +1945,19 @@ class HookResult:
     """Result of :func:`ensure_local_hook`: created/updated our managed hook or block,
     left a hook it must not write untouched ("manual", with the block to add), or
     unchanged. ``managed`` says whether the writer owns a standalone hook file
-    (".git/hooks" or a custom core.hooksPath dir) or a marker-delimited block inside an
-    existing hook."""
+    (".git/hooks" or a custom core.hooksPath dir), a marker-delimited block inside an
+    existing hook, or nothing ("none"): a hook that already runs both checks from its
+    own lines."""
 
     path: str
     action: str  # "created" | "updated" | "unchanged" | "manual"
     snippet: str | None = None  # set only when action == "manual"
-    managed: str = "file"  # "file" | "block"
+    managed: str = "file"  # "file" | "block" | "none"
     # Why a "manual" result was returned: "outside-root" (a hooks dir resolving outside
     # the repo) or "non-shell-hook" (an existing hook that is not a POSIX shell script
-    # leji can read, so shell lines are never written into it). None otherwise.
+    # leji can read, so shell lines are never written into it). Or why an "unchanged" hook
+    # carries nothing of leji's: it runs both checks from its own lines ("runs-checks").
+    # None otherwise.
     reason: str | None = None
     # With "non-shell-hook" only: the name the hook's #! line runs; `env` and every word
     # after it, when `env` carries another option or names nothing; or "" for a binary
@@ -1070,15 +2076,15 @@ class HookReport:
     refuses to write outside the repository root, so it is reported; "external" anywhere
     else (a global or ``$HOME`` hooks path, a symlink escaping the repository):
     reported, never written; "no-git" when there is no repository to hang a hook on. ``state`` is what stands at that
-    target: leji's own managed hook or block ("current"), nothing ("absent"), or a
-    hook this tool did not write ("foreign")."""
+    target: a hook that runs leji's checks ("current": its own managed hook or block, or
+    the hook's own lines), nothing ("absent"), or any other hook ("foreign")."""
 
     ownership: str
     state: str
     # The target, repository-relative when it lies inside the repository, else the
     # absolute path git resolved; empty when there is no repository.
     path: str
-    managed: str  # "file" | "block"
+    managed: str  # "file" | "block" | "none" (a current hook running both from its own lines)
     # What a person adds by hand where leji must not write: the block.
     snippet: str
     # True only outside husky, for a hook the interpreter rule refuses (not a POSIX
@@ -1160,6 +2166,12 @@ def hook_status(root: str, runner: list[str] | None = None) -> HookReport:
     else:
         state = "current" if _carries_hook_block(existing) else "foreign"
     managed = "block" if shape else "file" if existing is None or standalone else "block"
+    # A hook of the repository's own is asked the question the writers ask, over the bytes
+    # they would be handed, so one they would not write never reads as current here.
+    if state == "foreign" and not non_shell and in_repo:
+        handed = _handed_text(root_abs, target)
+        if handed is not None and _runs_own_checks(handed, target, shape != "underscore"):
+            state, managed = "current", "none"
     shown = str(PurePosixPath(target.relative_to(root_abs))) if in_repo else to_posix(str(target))
     return HookReport(
         ownership=ownership,
@@ -1171,6 +2183,18 @@ def hook_status(root: str, runner: list[str] | None = None) -> HookReport:
     )
 
 
+def _handed_text(root_abs: Path, target: Path) -> str | None:
+    """The bytes the writers would be handed at ``target``, one character per byte, or None
+    when they would be refused or the read fails."""
+    root_real = guard_root(str(root_abs))
+    handed = Path(root_real) / target.relative_to(root_abs)
+    try:
+        read = verified_target_read(root_real, str(handed), None)
+    except OSError:
+        return None
+    return read.data.decode("latin-1") if read.status == "regular" else None
+
+
 def ensure_local_hook(root: str, runner: list[str] | None = None) -> HookResult:
     """Write a managed pre-commit hook running the same checks CI runs, so drift is
     caught before a commit instead of at the pipeline. The write location is git's
@@ -1178,7 +2202,8 @@ def ensure_local_hook(root: str, runner: list[str] | None = None) -> HookResult:
     whether a husky repo gets a managed block in the user-editable ``.husky/pre-commit``
     (v8/v9) or a standalone managed hook is written. A hooks dir resolving outside the
     repo (a global core.hooksPath) is never written. The snippet comes back for a
-    manual hand-add, as does an existing unmanaged hook."""
+    manual hand-add, as does an existing unmanaged hook. A hook that already runs both
+    checks from its own lines is left as it is."""
     root_abs = Path(guard_root(root))
     hooks_dir = _git_hooks_dir(root_abs)
     if hooks_dir is None:
@@ -1244,8 +2269,9 @@ def _ensure_hook_file(
     """Write/refresh the managed pre-commit hook at ``hook_abs`` outside husky. Absent,
     the standalone file is created; leji's own standalone file is refreshed whole; a
     hook that is not a POSIX shell script leji can read is never touched, and the block
-    comes back to add by hand; any other hook keeps its own lines and gets the block,
-    replaced in place when it carries one and inserted after its ``#!`` line when not.
+    comes back to add by hand; a hook that runs both checks from its own lines is left as
+    it is; any other hook keeps its own lines and gets the block, replaced in place when
+    it carries one and inserted after its ``#!`` line when not.
 
     The hook's own bytes decide whether it is ours to rewrite, so they come from the
     verified read: an entry standing at the hook path that cannot be verified as a
@@ -1286,6 +2312,8 @@ def _ensure_hook_file(
             reason="non-shell-hook",
             interpreter=interpreter,
         )
+    if _runs_own_checks(existing, hook_abs, True):
+        return _left_as_it_is(rel)
     carried = block.encode("utf-8").decode("latin-1")
     if _carries_hook_block(existing):
         merged = _merge_managed_block(existing, carried, _HUSKY_MARKER_START, _HUSKY_MARKER_END)
@@ -1295,9 +2323,10 @@ def _ensure_hook_file(
 
 
 def _is_executable(abs_path: Path) -> bool:
-    """Whether the file has any executable bit set."""
+    """Whether the file has any executable bit set. Windows has none, so there a file that
+    can be read by ``stat`` lacks nothing."""
     try:
-        return bool(abs_path.stat().st_mode & 0o111)
+        return bool(abs_path.stat().st_mode & 0o111) or sys.platform == "win32"
     except OSError:
         return False
 
@@ -1314,7 +2343,8 @@ def _ensure_husky_block(
     GitLab managed-block rules: replace an existing block in place (unchanged if
     byte-identical), append it after one blank line to a file without it, or create
     the file as ``#!/bin/sh`` + block (mode 0755) when absent. The rest of a
-    user-authored husky hook is left untouched. ``require_exec`` (a direct ``.husky``
+    user-authored husky hook is left untouched, and so is a whole one that runs both
+    checks from its own lines. ``require_exec`` (a direct ``.husky``
     hook git runs itself): a file with no execute bit gets them, and a byte-current one
     is a mode-only correction reported ``updated``.
 
@@ -1331,6 +2361,8 @@ def _ensure_husky_block(
             return manual()
         return HookResult(path=rel, action="created", managed="block")
     existing = hook_read.data.decode("latin-1")
+    if _runs_own_checks(existing, hook_abs, require_exec):
+        return _left_as_it_is(rel)
     carried = block.encode("utf-8").decode("latin-1")
     merged = _merge_managed_block(existing, carried, _HUSKY_MARKER_START, _HUSKY_MARKER_END)
     return _write_hook_block(root_abs, hook_abs, rel, existing, merged, require_exec, manual)
@@ -1399,6 +2431,85 @@ def _hook_interpreter(text: str) -> str | None:
     if name in _POSIX_SHELLS:
         return None
     return _printable(name)
+
+
+def _left_as_it_is(rel: str) -> HookResult:
+    """The result for a hook that runs both checks from its own lines: nothing written."""
+    return HookResult(path=rel, action="unchanged", managed="none", reason="runs-checks")
+
+
+# Every manager whose runner the hook generator writes; "pip" stands for the plain
+# `leji` on PATH.
+_RUNNER_MANAGERS = (
+    "pip",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "uv",
+    "poetry",
+    "pdm",
+    "pipenv",
+    "go",
+)
+
+# Each command that counts as a check, and the check it runs: every runner, plain or
+# quoted as the managed block quotes it, then `validate` or `index --check`.
+_CHECK_COMMANDS = {
+    f"{leji} {check}": check
+    for runner in (manager_runner_argv(manager) or [] for manager in _RUNNER_MANAGERS)
+    for leji in (" ".join(runner), " ".join(sh_quote(word) for word in runner))
+    for check in ("validate", "index --check")
+}
+
+
+def _holds_both_checks(text: str) -> bool:
+    """Whether the hook's own lines hold both `leji validate` and `leji index --check`, by
+    exact text: this reads no shell syntax. A line counts when it is one check command, or
+    several joined by `` && ``, and nothing else, except that `` ||`` and any text may
+    follow the last one. A line after one that ends in a backslash continues it, so it does
+    not count. A hook holding ``<<`` never does, since a here-document can hold the same
+    text, nor does one holding a carriage return, since the shell fails on it."""
+    if "<<" in text or "\r" in text:
+        return False
+    found: set[str] = set()
+    continues = False
+    for raw in text.split("\n"):
+        line = raw.strip(" \t")
+        continued = continues
+        continues = line.endswith("\\")
+        if continued:
+            continue
+        commands = line.split(" ||", 1)[0].split(" && ")
+        if all(command in _CHECK_COMMANDS for command in commands):
+            found.update(_CHECK_COMMANDS[command] for command in commands)
+    return len(found) == 2
+
+
+def _runs_own_checks(text: str, hook_abs: Path, git_runs: bool) -> bool:
+    """The one answer the writers and :func:`hook_status` share: whether the hook at
+    ``hook_abs``, inside the repository, already runs both checks from its own lines, so it
+    needs no block. A hook carrying the managed block is not asked. Where git runs the file
+    itself (``git_runs``), it must be a shell script git can run as it stands. Otherwise
+    husky's dispatcher, beside it in ``_``, runs it through ``sh``: the file needs neither an
+    execute bit nor a ``#!`` line, and git must be able to run the dispatcher."""
+    if _carries_hook_block(text):
+        return False
+    if git_runs and _hook_interpreter(text) is not None:
+        return False
+    if not _git_can_run(hook_abs if git_runs else hook_abs.parent / "_" / "pre-commit"):
+        return False
+    return _holds_both_checks(text)
+
+
+def _git_can_run(abs_path: Path) -> bool:
+    """Whether git can run the hook at ``abs_path`` as it stands: a regular file with its
+    owner's execute bit. Windows has no execute bits."""
+    try:
+        mode = abs_path.stat().st_mode
+    except OSError:
+        return False
+    return stat.S_ISREG(mode) and (sys.platform == "win32" or bool(mode & 0o100))
 
 
 def _insert_hook_block(text: str, block: str) -> str:
@@ -1810,6 +2921,54 @@ def _core_profile_entry(root_abs: Path, root_real: str, manifest: Manifest) -> s
     return cores[0].rel_path if len(cores) == 1 else fallback
 
 
+def _manifest_text(data: bytes) -> str:
+    """The bytes of ``leji.json`` as text, refused when they are not valid UTF-8: the text
+    is written back, and a replaced byte would be lost. A leading byte order mark is
+    kept."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RuntimeError("leji.json is not valid UTF-8; nothing was written") from None
+
+
+def assert_manifest_utf8(root: str) -> None:
+    """Refuse a ``leji.json`` that is not valid UTF-8, for ``leji agent`` to call before it
+    loads the manifest. Only bytes that were read are judged: a manifest that is absent,
+    refused or unreadable is the loader's to report."""
+    try:
+        root_real = guard_root(root)
+        read = verified_target_read(root_real, str(Path(root_real) / "leji.json"), None)
+    except Exception:  # noqa: BLE001 - any failed read is the loader's to report
+        return
+    if read.status == "regular":
+        _manifest_text(read.data)
+
+
+def _is_default_profile_path(root_real: str, bound: str, profile_rel: str) -> bool:
+    """True when ``bound``, the path ``leji.json`` gives an agent, is the command's default
+    path: the two are equal without their ``.`` segments and repeated slashes, or the
+    containment walk places both at one location. A path the walk raises on (a NUL in it)
+    has no location."""
+    if _normalize_entry_path(bound) == _normalize_entry_path(profile_rel):
+        return True
+    try:
+        location = resolved_under_root(root_real, str(rooted(root_real, bound)))
+        return location is not None and location == resolved_under_root(
+            root_real, str(rooted(root_real, profile_rel))
+        )
+    except Exception:  # noqa: BLE001 - a path with no location is not the default one
+        return False
+
+
+def _readable_file_stands(root_real: str, rel: str) -> bool:
+    """True when the verified read gives the bytes of a regular file at ``rel``."""
+    try:
+        found = verified_target_read(root_real, str(rooted(root_real, rel)), None)
+    except Exception:  # noqa: BLE001 - any failure to read it is no readable file
+        return False
+    return found.status == "regular"
+
+
 def add_agent(
     root: str,
     manifest: Manifest,
@@ -1821,7 +2980,8 @@ def add_agent(
     starter profile and bind the agent in leji.json via an in-place text edit. --host
     pins the profile to an external CLI; without it, a host-agnostic resident agent.
     Never writes a vendor file (those are migrated, never created). Never overwrites an
-    existing profile; re-running is a no-op."""
+    existing profile; re-running is a no-op. A name already bound to another file is left
+    with that file, and nothing is written."""
     root_abs = Path(guard_root(root))
     role = role or "reviewer"
     _assert_agent_token("agent name", name)
@@ -1856,9 +3016,29 @@ def add_agent(
         raise InitPathError(
             'refusing to write through a symlink that escapes the target: "leji.json"'
         )
-    original = manifest_read.text()
-    text, _ = bind_agent_in_manifest_text(original, name, profile_rel)
-    manifest_changed = text != original
+    original = _manifest_text(manifest_read.data)
+    text, manifest_changed = bind_agent_in_manifest_text(original, name, profile_rel)
+    if manifest_changed:
+        check_agent_binding(text, name, profile_rel)
+    else:
+        # The name is bound already. Bound to another path, that file is the agent's
+        # profile: it must stand, and the default path is neither read nor written.
+        bound = json.loads(text)["agents"][name]
+        if not _is_default_profile_path(root_real, bound, profile_rel):
+            if not _readable_file_stands(root_real, bound):
+                raise RuntimeError(
+                    f'leji.json binds agent "{name}" to '
+                    f"{json.dumps(bound, ensure_ascii=False)}, where no readable file "
+                    "stands; nothing was written"
+                )
+            return AgentResult(
+                name=name,
+                role=role,
+                host_id=host_id,
+                profile_path=bound,
+                profile_created=False,
+                manifest_changed=False,
+            )
 
     # The profile half is judged next, still before either write: a pathname check
     # follows symlinks, so a dangling link at the profile name reads as absent and the
@@ -1903,7 +3083,8 @@ def _plan_with_index_truth(plan: list[PlanEntry], index_rel: str) -> list[PlanEn
     """Leji owns the generated index and regenerates it, so an existing one is
     replaced rather than skipped. ``build_write_plan`` classifies any existing path as
     ``skip-exists``, which would promise a file is left alone that ``write_index``
-    then rewrites; this restates that one entry truthfully."""
+    then rewrites; this restates that one entry truthfully. The name is chosen where
+    nothing stands, so this is a file that appeared after that choice."""
     return [
         PlanEntry(
             rel=e.rel,
@@ -1914,6 +3095,12 @@ def _plan_with_index_truth(plan: list[PlanEntry], index_rel: str) -> list[PlanEn
         else e
         for e in plan
     ]
+
+
+def _plan_with_brief_truth(plan: list[PlanEntry], brief_rel: str) -> list[PlanEntry]:
+    """The brief's entry says ``create``: its name is chosen as the run chooses it
+    (:func:`_planned_brief`), while ``build_write_plan`` reads what a link leads to."""
+    return [PlanEntry(rel=e.rel, status="create") if e.rel == brief_rel else e for e in plan]
 
 
 def _assert_clean_working_tree(root: str) -> None:
@@ -1950,13 +3137,16 @@ def init_layer(
     question_text: Callable[[str], str] | None = None,
 ) -> InitResult:
     """Bootstrap a context layer. Interactive unless ``yes``. Refuses to run
-    when leji.json already exists; overwrites no existing file except the generated
-    index, which it regenerates."""
+    when leji.json already exists. The one change it makes to an existing file is the line
+    ``.leji/``, added to ``.gitignore``; where a generated index already stands, the index
+    is written under another name, which leji.json then declares."""
     # Flag values are checked before anything on disk is read, the way the CLI
     # parser rejects --mode/--level.
     if agent:
         _assert_agent_host(agent)
     root = Path(guard_root(directory))
+    # The root as typed, which a link in the repository may be spelled through.
+    typed = os.path.abspath(directory)
     if (root / "leji.json").exists():
         raise RuntimeError(
             "leji.json already exists here; init refuses to overwrite an existing layer"
@@ -2000,14 +3190,37 @@ def init_layer(
             'a leji-index entry can name: an entry\'s path ends at a "#" that follows a space '
             "or a tab"
         )
+    # From here on the root is the folder that stands, whatever its letter case.
+    answers.root_path = _root_as_standing(typed, answers.root_path)
+
+    # Before anything is built, every name the scaffold takes is chosen against what
+    # stands there, so it neither classifies nor overwrites what stands at one.
+    resolved = _resolve_layout(
+        typed,
+        _LayoutRequest(
+            root_path=answers.root_path,
+            categories=answers.categories,
+            mode=answers.mode,
+            keep_boot_profile=True,
+        ),
+    )
+    layout = resolved.layout
+    answers.layout = layout
+    governance: _SettledGovernance | None = None
+    if "governance" in answers.categories:
+        governance = _settle_governance(
+            resolved, answers.mode, "asked" if answers.governance_asked else "default"
+        )
+        if not governance.mapped:
+            answers.categories = [c for c in answers.categories if c != "governance"]
+    notices = _layout_notices(resolved, answers.mode, governance)
+
     manifest = _build_manifest(answers)
     for key in ("bootProfilePath",):
         _safe_target(root, manifest[key], f"manifest.{key}")
     for category in answers.categories:
         for cpath in manifest["categories"][category]["indexes"]:
             _safe_target(root, cpath, f"categories.{category}")
-    r = answers.root_path
-    layout = answers.layout or default_layout(r)
 
     # Assemble the files init owns, in write order. leji.json comes first so the
     # overwrite guard is effective on a retry after an interrupted run.
@@ -2020,7 +3233,7 @@ def init_layer(
     # skips it, and an existing file is never touched (it stays in wont_modify).
     if not no_agents and not (root / PORTABLE_ADAPTER).is_file():
         boot_rel = manifest["bootProfilePath"]
-        redirect = _redirect_called_for(root, boot_rel, _plan_creates(root, boot_rel))
+        redirect = _redirect_called_for(root, boot_rel, _plan_creates(typed, boot_rel))
         writes.append(PlannedWrite(PORTABLE_ADAPTER, redirect))
     for category in answers.categories:
         if category == "decisions":
@@ -2028,7 +3241,7 @@ def init_layer(
         stub = CATEGORY_STUBS[category]
         writes.append(
             PlannedWrite(
-                f"{join_under_root(r, category + '/')}{stub['file']}",
+                f"{_category_dir(answers, category)}{stub['file']}",
                 _category_stub(stub["title"], stub["summary"], stub["body"]),
             )
         )
@@ -2038,13 +3251,13 @@ def init_layer(
         for category, starter_file, template in _SOLO_STARTERS:
             writes.append(
                 PlannedWrite(
-                    f"{join_under_root(r, category + '/')}{starter_file}",
+                    f"{_category_dir(answers, category)}{starter_file}",
                     _read_template(template),
                 )
             )
     writes.append(
         PlannedWrite(
-            f"{join_under_root(r, 'decisions/')}0001-adopt-leji.md",
+            f"{_category_dir(answers, 'decisions')}{_FIRST_DECISION}",
             _build_first_decision(answers),
         )
     )
@@ -2052,10 +3265,16 @@ def init_layer(
     # real, populated content.
     for category in answers.categories:
         writes.append(
-            PlannedWrite(f"{layout.context_dir}{category}.md", _category_index_file(r, category))
+            PlannedWrite(
+                _category_page_path(layout, category, answers.mode),
+                _topic_page(category, answers.mode, _category_dir(answers, category)),
+            )
         )
     writes.append(PlannedWrite(f"{layout.agents_dir}core.md", _build_core_profile(answers)))
-    writes.append(PlannedWrite(BRIEF_PATH, _build_brief(answers)))
+    brief = functools.partial(_build_brief, answers, resolved.kept_boot_profile)
+    awaited = _awaited_briefs(typed)
+    planned_rel = _planned_brief(typed, awaited)
+    writes.append(PlannedWrite(planned_rel, brief(planned_rel)))
     if answers.level == "indexed":
         # The changelog records the paths seeded; compute from the planned set
         # (everything except the changelog and the generated index). Dot-paths
@@ -2075,12 +3294,20 @@ def init_layer(
     # the adopter a red first run on the documented happy path. The changelog stays
     # gated: it is an `indexed` requirement, and seeding one at `core` over-scaffolds.
     index_rel = effective_index_path(manifest)
-    plan = _plan_with_index_truth(
-        build_write_plan(str(root), [*writes, PlannedWrite(index_rel, "")], wont_modify),
-        index_rel,
+    plan = _plan_with_brief_truth(
+        _plan_with_index_truth(
+            build_write_plan(typed, [*writes, PlannedWrite(index_rel, "")], wont_modify),
+            index_rel,
+        ),
+        planned_rel,
     )
 
+    _assert_briefs_apart(typed, planned_rel, [])
+    seeded_changelog = [effective_changelog_path(manifest)] if answers.level == "indexed" else []
+    _assert_pages_writable(typed, writes, ["leji.json", planned_rel, *seeded_changelog])
+
     if dry_run:
+        notices.extend(_earlier_brief_notices(planned_rel, awaited))
         return InitResult(
             written=[],
             manifest=manifest,
@@ -2089,6 +3316,8 @@ def init_layer(
             dry_run=True,
             detected=detected,
             root=str(root),
+            notices=notices,
+            brief_path=planned_rel,
         )
 
     written: list[str] = []
@@ -2107,10 +3336,15 @@ def init_layer(
     # tree that cannot be indexed would leave a layer claiming `indexed` with a
     # changelog, no index, and a `leji.json` that blocks re-running `init`.
     changelog_rel = effective_changelog_path(manifest) if answers.level == "indexed" else None
+    brief_path = planned_rel
     for w in writes[1:]:
         if w.rel == changelog_rel:
             continue
-        _write_file_once(root, w.rel, w.content, written)
+        if w.rel == planned_rel:
+            brief_path = _create_brief(typed, awaited, brief, written)
+        else:
+            _write_file_once(root, w.rel, w.content, written)
+    notices.extend(_earlier_brief_notices(brief_path, awaited))
     # The onboarding workspace is a `.leji/` role and now exists, so the tool ignores its
     # own tree from inside: the nested counterpart to the root `.gitignore` line above,
     # and the one that covers a layer whose root file never received it.
@@ -2135,6 +3369,8 @@ def init_layer(
         dry_run=False,
         detected=detected,
         root=str(root),
+        notices=notices,
+        brief_path=brief_path,
     )
 
 
@@ -2210,6 +3446,12 @@ class AdoptResult(InitResult):
     # Archives this run relied on that no category in leji.json selects, so they are
     # outside the context layer (`--wire-adapters` on an existing context layer only).
     archives_outside_layer: list[str] = field(default_factory=list)
+    # Vendor entrypoints `--wire-adapters` left as they are: each leads through a link to
+    # a file that is no entrypoint, and is not already Leji's redirect.
+    left_linked: list[str] = field(default_factory=list)
+    # Those of `left_linked` whose text does not hold the boot profile's path, so the
+    # layer is not yet core-conformant.
+    left_unredirected: list[str] = field(default_factory=list)
 
 
 def _longest_backtick_run(content: str) -> int:
@@ -2220,7 +3462,8 @@ def _longest_backtick_run(content: str) -> int:
     return longest
 
 
-def _migration_doc(source_rel: str, content: str) -> str:
+def _migration_doc(source_rel: str, content: str, body: str) -> str:
+    """The archive of an entrypoint. ``body`` is its text without the white space around it."""
     summary = (
         f"Agent instructions migrated verbatim from {source_rel}; refine into the right categories."
     )
@@ -2234,8 +3477,23 @@ def _migration_doc(source_rel: str, content: str) -> str:
         f"<!-- Migrated by `leji adopt` from {source_rel}. Split this into "
         "domain/system/practice/governance "
         f"as appropriate; the original file is unchanged. -->\n\n"
-        f"{fence}\n{content.strip()}\n{fence}\n"
+        f"{fence}\n{body}\n{fence}\n"
     )
+
+
+# What Go's `strings.TrimSpace` takes for white space: JavaScript's set with U+0085 for
+# U+FEFF.
+_GO_WHITESPACE = JS_WHITESPACE.replace("\ufeff", "\x85")
+
+
+def _migration_docs(source_rel: str, content: str) -> list[str]:
+    """Every form of an entrypoint's archive: the one this version writes, as the Node CLI
+    always has, then the ones the Python and Go CLIs wrote up to 1.5.3, each trimmed by its
+    own language's white space, which U+FEFF is not and U+0085 is."""
+    return [
+        _migration_doc(source_rel, content, body)
+        for body in (_js_trim(content), content.strip(), content.strip(_GO_WHITESPACE))
+    ]
 
 
 def _adopt_existing_decision(answers: InitAnswers, migrated: list[str]) -> str:
@@ -2289,6 +3547,8 @@ def adopt_layer(
     if agent:
         _assert_agent_host(agent)
     root = Path(guard_root(directory))
+    # The root as typed, which a link in the repository may be spelled through.
+    typed = os.path.abspath(directory)
     if (root / "leji.json").exists():
         # `adopt --yes` prints `leji adopt --wire-adapters` as the step that finishes
         # an adoption draft, and by then the layer exists. Refusing the flag here left
@@ -2317,30 +3577,40 @@ def adopt_layer(
     # Resolve every scaffold path against existing content so adopt never clobbers.
     # The viewer dir (.leji/, reserved and gitignored) is generated by `leji viewer`,
     # not scaffolded here, so nothing collides at adopt time.
-    adopt_layout = _resolve_layout(str(root), detected_root)
+    # Every category is asked for; whether governance is mapped is settled below, once it is
+    # known what this run imports.
+    resolved = _resolve_layout(
+        typed,
+        _LayoutRequest(
+            root_path=detected_root,
+            categories=_CATEGORY_ORDER,
+            mode=working_mode,
+            keep_boot_profile=False,
+        ),
+    )
+    adopt_layout = resolved.layout
     # Vendor files are judged against a redirect to the boot profile this layer will
     # declare, the one `leji validate` checks them against, not the default name.
     boot_rel = adopt_layout.boot_profile_path
-    redirect = _redirect_called_for(root, boot_rel, _plan_creates(root, boot_rel))
+    redirect = _redirect_called_for(root, boot_rel, _plan_creates(typed, boot_rel))
     # Migrate any vendor file that is not Leji's own redirect to this boot profile, so
     # its content is archived before --wire-adapters overwrites it. Leji's redirect, in
     # either form, or an empty file has nothing to preserve.
     to_migrate = [
         rel
         for rel in vendor_present
-        if vendor[rel].strip() and not is_leji_redirect(vendor[rel], boot_rel)
+        if _js_trim(vendor[rel].text) and not is_leji_redirect(vendor[rel].text, boot_rel)
     ]
-    categories: list[str] = ["domain", "system"]
-    if to_migrate:
-        categories.append("governance")
-    categories.append("decisions")
+    governance = _settle_governance(resolved, working_mode, "import" if to_migrate else "default")
+    notices = _layout_notices(resolved, working_mode, governance)
+    git_dir = _existing_dir(str(root))
     answers = InitAnswers(
         name=name or f"{base}-context",
         description="Shared context layer for this repository.",
         root_path=detected_root,
-        owner_name=_git_config("user.name") or _UNNAMED_OWNER,
-        owner_contact=_git_config("user.email") or "",
-        categories=_normalize_categories(categories, working_mode),
+        owner_name=_git_config(git_dir, "user.name") or _UNNAMED_OWNER,
+        owner_contact=_git_config(git_dir, "user.email") or "",
+        categories=[c for c in _CATEGORY_ORDER if c != "governance" or governance.mapped],
         level="core",
         mode=working_mode,
         layout=adopt_layout,
@@ -2352,12 +3622,21 @@ def adopt_layer(
 
     # Convert only EXISTING vendor entrypoints (never create new) that aren't already the
     # redirect this run writes; each is in to_migrate above or is Leji's own redirect in
-    # the other form, so no content is lost.
+    # the other form, so no content is lost. One that leads through a link to a document is
+    # left.
+    to_document = _leads_to_a_document(root, vendor, []) if wire_adapters else []
     to_convert = (
-        [rel for rel in vendor_present if vendor[rel].strip() != redirect.strip()]
+        [
+            rel
+            for rel in vendor_present
+            if _js_trim(vendor[rel].text) != _js_trim(redirect) and rel not in to_document
+        ]
         if wire_adapters
         else []
     )
+    left_linked = [rel for rel in to_document if not is_leji_redirect(vendor[rel].text, boot_rel)]
+    left_unredirected = [rel for rel in left_linked if boot_rel not in vendor[rel].text]
+    notices.extend(_left_linked_notices(root, vendor, left_linked))
     if to_convert:
         manifest["vendorAdapters"] = to_convert
 
@@ -2375,23 +3654,23 @@ def adopt_layer(
         stub = CATEGORY_STUBS[category]
         writes.append(
             PlannedWrite(
-                f"{join_under_root(r, category + '/')}{stub['file']}",
+                f"{_category_dir(answers, category)}{stub['file']}",
                 _category_stub(stub["title"], stub["summary"], stub["body"]),
             )
         )
     if answers.mode == "solo":
-        # Solo starters are collision-safe: an existing identity.md or
-        # writing-style.md is skipped (skip-exists), never overwritten.
+        # Solo starters go in the category folders this run chose, so an existing
+        # identity.md or writing-style.md is never overwritten.
         for category, starter_file, template in _SOLO_STARTERS:
             writes.append(
                 PlannedWrite(
-                    f"{join_under_root(r, category + '/')}{starter_file}",
+                    f"{_category_dir(answers, category)}{starter_file}",
                     _read_template(template),
                 )
             )
     writes.append(
         PlannedWrite(
-            f"{join_under_root(r, 'decisions/')}0001-adopt-leji.md",
+            f"{_category_dir(answers, 'decisions')}{_FIRST_DECISION}",
             _build_first_decision(answers),
         )
     )
@@ -2399,10 +3678,16 @@ def adopt_layer(
     # real, populated content.
     for category in answers.categories:
         writes.append(
-            PlannedWrite(f"{layout.context_dir}{category}.md", _category_index_file(r, category))
+            PlannedWrite(
+                _category_page_path(layout, category, answers.mode),
+                _topic_page(category, answers.mode, _category_dir(answers, category)),
+            )
         )
     writes.append(PlannedWrite(f"{layout.agents_dir}core.md", _build_core_profile(answers)))
-    writes.append(PlannedWrite(BRIEF_PATH, _build_brief(answers)))
+    brief = functools.partial(_build_brief, answers, False)
+    awaited = _awaited_briefs(typed)
+    planned_rel = _planned_brief(typed, awaited)
+    writes.append(PlannedWrite(planned_rel, brief(planned_rel)))
 
     migrated: list[str] = []
     migration_doc_by_vendor: dict[str, str] = {}
@@ -2434,34 +3719,41 @@ def adopt_layer(
             doc_rel = f"{join_under_root(r, 'governance/')}imported-{slug}.md"
             n += 1
         planned_rels.add(doc_rel)
-        writes.append(PlannedWrite(doc_rel, _migration_doc(rel, vendor[rel])))
+        writes.append(PlannedWrite(doc_rel, _migration_docs(rel, vendor[rel].text)[0]))
         migration_doc_by_vendor[rel] = doc_rel
         migrated.append(rel)
     if migrated:
         writes.append(
             PlannedWrite(
-                f"{join_under_root(r, 'decisions/')}0002-adopt-existing-agent-context.md",
+                f"{_category_dir(answers, 'decisions')}0002-adopt-existing-agent-context.md",
                 _adopt_existing_decision(answers, migrated),
             )
         )
 
     for rel in to_convert:
-        note = _REDIRECT_UPDATE_NOTE if is_leji_redirect(vendor[rel], boot_rel) else None
+        note = _REDIRECT_UPDATE_NOTE if is_leji_redirect(vendor[rel].text, boot_rel) else None
         writes.append(PlannedWrite(rel, redirect, note))
 
     wont_modify = [rel for rel in vendor_present if rel not in to_convert]
     # Same reasoning as `init`: the generated index ships with every adoption so the
     # `leji ci` gate passes on the first run.
     index_rel = effective_index_path(manifest)
-    plan = _plan_with_index_truth(
-        build_write_plan(
-            str(root), [*writes, PlannedWrite(index_rel, "")], wont_modify, to_convert
+    plan = _plan_with_brief_truth(
+        _plan_with_index_truth(
+            build_write_plan(
+                typed, [*writes, PlannedWrite(index_rel, "")], wont_modify, to_convert
+            ),
+            index_rel,
         ),
-        index_rel,
+        planned_rel,
     )
-    draft = any(boot_rel not in vendor[rel] for rel in wont_modify)
+    draft = any(boot_rel not in vendor[rel].text for rel in wont_modify)
+
+    _assert_briefs_apart(typed, planned_rel, [(rel, vendor[rel].real) for rel in to_convert])
+    _assert_pages_writable(typed, writes, ["leji.json", planned_rel, *to_convert])
 
     if dry_run:
+        notices.extend(_earlier_brief_notices(planned_rel, awaited))
         return AdoptResult(
             written=[],
             manifest=manifest,
@@ -2474,6 +3766,10 @@ def adopt_layer(
             migrated=migrated,
             draft=draft,
             wired=to_convert,
+            left_linked=left_linked,
+            left_unredirected=left_unredirected,
+            notices=notices,
+            brief_path=planned_rel,
         )
 
     written: list[str] = []
@@ -2486,6 +3782,7 @@ def adopt_layer(
     _write_manifest_exclusive(root, root / "leji.json", writes[0].content, "adopt")
     written.append("leji.json")
     convert = set(to_convert)
+    brief_path = planned_rel
     for w in writes[1:]:
         if w.rel in convert:
             # Never overwrite a vendor entrypoint until its migrated copy is on disk:
@@ -2498,12 +3795,19 @@ def adopt_layer(
             _guarded_or_refuse(
                 w.rel,
                 write_file_guarded(
-                    guard_root(str(root)), str(abs_path), _init_role(w.rel), w.content
+                    guard_root(str(root)),
+                    str(abs_path),
+                    _init_role(w.rel),
+                    w.content,
+                    location=vendor[w.rel].real,
                 ),
             )
             written.append(w.rel)
+        elif w.rel == planned_rel:
+            brief_path = _create_brief(typed, awaited, brief, written)
         else:
             _write_file_once(root, w.rel, w.content, written)
+    notices.extend(_earlier_brief_notices(brief_path, awaited))
     # The onboarding workspace is a `.leji/` role and now exists, so the tool ignores its
     # own tree from inside: the nested counterpart to the root `.gitignore` line above,
     # and the one that covers a layer whose root file never received it.
@@ -2528,16 +3832,68 @@ def adopt_layer(
         migrated=migrated,
         draft=draft,
         wired=to_convert,
+        left_linked=left_linked,
+        left_unredirected=left_unredirected,
+        notices=notices,
+        brief_path=brief_path,
     )
 
 
-def _archive_path(root: Path, root_path: str, vendor_rel: str, doc: str) -> tuple[str, bool]:
+def _leads_to_one_file(root_real: str, a: str, b: str) -> bool:
+    """Whether a write at ``b`` would be a write at ``a``, whatever leads there. Where both
+    stand, the disk's file numbers tell, so a link, a hard link and another letter case are
+    all seen. Where neither does, :func:`_one_missing_place` tells. A place that cannot be
+    resolved is no other's."""
+    at = placed_under_root(root_real, a)
+    other = placed_under_root(root_real, b)
+    if at.location is None or other.location is None or at.absent != other.absent:
+        return False
+    if not at.absent:
+        return same_file(at.location, other.location)
+    return _one_missing_place(root_real, at.location, other.location) is True
+
+
+def _one_missing_place(root_real: str, a: str, b: str) -> bool | None:
+    """Whether two resolved places at which nothing stands are one: the names that are missing
+    match, ASCII letters compared without regard to case, and the folders that stand above
+    them are one by the disk's file numbers. None when a lookup fails, so that it cannot be
+    told."""
+    at, other = _missing_below(root_real, a), _missing_below(root_real, b)
+    if at is None or other is None:
+        return None
+    folder, names = at
+    other_folder, other_names = other
+    match = [_ascii_folded(n) for n in names] == [_ascii_folded(n) for n in other_names]
+    return match and same_file(folder, other_folder)
+
+
+def _missing_below(root_real: str, location: str) -> tuple[str, list[str]] | None:
+    """The folder that stands above ``location``, a resolved place under the root, and the
+    names from there on, in one pass from the root down. None when a lookup fails."""
+    names = [n for n in location.removeprefix(root_real).split(os.sep) if n]
+    folder = root_real
+    for i, name in enumerate(names):
+        below = os.path.join(folder, name)
+        try:
+            if nothing_stands_at(below):
+                return folder, names[i:]
+        except OSError:
+            return None
+        folder = below
+    return folder, []
+
+
+def _archive_path(
+    root: Path, root_path: str, vendor_rel: str, docs: list[str], rewritten: list[str]
+) -> tuple[str, bool]:
     """Where a vendor entrypoint's content is archived under ``governance/``, and whether
     this run writes it: the first free ``imported-<slug>.md``, which this run writes
-    (``True``), or the name where this exact migration doc, with CRLF read as LF on both
-    sides, is already on disk (the normal case, ``adopt`` having archived it on the first
-    pass), which this run reuses (``False``). Mirrors the slug and disambiguation rules
-    ``adopt_layer`` uses."""
+    (``True``), or the name where one of ``docs``, the forms of this exact migration doc
+    (:func:`_migration_docs`), with CRLF read as LF on both sides, is already on disk (the
+    normal case, ``adopt`` having archived it on the first pass), which this run reuses
+    (``False``). A name that leads to a file in ``rewritten``, the paths this run writes
+    after its archives, is neither: what it holds is gone when the run ends. Mirrors the slug
+    and disambiguation rules ``adopt_layer`` uses."""
     base_slug = re.sub(
         r"^-|-$",
         "",
@@ -2553,23 +3909,34 @@ def _archive_path(root: Path, root_path: str, vendor_rel: str, doc: str) -> tupl
         slug = base_slug if n == 1 else f"{base_slug}-{n}"
         rel = f"{join_under_root(root_path, 'governance/')}imported-{slug}.md"
         abs_path = rooted(root_real, strip_slash(rel))
+        n += 1
         # The candidate is judged on the standing entry and, when one stands, on its
         # verified bytes: a pathname existence check follows symlinks, so a dangling
         # candidate link would read as free and the write would follow it to its missing
         # destination. Nothing standing is free; the identical archive is already on
-        # disk; anything else (different bytes, or a standing entry this run cannot
-        # verify) is occupied, and the next name is tried.
-        if nothing_stands_at(str(abs_path)):
-            return rel, True
-        standing = verified_target_read(root_real, str(abs_path), None)
+        # disk; anything else (different bytes, a file this run writes over later, or a
+        # standing entry it cannot verify) is occupied, and the next name is tried.
+        free = nothing_stands_at(str(abs_path))
+        text: str | None = None
         # The doc wraps the vendor file as read: on a converting checkout the vendor file's
         # own lines in it keep CRLF while leji's lines around them are LF, and the archive
         # on disk has CRLF on every line. So both sides are read with CRLF as LF. The
         # archive is still decoded strictly, and CR and LF are one byte each in UTF-8, so
-        # the reading admits nothing but line endings.
-        if standing.status == "regular" and _crlf_as_lf(standing.text()) == _crlf_as_lf(doc):
+        # the reading admits nothing but line endings. It comes before a name is passed over,
+        # so an archive that is not UTF-8 ends the run rather than being written over by it.
+        if not free:
+            standing = verified_target_read(root_real, str(abs_path), None)
+            if standing.status == "regular":
+                text = _crlf_as_lf(standing.text())
+        if any(
+            _leads_to_one_file(root_real, str(abs_path), str(rooted(root_real, strip_slash(other))))
+            for other in rewritten
+        ):
+            continue
+        if free:
+            return rel, True
+        if text is not None and any(text == _crlf_as_lf(doc) for doc in docs):
             return rel, False
-        n += 1
 
 
 @dataclass
@@ -2585,11 +3952,10 @@ class _JsonMember:
 
 @dataclass
 class _WiringManifest:
-    """The manifest the second step edits: its text, the value every decision reads, and
-    the members of its root object and of ``categories``, with the root's closing brace."""
+    """The manifest's text as the second step edits it, and the members of its root object
+    and of ``categories``, with the root's closing brace."""
 
     text: str
-    parsed: Manifest
     root: list[_JsonMember]
     root_close: int
     categories: list[_JsonMember]
@@ -2795,24 +4161,9 @@ def _governance_index_target(root: Path, parsed: Manifest, planned: list[str]) -
             return rel, False
 
 
-def _manifest_text_for_wiring(data: bytes) -> _WiringManifest:
-    """The manifest's text as the second step edits it and the value every decision
-    reads: decoded as UTF-8 with nothing replaced, parsed, held to the loaders' rule that
-    every string is a well-formed Unicode scalar sequence, and scanned, refusing a member
-    name repeated in the root object or in ``categories``."""
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        raise RuntimeError(
-            "leji.json is not valid UTF-8, so it cannot be edited in place to record this "
-            "run; nothing was written"
-        ) from None
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        raise _manifest_edit_refused() from None
-    if not all_strings_scalar(parsed):
-        raise _manifest_edit_refused()
+def _manifest_text_for_wiring(text: str) -> _WiringManifest:
+    """The text of a manifest the loader's check has passed, as the second step edits it:
+    scanned, refusing a member name repeated in the root object or in ``categories``."""
     root, root_close = _json_object_members(text, _json_skip_ws(text, 0))
     _unique_json_members(root, "in the manifest root")
     categories = next((m for m in root if m.key == "categories"), None)
@@ -2820,19 +4171,52 @@ def _manifest_text_for_wiring(data: bytes) -> _WiringManifest:
         raise _manifest_edit_refused()
     members, _ = _json_object_members(text, categories.value_at)
     _unique_json_members(members, 'in "categories"')
-    return _WiringManifest(text, parsed, root, root_close, members)
+    return _WiringManifest(text, root, root_close, members)
+
+
+def _manifest_not_readable() -> RuntimeError:
+    return RuntimeError(
+        "leji.json is not a readable layer manifest; run `leji validate` for detail"
+    )
+
+
+def _verified_wiring_manifest(
+    root_real: str,
+) -> tuple[Manifest, _WiringManifest | RuntimeError]:
+    """The one manifest a wiring run uses, and its text for the edit. The manifest is read
+    through the verified read, and its bytes pass the check :func:`load_manifest` makes; a
+    read that gives no such manifest ends the run. Where only the text cannot be edited in
+    place, the refusal that says why comes in the text's place, and a run with an entrypoint
+    to convert or to leave ends with it."""
+    manifest_abs = _safe_target(Path(root_real), "leji.json", "manifest path")
+    read = verified_target_read(root_real, str(manifest_abs), None)
+    if read.status != "regular":
+        raise InitPathError(
+            'refusing to write through a symlink that escapes the target: "leji.json"'
+        )
+    # Bytes that are not UTF-8 end the run here with the decoder's message, as they end
+    # `load_manifest`.
+    text = read.data.decode("utf-8")
+    manifest = load_manifest_text(text).manifest
+    if manifest is None:
+        raise _manifest_not_readable()
+    try:
+        return manifest, _manifest_text_for_wiring(text)
+    except RuntimeError as refusal:
+        return manifest, refusal
 
 
 def _wiring_recorded_in_manifest_text(
     wiring: _WiringManifest, recorded: list[str], governance_index: str | None
-) -> str:
+) -> tuple[str, Manifest]:
     """The manifest's text with this run's record inserted, and nothing else changed: the
     ``governance`` category, when ``governance_index`` names the index file this run
     creates, before ``decisions`` (or before the first category when ``decisions`` is not
     mapped); and ``recorded`` at the end of ``vendorAdapters``, which is added as the last
     root member when absent. Every character of the text stays, in order, and the added
     lines end as the line before the root's closing brace ends, so a CRLF manifest stays
-    CRLF. The edited text must parse to exactly the intended change."""
+    CRLF. The edited text must parse to exactly the intended change and pass the check
+    :func:`load_manifest` makes. With the text comes the manifest it holds."""
     text = wiring.text
 
     def ws_start(end: int) -> int:
@@ -2884,29 +4268,28 @@ def _wiring_recorded_in_manifest_text(
         want["categories"]["governance"] = {"indexes": [governance_index]}
     if recorded:
         want["vendorAdapters"] = [*(want.get("vendorAdapters") or []), *recorded]
-    try:
-        got = json.loads(edited)
-    except json.JSONDecodeError:
-        raise _manifest_edit_refused() from None
-    if got != want:
+    got = load_manifest_text(edited).manifest
+    if got is None or got != want:
         raise _manifest_edit_refused()
-    return edited
+    return edited, got
 
 
 def _wire_adapters_into_layer(root: Path, dry_run: bool) -> AdoptResult:
     """``leji adopt --wire-adapters`` against a repository that already has a layer:
     the second half of the two-step adoption whose first half prints this command.
     Converts every present vendor entrypoint that is not already the redirect the boot
-    profile calls for, archiving its content under ``governance/`` first unless it is
-    Leji's own redirect in the other form (the same never-lose-content guarantee
-    ``adopt`` gives) and skipping the archive when the
+    profile calls for, except one that leads through a link to a file that is no
+    entrypoint, which it leaves and names. An entrypoint's content is archived under
+    ``governance/`` first unless it is Leji's own redirect in the other form (the same
+    never-lose-content guarantee ``adopt`` gives) and the archive is skipped when the
     identical migration doc is already there. It then leaves the context layer the
     one-step adoption leaves: leji.json lists the entrypoints it converts in
     ``vendorAdapters``, and where the context layer maps no ``governance`` category and
     the run relies on an archive, it writes the category index file the one-step adoption
     writes and maps the category, so the archive is governed with the rest of the context
     layer. A ``governance`` the context layer already maps is left as the team curated it.
-    It scaffolds nothing else.
+    It scaffolds nothing else. Where the index it writes would replace a document that an
+    entrypoint it leaves leads to, or that cannot be told, it stops before its first write.
 
     The clean-tree check ``adopt`` runs is deliberately skipped: the ``adopt`` run
     this finishes is what left the tree dirty, so requiring a clean tree would
@@ -2914,11 +4297,14 @@ def _wire_adapters_into_layer(root: Path, dry_run: bool) -> AdoptResult:
     leji.json is edited in place: every byte it had stays, and it is replaced in one
     rename, so an interrupted run leaves it as it was and undoing a run is deleting what
     it inserted."""
-    manifest = load_manifest(str(root)).manifest
-    if manifest is None:
-        raise RuntimeError(
-            "leji.json is not a readable layer manifest; run `leji validate` for detail"
-        )
+    # The ordinary load decides only that a manifest is there.
+    if load_manifest(str(root)).manifest is None:
+        raise _manifest_not_readable()
+    # The manifest is read once more, before anything is decided from it and under --dry-run
+    # too, through the verified read. That one manifest is what this run decides, plans,
+    # writes and returns by, and its bytes are the bytes the edit keeps.
+    root_real = guard_root(str(root))
+    manifest, wiring = _verified_wiring_manifest(root_real)
     r = manifest["rootPath"]
     boot_rel = manifest["bootProfilePath"]
     # This run writes no boot profile, so the redirect is the one the boot profile on
@@ -2927,7 +4313,16 @@ def _wire_adapters_into_layer(root: Path, dry_run: bool) -> AdoptResult:
     # A vendor entrypoint that cannot be verified is treated as absent, as in `adopt`.
     vendor = _verified_vendor_files(root)
     vendor_present = list(vendor.keys())
-    to_convert = [rel for rel in vendor_present if vendor[rel].strip() != redirect.strip()]
+    not_called_for = [
+        rel for rel in vendor_present if _js_trim(vendor[rel].text) != _js_trim(redirect)
+    ]
+    to_document = _leads_to_a_document(root, vendor, manifest.get("vendorAdapters") or [])
+    to_convert = [rel for rel in not_called_for if rel not in to_document]
+    left_linked = [rel for rel in to_document if not is_leji_redirect(vendor[rel].text, boot_rel)]
+    left_unredirected = [rel for rel in left_linked if boot_rel not in vendor[rel].text]
+    notices = _left_linked_notices(root, vendor, left_linked)
+    if to_convert:
+        _assert_index_apart(root, effective_index_path(manifest), vendor, left_linked)
 
     # Archives first, so a vendor entrypoint is never overwritten before its content
     # is on disk; an empty file, or Leji's own redirect in the other form, has nothing
@@ -2936,40 +4331,38 @@ def _wire_adapters_into_layer(root: Path, dry_run: bool) -> AdoptResult:
     archived: list[str] = []
     # Every archive this run relies on, whether it writes it or finds it already there.
     relied: list[str] = []
+    # What this run writes over, once its archives are on disk. The governance index file is
+    # not among them: it is written only where nothing stands, at a name no archive has.
+    rewritten = ["leji.json", effective_index_path(manifest), *to_convert]
     for rel in to_convert:
-        content = vendor[rel]
-        if not content.strip() or is_leji_redirect(content, boot_rel):
+        content = vendor[rel].text
+        if not _js_trim(content) or is_leji_redirect(content, boot_rel):
             continue
-        doc = _migration_doc(rel, content)
-        doc_rel, write = _archive_path(root, r, rel, doc)
+        docs = _migration_docs(rel, content)
+        doc_rel, write = _archive_path(root, r, rel, docs, rewritten)
         relied.append(doc_rel)
         if not write:
             continue
-        writes.append(PlannedWrite(doc_rel, doc))
+        writes.append(PlannedWrite(doc_rel, docs[0]))
         archived.append(rel)
 
-    # With something to convert, the manifest is read once more, before any write and
-    # under --dry-run too, through the verified read: its bytes decide the record and are
-    # the bytes the edit keeps and writes back. A manifest the edit cannot be made on
-    # safely is refused whether or not this run would edit it.
-    root_real = guard_root(str(root))
+    # A manifest the edit cannot be made on safely ends the run wherever an entrypoint is to
+    # convert or is left with its line, whether or not this run would edit it.
     recorded: list[str] = []
     governance: tuple[str, bool] | None = None
     edited: str | None = None
-    if to_convert:
-        manifest_abs = _safe_target(Path(root_real), "leji.json", "manifest path")
-        manifest_read = verified_target_read(root_real, str(manifest_abs), None)
-        if manifest_read.status != "regular":
-            raise InitPathError(
-                'refusing to write through a symlink that escapes the target: "leji.json"'
-            )
-        wiring = _manifest_text_for_wiring(manifest_read.data)
-        listed = wiring.parsed.get("vendorAdapters") or []
+    # The manifest as this run leaves it on disk.
+    layer = manifest
+    if isinstance(wiring, RuntimeError):
+        if to_convert or left_linked:
+            raise wiring
+    elif to_convert:
+        listed = manifest.get("vendorAdapters") or []
         recorded = [rel for rel in to_convert if rel not in listed]
-        if relied and "governance" not in wiring.parsed["categories"]:
-            governance = _governance_index_target(root, wiring.parsed, [*relied, *to_convert])
+        if relied and "governance" not in manifest["categories"]:
+            governance = _governance_index_target(root, manifest, [*relied, *to_convert])
         if recorded or governance is not None:
-            edited = _wiring_recorded_in_manifest_text(
+            edited, layer = _wiring_recorded_in_manifest_text(
                 wiring, recorded, None if governance is None else governance[0]
             )
     # The manifest names the index file only after the file exists, and an entrypoint is
@@ -2980,7 +4373,7 @@ def _wire_adapters_into_layer(root: Path, dry_run: bool) -> AdoptResult:
     if edited is not None:
         writes.append(PlannedWrite("leji.json", edited))
     for rel in to_convert:
-        note = _REDIRECT_UPDATE_NOTE if is_leji_redirect(vendor[rel], boot_rel) else None
+        note = _REDIRECT_UPDATE_NOTE if is_leji_redirect(vendor[rel].text, boot_rel) else None
         writes.append(PlannedWrite(rel, redirect, note))
 
     wont_modify = [rel for rel in vendor_present if rel not in to_convert]
@@ -3000,21 +4393,13 @@ def _wire_adapters_into_layer(root: Path, dry_run: bool) -> AdoptResult:
             to_convert if edited is None else [*to_convert, "leji.json"],
         )
     ]
-    changed: Manifest = dict(manifest)
-    if governance is not None:
-        changed["categories"] = {
-            **manifest["categories"],
-            "governance": {"indexes": [governance[0]]},
-        }
-    if recorded:
-        changed["vendorAdapters"] = [*(manifest.get("vendorAdapters") or []), *recorded]
     governance_index = None if governance is None else governance[0]
     # `detected` is empty by construction: wiring finishes an adoption rather than
     # starting one, so this run makes no MCP-install or agent-launch offer.
     if dry_run:
         return AdoptResult(
             written=[],
-            manifest=changed,
+            manifest=layer,
             mode="team",
             plan=plan,
             dry_run=True,
@@ -3022,14 +4407,18 @@ def _wire_adapters_into_layer(root: Path, dry_run: bool) -> AdoptResult:
             root=str(root),
             detected_root=r,
             migrated=archived,
-            draft=False,
+            draft=bool(left_unredirected),
             wired_only=True,
             wired=to_convert,
+            left_linked=left_linked,
+            left_unredirected=left_unredirected,
             recorded=recorded,
             governance_index=governance_index,
+            notices=notices,
         )
 
     written: list[str] = []
+    convert = set(to_convert)
     for w in writes:
         abs_path = _safe_target(Path(root_real), w.rel, "write path")
         # The manifest and the category index file are replaced whole by a rename, so an
@@ -3039,38 +4428,41 @@ def _wire_adapters_into_layer(root: Path, dry_run: bool) -> AdoptResult:
                 root_real, str(abs_path), _init_role(w.rel), w.content.encode("utf-8")
             )
         else:
-            verdict = write_file_guarded(root_real, str(abs_path), _init_role(w.rel), w.content)
+            # An entrypoint is written only where its own text was read.
+            verdict = write_file_guarded(
+                root_real,
+                str(abs_path),
+                _init_role(w.rel),
+                w.content,
+                location=vendor[w.rel].real if w.rel in convert else None,
+            )
         _guarded_or_refuse(w.rel, verdict)
         written.append(w.rel)
     index_findings: list[Finding] = []
     outside: list[str] = []
     if to_convert:
-        # The context layer as `leji index` reads it after these writes. The stored index
-        # is written when this run archived, when it mapped governance, or when the
-        # reader's own check finds it stale for any reason, so a retry after an interrupted
-        # run brings it current; then it is checked again, since a write can leave an index
-        # the check still rejects. Whether an archive is in the context layer is the
-        # generated index's answer, read whatever its findings.
-        reloaded = load_manifest(str(root))
-        if reloaded.manifest is None:
-            index_findings.extend(reloaded.findings)
-        else:
-            layer = reloaded.manifest
-            generated = generate_index(str(root), layer)
-            indexed = {e["path"] for e in (generated.index or {}).get("entries", [])}
-            outside = [rel for rel in relied if rel not in indexed]
-            if archived or governance is not None or check_index(str(root), layer).stale:
-                index = write_index(str(root), layer)
-                index_findings.extend(index.findings)
-                if not has_errors(index.findings):
-                    written.append(effective_index_path(layer))
-                    after = check_index(str(root), layer)
-                    if after.stale:
-                        index_findings.extend(after.findings)
+        # The context layer as `leji index` reads it after these writes, by the manifest
+        # they leave. The stored index is written when this run archived, when it mapped
+        # governance, or when the reader's own check finds it stale for any reason, so a
+        # retry after an interrupted run brings it current; then it is checked again,
+        # since a write can leave an index the check still rejects. Whether an archive is
+        # in the context layer is the generated index's answer, read whatever its
+        # findings.
+        generated = generate_index(str(root), layer)
+        indexed = {e["path"] for e in (generated.index or {}).get("entries", [])}
+        outside = [rel for rel in relied if rel not in indexed]
+        if archived or governance is not None or check_index(str(root), layer).stale:
+            index = write_index(str(root), layer)
+            index_findings.extend(index.findings)
+            if not has_errors(index.findings):
+                written.append(effective_index_path(layer))
+                after = check_index(str(root), layer)
+                if after.stale:
+                    index_findings.extend(after.findings)
     return AdoptResult(
         written=sorted(written),
         findings=index_findings,
-        manifest=changed,
+        manifest=layer,
         mode="team",
         plan=plan,
         dry_run=False,
@@ -3078,30 +4470,62 @@ def _wire_adapters_into_layer(root: Path, dry_run: bool) -> AdoptResult:
         root=str(root),
         detected_root=r,
         migrated=archived,
-        draft=False,
+        draft=bool(left_unredirected),
         wired_only=True,
         wired=to_convert,
+        left_linked=left_linked,
+        left_unredirected=left_unredirected,
         recorded=recorded,
         governance_index=governance_index,
         archives_outside_layer=outside,
+        notices=notices,
     )
+
+
+def _not_yet_conformant(names: list[str]) -> str:
+    """The sentence that closes a wiring run which left ``names`` not redirecting."""
+    return (
+        f"The layer is not yet core-conformant: {', '.join(names)} "
+        + f"{'does' if len(names) == 1 else 'do'} not redirect to the boot profile."
+    )
+
+
+def _originals_untouched(result: AdoptResult) -> str:
+    """What the migration line says of the originals this run did not convert, with the
+    space before it: nothing where it converted them all, and their names where it
+    converted some."""
+    untouched = [rel for rel in result.migrated if rel not in result.wired]
+    if not untouched:
+        return ""
+    if len(untouched) == len(result.migrated):
+        return " (originals untouched)"
+    return f" (originals untouched: {', '.join(untouched)})"
 
 
 def entering_adopted(result: AdoptResult) -> str:
     """Post-adopt guidance, printed by the CLI."""
     if result.wired_only:
         return _entering_wired(result)
-    lines = [entering_the_layer(result.manifest, result.mode)]
+    lines = [entering_the_layer(result.manifest, result.mode, result.brief_path)]
     if result.migrated:
         lines.extend(
             [
                 "",
                 f"Migrated {', '.join(result.migrated)} into "
-                + f"{join_under_root(result.manifest['rootPath'], 'governance/')} "
-                + "(originals untouched); refine into the right categories.",
+                + join_under_root(result.manifest["rootPath"], "governance/")
+                + f"{_originals_untouched(result)}; refine into the right categories.",
             ]
         )
-    if result.draft:
+    if result.left_unredirected:
+        lines.extend(
+            [
+                "",
+                "This is an adoption draft: NOT yet core-conformant, because an existing vendor entrypoint",
+                "does not redirect to the boot profile (the spec requires it).",
+                _not_yet_conformant(result.left_unredirected),
+            ]
+        )
+    elif result.draft:
         lines.extend(
             [
                 "",
@@ -3117,6 +4541,8 @@ def entering_adopted(result: AdoptResult) -> str:
 def _entering_wired(result: AdoptResult) -> str:
     """What ``adopt --wire-adapters`` reports when it wired an existing layer."""
     if not result.wired:
+        if result.left_unredirected:
+            return _not_yet_conformant(result.left_unredirected)
         return "Every vendor entrypoint already redirects to the boot profile; nothing to wire."
     lines = [
         f"Wired {', '.join(result.wired)} to redirect to {result.manifest['bootProfilePath']}."
@@ -3145,9 +4571,12 @@ def _entering_wired(result: AdoptResult) -> str:
                 + f"{governance_dir}, to an index file of a category, then run leji index.",
             ]
         )
-    lines.extend(
-        ["", "The layer should now be core-conformant. Confirm with:", "", "   leji validate"]
-    )
+    if result.left_unredirected:
+        lines.extend(["", _not_yet_conformant(result.left_unredirected)])
+    else:
+        lines.extend(
+            ["", "The layer should now be core-conformant. Confirm with:", "", "   leji validate"]
+        )
     return "\n".join(lines)
 
 
@@ -3171,15 +4600,18 @@ class LaunchResult:
     # The child's captured standard output, set only for a captured run
     # (``RunOptions.capture``); empty otherwise.
     stdout: str = ""
+    # True only when the run's own deadline ended it (``RunOptions.timeout_ms``); a child
+    # that ended by then keeps its own end.
+    timed_out: bool = False
 
 
 @dataclass(frozen=True)
 class RunOptions:
     """Bounds for one child run. ``quiet`` suppresses child output (the MCP presence
-    check); ``capture`` reads stdout back instead (bounded by ``timeout_ms`` and
-    ``max_bytes``, with stdin closed and stderr discarded), which is what the preflight
-    version probe needs; ``env`` adds the read-only, offline variables a probe runs
-    under."""
+    check), and takes ``timeout_ms`` too; ``capture`` reads stdout back instead (bounded
+    by ``timeout_ms`` and ``max_bytes``, with stdin closed and stderr discarded), which is
+    what the preflight version probe needs; ``env`` adds the read-only, offline variables a
+    probe runs under."""
 
     quiet: bool = False
     capture: bool = False
@@ -3238,6 +4670,8 @@ def _internal(host: StartHost | None) -> _PromptHost | None:
     return None if host is None else _PromptHost(id=host.id, bin=host.bin, name=host.name)
 
 
+# How long a probe, or a host's registration query, may take.
+PROBE_TIMEOUT_MS = 10000
 # How much the probe reads at a time when the cap still allows it.
 _PROBE_READ_CHUNK = 4096
 # How long a captured run reads on after its direct child has exited on its own, for
@@ -3273,6 +4707,16 @@ def _end_probe(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:  # pragma: no cover - the kill above is unconditional
         pass
+
+
+def _ended_by_deadline(returncode: int | None) -> bool:
+    """Whether the deadline is what ended a child that was running when it passed. On POSIX
+    such a child can still end by itself before the deadline's signal reaches it, and then
+    keeps its own exit or signal; one that could not be reaped has neither. Windows does not
+    tell the two apart."""
+    if sys.platform == "win32":
+        return True
+    return returncode is None or returncode == -signal.SIGKILL
 
 
 def _hold_interrupt(seen: list[int]) -> Callable[..., object] | None:
@@ -3349,7 +4793,11 @@ def _capture_run(
     need a grace far longer than their other times.
 
     One loop in the calling thread does all of it, so there is no reader to outlive the
-    run, and the pipe is closed on every return."""
+    run, and the pipe is closed on every return.
+
+    A quiet run with a deadline takes the same loop with ``capture`` off: stdout is
+    discarded as well, so there is no pipe to read, no cap and no grace, and the result
+    is the child's exit, or ``timed_out`` when the deadline ended it."""
     # ``env`` REPLACES the environment; nothing of this process's is inherited.
     env = dict(opts.env) if opts.env is not None else None
     seen: list[int] = []
@@ -3367,7 +4815,7 @@ def _capture_run(
                 [bin_name, *args],
                 cwd=cwd,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.PIPE if opts.capture else subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=env,
                 # Its own session, so ending the probe ends everything it started: a
@@ -3377,16 +4825,15 @@ def _capture_run(
             )
         except OSError as e:
             return LaunchResult(started=False, error=str(e))
-        assert proc.stdout is not None  # stdout=PIPE always gives one
-        fd = proc.stdout.fileno()
-        if sys.platform != "win32":
+        fd = proc.stdout.fileno() if proc.stdout is not None else -1
+        if fd >= 0 and sys.platform != "win32":
             selector = selectors.DefaultSelector()
             selector.register(fd, selectors.EVENT_READ)
         # One instant on a clock that only moves forward, not a count of polls, which
         # drifts with every turn that takes longer than its tick.
         deadline_at = time.monotonic() + opts.timeout_ms / 1000 if opts.timeout_ms else None
         grace_at: float | None = None
-        closed = False
+        closed = fd < 0  # a run that captures nothing has no pipe to read
         while not seen:
             wait = _PROBE_TICK_S
             for at in (deadline_at, grace_at):
@@ -3423,7 +4870,9 @@ def _capture_run(
                 if closed or now >= grace_at or (deadline_at is not None and now >= deadline_at):
                     break
             elif deadline_at is not None and now >= deadline_at:
-                timed_out = True
+                # An exit this turn had not seen yet is an answer; a captured run's output
+                # may still be unread, so there it stays a failure.
+                timed_out = opts.capture or proc.poll() is None
                 break
     finally:
         # Each step runs whatever the one before it raised, so a failed kill cannot leave
@@ -3452,9 +4901,9 @@ def _capture_run(
 
     if capped:
         return LaunchResult(started=True, error="probe output exceeded the cap")
-    if timed_out:
-        return LaunchResult(started=True, error="timed out")
     code = proc.returncode
+    if timed_out and (opts.capture or _ended_by_deadline(code)):
+        return LaunchResult(started=True, error="timed out", timed_out=True)
     return LaunchResult(
         started=True,
         error=None if code == 0 else f"exit {code}",
@@ -3467,7 +4916,7 @@ def _default_handoff_io() -> HandoffIO:
 
     def read_line(question: str, fallback: str) -> str:
         try:
-            return read_answer(f"{question} [{fallback}]: ").strip()
+            return _js_trim(read_answer(f"{question} [{fallback}]: "))
         except EOFError:
             return ""
 
@@ -3495,7 +4944,7 @@ def _default_handoff_io() -> HandoffIO:
         cwd: str | None = None,
         opts: RunOptions = _DEFAULT_RUN_OPTIONS,
     ) -> LaunchResult:
-        if opts.capture:
+        if opts.capture or (opts.quiet and opts.timeout_ms):
             return _capture_run(bin_name, args, cwd, opts)
         stdio = subprocess.DEVNULL if opts.quiet else None
         try:
@@ -3666,20 +5115,21 @@ def handoff_offer(
     agent: str | None = None,
     cwd: str | None = None,
     mcp: McpOfferOutcome | None = None,
+    brief_path: str = BRIEF_PATH,
 ) -> bool:
     """Offer to hand the scaffold to a detected agent and launch it. Interactive only
     (a TTY and not --yes). ``agent`` forces a specific launchable host, else detected
     hosts drive the offer. ``cwd`` anchors the launch at the layer root so the brief's
     relative path resolves under `leji init/adopt --dir <x>` run from elsewhere. ``mcp``
     is the offer's outcome: a pick that already happened there is honored here, so the
-    registered MCP server and the launched agent never diverge. Returns True when an
-    agent launched and finished cleanly, else False to fall back to the printed
-    instructions."""
+    registered MCP server and the launched agent never diverge. ``brief_path`` is the brief
+    this run wrote. Returns True when an agent launched and finished cleanly, else False to
+    fall back to the printed instructions."""
     if not interactive:
         return False
     io = io or _default_handoff_io()
     mcp = mcp or McpOfferOutcome()
-    prompt_arg = f"Read ./{BRIEF_PATH} and follow it."
+    prompt_arg = f"Read ./{brief_path} and follow it."
     if agent:
         chosen: _PromptHost | None = _assert_agent_host(agent)
     elif mcp.next == "skip":
@@ -3696,6 +5146,33 @@ def handoff_offer(
     if chosen is None:
         return False
     return _launch_host(chosen, prompt_arg, io, cwd)
+
+
+def query_registration(host: StartHost, root: str, io: HandoffIO) -> str:
+    """Ask ``host`` whether the server is registered, through its own query run from
+    ``root``, for at most ``PROBE_TIMEOUT_MS``. Its exit is all that is read: its streams
+    are closed, and it inherits the whole environment, because a host finds its
+    configuration there. "registered", "not-registered", or "no-answer", a query still
+    running at its deadline, which says nothing about the registration."""
+    spec = spec_by_id(host.id)
+    if spec is None or not spec.mcp_check or io.run is None:
+        return "not-registered"
+    res = io.run(
+        host.bin, spec.mcp_check, root, RunOptions(quiet=True, timeout_ms=PROBE_TIMEOUT_MS)
+    )
+    if res.timed_out:
+        return "no-answer"
+    return "registered" if res.started and res.error is None else "not-registered"
+
+
+def no_answer_text(hosts: list[StartHost]) -> str:
+    """The line for hosts whose registration query did not answer, naming each query."""
+    queries = []
+    for h in hosts:
+        spec = spec_by_id(h.id)
+        query = spec.mcp_check if spec is not None else None
+        queries.append(" ".join([h.bin, *(query or [])]))
+    return f"{', '.join(queries)} did not answer within {PROBE_TIMEOUT_MS // 1000} s"
 
 
 @dataclass
@@ -3717,11 +5194,11 @@ def offer_mcp_install(opts: McpOfferOptions) -> McpOfferOutcome:
     """Before the init/adopt handoff launches an agent, offer to register the local Leji
     MCP server for the launchable host, so the launched session gains native spec +
     validation tools. Interactive only, and skipped when the server is already registered
-    (a quiet presence check), so it never nags or fires in scripts/CI. With several hosts
-    detected the pick happens ONCE, here, and the returned outcome carries it into
-    :func:`handoff_offer`, so the registered MCP server and the launched agent never
-    diverge. Never raises: a failed check or register falls back to a printed manual
-    command."""
+    (a quiet presence check) or the check does not answer in time, so it never nags or
+    fires in scripts/CI. With several hosts detected the pick happens ONCE, here, and the
+    returned outcome carries it into :func:`handoff_offer`, so the registered MCP server
+    and the launched agent never diverge. Never raises: a failed check or register falls
+    back to a printed manual command."""
     default = McpOfferOutcome()
     if not opts.interactive:
         return default
@@ -3756,14 +5233,17 @@ def offer_mcp_install(opts: McpOfferOptions) -> McpOfferOutcome:
         return outcome
     # Skip the offer when already registered (clean exit), so re-running init/adopt never
     # re-nags, but say so: a silent skip is indistinguishable from the offer being
-    # broken. A failed check (e.g. an older host CLI) falls through to the offer.
-    if spec.mcp_check:
-        chk = io.run(target.bin, spec.mcp_check, opts.root, RunOptions(quiet=True))
-        if chk.started and chk.error is None:
-            print(
-                f"Leji MCP server already registered for {target.name}; skipping the install offer."
-            )
-            return outcome
+    # broken. A failed check (e.g. an older host CLI) falls through to the offer. A check
+    # that did not answer skips it, with the line that says so: the server may be
+    # registered.
+    asked = StartHost(id=target.id, bin=target.bin, name=target.name)
+    registration = query_registration(asked, opts.root, io)
+    if registration == "registered":
+        print(f"Leji MCP server already registered for {target.name}; skipping the install offer.")
+        return outcome
+    if registration == "no-answer":
+        print(no_answer_text([asked]))
+        return outcome
     scope_note = (
         " (writes ~/.codex config, user-level)"
         if target.id == "codex"
@@ -3795,10 +5275,10 @@ def offer_mcp_install(opts: McpOfferOptions) -> McpOfferOutcome:
     return outcome
 
 
-def entering_the_layer(manifest: Manifest, mode: str = "team") -> str:
+def entering_the_layer(manifest: Manifest, mode: str = "team", brief: str = BRIEF_PATH) -> str:
     """Post-init guidance, printed by the CLI. The team copy is unchanged from
-    pre-mode releases; solo swaps one sentence to name the interview."""
-    brief = BRIEF_PATH
+    pre-mode releases; solo swaps one sentence to name the interview. ``brief`` is the
+    brief this run wrote."""
     how = (
         [
             "The brief teaches the agent the Leji spec and points it at this repo: it reads your",
@@ -3840,7 +5320,7 @@ def entering_the_layer(manifest: Manifest, mode: str = "team") -> str:
 PROPOSAL_MARKER = "# Proposal for approval"
 
 
-def _approval_guard_script(leji_rel: str) -> str:
+def _approval_guard_script(leji_rel: str, brief_path: str) -> str:
     """The guard script, byte-identical to the Node SDK's."""
     leji_json = json.dumps(leji_rel)
     marker_json = json.dumps(PROPOSAL_MARKER)
@@ -3857,7 +5337,9 @@ def _approval_guard_script(leji_rel: str) -> str:
         "const read = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } };\n"
         "const root = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();\n"
         "const lejiDir = path.join(root, " + leji_json + ");\n"
-        "if (read(path.join(lejiDir, 'onboarding-brief.md')) === null) process.exit(0);\n"
+        "if (read(path.join(lejiDir, '"
+        + _last_name(brief_path)
+        + "')) === null) process.exit(0);\n"
         "const MARKER = " + marker_json + ";\n"
         "const proposal = read(path.join(lejiDir, 'proposal.md'));\n"
         "let printed = false;\n"
@@ -3903,8 +5385,21 @@ def _approval_guard_script(leji_rel: str) -> str:
 GuardAction = str  # "installed" | "unchanged"
 
 
+def _holds_already(root_abs: Path, abs_path: Path, rel: str, contents: str) -> bool:
+    """Whether the file at ``abs_path`` holds ``contents`` already, so that it needs no
+    write. One that cannot be read does not."""
+    try:
+        read = verified_target_read(guard_root(str(root_abs)), str(abs_path), _init_role(rel))
+    except OSError:
+        return False
+    return read.status == "regular" and read.data == contents.encode("utf-8")
+
+
 def ensure_approval_guard(
-    root: str, root_path: str, ignore_context: LejiIgnoreContext | None = None
+    root: str,
+    root_path: str,
+    ignore_context: LejiIgnoreContext | None = None,
+    brief_path: str = BRIEF_PATH,
 ) -> GuardAction:
     """Write the guard script under the onboarding workspace (`.leji/work/hooks/`)
     and merge its PreToolUse entry into .claude/settings.json (created if absent,
@@ -3913,12 +5408,18 @@ def ensure_approval_guard(
     and is kept only so the exported signature holds. ``ignore_context`` is the
     invocation's notice state for the self-managed `.leji/.gitignore`, which this
     function ensures because it creates `.leji/work/hooks/`; None means a context local
-    to this call."""
+    to this call. ``brief_path`` is the brief whose removal ends the guard: the one this run
+    wrote. Neither file is written over a brief (:func:`_guard_against_briefs`), and both are
+    judged before the first is written. A file that needs no write is refused for no brief."""
     del root_path
     root_abs = Path(guard_root(root))
     leji_rel = WORK_REL
     script_rel = f"{leji_rel}/hooks/approval-guard.mjs"
     script_abs = Path(guard_root(str(root_abs))) / script_rel
+    script = _approval_guard_script(leji_rel, brief_path)
+    script_stands = _holds_already(root_abs, script_abs, script_rel, script)
+    if not script_stands:
+        _guard_against_briefs(os.path.abspath(root), str(script_abs), script_rel)
     _assert_no_symlink_escape(root_abs, script_abs, script_rel)
 
     settings_rel = ".claude/settings.json"
@@ -3958,7 +5459,10 @@ def ensure_approval_guard(
         for h in (e.get("hooks") or [])
         if isinstance(h, dict)
     )
-    _write_file_atomic(root_abs, script_abs, script_rel, _approval_guard_script(leji_rel))
+    if not present:
+        _guard_against_briefs(os.path.abspath(root), str(settings_abs), settings_rel)
+    if not script_stands:
+        _write_file_atomic(root_abs, script_abs, script_rel, script)
     # `.leji/work/hooks/` now exists: this is a role establisher like any other.
     _ensure_leji_ignore_or_refuse(str(root_abs), ignore_context)
     if present:
@@ -3993,6 +5497,8 @@ class GuardOfferOptions:
     #: The invocation's notice state for the self-managed ``.leji/.gitignore``, passed
     #: through to the install this offer nests.
     ignore_context: LejiIgnoreContext | None = None
+    #: The brief this run wrote, passed through to the install.
+    brief_path: str = BRIEF_PATH
 
 
 def offer_approval_guard(opts: GuardOfferOptions) -> None:
@@ -4024,7 +5530,7 @@ def offer_approval_guard(opts: GuardOfferOptions) -> None:
     # The guard writes two files here, so it takes a typed yes.
     if answer not in ("y", "yes"):
         return
-    action = ensure_approval_guard(opts.root, opts.root_path, opts.ignore_context)
+    action = ensure_approval_guard(opts.root, opts.root_path, opts.ignore_context, opts.brief_path)
     print(
         "Onboarding guard added (this repository only: .claude/settings.json hook + "
         ".leji/work/hooks/approval-guard.mjs; removed at finalize)."

@@ -9,11 +9,7 @@ import { byteCompare } from './text.js';
 export const SUPPORTED_LINES = ['1.0'];
 
 export type SchemaName =
-   | 'context-manifest'
-   | 'context-index'
-   | 'context-changelog'
-   | 'agent-profile'
-   | 'decision-record';
+   'context-manifest' | 'context-index' | 'context-changelog' | 'agent-profile' | 'decision-record';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -180,12 +176,7 @@ function normalizedMessage(v: Violation): string | null {
          return `is missing required property ${q(v.property)}`;
       case 'additionalProperties':
          return `has unexpected property ${q(v.property)}; this object declares a closed set`;
-      // Anchored at the document root, not at the offending object: Go's validator
-      // records no instance location for a property-name failure (the "instance" it
-      // judged is the name, which has none), and a cross-SDK guarantee that holds in
-      // two of three is not a guarantee. The property name is the actionable part and
-      // is preserved; the path precision is the deliberate trade. Rare enough to be
-      // worth it: the shipped schemas use propertyNames twice.
+      // Reported at the document root, the same in the three SDKs.
       case 'propertyNames':
          return `has an invalid property name ${q(v.property)}`;
       case 'type':

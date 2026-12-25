@@ -241,8 +241,8 @@ test("the numbered choice and leji init's own questions keep their defaults", as
    assert.deepEqual(menu.launches, []);
    assert.deepEqual(menu.hints, ['skip']);
 
-   // `leji init`'s own questions take their defaults on empty lines: domain and system
-   // are mapped, and those two questions still show [Y/n].
+   // `leji init`'s own questions take their defaults on empty lines: every
+   // category is mapped, and each of those questions shows [Y/n].
    const dir = path.join(tmpdir('leji-offers-init-'), 'repo');
    const r = spawnSync(process.execPath, [cliEntry, 'init', '--dir', dir], {
       input: '\n'.repeat(10),
@@ -254,8 +254,10 @@ test("the numbered choice and leji init's own questions keep their defaults", as
    assert.equal(r.status, 0, r.stderr);
    assert.ok(r.stdout.includes('Map domain (business language, product semantics)? [Y/n]: '), r.stdout);
    assert.ok(r.stdout.includes('Map system (architecture, invariants)? [Y/n]: '), r.stdout);
+   assert.ok(r.stdout.includes('Map practice (conventions, proven patterns)? [Y/n]: '), r.stdout);
+   assert.ok(r.stdout.includes('Map governance (agent guardrails, operating rules)? [Y/n]: '), r.stdout);
    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'leji.json'), 'utf8'));
-   assert.deepEqual(Object.keys(manifest.categories), ['domain', 'system', 'decisions']);
+   assert.deepEqual(Object.keys(manifest.categories), ['domain', 'system', 'practice', 'governance', 'decisions']);
 });
 
 // The production line reader, in a child whose standard input has already ended: the
@@ -283,6 +285,29 @@ const dependency = await offerDependency({ root, report: detectEcosystem(root), 
 const launched = await handoffOffer({ rootPath: 'docs/' }, [claude], true, io, undefined, root);
 process.stdout.write('\\n' + JSON.stringify({ ran: dependency.ran, launched, runs, launches }) + '\\n');
 `;
+
+test('the real line reader ends an answer at LF alone, and trims it as String.trim does', () => {
+   for (const [input, answer] of [
+      ['\ufeffy\n', 'y'],
+      ['\u0085y\n', '\u0085y'],
+      ['\ry\n', 'y'],
+      ['\u2028y\n', 'y'],
+      ['n\u2029y\n', 'n\u2029y'],
+      ['y\r\nn\n', 'y'],
+      ['y', 'y'],
+   ]) {
+      const read = `const { defaultHandoffIo } = await import(process.env.LEJI_OFFERS_INIT);
+process.stderr.write(JSON.stringify(await defaultHandoffIo().readLine('Which?', 'skip')));`;
+      const r = spawnSync(process.execPath, ['--input-type=module', '-e', read], {
+         input,
+         env: { PATH: emptyPath, LEJI_OFFERS_INIT: distInit },
+         encoding: 'utf8',
+         timeout: CHILD_DEADLINE_MS,
+      });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(JSON.parse(r.stderr), answer, JSON.stringify(input));
+   }
+});
 
 test('the real line reader gives an offer no answer at the end of input, and the next offer too', () => {
    const r = spawnSync(process.execPath, ['--input-type=module', '-e', READER_CHILD], {

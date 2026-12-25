@@ -40,6 +40,7 @@ OUTSIDE = (
     "it resolves outside the repository; every write stays inside the repository root, "
     "so copy the exported folder to your host instead"
 )
+UNRESOLVED = "the output path cannot be resolved (permission or I/O error)"
 ROOT = (
     "--out must be a path inside the repository, and must not be the repository root, the "
     "context root, inside the context root, or a directory containing the context root"
@@ -157,6 +158,7 @@ def test_windows_out_command_reaches_the_directory_under_the_root(
             occupied("absolute, forward slashes", _forward(f"{f.Rv}\\occupied")),
             occupied("a namespace prefix on the resolved root", f"\\\\?\\{f.R}\\occupied"),
             occupied("relative, no drive", "occupied"),
+            occupied("relative, with a dot and a step back", ".\\hop\\..\\occupied"),
             occupied("absolute, through the resolved root", f"{f.R}\\occupied"),
             occupied(
                 "drive-relative, climbing out and back by the received root's name",
@@ -194,6 +196,34 @@ def test_windows_out_command_refuses_a_spelling_outside_the_root(
             Case("a namespace prefix on the received root", f"\\\\?\\{f.Rv}\\occupied", OUTSIDE),
         ],
     )
+
+
+@WINDOWS_ONLY
+def test_windows_out_command_refuses_a_name_ending_in_a_dot_or_a_space(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    f = _fixture(tmp_path)
+    # The folders stand, each an entry of its own that only a path taken as written opens.
+    folders = [f"\\\\?\\{f.R}\\{name}" for name in ("hop.", "hop ")]
+    for folder in folders:
+        os.mkdir(folder)
+    try:
+        site = str(f.R / "site")
+        cases = {
+            "at the end, a dot": "site.",
+            "at the end, a space": "site ",
+            "dropped by a step back, a dot": "hop./../site",
+            "dropped by a step back, a space": "hop /../site",
+            "backslashes": "hop.\\..\\site",
+            "absolute, through the received root": f"{f.Rv}\\hop.\\..\\site",
+            "absolute, through the resolved root": f"{f.R}\\hop.\\..\\site",
+            "rooted": f"{_rooted(f.Rv)}\\hop.\\..\\site",
+            "drive-relative, the root's drive": f"{f.X}hop.\\..\\site",
+        }
+        _check(f, capsys, [Case(name, op, UNRESOLVED, site) for name, op in cases.items()])
+    finally:
+        for folder in folders:
+            os.rmdir(folder)
 
 
 @WINDOWS_ONLY

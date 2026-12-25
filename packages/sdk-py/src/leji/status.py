@@ -6,7 +6,7 @@ import posixpath
 from dataclasses import dataclass, field
 
 from .diskname import name_key
-from .fsx import join_under_root, strip_slash, under_path, walk_tree
+from .fsx import join_under_root, private_paths, strip_slash, under_path, walk_tree
 from .indexgen import load_stored_index
 from .layer import resolve_category_assignments_with_skips
 from .manifest import (
@@ -78,14 +78,15 @@ def _is_chrome(manifest: Manifest, rel: str) -> bool:
 
 
 def _unindexed_in(root: str, manifest: Manifest, governed: set[str]) -> list[str]:
-    """Markdown under rootPath that no category index lists, given the governed set.
+    """Markdown under rootPath that no category index lists, given the governed set, with
+    what leads into leji's private folder left out.
     The one definition of "unindexed"; callers that already resolved the
     assignments pass them in rather than resolving the tree twice."""
     root_dir = strip_slash(manifest["rootPath"]) or "."
     return sorted(
         (
             rel
-            for rel in walk_tree(root, root_dir)
+            for rel in walk_tree(root, root_dir, private_paths(root))
             if rel not in governed and not _is_chrome(manifest, rel)
         ),
         key=name_key,

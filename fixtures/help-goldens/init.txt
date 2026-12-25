@@ -20,8 +20,10 @@ Details:
      (answer in text or with dropped files).
    - Refuses to overwrite an existing `leji.json`, `--dry-run` included. Also
      refuses when the git tree has uncommitted changes, which `--dry-run` is
-     exempt from because it writes nothing. Overwrites no existing file except
-     the generated index, which it regenerates.
+     exempt from because it writes nothing. The one change the scaffold makes to
+     an existing file is the line `.leji/`, added to `.gitignore`; where a
+     generated index already stands, the index is written under another name,
+     which `leji.json` then declares.
    - Reports the repository's dependency ecosystem (its package manager, from
      the manifest and lockfiles present) and how to declare the Leji CLI as a
      dev dependency there, so a clean install brings `leji`; on a real terminal
@@ -32,8 +34,10 @@ Details:
    - Also backs `npm create leji`.
 
 Options:
-   --dir <path>        Target directory (default: the current directory).
-   --yes, -y           Accept all defaults; run non-interactively.
+   --dir <path>        Target directory (default: the current directory); the
+                       owner's name and email come from git there.
+   --yes, -y           Accept the defaults; run non-interactively. An existing
+                       `docs/governance/` folder is not mapped.
    --mode <mode>       Working mode: solo (team of one; seeds identity +
                        writing-style starters) or team (default).
    --level <level>     Conformance level, core or indexed (default: core):

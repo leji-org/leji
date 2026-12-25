@@ -6,7 +6,17 @@ import { type DetectedHost, MCP_SERVER_NAME, hostSpec, mcpCommand, mcpJsonConfig
 import { type EcosystemReport, managerInstallArgv, runnerArgv } from '../lib/ecosystem.js';
 import { guardRoot, isFile, resolvedWithinRoot } from '../lib/fsx.js';
 import { GIT_NO_ANSWER, gitAnswer } from '../lib/git.js';
-import { type HandoffIo, type HookStatus, type PromptHost, ensureLocalHook, hookStatus, startHosts } from './init.js';
+import {
+   type HandoffIo,
+   type HookStatus,
+   PROBE_TIMEOUT_MS,
+   type PromptHost,
+   ensureLocalHook,
+   hookStatus,
+   noAnswerText,
+   queryRegistration,
+   startHosts,
+} from './init.js';
 
 /**
  * `leji start`'s preflight: what a person who just cloned an adopted repository has
@@ -29,7 +39,8 @@ export type CheckId = 'cli' | 'mcp' | 'mcp-shared' | 'hook';
  * What one check found. `ok` needs nothing; `missing` is personal (offered here, or
  * printed); `shared-gap` is the repository's own state, for a maintainer; `skipped`
  * means the check does not apply to this machine; `n/a` means it does not apply to
- * this host; `unresolved` means the run could not tell which host to answer for.
+ * this host; `unresolved` means the run could not tell: which host to answer for, or,
+ * with no fix, whether a host whose registration query did not answer has the server.
  */
 export type CheckStatus = 'ok' | 'missing' | 'shared-gap' | 'skipped' | 'n/a' | 'unresolved';
 
@@ -123,7 +134,8 @@ const START_TEXT = {
       /** The first line of that snippet: where the block goes, and at which scope. */
       manualPath: (config: string, scope: string): string => `${config} (${scope} scope)`,
       unresolved: (hosts: string[]): string => `pick one: ${hosts.join(', ')}`,
-      /** The unresolved row's fixes: `leji start` asks which on a terminal, and each
+      noAnswer: noAnswerText,
+      /** The pick-one row's fixes: `leji start` asks which on a terminal, and each
        * `doctor --agent` form answers for one host. `root` is the inspected root when it
        * is not the working directory: every line then names it, quoted for the shell, so
        * each works from where the reader stands. */
@@ -141,6 +153,7 @@ const START_TEXT = {
    },
    hook: {
       current: (target: string): string => `runs leji checks before each commit: ${target}`,
+      ownLines: (target: string): string => `runs leji checks from its own lines: ${target}`,
       absentPersonal: 'none yet (per clone)',
       absentShared: (target: string): string => `no leji block in ${target}`,
       foreign: (target: string): string => `not leji-managed; add the block to ${target}`,
@@ -176,9 +189,8 @@ export const START_TEXT_TABLE = START_TEXT;
 
 // --- the version probe ----------------------------------------------------
 
-/** How long a probe may take, and how much of its output is read. A probe that
- * exceeds either bound fails closed, exactly like one that never started. */
-const PROBE_TIMEOUT_MS = 10_000;
+/** How much of a probe's output is read. A probe that exceeds this bound or
+ * `PROBE_TIMEOUT_MS` fails closed, exactly like one that never started. */
 const PROBE_MAX_BYTES = 4096;
 
 /**
@@ -457,40 +469,55 @@ function sharedFileRegisters(root: string, rel: string): boolean {
    return isMap(doc) && isMap(doc.mcpServers) && Object.hasOwn(doc.mcpServers, MCP_SERVER_NAME);
 }
 
-/** Whether the server is registered for `host`: its own query exits 0, or, failing that,
- * its shared file at the repository root names the server. */
-function isRegistered(root: string, host: PromptHost, io: HandoffIo): boolean {
-   const spec = hostSpec(host.id);
-   if (spec?.mcpCheck !== undefined) {
-      const res = io.run(host.bin, spec.mcpCheck, root, { quiet: true });
-      if (!res.error && res.signal == null && res.status === 0) return true;
-   }
-   return spec?.mcpSharedFile !== undefined && sharedFileRegisters(root, spec.mcpSharedFile);
+/** What the hosts asked about their registration said, each list in launch order. A host
+ * can be in both: its query did not answer, and its shared file names the server. */
+interface Registrations {
+   registered: PromptHost[];
+   noAnswer: PromptHost[];
 }
 
-/** With no host selected and several launchable, the hosts this machine shows registered,
- * in launch order: the MCP rows answer for them instead of asking which. Empty in every
- * other case. It feeds the report only; nothing is offered or launched from it. */
-function registeredHosts(root: string, host: PromptHost | null, detected: DetectedHost[], io: HandoffIo): PromptHost[] {
-   if (host !== null) return [];
-   const launchable = startHosts(detected);
-   return launchable.length > 1 ? launchable.filter((h) => isRegistered(root, h, io)) : [];
-}
-
-function mcpCheck(
+/** Ask the selected host, or, with none selected and several launchable, each of those:
+ * the MCP rows then answer for the registered ones instead of asking which. No host is
+ * asked in any other case. A host is registered when its own query exits 0, or, failing
+ * that, when its shared file at the repository root names the server. It feeds the report
+ * only; nothing is offered or launched from it. */
+function askRegistrations(
    root: string,
    host: PromptHost | null,
    detected: DetectedHost[],
-   registered: PromptHost[],
    io: HandoffIo,
+): Registrations {
+   const launchable = startHosts(detected);
+   const asked = host !== null ? [host] : launchable.length > 1 ? launchable : [];
+   const out: Registrations = { registered: [], noAnswer: [] };
+   for (const h of asked) {
+      const answer = queryRegistration(h, root, io);
+      if (answer === 'no-answer') out.noAnswer.push(h);
+      const shared = hostSpec(h.id)?.mcpSharedFile;
+      if (answer === 'registered' || (shared !== undefined && sharedFileRegisters(root, shared))) {
+         out.registered.push(h);
+      }
+   }
+   return out;
+}
+
+function mcpCheck(
+   host: PromptHost | null,
+   detected: DetectedHost[],
+   { registered, noAnswer }: Registrations,
    fixRoot: string | null,
 ): Check {
+   // Every host that did not answer is named, whatever the row's status.
+   const silent = noAnswer.length > 0 ? START_TEXT.mcp.noAnswer(noAnswer) : null;
+   if (registered.length > 0) {
+      const detail = START_TEXT.mcp.registered(registered.map((h) => h.name).join(', '));
+      return check('mcp', 'ok', silent === null ? detail : `${detail}; ${silent}`, null);
+   }
+   // No fix: a registration command would tell a registered user to register again.
+   if (silent !== null) return check('mcp', 'unresolved', silent, null);
    if (host === null) {
       const launchable = startHosts(detected);
       if (launchable.length > 1) {
-         if (registered.length > 0) {
-            return check('mcp', 'ok', START_TEXT.mcp.registered(registered.map((h) => h.name).join(', ')), null);
-         }
          return check(
             'mcp',
             'unresolved',
@@ -519,7 +546,6 @@ function mcpCheck(
       }
       return check('mcp', 'skipped', START_TEXT.mcp.none, null);
    }
-   if (isRegistered(root, host, io)) return check('mcp', 'ok', START_TEXT.mcp.registered(host.name), null);
    const personal = personalMcpAdd(host.id);
    return check(
       'mcp',
@@ -567,7 +593,10 @@ function hookCheck(status: HookStatus, root: string): Check {
       const detail = gitAnswer(root) === 'no-repository' ? START_TEXT.hook.noGit : START_TEXT.hook.noAnswer;
       return check('hook', 'missing', detail, null);
    }
-   if (status.state === 'current') return check('hook', 'ok', START_TEXT.hook.current(status.path), null);
+   if (status.state === 'current') {
+      const detail = status.managed === 'none' ? START_TEXT.hook.ownLines : START_TEXT.hook.current;
+      return check('hook', 'ok', detail(status.path), null);
+   }
    // `leji ci --hooks` adds the block to a shell hook of the repository's own; a hook
    // it refuses to write (not a POSIX shell script) gets the block to paste instead,
    // so the row never names a command that would decline.
@@ -612,7 +641,7 @@ const READY_STATUSES: CheckStatus[] = ['ok', 'skipped', 'n/a'];
 
 /**
  * Run every check, in the fixed order, writing nothing. The only child processes are
- * the bounded version probe and the hosts' own registration queries (the selected
+ * the bounded version probe and the hosts' own bounded registration queries (the selected
  * host's, or each launchable host's when none was selected), all through the
  * injectable IO.
  */
@@ -625,11 +654,11 @@ export function runPreflight(opts: PreflightOptions): PreflightResult {
    // The version probe runs first and the registration queries after it, in that fixed
    // order; both MCP rows then read the one answer.
    const cli = cliCheck(root, opts.manifest, opts.report, opts.io);
-   const registered = registeredHosts(root, opts.host, opts.detected, opts.io);
+   const answers = askRegistrations(root, opts.host, opts.detected, opts.io);
    const checks: Check[] = [
       cli,
-      mcpCheck(root, opts.host, opts.detected, registered, opts.io, fixRoot),
-      mcpSharedCheck(root, opts.host, registered),
+      mcpCheck(opts.host, opts.detected, answers, fixRoot),
+      mcpSharedCheck(root, opts.host, answers.registered),
       hookCheck(hook, root),
    ];
    const ready = checks.every((c) => !READY_IDS.includes(c.id) || READY_STATUSES.includes(c.status));

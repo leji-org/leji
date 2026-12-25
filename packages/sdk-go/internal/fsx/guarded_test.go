@@ -3,6 +3,7 @@ package fsx
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -1001,6 +1002,70 @@ func TestARefusedWriteEstablishesNoDirectory(t *testing.T) {
 
 // --- the verified read ---------------------------------------------------------
 
+func TestGuardedWriteWithAnExpectedLocationRefusesATargetThatResolvesElsewhere(t *testing.T) {
+	root := repo(t)
+	at, file, other := filepath.Join(root, "entry.md"), filepath.Join(root, "file.md"), filepath.Join(root, "other.md")
+	mustWrite(t, file, "file\n")
+	mustWrite(t, other, "other\n")
+	if err := os.Symlink("file.md", at); err != nil {
+		t.Fatal(err)
+	}
+	read, err := VerifiedTargetRead(root, at, "")
+	if err != nil || read.Status != ReadRegular || !read.Linked {
+		t.Fatalf("the walk followed a link, got %+v (%v)", read, err)
+	}
+	plain, err := VerifiedTargetRead(root, file, "")
+	if err != nil || plain.Status != ReadRegular || plain.Linked || plain.Real != read.Real {
+		t.Fatalf("the same location through no link, got %+v (%v)", plain, err)
+	}
+
+	if verdict := writeGuarded(t, root, at, "", "new\n", WriteOptions{Location: read.Real}); !verdict.OK {
+		t.Fatalf("written where it was read, got %+v", verdict)
+	}
+	stays := listing(t, root)
+	for _, target := range []string{"other.md", filepath.Join("made", "none.md")} {
+		if err := os.Remove(at); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, at); err != nil {
+			t.Fatal(err)
+		}
+		verdict := writeGuarded(t, root, at, "", "x", WriteOptions{Location: read.Real})
+		if want := (layout.TargetVerdict{Unresolvable: true}); verdict != want {
+			t.Fatalf("%s: got %+v, want %+v", target, verdict, want)
+		}
+	}
+	for path, want := range map[string]string{file: "new\n", other: "other\n"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%s holds %q (%v), want %q", path, got, err, want)
+		}
+	}
+	if now := listing(t, root); !slices.Equal(now, stays) {
+		t.Fatalf("a folder was made for the refused write: %q", now)
+	}
+}
+
+func TestVerifiedTargetReadALinkedFolderIsALinkAndTheRootsOwnIsNot(t *testing.T) {
+	root := repo(t)
+	mustWrite(t, filepath.Join(root, "real", "a.md"), "a\n")
+	if err := os.Symlink("real", filepath.Join(root, "folder")); err != nil {
+		t.Fatal(err)
+	}
+	through, err := VerifiedTargetRead(root, filepath.Join(root, "folder", "a.md"), "")
+	if err != nil || through.Status != ReadRegular || !through.Linked {
+		t.Fatalf("a linked folder is a link, got %+v (%v)", through, err)
+	}
+	link := filepath.Join(t.TempDir(), "root")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	base := GuardRoot(link)
+	under, err := VerifiedTargetRead(base, filepath.Join(base, "real", "a.md"), "")
+	if err != nil || under.Status != ReadRegular || under.Linked {
+		t.Fatalf("the root's own link is not counted, got %+v (%v)", under, err)
+	}
+}
+
 func TestVerifiedTargetReadAbsentRegularDanglingSocketDirectory(t *testing.T) {
 	root := repo(t)
 	target := filepath.Join(root, "leji-badge.svg")
@@ -1545,15 +1610,18 @@ func mustSymlinkText(t *testing.T, text, link string) {
 }
 
 // mustLinkAsWritten makes a symbolic link at link that stores text as written. On POSIX
-// the plain call does. On Windows the plain call folds an absolute target's `..`, and
-// stores a final device name as the device, so the text is handed over in its
-// extended-length form, which the system stores as given. The stored target is read
-// back and must be the text, a leading `\\?\` or `\??\` aside on both, its `..`
-// included.
+// the plain call does, and on Windows it does for a relative text: the stored target is
+// read back and must be the text exactly. On Windows the plain call folds an absolute
+// target's `..`, and stores a final device name as the device, so an absolute text is
+// handed over in its extended-length form, which the system stores as given. The stored
+// target is then the text, a leading `\\?\` or `\??\` aside on both, its `..` included.
 func mustLinkAsWritten(t *testing.T, text, link string) {
 	t.Helper()
-	if !windows {
+	if !windows || !filepath.IsAbs(text) {
 		mustSymlinkText(t, text, link)
+		if got, err := os.Readlink(link); err != nil || got != text {
+			t.Fatalf("%s: the stored target is the text as written: %q, %v, want %q", link, got, err, text)
+		}
 		return
 	}
 	bare := func(p string) string {
@@ -1690,10 +1758,10 @@ func TestContainmentWalkNothingOutsideTheRootIsNamedOrReached(t *testing.T) {
 		}
 	}
 	r.at(len(shapes) * 5)
-	if got := WalkMd(root, "docs/outdir"); len(got) != 0 {
+	if got := WalkMd(root, "docs/outdir", nil); len(got) != 0 {
 		t.Errorf("the declared-path walk lists nothing through outdir: %v", got)
 	}
-	if got := WalkMd(root, "docs/probedir"); len(got) != 0 {
+	if got := WalkMd(root, "docs/probedir", nil); len(got) != 0 {
 		t.Errorf("the declared-path walk lists nothing through probedir: %v", got)
 	}
 	r.quiet()
@@ -2098,11 +2166,11 @@ func TestContainmentWalkTheDirectoryWalksClassifyBeforeFollowing(t *testing.T) {
 	mustSymlinkText(t, "inner", filepath.Join(docs, "alias"))
 	r := record(t, root)
 	r.at(0)
-	outdir := WalkMd(root, "docs/outdir")
+	outdir := WalkMd(root, "docs/outdir", nil)
 	r.at(1)
-	tree := WalkMd(root, "docs/tree")
+	tree := WalkMd(root, "docs/tree", nil)
 	r.at(2)
-	alias := WalkMd(root, "docs/alias")
+	alias := WalkMd(root, "docs/alias", nil)
 	r.quiet()
 	if len(outdir) != 0 {
 		t.Errorf("a declared path linked to an outside directory: %v", outdir)
@@ -2389,7 +2457,7 @@ func TestContainmentWalkWindowsJunctionsAreLinks(t *testing.T) {
 	if got := writeOf(t, root, through, "x"); got != outsideVerdict {
 		t.Errorf("the write out and back: %+v", got)
 	}
-	if got := WalkMd(root, "docs/probe"); len(got) != 0 {
+	if got := WalkMd(root, "docs/probe", nil); len(got) != 0 {
 		t.Errorf("the declared-path walk lists nothing through it: %v", got)
 	}
 	if ResolvedWithinRoot(root, filepath.Join(root, "docs", "out")) {
@@ -2408,7 +2476,7 @@ func TestContainmentWalkWindowsJunctionsAreLinks(t *testing.T) {
 		t.Errorf("the write through a contained junction: %+v", got)
 	}
 	wantContent(t, filepath.Join(root, "sub", "new.md"), "n", "the write lands at its target")
-	if got := WalkMd(root, "j"); !slices.Equal(got, []string{"j/a.md", "j/new.md"}) {
+	if got := WalkMd(root, "j", nil); !slices.Equal(got, []string{"j/a.md", "j/new.md"}) {
 		t.Errorf("the declared junction yields its files as declared: %v", got)
 	}
 	// A root reached through a junction, or below one, resolves to where it leads.
@@ -3073,7 +3141,7 @@ func TestAnAbsoluteTargetSpelledUnderTheResolvedRootEntersUnderARootTypedInAnoth
 	if !ResolvedWithinRoot(typed, filepath.Join(typed, "docs", "probe.md")) {
 		t.Error("the within-root primitive: inside")
 	}
-	if got := WalkMd(typed, "docs/probe.md"); !slices.Equal(got, []string{"docs/probe.md"}) {
+	if got := WalkMd(typed, "docs/probe.md", nil); !slices.Equal(got, []string{"docs/probe.md"}) {
 		t.Errorf("the declared-path walk lists the file: %q", got)
 	}
 }
@@ -3310,6 +3378,82 @@ func TestGuardedClearRemovesASymbolicLinkBelowTheTargetAsItself(t *testing.T) {
 		t.Errorf("the target is gone: %v", err)
 	}
 	assertSentinel(t, away, "the links")
+}
+
+// unread is an entry whose numbers cannot be read, as os.Lstat gives one on Windows for an
+// entry it cannot open: os.SameFile answers false for it, itself included.
+type unread struct{ os.FileInfo }
+
+func TestGuardedClearATargetThatIsNotTheLocationAndTheEntryJudgedIsNotCleared(t *testing.T) {
+	root := repo(t)
+	docs, out, link := filepath.Join(root, "docs"), filepath.Join(root, "out"), filepath.Join(root, "link")
+	for _, dir := range []string{docs, out} {
+		mustWrite(t, filepath.Join(dir, "kept.txt"), "kept\n")
+	}
+	mustSymlink(t, "docs", link)
+	stands := func(dir string) bool {
+		_, err := os.Lstat(filepath.Join(dir, "kept.txt"))
+		return err == nil
+	}
+	at := func(location string) JudgedTarget {
+		t.Helper()
+		entry, err := StandingEntry(location)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return JudgedTarget{location, entry}
+	}
+	clearJudged := func(what, target string, judged JudgedTarget, want layout.TargetVerdict) {
+		t.Helper()
+		if got, err := RmGuarded(root, target, "", judged); err != nil || got != want {
+			t.Errorf("%s: %+v, %v", what, got, err)
+		}
+	}
+	own := at(out)
+	for _, row := range []struct {
+		what, target string
+		judged       JudgedTarget
+	}{
+		{"a link to another location", link, own},
+		{"another location", docs, own},
+		{"another location with the entry judged", out, JudgedTarget{docs, own.Entry}},
+		{"another entry", out, JudgedTarget{out, at(docs).Entry}},
+		{"an entry where there was none", out, JudgedTarget{out, nil}},
+	} {
+		clearJudged(row.what, row.target, row.judged, unresolvableVerdict)
+		if !stands(docs) || !stands(out) {
+			t.Fatalf("%s: both stand", row.what)
+		}
+	}
+	// A lookup of the entry that fails, or gives no number, leaves what stands there unread.
+	real := lstat
+	defer func() { lstat = real }()
+	for _, failure := range []error{errors.New("planted"), nil} {
+		lstat = func(p string) (os.FileInfo, error) {
+			info, err := real(p)
+			if p != out || err != nil {
+				return info, err
+			}
+			return unread{info}, failure
+		}
+		if _, err := StandingEntry(out); err == nil {
+			t.Error("the lookup says so")
+		}
+		if asJudged(own, out) {
+			t.Error("what cannot be read is not what was judged")
+		}
+	}
+	lstat = real
+	clearJudged("the location and the entry judged", out, own, okVerdict)
+	if stands(out) {
+		t.Error("it is cleared")
+	}
+	clearJudged("an entry gone since", out, own, okVerdict)
+	clearJudged("nothing, then and now", out, at(out), okVerdict)
+	clearJudged("reached through a link", link, at(docs), okVerdict)
+	if stands(docs) {
+		t.Error("and it is cleared there")
+	}
 }
 
 func TestGuardedClearRemovesAJunctionBelowTheTargetAsItself(t *testing.T) {
@@ -3787,6 +3931,287 @@ func TestConfirmingANameElsewhereThanLinuxTheLocationFormOpensNothingAndListsEac
 	}
 	wantNames(t, seen, []string{"lstat ", "lstat /docs", "lstat /docs/sub", "lstat /docs/sub/Note.md",
 		"readDir ", "readDir /docs", "readDir /docs/sub"}, "each name walked, each directory listed")
+}
+
+// --- spelling a name its directory does not hold exactly ----------------------------
+//
+// A name whose directory holds only an entry equal to it ignoring letter case is spelled
+// as the one entry the walk reached, and is unsettled when that cannot be told. The
+// listing and the lookups are stood in for: each row says what the directory lists and
+// which file behind it each name reads as, so no row depends on how the disk reads names.
+// Mirrors the reference's `spelling a name:` tests.
+
+// lists is what a directory lists, in order: each name, and what it reads as, a file made
+// for the row or an error its lookup fails with.
+type (
+	lists []reads
+	reads struct {
+		name   string
+		behind any
+	}
+)
+
+// listed is an entry of a stood-in listing; only its name is read.
+type listed struct {
+	os.DirEntry
+	name string
+}
+
+func (l listed) Name() string { return l.name }
+
+// standIns makes box list held, each lookup of a name there read what held puts behind
+// it, and NAME read the walked ones in turn, the last one from then on. lookups is the
+// names looked up.
+type standIns struct {
+	root, box, behind string
+	held              lists
+	walked            []any
+	turn              int
+	lookups           []string
+}
+
+func (s *standIns) set(walked []any, held lists) {
+	s.walked, s.held, s.turn, s.lookups = walked, held, 0, nil
+}
+
+// boxed is a root holding an empty directory box, and beside the root what names can read
+// as: two files, a second name of the first, two directories and a link.
+func boxed(t *testing.T) *standIns {
+	t.Helper()
+	root, behind := repo(t), outside(t)
+	s := &standIns{root: root, box: filepath.Join(root, "box"), behind: behind}
+	for _, dir := range []string{s.box, filepath.Join(behind, "dir"), filepath.Join(behind, "otherdir")} {
+		mustMkdir(t, dir)
+	}
+	mustWrite(t, filepath.Join(behind, "file"), "file")
+	mustWrite(t, filepath.Join(behind, "another"), "another")
+	if err := os.Link(filepath.Join(behind, "file"), filepath.Join(behind, "second")); err != nil {
+		t.Fatal(err)
+	}
+	mustSymlink(t, "dir", filepath.Join(behind, "link"))
+	origLstat, origReadDir := lstat, readDir
+	t.Cleanup(func() { lstat, readDir = origLstat, origReadDir })
+	lstat = func(p string) (os.FileInfo, error) {
+		var at any
+		if name := filepath.Base(p); filepath.Dir(p) != s.box {
+			return origLstat(p)
+		} else if name == "NAME" {
+			at = s.walked[min(s.turn, len(s.walked)-1)]
+			s.turn++
+		} else if i := slices.IndexFunc(s.held, func(e reads) bool { return e.name == name }); i >= 0 {
+			at = s.held[i].behind
+		}
+		switch at := at.(type) {
+		case string:
+			s.lookups = append(s.lookups, filepath.Base(p))
+			return origLstat(filepath.Join(behind, at))
+		case syscall.Errno:
+			s.lookups = append(s.lookups, filepath.Base(p))
+			return nil, &os.PathError{Op: "lstat", Path: p, Err: at}
+		}
+		return origLstat(p)
+	}
+	readDir = func(p string) ([]os.DirEntry, error) {
+		if p != s.box {
+			return origReadDir(p)
+		}
+		entries := []os.DirEntry{}
+		for _, e := range s.held {
+			entries = append(entries, listed{name: e.name})
+		}
+		return entries, nil
+	}
+	return s
+}
+
+func TestSpellingANameTheOneEntryTheWalkReachedIsTakenAndAnythingElseIsUnsettled(t *testing.T) {
+	if windows {
+		t.Skip("POSIX only")
+	}
+	s := boxed(t)
+	target := filepath.Join(s.box, "NAME")
+	for _, c := range []struct {
+		what   string
+		walked []any
+		held   lists
+		want   string
+	}{
+		{"one entry, its file named elsewhere too", []any{"file"}, lists{{"name", "file"}}, "name"},
+		{"after another equal one", []any{"file"}, lists{{"Name", "another"}, {"name", "file"}}, "name"},
+		{"a directory beside a link", []any{"dir"}, lists{{"Name", "link"}, {"name", "dir"}}, "name"},
+		{"an entry gone since the listing", []any{"file"}, lists{{"left", syscall.ENOENT}, {"name", "file"}}, "name"},
+		{"a link", []any{"dir"}, lists{{"name", "link"}}, ""},
+		{"another directory", []any{"dir"}, lists{{"name", "otherdir"}}, ""},
+		{"reached under other letters", []any{"dir"}, lists{{"name", "otherdir"}, {"other", "dir"}}, ""},
+		{"a link beside other letters", []any{"dir"}, lists{{"name", "link"}, {"other", "dir"}}, ""},
+		{"two names of one file", []any{"file"}, lists{{"name", "file"}, {"other", "second"}}, ""},
+		{"two equal names of one file", []any{"file"}, lists{{"Name", "file"}, {"name", "second"}}, ""},
+		{"two that read as one directory", []any{"dir"}, lists{{"name", "dir"}, {"other", "dir"}}, ""},
+		{"an entry whose lookup fails", []any{"file"}, lists{{"name", "file"}, {"other", syscall.EIO}}, ""},
+		{"the name failing after the walk", []any{"file", syscall.EIO}, lists{{"name", "file"}}, ""},
+		{"the name gone after the walk", []any{"file", syscall.ENOENT}, lists{{"name", "file"}}, ""},
+		{"a link put at the name after the walk", []any{"dir", "link"}, lists{{"name", "link"}}, ""},
+	} {
+		want := ""
+		if c.want != "" {
+			want = filepath.Join(s.box, c.want)
+		}
+		s.set(c.walked, c.held)
+		if got := locate(s.root, target); got != want {
+			t.Errorf("%s: %q, want %q", c.what, got, want)
+		}
+		if c.want != "" {
+			continue
+		}
+		s.set(c.walked, c.held)
+		if got := writeOf(t, s.root, target, "x"); got != unresolvableVerdict {
+			t.Errorf("%s: the write: %+v", c.what, got)
+		}
+		s.set(c.walked, c.held)
+		if got := readOf(s.root, target); got != readUnverifiable {
+			t.Errorf("%s: the read: %+v", c.what, got)
+		}
+	}
+	mustBeEmpty(t, s.box, "nothing was written")
+
+	// A name held exactly, or with no entry equal to it, is taken with no lookup more.
+	for _, held := range []lists{{{"name", syscall.EIO}, {"NAME", "file"}}, {{"other", syscall.EIO}}} {
+		s.set([]any{"file"}, held)
+		if got := locate(s.root, target); got != target {
+			t.Errorf("as given, %v: %q", held, got)
+		}
+		wantNames(t, s.lookups, []string{"NAME"}, "as given: the names looked up")
+	}
+}
+
+// A root is spelled by every folder from the volume root down. Its entry may have any
+// letters: it is where the system goes. A root that is not resolved keeps the path as
+// typed, and nothing under it is located.
+func TestSpellingANameOfARootTheOneEntryReachedIsTakenAndAnythingElseIsUnresolved(t *testing.T) {
+	if windows {
+		t.Skip("POSIX only")
+	}
+	s := boxed(t)
+	typed := filepath.Join(s.box, "NAME")
+	origLinks, listing := evalSymlinks, readDir
+	t.Cleanup(func() { evalSymlinks = origLinks })
+	evalSymlinks = func(p string) (string, error) {
+		if p == typed {
+			return p, nil
+		}
+		return origLinks(p)
+	}
+	for _, c := range []struct {
+		what string
+		held lists
+		want string
+	}{
+		{"beside a link equal only in letters", lists{{"Name", "link"}, {"name", "dir"}}, "name"},
+		{"under other letters, a link", lists{{"name", "link"}, {"other", "dir"}}, "other"},
+		{"under other letters, a directory", lists{{"name", "otherdir"}, {"other", "dir"}}, "other"},
+		{"two that read as one directory", lists{{"name", "dir"}, {"other", "dir"}}, ""},
+		{"a link alone", lists{{"name", "link"}}, ""},
+		{"another directory alone", lists{{"name", "otherdir"}}, ""},
+		{"an entry whose lookup fails", lists{{"name", "dir"}, {"other", syscall.EIO}}, ""},
+		{"held exactly", lists{{"name", syscall.EIO}, {"NAME", "dir"}}, "NAME"},
+		{"no entry equal", lists{{"other", syscall.EIO}}, "NAME"},
+	} {
+		s.set([]any{"dir"}, c.held)
+		want := typed
+		if c.want != "" {
+			want = filepath.Join(s.box, c.want)
+		}
+		if got := GuardRoot(typed); got != want {
+			t.Errorf("%s: %q, want %q", c.what, got, want)
+		}
+		if asked := len(s.lookups) > 0; asked != (c.want != "NAME") {
+			t.Errorf("%s: the names looked up: %v", c.what, s.lookups)
+		}
+		s.set([]any{"dir"}, c.held)
+		if got := locate(typed, typed); (got != "") != (c.want != "") {
+			t.Errorf("%s: located at %q", c.what, got)
+		}
+		s.set([]any{"dir"}, c.held)
+		if c.want != "" && !ResolvedWithinRoot(typed, want) {
+			t.Errorf("%s: the root's own spelling is not judged inside", c.what)
+		}
+	}
+
+	s.set([]any{"dir"}, lists{{"name", "dir"}})
+	readDir = func(p string) ([]os.DirEntry, error) {
+		if p == s.box {
+			return nil, &os.PathError{Op: "open", Path: p, Err: syscall.EACCES}
+		}
+		return listing(p)
+	}
+	if got := GuardRoot(typed); got != typed {
+		t.Errorf("a parent that cannot be listed: %q", got)
+	}
+	if got := locate(typed, typed); got != "" {
+		t.Errorf("a parent that cannot be listed: located at %q", got)
+	}
+	wantNames(t, s.lookups, nil, "a parent that cannot be listed: the names looked up")
+}
+
+func TestSpellingANameOfARootInAnotherLetterCaseGivesTheStoredOne(t *testing.T) {
+	root := repo(t)
+	stored := filepath.Join(root, "Up", "Layer")
+	mustMkdir(t, stored)
+	if _, err := os.Lstat(filepath.Join(root, "uP")); err != nil {
+		t.Skip("needs a disk that ignores letter case")
+	}
+	held := GuardRoot(filepath.Join(root, "uP", "LAYER"))
+	if held != stored {
+		t.Errorf("%q, want %q", held, stored)
+	}
+	if got := writeOf(t, held, filepath.Join(held, "x.md"), "x"); got != okVerdict {
+		t.Errorf("a write under it: %+v", got)
+	}
+	if !Exists(filepath.Join(stored, "x.md")) {
+		t.Error("a write under it landed elsewhere")
+	}
+}
+
+func TestSpellingANameALinkOutOfTheRootEqualOnlyInLettersIsNeverWrittenOrReadThrough(t *testing.T) {
+	// docs leads to a directory stored in decomposed form through its composed spelling;
+	// the entry equal to that spelling ignoring letter case leads out of the root.
+	root, away := repo(t), sentinelDir(t)
+	mustMkdir(t, filepath.Join(root, "e\u0301"))
+	err := os.Symlink(away, filepath.Join(root, "\u00c9"))
+	info, lerr := os.Lstat(filepath.Join(root, "\u00e9"))
+	if err != nil || lerr != nil || !info.IsDir() {
+		t.Skip("needs a disk that tells letter case apart and Unicode forms alike")
+	}
+	mustSymlink(t, "\u00e9", filepath.Join(root, "docs"))
+	fresh := filepath.Join(root, "docs", "x.md")
+	if got := locate(root, fresh); got != "" {
+		t.Errorf("the location form: %q", got)
+	}
+	if got := writeOf(t, root, fresh, "x"); got != unresolvableVerdict {
+		t.Errorf("the plain write: %+v", got)
+	}
+	if got, err := WriteFileAtomicGuarded(root, fresh, "", []byte("x")); got != unresolvableVerdict || err != nil {
+		t.Errorf("the atomic write: %+v, %v", got, err)
+	}
+	if got := clearOf(t, root, filepath.Join(root, "docs")); got != unresolvableVerdict {
+		t.Errorf("the clear: %+v", got)
+	}
+	if got := readOf(root, filepath.Join(root, "docs", "sentinel.txt")); got != readUnverifiable {
+		t.Errorf("the verified read: %+v", got)
+	}
+	// As a root, the same path is the directory the system reaches.
+	real := filepath.Join(root, "e\u0301")
+	held := GuardRoot(filepath.Join(root, "docs"))
+	if held != real {
+		t.Errorf("the root: %q, want %q", held, real)
+	}
+	if got := writeOf(t, held, filepath.Join(held, "x.md"), "x"); got != okVerdict || !Exists(filepath.Join(real, "x.md")) {
+		t.Errorf("under the root: %+v", got)
+	}
+	if !ResolvedWithinRoot(filepath.Join(root, "docs"), filepath.Join(real, "x.md")) {
+		t.Error("the root's own spelling is not judged inside")
+	}
+	assertSentinel(t, away, "the link out of the root")
 }
 
 // BenchmarkLocationForm times one location-form resolution: through docs/ and

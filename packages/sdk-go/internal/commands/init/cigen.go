@@ -145,7 +145,7 @@ func githubSetup(job ciJob) []string {
 		}
 		return lines
 	default:
-		return []string{"      - uses: actions/setup-go@v7", "        with:", "          go-version: '1.24'"}
+		return []string{"      - uses: actions/setup-go@v7", "        with:", "          go-version: 'stable'"}
 	}
 }
 
@@ -182,7 +182,7 @@ func ciImage(runtime string) string {
 	case "python":
 		return "python:3.12"
 	default:
-		return "golang:1.24"
+		return "golang:1"
 	}
 }
 
@@ -420,6 +420,9 @@ var knownGenerated = map[string][]string{
 		"c875b8ed8744937546c3782b66b5c53791c9bbe9a3a29084cbb0ab5215bef50f", // node-fallback
 		"899b37940bb82da053beff7482c2c82823d3bb4f7d08fb44f780982e54783b28", // python-fallback
 		"39f4e23caaa4b8f3e3de513437bf591cca8c0403fdee2539c0d2bf2eed7a08be", // go-fallback
+		// 1.5.4: the variants whose bytes changed, in ciVariants() order.
+		"f562ad26e25773914ebdc1c333e0ee7d6a5b272f7f436e2c7efe12e537317065", // go-local
+		"7dafef6afae23b6dd7c28b438c736c94c4026d3516f587fa6f3c12782dd00f91", // go-fallback
 	},
 	// GitLab owns a marked block inside a shared file, never a whole file, so it
 	// recognizes its own output by the markers and registers no digests.
@@ -445,6 +448,9 @@ var knownGenerated = map[string][]string{
 		"3514fc7b3edaa77975399253115e387995523f45fcead919787bfc24514a3647", // pnpm-local
 		"aa295426fee81a4742ef91d8e280de5f28e76615b003720155ae468e935ae6fa", // yarn-local
 		"500d6445cf4c117d11177d8d16c548f08d384bfc43f00d8f1f2a0a7c92546c8b", // node-fallback
+		// 1.5.4: the variants whose bytes changed, in ciVariants() order.
+		"bfcff49425c3f3a7a96d69c4f92903e169ee6e1c0d4953b26a7434c0decc05a9", // go-local
+		"6d31c0e344f3b13f85b99430938d7e37dae3135d4e36b54640a9d192b7aea084", // go-fallback
 	},
 	"azure": {
 		"71fb19e18660e84ec4a2b9364ea6a9dea0ca7aff8bb52ede8d5c3f4d77c68669",

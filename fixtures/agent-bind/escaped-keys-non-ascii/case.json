@@ -1,0 +1,6 @@
+{
+  "note": "member names spelled with escapes, after text beyond ASCII",
+  "name": "reviewer",
+  "profile": "docs/agents/reviewer.md",
+  "outcome": "bound"
+}

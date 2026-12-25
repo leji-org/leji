@@ -204,7 +204,10 @@ test('cli init interactive prompts drive the bootstrap', async () => {
    assert.equal(manifest.name, 'acme-context');
    assert.equal(manifest.rootPath, 'context/');
    assert.equal(manifest.conformance.claimedLevel, 'indexed');
-   assert.deepEqual(Object.keys(manifest.categories), ['domain', 'decisions']);
+   assert.deepEqual(manifest.categories, {
+      domain: { indexes: ['context/context/product.md'] },
+      decisions: { indexes: ['context/context/decisions.md'] },
+   });
    assert.ok(fs.existsSync(path.join(dir, 'context', 'context-index.json')));
    const validate = await runCli(['validate', '--root', dir]);
    assert.equal(validate.code, 0, validate.stdout);
@@ -239,8 +242,8 @@ function tenQuestions(marker: string): RegExp {
          esc('): Primary owner (contact)') +
          '(?: \\([^\\n]*?\\))?' +
          esc(': Map domain (business language, product semantics)? [Y/n]: ') +
-         esc('Map system (architecture, invariants)? [Y/n]: Map practice (conventions, proven patterns)? [y/N]: ') +
-         esc('Map governance (agent guardrails, operating rules)? [y/N]: ') +
+         esc('Map system (architecture, invariants)? [Y/n]: Map practice (conventions, proven patterns)? [Y/n]: ') +
+         esc('Map governance (agent guardrails, operating rules)? [Y/n]: ') +
          esc(`Claim the indexed level (adds the machine changelog)? [${marker}]: `),
    );
 }
@@ -286,12 +289,23 @@ function coreReads(dir: string, root: string): string {
    return block[1];
 }
 
-/** Each category index names its directory plain: the index grammar has no quoted form. */
+/** The page and the folder of each category in team mode. */
+const TOPICS: Record<string, [page: string, folder: string]> = {
+   domain: ['product', 'product'],
+   system: ['engineering', 'engineering'],
+   practice: ['work', 'work'],
+   governance: ['guardrails', 'governance'],
+   decisions: ['decisions', 'decisions'],
+};
+
+/** Each topic page names its directory plain: the index grammar has no quoted form. */
 function assertPlainIndexLines(dir: string, root: string): void {
    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'leji.json'), 'utf8'));
    for (const [category, { indexes }] of Object.entries(manifest.categories as Record<string, { indexes: string[] }>)) {
+      const [page, folder] = TOPICS[category];
+      assert.deepEqual(indexes, [`${root}/context/${page}.md`]);
       const text = fs.readFileSync(path.join(dir, indexes[0]), 'utf8');
-      assert.ok(text.split('\n').includes(`- path: ${root}/${category}/`), text);
+      assert.ok(text.split('\n').includes(`- path: ${root}/${folder}/`), text);
    }
 }
 

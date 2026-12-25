@@ -13,6 +13,7 @@ import {
    resolveLocalCli,
 } from '../dist/lib/localcli.js';
 import { copyTree } from './helpers/copytree.ts';
+import { eachReadFails } from './helpers/diskfails.ts';
 
 // The hand-off decision and the launch that follows it, unit level: the resolver over
 // the committed `fixtures/handoff/` family with the installed state written here, and
@@ -436,6 +437,37 @@ test('resolve: a spec line read through a link out of the repository is refused'
    fs.rmSync(path.join(dir, 'leji.json'));
    fs.symlinkSync(path.join(outside, 'leji.json'), path.join(dir, 'leji.json'));
    assert.equal(resolveIn(dir).kind, 'none');
+});
+
+test("resolve: a leji.json that links into leji's private folder is not handed to the installed copy", () => {
+   const relink = (dir: string, target: string): void => {
+      fs.rmSync(path.join(dir, 'leji.json'), { force: true });
+      fs.symlinkSync(target, path.join(dir, 'leji.json'));
+   };
+   const dir = fs.realpathSync(seed('node-eligible'));
+   for (const rel of ['.leji/work/private.json', 'config/leji.json']) {
+      fs.mkdirSync(path.join(dir, path.dirname(rel)), { recursive: true });
+      fs.copyFileSync(path.join(dir, 'leji.json'), path.join(dir, rel));
+   }
+   relink(dir, 'config/leji.json');
+   assert.equal(resolveIn(dir).kind, 'handoff', 'an ordinary link');
+   fs.symlinkSync('.leji/work', path.join(dir, 'shared'));
+   for (const target of ['.leji/work/private.json', 'shared/private.json', '.leji/work/never.json']) {
+      relink(dir, target);
+      assert.equal(resolveIn(dir).kind, 'none', target);
+      // Nor where one read of the disk fails.
+      const answers = eachReadFails(() => resolveIn(dir).kind);
+      assert.ok(answers.length > 20 && !answers.includes('handoff'), `${target}: ${answers.join(' ')}`);
+   }
+   // An absolute target counts by the root's spelling, as the read that follows takes it.
+   const via = path.join(tmpdir(), 'via');
+   fs.symlinkSync(dir, via);
+   for (const spelled of [dir, via]) {
+      relink(dir, path.join(spelled, 'config', 'leji.json'));
+      assert.equal(resolveIn(via).kind, 'handoff', 'an ordinary absolute link');
+      relink(dir, path.join(spelled, '.leji', 'work', 'private.json'));
+      assert.equal(resolveIn(via).kind, 'none', 'a private absolute link');
+   }
 });
 
 test('resolve: a spec line past the read bound, or not a string, is refused', () => {

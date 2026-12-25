@@ -1,0 +1,72 @@
+{
+  "$schema": "https://leji.org/schemas/v1.0/context-index.schema.json",
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-12-22T01:47:01.186Z",
+  "generator": {
+    "name": "leji",
+    "version": "1.5.3"
+  },
+  "rootPath": "docs/",
+  "entries": [
+    {
+      "id": "adopt-leji",
+      "path": "docs/decisions/0001-adopt-leji.md",
+      "title": "Adopt the Leji context layer",
+      "category": "decisions",
+      "kind": "record",
+      "date": "2026-12-22",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:8c541293239b9f69"
+    },
+    {
+      "id": "glossary",
+      "path": "docs/domain/glossary.md",
+      "title": "Glossary",
+      "category": "domain",
+      "kind": "intent",
+      "summary": "What the core terms of this product mean, in our own words.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:5c31911baf1782cd"
+    },
+    {
+      "id": "identity",
+      "path": "docs/domain/identity.md",
+      "title": "Identity",
+      "category": "domain",
+      "kind": "intent",
+      "summary": "Who is behind this work, who it serves, and what may be claimed.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:dc9b30ab64ba13f2"
+    },
+    {
+      "id": "conventions",
+      "path": "docs/practice/conventions.md",
+      "title": "Conventions",
+      "category": "practice",
+      "kind": "intent",
+      "summary": "Conventions and patterns applied automatically.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:861fe45819f5e7e6"
+    },
+    {
+      "id": "writing-style",
+      "path": "docs/practice/writing-style.md",
+      "title": "Writing Style",
+      "category": "practice",
+      "kind": "intent",
+      "summary": "How writing should sound and read; conventions applied automatically.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:ee17bb1b97cbe87c"
+    },
+    {
+      "id": "invariants",
+      "path": "docs/system/invariants.md",
+      "title": "System Invariants",
+      "category": "system",
+      "kind": "intent",
+      "summary": "The constraints every change lives with.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:5f6b1f2fa5370ffd"
+    }
+  ]
+}

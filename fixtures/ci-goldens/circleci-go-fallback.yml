@@ -3,7 +3,7 @@ version: 2.1
 jobs:
   leji-validate:
     docker:
-      - image: golang:1.24
+      - image: golang:1
     steps:
       - checkout
       - run: go install github.com/leji-org/leji/packages/sdk-go/cmd/leji@latest

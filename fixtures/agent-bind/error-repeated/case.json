@@ -1,0 +1,7 @@
+{
+  "note": "agents twice, the name bound in neither",
+  "name": "reviewer",
+  "profile": "docs/agents/reviewer.md",
+  "outcome": "error",
+  "error": "leji.json: \"agents\" appears more than once; keep one and run leji agent again"
+}

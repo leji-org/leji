@@ -108,11 +108,11 @@ publish is irreversible.
 
 | Tag | Publishes |
 |---|---|
-| `packages/sdk/v1.5.3` | npm `@leji-org/leji` **and** JSR `@leji-org/leji` (one tag, two jobs) |
-| `packages/create-leji/v1.5.3` | npm `create-leji` |
-| `packages/sdk-py/v1.5.3` | PyPI `leji` |
-| `packages/sdk-go/v1.5.3` | Go module index + goreleaser binaries |
-| `packages/mcp/v1.5.3` | npm `@leji-org/mcp` |
+| `packages/sdk/v1.5.4` | npm `@leji-org/leji` **and** JSR `@leji-org/leji` (one tag, two jobs) |
+| `packages/create-leji/v1.5.4` | npm `create-leji` |
+| `packages/sdk-py/v1.5.4` | PyPI `leji` |
+| `packages/sdk-go/v1.5.4` | Go module index + goreleaser binaries |
+| `packages/mcp/v1.5.4` | npm `@leji-org/mcp` |
 
 Cut all five at the same version once the pre-flight (above) is green. Tag the
 sdk first: `create-leji` and `@leji-org/mcp` both depend on
@@ -122,14 +122,14 @@ sdk's npm publish job to go green and confirm the version is live**
 
 ```
 # 1. The sdk tag; then WAIT for the npm publish to be green and live.
-git tag packages/sdk/v1.5.3          && git push origin packages/sdk/v1.5.3
-npm view @leji-org/leji version      # must print 1.5.3 before continuing
+git tag packages/sdk/v1.5.4          && git push origin packages/sdk/v1.5.4
+npm view @leji-org/leji version      # must print 1.5.4 before continuing
 
-# 2. Only after @leji-org/leji@1.5.3 is live on npm:
-git tag packages/sdk-py/v1.5.3       && git push origin packages/sdk-py/v1.5.3
-git tag packages/sdk-go/v1.5.3       && git push origin packages/sdk-go/v1.5.3
-git tag packages/create-leji/v1.5.3  && git push origin packages/create-leji/v1.5.3
-git tag packages/mcp/v1.5.3          && git push origin packages/mcp/v1.5.3
+# 2. Only after @leji-org/leji@1.5.4 is live on npm:
+git tag packages/sdk-py/v1.5.4       && git push origin packages/sdk-py/v1.5.4
+git tag packages/sdk-go/v1.5.4       && git push origin packages/sdk-go/v1.5.4
+git tag packages/create-leji/v1.5.4  && git push origin packages/create-leji/v1.5.4
+git tag packages/mcp/v1.5.4          && git push origin packages/mcp/v1.5.4
 ```
 
 ## Finalize: publish the Go binaries (required)
@@ -140,7 +140,7 @@ public until the separate `release-finalize` workflow publishes it. Skipping thi
 leaves the announcement pointing at a release nobody can download.
 
 After every publish job is green, run the `release-finalize` workflow manually and
-give it the Go tag as `release_tag` (e.g. `packages/sdk-go/v1.5.3`). It publishes
+give it the Go tag as `release_tag` (e.g. `packages/sdk-go/v1.5.4`). It publishes
 the draft release and enables Discussions. Confirm the release is no longer marked
 draft before announcing.
 
@@ -168,8 +168,8 @@ immutable, so inspect the wheel and sdist before tagging
 The Go module lives at `packages/sdk-go`, so its import path is
 `github.com/leji-org/leji/packages/sdk-go`. Go resolves versions of a module in
 a subdirectory **only** from tags that carry the module subpath prefix
-(`packages/sdk-go/v1.5.3`); a plain `v1.5.3` will **not** make
-`go install github.com/leji-org/leji/packages/sdk-go/cmd/leji@v1.5.3` resolve.
+(`packages/sdk-go/v1.5.4`); a plain `v1.5.4` will **not** make
+`go install github.com/leji-org/leji/packages/sdk-go/cmd/leji@v1.5.4` resolve.
 There is no upload step: pkg.go.dev indexes the tag on first request.
 
 ## One-time setup (before the first tag)

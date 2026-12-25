@@ -44,34 +44,54 @@ func ReadReviewAfter(fm map[string]any) ReviewAfter {
 	return ReviewAfter{Declared: true}
 }
 
-// ProfileFileMatcher reports whether a path in the context layer names a file of the
-// profile set, the files the profile checks read: equal to a member's path after
-// normalizeEntryPath's fold, or one file with it by os.SameFile, following links. One
-// file can reach the category scan under a spelling the fold does not reach (another
-// letter case or Unicode normalization, a link), and the file system that opened both
-// paths is what says they are one file. A path whose identity cannot be read has none.
-func ProfileFileMatcher(root string, m *manifest.Manifest) func(relPath string) bool {
-	paths := map[string]bool{}
-	var members []os.FileInfo
-	for _, p := range ScanProfileSet(root, m) {
-		paths[normalizeEntryPath(p.RelPath)] = true
-		if info, err := os.Stat(filepath.Join(root, p.RelPath)); err == nil {
-			members = append(members, info)
-		}
+// FileSet is a set of files in the context layer. A path names a file of the set when it
+// equals a member's path after normalizeEntryPath's fold, or is one file with it by
+// os.SameFile, following links. One file can reach two scans under spellings the fold
+// does not reach (another letter case or Unicode normalization, a link), and the file
+// system that opened both paths is what says they are one file. A path whose identity
+// cannot be read has none.
+type FileSet struct {
+	root    string
+	paths   map[string]bool
+	members []os.FileInfo
+}
+
+// NewFileSet is an empty set of files below root.
+func NewFileSet(root string) *FileSet {
+	return &FileSet{root: root, paths: map[string]bool{}}
+}
+
+// Add puts the file a path names in the set.
+func (s *FileSet) Add(relPath string) {
+	s.paths[normalizeEntryPath(relPath)] = true
+	if info, err := os.Stat(filepath.Join(s.root, relPath)); err == nil {
+		s.members = append(s.members, info)
 	}
-	return func(relPath string) bool {
-		if paths[normalizeEntryPath(relPath)] {
-			return true
-		}
-		info, err := os.Stat(filepath.Join(root, relPath))
-		if err != nil {
-			return false
-		}
-		for _, member := range members {
-			if os.SameFile(info, member) {
-				return true
-			}
-		}
+}
+
+// Has reports whether a path names a file of the set.
+func (s *FileSet) Has(relPath string) bool {
+	if s.paths[normalizeEntryPath(relPath)] {
+		return true
+	}
+	info, err := os.Stat(filepath.Join(s.root, relPath))
+	if err != nil {
 		return false
 	}
+	for _, member := range s.members {
+		if os.SameFile(info, member) {
+			return true
+		}
+	}
+	return false
+}
+
+// ProfileFileMatcher reports whether a path in the context layer names a file of the
+// profile set, the files the profile checks read.
+func ProfileFileMatcher(root string, m *manifest.Manifest) func(relPath string) bool {
+	files := NewFileSet(root)
+	for _, p := range ScanProfileSet(root, m) {
+		files.Add(p.RelPath)
+	}
+	return files.Has
 }

@@ -1,0 +1,6 @@
+{
+  "note": "CRLF line endings and no agents member: the block itself is written with LF",
+  "name": "reviewer",
+  "profile": "docs/agents/reviewer.md",
+  "outcome": "bound"
+}

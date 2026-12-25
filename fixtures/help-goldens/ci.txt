@@ -37,9 +37,10 @@ Details:
      rather than a dead `.git/hooks` file. A pre-commit that already exists
      inside the repository keeps its own lines: the two gates go into one marked
      block, replaced in place on a re-run, and removing the block is the
-     opt-out. The block goes after the hook's `#!` line and before its own
-     lines, so a failing gate stops the commit and the hook's own lines still
-     decide the rest; in a husky hook it goes at the end.
+     opt-out. One that already runs both checks from its own lines gets no
+     block. The block goes after the hook's `#!` line and before its own lines,
+     so a failing gate stops the commit and the hook's own lines still decide
+     the rest; in a husky hook it goes at the end.
    - Outside husky, an existing pre-commit gets the block only when it is a
      POSIX shell script: its `#!` line names `sh`, `bash`, `dash`, `ksh` or
      `zsh`, directly or through `env` with nothing before the shell but `-i`,
@@ -54,6 +55,26 @@ Details:
      before `snippet`: the name the `#!` line runs; `env` and every word after
      it, when `env` carries another option or names nothing; or an empty string
      for a binary file.
+   - A pre-commit inside the repository that already runs both checks from its
+     own lines is left as it is, and `leji doctor` and `leji start` read it as
+     ready. The rule compares the text as written, single spaces and the spaces
+     around `&&` and before `||` included, and reads no shell syntax. A check is
+     `leji`, or a runner Leji writes (`npx --no-install @leji-org/leji`, `pnpm
+     exec leji`, `yarn leji`, `bun run leji`, `uv run leji`, `poetry run leji`,
+     `pdm run leji`, `pipenv run leji`, `go tool leji`), plain or quoted as the
+     block quotes it, then `validate` or `index --check`. It counts alone on its
+     line, or joined to another check by `&&`, and `||` with any text may follow
+     the last one; a line that continues the one before it does not count. A
+     hook with any other form gets the block, and so does one that holds `<<` or
+     a carriage return, or that Git cannot run as it stands: the file Git runs,
+     the hook itself or husky's `.husky/_/pre-commit` in front of it, is missing
+     or lacks its owner's execute bit. The rule does not follow control flow:
+     checks after an early `exit` count, and so do the same lines inside a
+     quoted text of several lines. Where the repository has a script of its own
+     named `leji`, `yarn leji`, `bun run leji`, `poetry run leji`, `pdm run
+     leji` and `pipenv run leji` start that script, as they do in the block.
+     With `--json`, the result carries `action` `unchanged`, `managed` `none`
+     and `reason` `runs-checks`.
    - Local-first, through the package manager this repository actually uses:
      `leji ci` detects it from the manifest and lockfiles present, and when the
      repository DECLARES the Leji CLI and carries that manager's lock evidence
@@ -77,7 +98,8 @@ Options:
    --hooks             Write a managed local pre-commit running validate + index
                        --check; core.hooksPath is detected, and a shell
                        pre-commit that already exists inside the repository gets
-                       one marked block, its own lines untouched.
+                       one marked block, its own lines untouched, unless it
+                       already runs both checks.
    --provider <name>   CI provider: github (default when no remote is
                        recognizable), gitlab, circleci, or azure. Without this
                        flag the provider is inferred from the origin remote.

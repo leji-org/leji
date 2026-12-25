@@ -28,12 +28,15 @@ from .ecosystem import EcosystemReport, _reject_non_finite, manager_install_argv
 from .fsx import guard_root, resolved_within_root, rooted
 from .gitutil import GIT_NO_ANSWER, git_answer
 from .init_cmd import (
+    PROBE_TIMEOUT_MS,
     HandoffIO,
     HookReport,
     RunOptions,
     StartHost,
     ensure_local_hook,
     hook_status,
+    no_answer_text,
+    query_registration,
     start_hosts,
 )
 from .manifest import Manifest
@@ -50,8 +53,9 @@ class Check:
     """What one check found. "ok" needs nothing; "missing" is personal (offered here,
     or printed); "shared-gap" is the repository's own state, for a maintainer;
     "skipped" means the check does not apply to this machine; "n/a" means it does not
-    apply to this host; "unresolved" means the run could not tell which host to answer
-    for."""
+    apply to this host; "unresolved" means the run could not tell: which host to answer
+    for, or, with no fix, whether a host whose registration query did not answer has the
+    server."""
 
     id: str
     status: str
@@ -182,7 +186,7 @@ def _shell_quote(s: str) -> str:
 
 
 def _text_mcp_pick(ids: list[str], root: str | None) -> list[str]:
-    """The unresolved row's fixes: `leji start` asks which on a terminal, and each
+    """The pick-one row's fixes: `leji start` asks which on a terminal, and each
     `doctor --agent` form answers for one host. ``root`` is the inspected root when it
     is not the working directory: every line then names it, quoted for the shell, so
     each works from where the reader stands."""
@@ -221,9 +225,8 @@ def _text_summary_both(fixes: str, team: int) -> str:
 
 # --- the version probe ----------------------------------------------------
 
-# How long a probe may take, and how much of its output is read. A probe that exceeds
-# either bound fails closed, exactly like one that never started.
-PROBE_TIMEOUT_MS = 10000
+# How much of a probe's output is read. A probe that exceeds this bound or
+# PROBE_TIMEOUT_MS fails closed, exactly like one that never started.
 PROBE_MAX_BYTES = 4096
 
 # The one path a probe may execute directly: the bin shim a Node package manager
@@ -505,45 +508,54 @@ def _shared_file_registers(root: str, rel: str) -> bool:
     return isinstance(servers, dict) and MCP_SERVER_NAME in servers
 
 
-def _is_registered(root: str, host: StartHost, io: HandoffIO) -> bool:
-    """Whether the server is registered for ``host``: its own query exits 0, or, failing
-    that, its shared file at the repository root names the server."""
-    spec = spec_by_id(host.id)
-    if spec is not None and spec.mcp_check and io.run is not None:
-        res = io.run(host.bin, spec.mcp_check, root, RunOptions(quiet=True))
-        if res.started and res.error is None:
-            return True
-    shared = spec.mcp_shared_file if spec is not None else None
-    return shared is not None and _shared_file_registers(root, shared)
+@dataclass(frozen=True)
+class _Registrations:
+    """What the hosts asked about their registration said, each list in launch order. A
+    host can be in both: its query did not answer, and its shared file names the server."""
+
+    registered: list[StartHost]
+    no_answer: list[StartHost]
 
 
-def _registered_hosts(
+def _ask_registrations(
     root: str, host: StartHost | None, detected: list[DetectedHost], io: HandoffIO
-) -> list[StartHost]:
-    """With no host selected and several launchable, the hosts this machine shows
-    registered, in launch order: the MCP rows answer for them instead of asking which.
-    Empty in every other case. It feeds the report only; nothing is offered or launched
-    from it."""
-    if host is not None:
-        return []
+) -> _Registrations:
+    """Ask the selected host, or, with none selected and several launchable, each of
+    those: the MCP rows then answer for the registered ones instead of asking which. No
+    host is asked in any other case. A host is registered when its own query exits 0, or,
+    failing that, when its shared file at the repository root names the server. It feeds
+    the report only; nothing is offered or launched from it."""
     launchable = start_hosts(detected)
-    return [h for h in launchable if _is_registered(root, h, io)] if len(launchable) > 1 else []
+    asked = [host] if host is not None else launchable if len(launchable) > 1 else []
+    out = _Registrations(registered=[], no_answer=[])
+    for h in asked:
+        answer = query_registration(h, root, io)
+        if answer == "no-answer":
+            out.no_answer.append(h)
+        spec = spec_by_id(h.id)
+        shared = spec.mcp_shared_file if spec is not None else None
+        if answer == "registered" or (shared is not None and _shared_file_registers(root, shared)):
+            out.registered.append(h)
+    return out
 
 
 def _mcp_check(
-    root: str,
     host: StartHost | None,
     detected: list[DetectedHost],
-    registered: list[StartHost],
-    io: HandoffIO,
+    answers: _Registrations,
     fix_root: str | None,
 ) -> Check:
+    # Every host that did not answer is named, whatever the row's status.
+    silent = no_answer_text(answers.no_answer) if answers.no_answer else None
+    if answers.registered:
+        detail = f"registered for {', '.join(h.name for h in answers.registered)}"
+        return Check(CHECK_MCP, "ok", f"{detail}; {silent}" if silent else detail, None)
+    # No fix: a registration command would tell a registered user to register again.
+    if silent is not None:
+        return Check(CHECK_MCP, "unresolved", silent, None)
     if host is None:
         launchable = start_hosts(detected)
         if len(launchable) > 1:
-            if registered:
-                names = ", ".join(h.name for h in registered)
-                return Check(CHECK_MCP, "ok", f"registered for {names}", None)
             return Check(
                 CHECK_MCP,
                 "unresolved",
@@ -568,8 +580,6 @@ def _mcp_check(
             )
         return Check(CHECK_MCP, "skipped", _TEXT_MCP_NONE, None)
 
-    if _is_registered(root, host, io):
-        return Check(CHECK_MCP, "ok", f"registered for {host.name}", None)
     personal = _personal_mcp_add(host.id)
     fix = [f"{personal[0]} {_argv_line(personal[1])}"] if personal else None
     return Check(CHECK_MCP, "missing", f"not registered for {host.name}", fix)
@@ -624,12 +634,8 @@ def _hook_check(status: HookReport, root: str) -> Check:
         detail = _TEXT_HOOK_NO_GIT if no_repository else _TEXT_HOOK_NO_ANSWER
         return Check(CHECK_HOOK, "missing", detail, None)
     if status.state == "current":
-        return Check(
-            CHECK_HOOK,
-            "ok",
-            f"runs leji checks before each commit: {status.path}",
-            None,
-        )
+        when = "from its own lines" if status.managed == "none" else "before each commit"
+        return Check(CHECK_HOOK, "ok", f"runs leji checks {when}: {status.path}", None)
     # `leji ci --hooks` adds the block to a shell hook of the repository's own; a hook it
     # refuses to write (not a POSIX shell script) gets the block to paste instead, so
     # the row never names a command that would decline.
@@ -701,8 +707,8 @@ def run_preflight(
     io: HandoffIO,
 ) -> PreflightResult:
     """Run every check, in the fixed order, writing nothing. The only child processes
-    are the bounded version probe and the hosts' own registration queries (the selected
-    host's, or each launchable host's when none was selected), all through the
+    are the bounded version probe and the hosts' own bounded registration queries (the
+    selected host's, or each launchable host's when none was selected), all through the
     injectable IO."""
     root_abs = os.path.abspath(root)
     # A printed command names the root as it was given, unless that root is the working
@@ -712,11 +718,11 @@ def run_preflight(
     # The version probe runs first and the registration queries after it, in that fixed
     # order; both MCP rows then read the one answer.
     cli = _cli_check(root_abs, manifest, report, io)
-    registered = _registered_hosts(root_abs, host, detected, io)
+    answers = _ask_registrations(root_abs, host, detected, io)
     checks = [
         cli,
-        _mcp_check(root_abs, host, detected, registered, io, fix_root),
-        _mcp_shared_check(root_abs, host, registered),
+        _mcp_check(host, detected, answers, fix_root),
+        _mcp_shared_check(root_abs, host, answers.registered),
         _hook_check(hook, root_abs),
     ]
     ready = all(c.status in _READY_STATUSES for c in checks if c.id in _READY_IDS)

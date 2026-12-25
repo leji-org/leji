@@ -188,7 +188,7 @@ def _check_out(root_abs: str, out: str) -> _CheckedOut:
     if not _accepted_out_syntax(out):
         return _CheckedOut(error=f'{OUT_RULE} (got "{out}")')
     rel = _canonical_out(out)
-    abs_path = os.path.abspath(os.path.join(root_abs, *rel.split("/")))
+    abs_path = os.path.normpath(os.path.join(root_abs, *rel.split("/")))
     resolved = resolved_under_root(root_abs, abs_path)
     if resolved is None:
         if guarded_write(root_abs, abs_path, None, lambda _p: None).outside_root:

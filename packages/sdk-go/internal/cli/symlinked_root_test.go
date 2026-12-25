@@ -698,6 +698,9 @@ func cdThroughALink(t *testing.T, build func(t *testing.T, dir string, kernels b
 		"GIT_COMMITTER_EMAIL": "fixtures@leji.org",
 		"GIT_CONFIG_NOSYSTEM": "1",
 		"GIT_CONFIG_GLOBAL":   emptyConfig,
+		// The one host is a stub that answers at once, never one this machine has.
+		"PATH": startStubs(t, map[string]string{"claude": "exit 1"}),
+		"HOME": t.TempDir(),
 	} {
 		t.Setenv(k, v)
 	}

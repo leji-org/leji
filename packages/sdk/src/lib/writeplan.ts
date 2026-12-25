@@ -12,7 +12,7 @@ export type PlanStatus = 'create' | 'skip-exists' | 'wont-modify' | 'overwrite';
 /** A file Leji intends to write, with its content. */
 export interface PlannedWrite {
    rel: string;
-   content: string;
+   content: string | Buffer;
    /** What an overwrite of this file does, where the conversion note does not say it. */
    note?: string;
 }

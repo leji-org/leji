@@ -776,14 +776,24 @@ def tree_snapshot(directory: Path, prefix: str = "") -> list[str]:
     return out
 
 
-def verify_residue() -> set[str]:
-    """Staging directories left behind in the OS temp dir. Compared as a delta, since
-    the suite's other tests run against the same temp dir."""
-    return {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("leji-verify-")}
+def verify_residue(directory: Path) -> list[str]:
+    """Staging directories left behind in ``directory``."""
+    return [n for n in os.listdir(directory) if n.startswith("leji-verify-")]
+
+
+def own_temp(tmp_path: Path, monkeypatch) -> Path:
+    """Points ``tempfile`` at a directory of the test's own until the test ends, and
+    returns it. Other processes stage in the machine's temp dir at the same time, so a
+    residue check there would count their staging as this test's."""
+    own = tmp_path / "own-tmp"
+    own.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(own))
+    assert tempfile.gettempdir() == str(own), "the runtime's temp dir is the test's own"
+    return own
 
 
 def test_check_integrity_verifies_a_write_denied_host_tree_twice_without_touching_it(
-    tmp_path,
+    tmp_path, monkeypatch
 ) -> None:
     # `mounts status --check-integrity` staged its comparison tree inside the host's
     # own .leji/mounts/, so the read-only diagnostic wrote into the tree it was
@@ -792,12 +802,12 @@ def test_check_integrity_verifies_a_write_denied_host_tree_twice_without_touchin
     manifest = load_manifest(host).manifest
     assert manifest is not None
     hydrate_mounts(host, manifest)
+    own = own_temp(tmp_path, monkeypatch)
     restore = deny_writes(Path(host))
     try:
         assert write_denied(Path(host) / ".leji" / "mounts"), "the mounts dir is write-denied"
         assert write_denied(Path(host)), "the host root is write-denied"
         before = tree_snapshot(Path(host))
-        residue_before = verify_residue()
         # Twice: once proves it runs, twice proves the second run is not consuming
         # residue the first left behind.
         assert mount_status(host, manifest, check_integrity=True)[0]["verified"] is True
@@ -808,12 +818,12 @@ def test_check_integrity_verifies_a_write_denied_host_tree_twice_without_touchin
         assert loc["verified"] is True
         assert federation_enforcement(host, manifest, "available", None) == []
         assert tree_snapshot(Path(host)) == before, "verification wrote into the host tree"
-        assert verify_residue() - residue_before == set(), "staging outlived its verification"
+        assert verify_residue(own) == [], "staging outlived its verification"
     finally:
         restore()
 
 
-def test_two_verifications_at_once_in_one_process_do_not_collide(tmp_path) -> None:
+def test_two_verifications_at_once_in_one_process_do_not_collide(tmp_path, monkeypatch) -> None:
     """Two threads running rounds of verification of the host's only mount, every round
     entered through a two-thread rendezvous, with the lagging thread then held back to
     about half of its last round.
@@ -833,7 +843,7 @@ def test_two_verifications_at_once_in_one_process_do_not_collide(tmp_path) -> No
     mount = MountDecl(
         name=m["name"], source=m["source"], pin=m["pin"], tracking_ref=m.get("trackingRef")
     )
-    residue_before = verify_residue()
+    own = own_temp(tmp_path, monkeypatch)
     rounds = 8
     gate = threading.Barrier(2)
 
@@ -858,7 +868,7 @@ def test_two_verifications_at_once_in_one_process_do_not_collide(tmp_path) -> No
     # half-writing the tree the other is comparing, which surfaces as ENOENT,
     # ENOTEMPTY, or a false verdict on content nobody tampered with.
     assert both == [[True] * rounds, [True] * rounds]
-    assert verify_residue() - residue_before == set()
+    assert verify_residue(own) == []
 
 
 @contextmanager
@@ -880,14 +890,14 @@ def _mkdtemp_denied():
 
 
 def test_an_unusable_temp_directory_makes_verification_unverifiable_never_in_tree(
-    tmp_path,
+    tmp_path, monkeypatch
 ) -> None:
     host, _sibling, _pin = mounted_pair(tmp_path)
     manifest = load_manifest(host).manifest
     assert manifest is not None
     hydrate_mounts(host, manifest)
     before = tree_snapshot(Path(host))
-    residue_before = verify_residue()
+    own = own_temp(tmp_path, monkeypatch)
     with _mkdtemp_denied():
         # Unknown: no staging area is a missing prerequisite, exactly like no reachable
         # object store. It is never a pass, never a failure, and never a reason to fall
@@ -909,7 +919,7 @@ def test_an_unusable_temp_directory_makes_verification_unverifiable_never_in_tre
         assert "verification prerequisites unavailable" in findings[0].message
         assert "no writable temp dir" in findings[0].message
     assert tree_snapshot(Path(host)) == before, "verification fell back into the host tree"
-    assert verify_residue() - residue_before == set(), "nothing was staged"
+    assert verify_residue(own) == [], "nothing was staged"
 
 
 def test_a_reachable_store_without_the_pin_is_unverifiable_and_names_the_prerequisite(

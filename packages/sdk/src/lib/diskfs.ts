@@ -157,6 +157,7 @@ const fs: typeof NodeFs = process.platform === 'win32' ? nodeFs : build();
 // The types a module names through its `fs` import.
 declare namespace fs {
    type Stats = NodeFs.Stats;
+   type BigIntStats = NodeFs.BigIntStats;
    type Dirent<Name extends string | Buffer = string> = NodeFs.Dirent<Name>;
    type Dir = NodeFs.Dir;
 }

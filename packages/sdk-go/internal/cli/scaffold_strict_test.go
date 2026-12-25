@@ -6,8 +6,8 @@ package cli
 // their `<`: CommonMark then reads them as text, which the rendering lint accepts and a
 // viewer shows, and the placeholder pattern still matches them in the raw file.
 //
-// The scaffold reads the owner from `git config user.name` in the process's working
-// directory, so a machine with a git identity never sees the fallback owner. Each case
+// The scaffold reads the owner from `git config user.name` in the directory it sets
+// up, so a machine with a git identity never sees the fallback owner. Each case
 // sets the identity it needs through git's environment configuration. Mirrors
 // scaffold-strict.test.ts.
 
@@ -158,8 +158,8 @@ func TestScaffoldBootProfileEscapesEachPlaceholder(t *testing.T) {
 		if solo {
 			argv = append(argv, "--mode", "solo")
 			routes = []string{
-				"- identity, positioning, or public claims \u2192 `docs/domain/identity.md`",
-				"- writing or outward-facing communication \u2192 `docs/practice/writing-style.md`",
+				"- identity, positioning, or public claims \u2192 `docs/business/identity.md`",
+				"- writing or outward-facing communication \u2192 `docs/work/writing-style.md`",
 				routeStub,
 			}
 		}

@@ -1,0 +1,72 @@
+{
+  "$schema": "https://leji.org/schemas/v1.0/context-index.schema.json",
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-12-22T01:47:01.949Z",
+  "generator": {
+    "name": "leji",
+    "version": "1.5.3"
+  },
+  "rootPath": "docs/",
+  "entries": [
+    {
+      "id": "adopt-leji",
+      "path": "docs/decisions/0001-adopt-leji.md",
+      "title": "Adopt the Leji context layer",
+      "category": "decisions",
+      "kind": "record",
+      "date": "2026-12-22",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:8c541293239b9f69"
+    },
+    {
+      "id": "adopt-existing-agent-context",
+      "path": "docs/decisions/0002-adopt-existing-agent-context.md",
+      "title": "Adopt existing agent instructions into the context layer",
+      "category": "decisions",
+      "kind": "record",
+      "date": "2026-12-22",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:8061de87ca593db0"
+    },
+    {
+      "id": "glossary",
+      "path": "docs/domain/glossary.md",
+      "title": "Glossary",
+      "category": "domain",
+      "kind": "intent",
+      "summary": "What the core terms of this product mean, in our own words.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:5c31911baf1782cd"
+    },
+    {
+      "id": "imported-agents",
+      "path": "docs/governance/imported-agents.md",
+      "title": "Imported agent instructions (AGENTS.md)",
+      "category": "governance",
+      "kind": "intent",
+      "summary": "Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:669b65732985f52d"
+    },
+    {
+      "id": "operating-rules",
+      "path": "docs/governance/operating-rules.md",
+      "title": "Operating Rules",
+      "category": "governance",
+      "kind": "intent",
+      "summary": "What agents may do unprompted and what needs a human gate.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:6ceb8eaf47d05c1b"
+    },
+    {
+      "id": "invariants",
+      "path": "docs/system/invariants.md",
+      "title": "System Invariants",
+      "category": "system",
+      "kind": "intent",
+      "summary": "The constraints every change lives with.",
+      "lastModified": "2026-12-22",
+      "contentHash": "sha256:5f6b1f2fa5370ffd"
+    }
+  ]
+}

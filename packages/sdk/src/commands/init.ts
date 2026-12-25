@@ -1,38 +1,45 @@
 import * as crypto from 'node:crypto';
 import fs from '../lib/diskfs.js';
 import * as path from 'node:path';
-import * as readline from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { inspect, isDeepStrictEqual } from 'node:util';
 import { MessageChannel, Worker, receiveMessageOnPort } from 'node:worker_threads';
 import {
    type CategoryId,
    type Manifest,
-   allStringsScalar,
    bindAgentInManifestText,
+   checkAgentBinding,
    effectiveAgentProfilesPath,
    effectiveChangelogPath,
    effectiveDecisionRecordsPath,
    effectiveIndexPath,
    loadManifest,
+   loadManifestText,
 } from '../lib/manifest.js';
 import { templatesDir } from '../lib/schemas.js';
 import {
    chmodGuarded,
+   entryUnderRoot,
    guardRoot,
    isDir,
    isFile,
    joinUnderRoot,
+   placedUnderRoot,
+   reservedBeforeNormalizing,
+   resolvedUnderRoot,
    resolvedWithinRoot,
+   sameFile,
    stripSlash,
    toPosix,
+   type VerifiedTargetRead,
    verifiedTargetRead,
    writeFileAtomicGuarded,
    writeFileGuarded,
 } from '../lib/fsx.js';
 import { withoutYamlWarnings } from '../lib/frontmatter.js';
 import { type ScannedProfile, scanProfileSetWith } from '../lib/layer.js';
-import { type TargetVerdict, LEJI_DIR, LEJI_IGNORE_REL, WORK_REL } from '../lib/layout.js';
+import { type TargetVerdict, LEJI_DIR, LEJI_IGNORE_REL, WORK_REL, writableTarget } from '../lib/layout.js';
 import { type LejiIgnoreContext, ensureLejiIgnoreFile } from '../lib/leji-ignore.js';
 import { type PlanEntry, type PlannedWrite, buildWritePlan } from '../lib/writeplan.js';
 import {
@@ -42,6 +49,8 @@ import {
    RESUME_SECTION,
    adapterContent,
    detectHosts,
+   holdsRedirect,
+   hostSpec,
    isLejiRedirect,
    resolveHostId,
    shortAdapterContent,
@@ -55,7 +64,7 @@ import {
    renderEcosystemBlock,
    runnerArgv,
 } from '../lib/ecosystem.js';
-import { GIT_NO_ANSWER, gitAnswer, trackedUnder, workingTreeClean } from '../lib/git.js';
+import { GIT_NO_ANSWER, dirForGit, gitAnswer, trackedUnder, workingTreeClean } from '../lib/git.js';
 import { type Finding, hasErrors } from '../lib/findings.js';
 import { byteCompare } from '../lib/text.js';
 import { KNOWN_VENDOR_FILES } from './validate.js';
@@ -110,13 +119,16 @@ export interface InitAnswers {
    categories: CategoryId[];
    level: 'core' | 'indexed';
    mode: WorkingMode;
-   /** Resolved scaffold paths. Absent means the spec defaults under rootPath;
-    * `adopt` fills this with collision-resolved alternates. */
+   /** The person said yes to the governance question, Enter included. Absent where nobody
+    * was asked. */
+   governanceAsked?: boolean;
+   /** The scaffold paths the run chose against what stands in the repository. Absent
+    * means the spec defaults under rootPath. */
    layout?: ScaffoldLayout;
 }
 
 /** The repository-relative paths the scaffolder writes. Defaults derive from
- * rootPath; `adopt` resolves each against the existing tree to avoid clobbering. */
+ * rootPath; `init` and `adopt` resolve them against the existing tree. */
 export interface ScaffoldLayout {
    bootProfilePath: string;
    /** Directory holding the category index files, trailing slash. */
@@ -125,6 +137,9 @@ export interface ScaffoldLayout {
    agentsDir: string;
    indexPath: string;
    changelogPath: string;
+   /** The folder of each category the run placed, trailing slash. A category with no
+    * entry has its topic's folder, as governance always has. */
+   categoryDirs: Partial<Record<CategoryId, string>>;
 }
 
 /** The spec-default layout under a context root (no collision resolution). */
@@ -135,7 +150,77 @@ export function defaultLayout(rootPath: string): ScaffoldLayout {
       agentsDir: joinUnderRoot(rootPath, 'agents/'),
       indexPath: joinUnderRoot(rootPath, 'context-index.json'),
       changelogPath: joinUnderRoot(rootPath, 'context-changelog.json'),
+      categoryDirs: {},
    };
+}
+
+/** The topic a new layer's index page is named for. */
+interface Topic {
+   /** The page's file name, without `.md`. */
+   page: string;
+   /** The page's H1, which is also the viewer's group label. */
+   title: string;
+   /** What the topic holds, in one sentence. Null for decisions, whose page keeps the
+    * text of {@link categoryIndexPage}. */
+   sentence: string | null;
+   /** The folder of its documents under the context root. */
+   folder: string;
+}
+
+/** The names a new layer starts with. Read through {@link topicOf} alone. The titles of
+ * work and guardrails end their emoji with U+FE0F, and the other titles hold none. */
+const TOPICS: Record<'domain' | 'domain:solo' | 'system' | 'practice' | 'governance' | 'decisions', Topic> = {
+   domain: {
+      page: 'product',
+      title: '📦 Product',
+      sentence:
+         'What the product is and what its words mean: the terms, the people it serves, and what it promises them.',
+      folder: 'product',
+   },
+   'domain:solo': {
+      page: 'business',
+      title: '💼 Business',
+      sentence:
+         'Who is behind this work and what it offers: the identity, the audience, the positioning and the words used for them.',
+      folder: 'business',
+   },
+   system: {
+      page: 'engineering',
+      title: '🔧 Engineering',
+      sentence: 'How it is built: the architecture and the constraints every change lives with.',
+      folder: 'engineering',
+   },
+   practice: {
+      page: 'work',
+      title: '🗂️ Work',
+      sentence: 'How work gets done here: the conventions and patterns that have proven out.',
+      folder: 'work',
+   },
+   governance: {
+      page: 'guardrails',
+      title: '🛡️ Guardrails',
+      sentence: 'What an agent may do on its own, what needs a person, and how this layer itself changes.',
+      // The folder every release archives an imported entrypoint in, and looks for it in.
+      folder: 'governance',
+   },
+   decisions: { page: 'decisions', title: '🧭 Decisions', sentence: null, folder: 'decisions' },
+};
+
+/** The topic a category starts with, which for domain depends on the working mode. */
+function topicOf(category: CategoryId, mode: WorkingMode): Topic {
+   return TOPICS[category === 'domain' && mode === 'solo' ? 'domain:solo' : category];
+}
+
+/** The folder a category's documents are in, trailing slash: the one the run chose, or
+ * its topic's. The one place a category folder is derived. */
+function categoryDir(answers: InitAnswers, category: CategoryId): string {
+   const { folder } = topicOf(category, answers.mode);
+   return answers.layout?.categoryDirs[category] ?? joinUnderRoot(answers.rootPath, `${folder}/`);
+}
+
+/** A category's index page. The one place a page name is derived. */
+function categoryPagePath(layout: ScaffoldLayout, category: CategoryId, mode: WorkingMode): string {
+   return `${layout.contextDir}${topicOf(category, mode).page}.md`;
 }
 
 /**
@@ -156,12 +241,196 @@ function nothingStandsAt(abs: string): boolean {
    return fs.lstatSync(abs, { throwIfNoEntry: false }) === undefined;
 }
 
-/** Pick the first candidate name (under rootPath) that is free, so `adopt` never
- * writes its scaffold over a repo's existing content. Occupancy is decided on the
- * standing entry rather than by `exists`, so a dangling candidate link is occupied
- * and the next name is tried, exactly as an existing file has always been. */
-function resolveScaffoldPath(root: string, rootPath: string, name: string, alternates: string[], dir: boolean): string {
-   const free = (rel: string): boolean => nothingStandsAt(path.join(root, stripSlash(rel)));
+/** ASCII letters in lower case and nothing else changed: a runtime's own lower-casing
+ * also folds letters outside ASCII, such as the Kelvin sign. */
+function asciiFolded(name: string): string {
+   return name.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/** The folders no context root is respelled to, in any letter case: leji's own and git's. */
+const PRIVATE_FOLDERS: readonly string[] = [LEJI_DIR, '.git'];
+
+/**
+ * The standing directory whose name is the context root `asked` in another letter case,
+ * or null when the root stays as asked: an entry of any kind has the exact name, no real
+ * directory has it when ASCII letters are compared without case, or the name is one of
+ * {@link PRIVATE_FOLDERS}. Of several, the lowest in byte order. A pure function of the
+ * listing, as {@link pickDocsRoot} is.
+ */
+export function pickRootSpelling(
+   asked: string,
+   entries: readonly { name: string; directory: boolean }[],
+): string | null {
+   if (entries.some((e) => e.name === asked)) return null;
+   const folded = asciiFolded(asked);
+   if (PRIVATE_FOLDERS.includes(folded)) return null;
+   const matches = entries.filter((e) => e.directory && asciiFolded(e.name) === folded).map((e) => e.name);
+   return matches.sort(byteCompare)[0] ?? null;
+}
+
+/**
+ * The context root as the repository spells it: where nothing stands at the one name
+ * asked and a real directory has it in another letter case, that directory, so `init`
+ * never makes a second root beside it. A root of `.` or of several names is no entry's
+ * name, so it stays as asked, and so does one in a repository folder that cannot be listed.
+ * A known entrypoint that needs the spelling asked keeps it ({@link entrypointNamesOnly}).
+ */
+function rootAsStanding(root: string, rootPath: string): string {
+   let listed: fs.Dirent[];
+   try {
+      listed = fs.readdirSync(root, { withFileTypes: true });
+   } catch {
+      return rootPath;
+   }
+   const standing = pickRootSpelling(
+      stripSlash(rootPath),
+      listed.map((e) => ({ name: e.name, directory: e.isDirectory() })),
+   );
+   if (standing === null) return rootPath;
+   const bootRel = (of: string): string => defaultLayout(of).bootProfilePath;
+   return entrypointNamesOnly(root, bootRel(rootPath), bootRel(standing)) ? rootPath : `${standing}/`;
+}
+
+/**
+ * Whether a known entrypoint names the boot profile at `bootRel` and not at `otherRel`,
+ * so that `leji validate` passes it in a layer that declares the first and reports it in
+ * one that declares the second. The bytes come from the verified read an entrypoint is
+ * converted by, which opens nothing outside the repository. A file there says nothing, and
+ * neither does one that cannot be read, nor any in leji's own folder, whose `.gitignore`
+ * that read would open. The read is given the location the walk returned: it holds the
+ * root's resolved spelling alone, and a link may be spelled through the one that was typed.
+ */
+function entrypointNamesOnly(root: string, bootRel: string, otherRel: string): boolean {
+   const rootReal = guardRoot(root);
+   return KNOWN_VENDOR_FILES.some((rel) => {
+      try {
+         const placed = placedUnderRoot(root, path.join(root, rel));
+         if (placed.outcome !== 'inside' || !writableTarget(rootReal, placed.location, null).ok) return false;
+         const read = verifiedTargetRead(rootReal, placed.location, null);
+         return read.status === 'regular' && read.bytes.includes(bootRel) && !read.bytes.includes(otherRel);
+      } catch {
+         return false;
+      }
+   });
+}
+
+/** What a run asks of {@link resolveLayout}. */
+interface LayoutRequest {
+   /** The context root as asked or detected. */
+   rootPath: string;
+   /** The categories the run maps, in canonical order. */
+   categories: readonly CategoryId[];
+   mode: WorkingMode;
+   /** `init` keeps a boot profile that stands; `adopt` places its own beside it. */
+   keepBootProfile: boolean;
+}
+
+/** One standing entry whose name the run did not take. */
+interface PassedOver {
+   /** The category whose folder was being placed; absent for the other names. */
+   category?: CategoryId;
+   /** The entry, repository-relative, with a trailing slash when it is includable. */
+   rel: string;
+   /** The listing shows a real directory, which an index entry can select. */
+   includable: boolean;
+}
+
+interface ResolvedLayout {
+   layout: ScaffoldLayout;
+   passedOver: PassedOver[];
+   /** A boot profile already stands where `init` puts its own. Always false for `adopt`. */
+   keptBootProfile: boolean;
+   /** What stands at `<root>governance`, which is never placed: {@link settleGovernance}
+    * decides what becomes of it. Empty where the run does not ask for the category. */
+   governance: {
+      /** `<root>governance/`. */
+      dir: string;
+      /** Every entry of that name, ASCII letter case ignored, whatever it is. */
+      entries: PassedOver[];
+      /** One of them is a real directory with exactly that name. */
+      whole: boolean;
+   };
+}
+
+/** The entries of the context root, under their names as {@link asciiFolded} gives them.
+ * Entries that share one folded name are in byte order. */
+type RootEntries = ReadonlyMap<string, fs.Dirent[]>;
+
+/**
+ * The names standing in the context root, or null when no name may be looked up there
+ * and each takes its default: the repository's directory does not exist yet, nothing
+ * stands at the context root, or it is not inside the repository, in which case the
+ * first write under it is refused. The folder is listed once, at the location the
+ * containment walk returned. One that cannot be listed gives no names, and the lookup of
+ * each name then decides alone.
+ *
+ * Only "no such file or directory" says that something is absent. Any other failure
+ * leaves unknown what stands there, and a default name could then be a standing file's,
+ * so the command ends here, before any write.
+ */
+function contextRootEntries(root: string, rootPath: string): RootEntries | null {
+   const unknown = (): Error => new Error(`cannot tell what stands at "${rootPath}"; nothing was written`);
+   try {
+      // Thrown and read by its code: asked not to throw, this call also answers
+      // "nothing" for a path under a regular file.
+      fs.statSync(root);
+   } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw unknown();
+   }
+   const placed = placedUnderRoot(root, path.join(root, stripSlash(rootPath)));
+   if (placed.outcome === 'unsettled') throw unknown();
+   if (placed.outcome !== 'inside' || placed.absent) return null;
+   const entries = new Map<string, fs.Dirent[]>();
+   let listed: fs.Dirent[];
+   try {
+      listed = fs.readdirSync(placed.location, { withFileTypes: true });
+   } catch {
+      return entries;
+   }
+   for (const entry of listed) {
+      const folded = asciiFolded(entry.name);
+      const same = entries.get(folded);
+      if (same === undefined) entries.set(folded, [entry]);
+      else same.push(entry);
+   }
+   for (const same of entries.values()) same.sort((x, y) => byteCompare(x.name, y.name));
+   return entries;
+}
+
+/** The listed entries that have `name`, letter case ignored, as the listing spells them. */
+function standingEntries(rootPath: string, entries: RootEntries, name: string, category?: CategoryId): PassedOver[] {
+   return (entries.get(asciiFolded(name)) ?? []).map((entry) => {
+      const includable = entry.isDirectory();
+      return { category, rel: joinUnderRoot(rootPath, entry.name + (includable ? '/' : '')), includable };
+   });
+}
+
+/** Pick the first candidate name (under rootPath) that is free, so the scaffold never
+ * takes a repository's existing content. A name is taken when an entry of the listing
+ * has it, letter case ignored and whatever the entry is, or when the filesystem's own
+ * lookup finds one the listing did not show. That lookup is decided on the standing
+ * entry rather than by `exists`, so a dangling candidate link is occupied. Each entry
+ * passed over is added to `passedOver`, as the listing spells it, or as the candidate
+ * where only the lookup found it. */
+function resolveScaffoldPath(
+   root: string,
+   rootPath: string,
+   entries: RootEntries,
+   passedOver: PassedOver[],
+   name: string,
+   alternates: string[],
+   dir: boolean,
+   category?: CategoryId,
+): string {
+   const free = (rel: string): boolean => {
+      const standing = standingEntries(rootPath, entries, path.posix.basename(rel), category);
+      passedOver.push(...standing);
+      if (standing.length > 0) return false;
+      if (nothingStandsAt(path.join(root, stripSlash(rel)))) return true;
+      passedOver.push({ category, rel: stripSlash(rel), includable: false });
+      return false;
+   };
    const suffix = dir ? '/' : '';
    for (const candidate of [name, ...alternates]) {
       const rel = joinUnderRoot(rootPath, candidate + suffix);
@@ -181,22 +450,145 @@ function resolveScaffoldPath(root: string, rootPath: string, name: string, alter
    }
 }
 
-/** Resolve a full scaffold layout against an existing repository: each default
- * path that collides with existing content falls back to a safe alternate. */
-function resolveLayout(root: string, rootPath: string): ScaffoldLayout {
-   return {
-      bootProfilePath: resolveScaffoldPath(root, rootPath, 'boot-profile.md', ['leji-boot-profile.md'], false),
-      contextDir: resolveScaffoldPath(root, rootPath, 'context', ['leji-context', 'context-layer'], true),
-      agentsDir: resolveScaffoldPath(root, rootPath, 'agents', ['agent-profiles', 'leji-agents'], true),
-      indexPath: resolveScaffoldPath(root, rootPath, 'context-index.json', ['leji-context-index.json'], false),
-      changelogPath: resolveScaffoldPath(
-         root,
-         rootPath,
-         'context-changelog.json',
-         ['leji-context-changelog.json'],
-         false,
-      ),
+/**
+ * Choose every folder and generated file name a run places directly under the context
+ * root, against what stands there. A name that is taken falls back to the next one, and
+ * what was passed over is recorded in the order the names are chosen. Reads and never
+ * writes. `<root>governance/` is never placed here: what stands there is reported, by the
+ * same test as every other name, for {@link settleGovernance}.
+ */
+function resolveLayout(root: string, request: LayoutRequest): ResolvedLayout {
+   const { rootPath, mode } = request;
+   const layout = defaultLayout(rootPath);
+   const passedOver: PassedOver[] = [];
+   const governance: ResolvedLayout['governance'] = {
+      dir: joinUnderRoot(rootPath, `${topicOf('governance', mode).folder}/`),
+      entries: [],
+      whole: false,
    };
+   const entries = contextRootEntries(root, rootPath);
+   if (entries === null) return { layout, passedOver, keptBootProfile: false, governance };
+   const place = (name: string, alternates: string[], dir: boolean, category?: CategoryId): string =>
+      resolveScaffoldPath(root, rootPath, entries, passedOver, name, alternates, dir, category);
+
+   // The boot profile's name is looked up exactly and never compared with the listing: an
+   // entrypoint that redirects to `boot-profile.md` stays a redirect to this layer's
+   // boot profile where another spelling of that name stands.
+   let keptBootProfile = false;
+   if (request.keepBootProfile) {
+      keptBootProfile = !nothingStandsAt(path.join(root, stripSlash(layout.bootProfilePath)));
+   } else {
+      const name = 'boot-profile.md';
+      const unlisted: RootEntries = new Map();
+      const alternates = ['leji-boot-profile.md'];
+      layout.bootProfilePath = resolveScaffoldPath(root, rootPath, unlisted, passedOver, name, alternates, false);
+   }
+   layout.contextDir = place('context', ['leji-context', 'context-layer'], true);
+   layout.agentsDir = place('agents', ['agent-profiles', 'leji-agents'], true);
+   layout.indexPath = place('context-index.json', ['leji-context-index.json'], false);
+   layout.changelogPath = place('context-changelog.json', ['leji-context-changelog.json'], false);
+   for (const category of request.categories) {
+      const { folder } = topicOf(category, mode);
+      if (category !== 'governance') {
+         layout.categoryDirs[category] = place(folder, [`leji-${folder}`], true, category);
+         continue;
+      }
+      const rel = stripSlash(governance.dir);
+      governance.entries = standingEntries(rootPath, entries, folder, category);
+      governance.whole = governance.entries.some((e) => e.rel === governance.dir);
+      const listed = governance.entries.some((e) => stripSlash(e.rel) === rel);
+      // Looked up where only another spelling is listed too, so that a lookup that fails
+      // ends the command there as well.
+      if (!listed && !nothingStandsAt(path.join(root, rel)) && governance.entries.length === 0) {
+         governance.entries.push({ category, rel, includable: false });
+      }
+   }
+   return { layout, passedOver, keptBootProfile, governance };
+}
+
+/** What a run does with the governance category. */
+interface SettledGovernance {
+   /** The category is mapped, over `<root>governance/` whole. */
+   mapped: boolean;
+   lines: string[];
+   /** What stands under that name and stays outside the layer. */
+   outside: PassedOver[];
+}
+
+/**
+ * Whether a run that asks for governance maps it, decided before any write. A page always
+ * lists its folder whole, and every release archives an imported entrypoint in
+ * `<root>governance/`, so the category never takes another name. Where nothing stands there
+ * it is mapped. A standing folder may hold documents nobody has read, so it is mapped only
+ * where the person said yes (`asked`) or an entrypoint is imported into it (`import`), and
+ * only where it is a real directory of exactly that name. An import over anything else
+ * ends the command: the archive would be written through a link, or into a folder that one
+ * disk takes for the standing one and another does not.
+ */
+function settleGovernance(
+   { layout, governance: { dir, entries, whole } }: ResolvedLayout,
+   mode: WorkingMode,
+   wanted: 'default' | 'asked' | 'import',
+): SettledGovernance {
+   if (entries.length === 0) return { mapped: true, lines: [], outside: [] };
+   if (whole && wanted !== 'default') {
+      const outside = entries.filter((e) => e.rel !== dir);
+      const lines = entries.map((e) =>
+         e.rel === dir
+            ? `${dir} already exists and is selected for the governance category; check what it holds.`
+            : passedOverLine(e, dir, categoryPagePath(layout, 'governance', mode)),
+      );
+      return { mapped: true, lines, outside };
+   }
+   if (wanted === 'import') {
+      const { rel } = entries.find((e) => stripSlash(e.rel) === stripSlash(dir)) ?? entries[0]!;
+      throw new Error(
+         `${stripSlash(rel)} already exists, and leji adopt puts imported entrypoints in ${dir}. ` +
+            'Rename or move it, then run the command again. Nothing was written.',
+      );
+   }
+   const lines = entries.map(
+      ({ rel, includable }) =>
+         `${rel} already exists and is left outside the layer; no Guardrails page is written.` +
+         (includable ? ' To include it, list it in an index page and map that page to governance in leji.json.' : ''),
+   );
+   return { mapped: false, lines, outside: entries };
+}
+
+/** The line for an entry that stood where a category's folder would go. */
+function passedOverLine({ category, rel, includable }: PassedOver, used: string, page: string): string {
+   const records = category === 'decisions' ? "; its records need leji's frontmatter and numbers of their own" : '';
+   return (
+      `${rel} already exists and is left outside the layer; ${used} is used instead.` +
+      (includable ? ` To include it, add it to ${page}${records}.` : '')
+   );
+}
+
+/** What a run tells the person about the names it passed over, one string per line: one
+ * for each entry that stood where a category's folder would go, those of governance in
+ * that category's place, and, where `init` keeps a boot profile, a last one naming
+ * everything that boot profile may still point to. */
+function layoutNotices(
+   { layout, passedOver, keptBootProfile }: ResolvedLayout,
+   mode: WorkingMode,
+   governance: Pick<SettledGovernance, 'lines' | 'outside'>,
+): string[] {
+   const lineFor = (entry: PassedOver): string[] => {
+      const used = entry.category && layout.categoryDirs[entry.category];
+      if (entry.category === undefined || used === undefined) return [];
+      return [passedOverLine(entry, used, categoryPagePath(layout, entry.category, mode))];
+   };
+   const before = passedOver.filter((e) => e.category !== 'decisions');
+   const decisions = passedOver.filter((e) => e.category === 'decisions');
+   const lines = [...before.flatMap(lineFor), ...governance.lines, ...decisions.flatMap(lineFor)];
+   const named = [...before, ...governance.outside, ...decisions];
+   if (keptBootProfile && named.length > 0) {
+      lines.push(
+         `${layout.bootProfilePath} already exists and is kept as the boot profile. ` +
+            `It may point to files outside the layer: ${named.map((e) => e.rel).join(', ')}.`,
+      );
+   }
+   return lines;
 }
 
 /** Result of `initLayer`: the files written and the manifest created. */
@@ -204,7 +596,8 @@ function resolveLayout(root: string, rootPath: string): ScaffoldLayout {
  * Leji owns the generated index and regenerates it, so an existing one is
  * replaced rather than skipped. `buildWritePlan` classifies any existing path as
  * `skip-exists`, which would promise a file is left alone that `writeIndex` then
- * rewrites; this restates that one entry truthfully.
+ * rewrites; this restates that one entry truthfully. The name is chosen where nothing
+ * stands, so this is a file that appeared after that choice.
  */
 function planWithIndexTruth(plan: PlanEntry[], indexRel: string): PlanEntry[] {
    return plan.map((e) =>
@@ -212,6 +605,14 @@ function planWithIndexTruth(plan: PlanEntry[], indexRel: string): PlanEntry[] {
          ? { rel: e.rel, status: 'overwrite' as const, note: 'regenerated from the category index files' }
          : e,
    );
+}
+
+/**
+ * The brief's entry says `create`: its name is chosen as the run chooses it
+ * ({@link plannedBrief}), while `buildWritePlan` reads what a link leads to.
+ */
+function planWithBriefTruth(plan: PlanEntry[], briefRel: string): PlanEntry[] {
+   return plan.map((e) => (e.rel === briefRel ? { rel: e.rel, status: 'create' as const } : e));
 }
 
 export interface InitResult {
@@ -230,11 +631,28 @@ export interface InitResult {
    /** Absolute layer root (resolved `options.dir`); the cwd for the handoff launch
     * and the MCP-install offer. */
    root: string;
+   /** What the run says about the standing folders and files whose names it did not take,
+    * and, under `--wire-adapters`, about each entrypoint it left because it leads through a
+    * link to a file that is no entrypoint, one string per printed line. */
+   notices: string[];
+   /** The onboarding brief, repository-relative: the file this run created, or, under
+    * dryRun, the name it would take. A run that wires an existing layer writes no brief and
+    * gives the fixed name. */
+   briefPath: string;
 }
 
-function gitConfig(key: string): string | null {
+/** The nearest directory at or above `dir` that exists: `dir` itself, or, before the
+ * command has made it, the directory that already says which repository it will be in. */
+function existingDir(dir: string): string {
+   let at = path.resolve(dir);
+   while (!isDir(at) && path.dirname(at) !== at) at = path.dirname(at);
+   return at;
+}
+
+/** One git setting as the repository at `dir` reads it, wherever the command runs. */
+function gitConfig(dir: string, key: string): string | null {
    try {
-      const out = execFileSync('git', ['config', '--get', key], {
+      const out = execFileSync('git', ['-C', dirForGit(dir), 'config', '--get', key], {
          encoding: 'utf8',
          stdio: ['ignore', 'pipe', 'ignore'],
       }).trim();
@@ -263,13 +681,14 @@ function defaultAnswers(dir: string, options: InitOptions): InitAnswers {
       // Runs are already collapsed above, so trim one dash per end; avoids the
       // polynomial-backtracking `-+$` (js/polynomial-redos).
       .replace(/^-|-$/g, '');
+   const gitDir = existingDir(dir);
    return {
       name: options.name ?? `${base}-context`,
       description: 'Shared context layer for this repository.',
       rootPath: 'docs/',
-      ownerName: gitConfig('user.name') ?? UNNAMED_OWNER,
-      ownerContact: gitConfig('user.email') ?? '',
-      categories: ['domain', 'system', 'decisions'],
+      ownerName: gitConfig(gitDir, 'user.name') ?? UNNAMED_OWNER,
+      ownerContact: gitConfig(gitDir, 'user.email') ?? '',
+      categories: [...CATEGORY_ORDER],
       level: options.level ?? 'core',
       mode: options.mode ? assertMode(options.mode) : 'team',
    };
@@ -291,32 +710,51 @@ function normalizeCategories(categories: CategoryId[], mode: WorkingMode): Categ
    return CATEGORY_ORDER.filter((c) => set.has(c));
 }
 
-/** Queued line reader: buffers lines arriving with no question pending (piped
- * stdin delivers all at once), unlike readline/promises' question() which drops them. */
 const EOF = Symbol('eof');
 
+/** Queued line reader: keeps lines that arrive with no question pending (piped stdin
+ * delivers all at once). A line ends at LF, and a CR directly before it is dropped; every
+ * other character belongs to the line, as in the Python and Go SDKs. `node:readline` ends
+ * one at a lone CR, U+2028 and U+2029 too, so an answer would be read as two. */
 class LineReader {
    private lines: string[] = [];
    private waiters: ((line: string | typeof EOF) => void)[] = [];
    private closed = false;
-   private rl: readline.Interface;
+   /** What has arrived of a line that has not ended. */
+   private rest = '';
+   /** Holds back a character split between two chunks until it is whole. */
+   private decoder = new StringDecoder('utf8');
 
    constructor() {
-      // Standard input ends once. A reader made after that would wait for a close that
+      // Standard input ends once. A reader made after that would wait for an end that
       // has already happened, and the process would end with that wait unsettled
       // (status 13), so the end is read from the stream itself: every read after it
       // is the end of input.
       if (process.stdin.readableEnded || process.stdin.destroyed) this.closed = true;
-      this.rl = readline.createInterface({ input: process.stdin });
-      this.rl.on('line', (line) => {
-         const waiter = this.waiters.shift();
-         if (waiter) waiter(line);
-         else this.lines.push(line);
-      });
-      this.rl.on('close', () => {
-         this.closed = true;
-         for (const waiter of this.waiters.splice(0)) waiter(EOF);
-      });
+      process.stdin.on('data', this.onData);
+      process.stdin.on('end', this.onEnd);
+      // An earlier reader's close paused the stream, and a listener does not resume it.
+      process.stdin.resume();
+   }
+
+   private onData = (chunk: Buffer | string): void => {
+      const parts = this.decoder.write(chunk).split('\n');
+      parts[0] = this.rest + parts[0];
+      this.rest = parts.pop()!;
+      for (const line of parts) this.push(line.endsWith('\r') ? line.slice(0, -1) : line);
+   };
+
+   /** The input's last line counts though no LF ends it. */
+   private onEnd = (): void => {
+      const last = this.rest + this.decoder.end();
+      if (last !== '') this.push(last);
+      this.close();
+   };
+
+   private push(line: string): void {
+      const waiter = this.waiters.shift();
+      if (waiter) waiter(line);
+      else this.lines.push(line);
    }
 
    /** Next input line, or EOF when stdin closed (Ctrl-D) with nothing buffered. */
@@ -327,7 +765,11 @@ class LineReader {
    }
 
    close(): void {
-      this.rl.close();
+      this.closed = true;
+      process.stdin.off('data', this.onData);
+      process.stdin.off('end', this.onEnd);
+      process.stdin.pause();
+      for (const waiter of this.waiters.splice(0)) waiter(EOF);
    }
 }
 
@@ -401,14 +843,12 @@ async function prompt(options: InitOptions): Promise<InitAnswers> {
          categories.push('domain');
          if (await askYesNo('Map system (architecture, invariants)?', true)) categories.push('system');
          categories.push('practice');
-         if (await askYesNo('Map governance (agent guardrails, operating rules)?', false))
-            categories.push('governance');
+         if (await askYesNo('Map governance (agent guardrails, operating rules)?', true)) categories.push('governance');
       } else {
          if (await askYesNo('Map domain (business language, product semantics)?', true)) categories.push('domain');
          if (await askYesNo('Map system (architecture, invariants)?', true)) categories.push('system');
-         if (await askYesNo('Map practice (conventions, proven patterns)?', false)) categories.push('practice');
-         if (await askYesNo('Map governance (agent guardrails, operating rules)?', false))
-            categories.push('governance');
+         if (await askYesNo('Map practice (conventions, proven patterns)?', true)) categories.push('practice');
+         if (await askYesNo('Map governance (agent guardrails, operating rules)?', true)) categories.push('governance');
       }
       categories.push('decisions');
       if (!categories.includes('domain') && !categories.includes('system')) {
@@ -430,6 +870,7 @@ async function prompt(options: InitOptions): Promise<InitAnswers> {
          categories,
          level: indexed ? 'indexed' : 'core',
          mode,
+         governanceAsked: categories.includes('governance'),
       };
    } finally {
       reader.close();
@@ -451,7 +892,7 @@ function assertRelativePath(rel: string): void {
 }
 
 /** Whether a `leji-index` entry can name a path under this context root. `init` writes
- * one entry per category, `- path: <root><category>/`, and the index grammar has no
+ * one entry per category, `- path: <root><folder>/`, and the index grammar has no
  * quoted form: a `#` after a space or a tab begins a comment, so the entry's path ends
  * there. Under such a root every category index names some other path, and the new
  * layer fails its own validation. Space and tab are the grammar's whole whitespace
@@ -478,7 +919,7 @@ function safeResolve(rootAbs: string, rel: string): string {
  * the link's destination, a name this command never planned. Only `absent` is free;
  * a regular file is the never-overwrite skip; anything else standing there is the
  * escape refusal, with nothing written. */
-function writeFileOnce(rootAbs: string, rel: string, content: string, written: string[]): void {
+function writeFileOnce(rootAbs: string, rel: string, content: string | Buffer, written: string[]): void {
    const rootReal = guardRoot(rootAbs);
    const abs = safeResolve(rootReal, rel);
    const standing = verifiedTargetRead(rootReal, abs, initRole(rel));
@@ -488,6 +929,259 @@ function writeFileOnce(rootAbs: string, rel: string, content: string, written: s
    }
    guardedOrRefuse(rel, writeFileGuarded(rootReal, abs, initRole(rel), content));
    written.push(rel);
+}
+
+/**
+ * End the run before its first write where what stands at a planned page's own name means
+ * that {@link writeFileOnce} refuses the page whatever the run writes first. A page in
+ * `others` is written another way, or after the index, and is not judged.
+ *
+ * What cannot be told here is left to the write, which judges again: a name whose folder is
+ * absent, leaves the repository or cannot be settled, but for {@link cannotBeMade}, and a link
+ * on whose way a lookup fails. So is a link to a file that this run writes before the page
+ * ({@link mayBeWrittenAt}).
+ */
+function assertPagesWritable(root: string, writes: PlannedWrite[], others: readonly string[]): void {
+   const rootReal = guardRoot(root);
+   const before: string[] = [];
+   const made: string[] = [];
+   // Whether the write already ends the run at an earlier page, one that stands in leji's
+   // private folder, so a later one is not named in its place.
+   let ended = false;
+   for (const rel of ['.gitignore', ...writes.map((w) => w.rel)]) {
+      const entry = entryUnderRoot(rootReal, path.join(rootReal, rel));
+      const placed = entry === null ? placedUnderRoot(rootReal, path.join(rootReal, rel)) : null;
+      const place = placed?.outcome === 'inside' && placed.absent ? placed.location : null;
+      if (rel !== '.gitignore' && !others.includes(rel)) {
+         const leftToTheWrite =
+            entry === null
+               ? place === null || ended || !cannotBeMade(rootReal, rel, place, made)
+               : entry.kind === 'file' ||
+                 entry.kind === 'unsettled' ||
+                 (entry.kind === 'absent' &&
+                    before.some((earlier) => mayBeWrittenAt(rootReal, entry.location, earlier)));
+         if (!leftToTheWrite) guardedOrRefuse(rel, { ok: false });
+      }
+      before.push(rel);
+      if (place !== null) made.push(place);
+      if (entry?.kind === 'file' && !writableTarget(rootReal, entry.location, initRole(rel)).ok) ended = true;
+   }
+}
+
+/** Whether it is certain that the run cannot make the page `rel` at `place`, where its folder
+ * is, each link followed, and nothing stands: the write's own guard refuses it there, in
+ * leji's private folder, or it lies below a file that the run makes first, the names spelled
+ * exactly alike. `made` is the places of what the run makes before the page, in order: one that an
+ * earlier one lies below is a folder by then, and no file is made there. */
+function cannotBeMade(rootReal: string, rel: string, place: string, made: readonly string[]): boolean {
+   if (!writableTarget(rootReal, place, initRole(rel)).ok) return true;
+   return made.some(
+      (file, i) =>
+         place.startsWith(file + path.sep) && !made.slice(0, i).some((earlier) => earlier.startsWith(file + path.sep)),
+   );
+}
+
+/** Whether writing the file `rel` may put a file at `location`, where nothing stands. The run
+ * creates `rel` only where nothing stands at its own name, a broken link included. A disk can
+ * take two spellings of a letter outside ASCII for one name, so where either place holds such
+ * a letter it may, and so it may where the two cannot be compared. */
+function mayBeWrittenAt(rootReal: string, location: string, rel: string): boolean {
+   const abs = path.join(rootReal, rel);
+   if (entryUnderRoot(rootReal, abs) !== null) return false;
+   const placed = placedUnderRoot(rootReal, abs);
+   if (placed.outcome === 'unsettled') return placed.absent !== true;
+   if (placed.outcome !== 'inside' || !placed.absent) return false;
+   const beyondAscii = (abs: string): boolean => [...path.relative(rootReal, abs)].some((c) => c > '\x7f');
+   return (
+      beyondAscii(location) ||
+      beyondAscii(placed.location) ||
+      oneMissingPlace(rootReal, location, placed.location) !== false
+   );
+}
+
+/** The folder this run's brief is created in, judged as the write judges it: null where the
+ * write would be refused there. The write holds the root's resolved spelling alone, so this
+ * does too. */
+function briefFolder(root: string): string | null {
+   const rootReal = guardRoot(root);
+   const work = placedUnderRoot(rootReal, path.join(rootReal, WORK_REL));
+   return work.outcome === 'inside' && writableTarget(rootReal, work.location, WORK_REL).ok ? work.location : null;
+}
+
+/**
+ * The brief's names a known entrypoint waits for: it is a link to one of them, with nothing
+ * there, so a brief at that name would become the entrypoint's text. Each link is followed
+ * as the containment walk follows it, by the root as typed as well as resolved, so a
+ * destination outside the repository matches no name, and nothing behind one is read. Letter
+ * case is ignored, as a disk may ignore it. A name at which something stands is taken
+ * already, so it is not among them.
+ */
+function awaitedBriefs(root: string): ReadonlySet<string> {
+   const awaited = new Set<string>();
+   const folder = briefFolder(root);
+   if (folder === null) return awaited;
+   for (const vendor of KNOWN_VENDOR_FILES) {
+      const end = placedUnderRoot(root, path.join(root, vendor));
+      if (end.outcome !== 'inside' || !end.absent) continue;
+      if (asciiFolded(path.dirname(end.location)) !== asciiFolded(folder)) continue;
+      const name = asciiFolded(path.basename(end.location));
+      if (nothingStandsAt(path.join(folder, name))) awaited.add(`${WORK_REL}/${name}`);
+   }
+   return awaited;
+}
+
+/**
+ * Create this run's onboarding brief at the first of its names where nothing stands and
+ * which is not `awaited` ({@link awaitedBriefs}), and return that name. Whatever stands at
+ * a name, a dangling link or a directory included, comes back from the exclusive create as
+ * `exists`, so an earlier brief is neither read nor written. Every other refusal is the one
+ * a scaffold write raises. `content` is given the name, which the brief itself holds.
+ */
+function createBrief(
+   root: string,
+   awaited: ReadonlySet<string>,
+   content: (rel: string) => string,
+   written: string[],
+): string {
+   const rootReal = guardRoot(root);
+   for (let n = 1; ; n++) {
+      const rel = briefName(n);
+      if (awaited.has(rel)) continue;
+      const abs = path.join(rootReal, rel);
+      const verdict = writeFileGuarded(rootReal, abs, initRole(rel), content(rel), { exclusive: true });
+      if (verdict.exists === true) continue;
+      guardedOrRefuse(rel, verdict);
+      written.push(rel);
+      return rel;
+   }
+}
+
+/**
+ * The brief's name in a write plan: the one {@link createBrief} would take. What stands at
+ * a name decides it, never what a link there leads to. Where the write would be refused in
+ * the folder ({@link briefFolder}), nothing behind it is looked at and the name is the first
+ * one. A name that cannot be looked up ends the search, as it ends the run.
+ */
+function plannedBrief(root: string, awaited: ReadonlySet<string>): string {
+   const folder = briefFolder(root);
+   if (folder === null) return briefName(1);
+   for (let n = 1; ; n++) {
+      const rel = briefName(n);
+      if (awaited.has(rel)) continue;
+      try {
+         if (!nothingStandsAt(path.join(folder, path.posix.basename(rel)))) continue;
+      } catch {
+         // The run stops at this name too.
+      }
+      return rel;
+   }
+}
+
+/** What a run says when its brief could not take the fixed name because something stands
+ * there. Where an entrypoint waits for that name, nothing does. */
+function earlierBriefNotices(briefPath: string, awaited: ReadonlySet<string>): string[] {
+   if (briefPath === BRIEF_PATH || awaited.has(BRIEF_PATH)) return [];
+   return [`The name ${BRIEF_PATH} is taken; this run's brief is ${briefPath}.`];
+}
+
+/** The brief's names, as a listing spells them without letter case. */
+const BRIEF_NAME_RE = /^onboarding-brief(-[0-9]+)?\.md$/;
+
+/** What {@link standingBriefs} found. */
+interface StandingBriefs {
+   /** Where the folder is, or null where nothing in it may be looked at. */
+   folder: string | null;
+   /** Each brief's name, in byte order, with its file by device and file number. */
+   briefs: { name: string; file: string }[];
+   /** False where the folder may hold a brief that is not among them. */
+   all: boolean;
+}
+
+const fileId = (st: fs.BigIntStats): string => `${st.dev}:${st.ino}`;
+
+/**
+ * The briefs that stand: the ones the work folder lists and the ones this run passed over
+ * to reach `reached`. The folder is found by the root as typed as well as resolved,
+ * and one outside the repository or in another part of leji's own folder is not looked at.
+ */
+function standingBriefs(root: string, reached: string): StandingBriefs {
+   const placed = placedUnderRoot(root, path.join(root, WORK_REL));
+   if (placed.outcome === 'unsettled') return { folder: null, briefs: [], all: false };
+   if (placed.outcome !== 'inside' || !writableTarget(guardRoot(root), placed.location, WORK_REL).ok) {
+      return { folder: null, briefs: [], all: true };
+   }
+   const found: StandingBriefs = { folder: placed.location, briefs: [], all: true };
+   if (placed.absent || !isDir(placed.location)) return found;
+   const names = new Set<string>();
+   for (let n = 1; briefName(n) !== reached; n++) names.add(path.posix.basename(briefName(n)));
+   try {
+      for (const name of fs.readdirSync(placed.location)) if (BRIEF_NAME_RE.test(asciiFolded(name))) names.add(name);
+   } catch {
+      found.all = false; // the names passed over can still be asked
+   }
+   for (const name of [...names].sort(byteCompare)) {
+      try {
+         found.briefs.push({ name, file: fileId(fs.lstatSync(path.join(placed.location, name), { bigint: true })) });
+      } catch (e) {
+         if ((e as NodeJS.ErrnoException).code !== 'ENOENT') found.all = false;
+      }
+   }
+   return found;
+}
+
+/**
+ * End the run before its first write where that write would also go into an earlier brief:
+ * `.gitignore`, where it lacks the `.leji/` line, and each entrypoint in `converted` are
+ * written in place, so a brief that is the same file on disk changes with them. Where not
+ * every brief can be looked at, a file with more than one name on disk may be one of them,
+ * so it ends the run too.
+ */
+function assertBriefsApart(root: string, plannedRel: string, converted: { rel: string; real: string }[]): void {
+   const { briefs, all } = standingBriefs(root, plannedRel);
+   const conflict = (rel: string, real: string, act: string): string | null => {
+      let written: fs.BigIntStats;
+      try {
+         written = fs.lstatSync(real, { bigint: true });
+      } catch {
+         return null; // no brief's file that can be told, and the write reports it
+      }
+      const brief = briefs.find(({ file }) => file === fileId(written));
+      if (brief !== undefined) {
+         return (
+            `"${rel}" and "${WORK_REL}/${brief.name}" are one file on disk, so ${act} would change the brief too; ` +
+            'make them separate files and run again; nothing was written'
+         );
+      }
+      if (all || written.nlink < 2n) return null;
+      return (
+         `"${rel}" has more than one name on disk and not every file in "${WORK_REL}" can be looked at, so ` +
+         `${act} could change an earlier brief; make that folder readable and run again; nothing was written`
+      );
+   };
+   const ignore = placedUnderRoot(root, path.join(root, '.gitignore'));
+   if (ignore.outcome === 'inside' && !ignore.absent) {
+      const why = conflict('.gitignore', ignore.location, `adding the "${LEJI_DIR}/" line`);
+      if (why !== null && gitignoreWithLeji(guardRoot(root)) !== null) throw new Error(why);
+   }
+   for (const { rel, real } of converted) {
+      const why = conflict(rel, real, 'writing the redirect');
+      if (why !== null) throw new Error(why);
+   }
+}
+
+/**
+ * Refuse a write by rename that would land on a brief: the target's path leads, through a
+ * link, to one of the brief's names in the work folder or to the file a brief there is a
+ * link to.
+ */
+function guardAgainstBriefs(root: string, abs: string, rel: string): void {
+   const end = placedUnderRoot(root, abs);
+   const { folder, briefs } = standingBriefs(root, BRIEF_PATH);
+   if (end.outcome !== 'inside' || folder === null) return;
+   const named = path.dirname(end.location) === folder && BRIEF_NAME_RE.test(asciiFolded(path.basename(end.location)));
+   if (named || briefs.some(({ name }) => resolvedUnderRoot(root, path.join(folder, name)) === end.location)) {
+      throw new Error(`refusing to write through a symlink that leads to an onboarding brief: "${rel}"`);
+   }
 }
 
 /** The `.leji/` role an init or adopt write legitimately lands in: the transient
@@ -515,6 +1209,17 @@ function ensureLejiIgnoreOrRefuse(root: string, ignoreContext?: LejiIgnoreContex
    }
 }
 
+/** A present vendor entrypoint as its verified read found it. */
+interface VendorFile {
+   text: string;
+   /** The bytes of `text`, which holds U+FFFD for each that is not UTF-8. */
+   bytes: Buffer;
+   /** The location the bytes were read at. */
+   real: string;
+   /** Whether the path to it follows a link. */
+   linked: boolean;
+}
+
 /**
  * The present vendor entrypoints and their VERIFIED bytes, read once. The same bytes
  * decide whether an entrypoint is converted, are archived under `governance/`, and
@@ -523,14 +1228,155 @@ function ensureLejiIgnoreOrRefuse(root: string, ignoreContext?: LejiIgnoreContex
  * file inside the repository is treated as absent, exactly as an escaping symlink
  * already was.
  */
-function verifiedVendorFiles(root: string): Map<string, string> {
+function verifiedVendorFiles(root: string): Map<string, VendorFile> {
    const rootReal = guardRoot(root);
-   const present = new Map<string, string>();
+   const present = new Map<string, VendorFile>();
    for (const rel of KNOWN_VENDOR_FILES) {
       const read = verifiedTargetRead(rootReal, path.join(rootReal, rel), null);
-      if (read.status === 'regular') present.set(rel, read.bytes.toString('utf8'));
+      if (read.status !== 'regular') continue;
+      const { bytes, real, linked } = read;
+      present.set(rel, { text: bytes.toString('utf8'), bytes, real, linked });
    }
    return present;
+}
+
+/**
+ * The present entrypoints `--wire-adapters` may not convert: each is reached through a
+ * link, and the file it leads to is not itself an agent entrypoint, so a redirect written
+ * there would replace one of the team's documents.
+ *
+ * A file is an entrypoint where a known one, or one `declared` in `vendorAdapters`, is
+ * read at that location through no link. Locations are compared, never names. A declared
+ * file that cannot be read permits nothing.
+ */
+function leadsToADocument(root: string, vendor: Map<string, VendorFile>, declared: string[]): string[] {
+   const linked = [...vendor.keys()].filter((rel) => vendor.get(rel)!.linked);
+   if (linked.length === 0) return [];
+   const rootReal = guardRoot(root);
+   const entrypoints = new Set<string>();
+   for (const rel of [...vendor.keys(), ...declared]) {
+      try {
+         let at: { real: string; linked: boolean } | undefined = vendor.get(rel);
+         if (at === undefined) {
+            const read = verifiedTargetRead(rootReal, path.join(rootReal, stripSlash(rel)), null);
+            if (read.status === 'regular') at = read;
+         }
+         if (at !== undefined && !at.linked) entrypoints.add(at.real);
+      } catch {
+         // Not known to be an entrypoint, so nothing is written through a link to it.
+      }
+   }
+   return linked.filter((rel) => !entrypoints.has(vendor.get(rel)!.real));
+}
+
+/** What a wiring run says about the entrypoints it left, one line for each. */
+function leftLinkedNotices(root: string, vendor: Map<string, VendorFile>, left: string[]): string[] {
+   const rootReal = guardRoot(root);
+   return left.map((rel) => {
+      const document = toPosix(path.relative(rootReal, vendor.get(rel)!.real));
+      return (
+         `${rel} leads through a link to ${document}, so leji does not convert it. ` +
+         `To wire it, replace the link so that ${rel} is a file of its own, then run leji adopt --wire-adapters in this repository.`
+      );
+   });
+}
+
+/** Whether `bytes` are a context index as leji generates one: a JSON object, in valid UTF-8,
+ * that holds `generator`, `generatedAt` and a list of `entries`. The context changelog has
+ * no `generator`, so it is not one. */
+function isGeneratedIndex(bytes: Buffer): boolean {
+   try {
+      const data: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+      if (data === null || typeof data !== 'object') return false;
+      const { entries } = data as { entries?: unknown };
+      return Object.hasOwn(data, 'generator') && Object.hasOwn(data, 'generatedAt') && Array.isArray(entries);
+   } catch {
+      return false;
+   }
+}
+
+/** Whether the two places are one file, by its device and number, or null when either
+ * cannot be asked. {@link sameFile} counts that as one file; here it is told apart. */
+function oneFile(a: string, b: string): boolean | null {
+   try {
+      const at = fs.lstatSync(a, { bigint: true });
+      const other = fs.lstatSync(b, { bigint: true });
+      return at.dev === other.dev && at.ino === other.ino;
+   } catch {
+      return null;
+   }
+}
+
+/**
+ * Whether `abs`, a path under the root that {@link placedUnderRoot} left unsettled, has no
+ * place because of how it is written, so that nothing can be written there either: a name
+ * holds a null character or is longer than any disk takes, and on Windows a name, or the
+ * text of a link on the way, is one the walk refuses to read. Otherwise a lookup failed.
+ */
+function refusedAsWritten(rootReal: string, abs: string): boolean {
+   const names = abs.slice(rootReal.length).split(path.sep);
+   if (names.some((name) => name.includes('\0') || name.length > 255)) return true;
+   if (process.platform !== 'win32') return false;
+   if (reservedBeforeNormalizing(rootReal, abs)) return true;
+   return names.some((_, i) => {
+      const upTo = path.join(rootReal, ...names.slice(0, i + 1));
+      return entryUnderRoot(rootReal, upTo)?.kind === 'unreachable';
+   });
+}
+
+/**
+ * End a wiring run before its first write where the context index would replace a document
+ * that an entrypoint in `left` leads to, or where that cannot be told. The walk that the
+ * index is written by says what stands at `indexRel`, and the disk's file numbers say
+ * whether that is the document, so one file under two spellings of its name is seen, and so
+ * is a hard link between the two: the index is written into the file that stands. Only a
+ * generated index may be written over there, so a file that cannot be read ends the run too.
+ *
+ * A lookup that fails is no answer, so it ends the run with a sentence of its own, unless
+ * another document is shown to be the file. A path the walk refuses, for where it leads or
+ * for how it is written, or at which nothing stands, ends nothing here.
+ */
+function assertIndexApart(root: string, indexRel: string, vendor: Map<string, VendorFile>, left: string[]): void {
+   if (left.length === 0) return;
+   const rootReal = guardRoot(root);
+   const abs = path.join(rootReal, indexRel);
+   // Its own name alone where a failed answer for the root left the two spelled apart, so
+   // that no place outside the repository is named.
+   const document = (rel: string): string => {
+      const { real } = vendor.get(rel)!;
+      const under = path.join(rootReal, path.sep);
+      return real.startsWith(under) ? toPosix(real.slice(under.length)) : path.basename(real);
+   };
+   const placed = placedUnderRoot(rootReal, abs);
+   let same: string | undefined;
+   let untold: string | undefined;
+   if (placed.outcome === 'inside' && !placed.absent) {
+      const answers = left.map((rel) => oneFile(vendor.get(rel)!.real, placed.location));
+      same = left[answers.indexOf(true)];
+      untold = left[answers.indexOf(null)];
+   } else if (placed.outcome === 'unsettled' && !placed.absent && !refusedAsWritten(rootReal, abs)) {
+      untold = left[0];
+   }
+   if (same !== undefined) {
+      try {
+         const standing = verifiedTargetRead(rootReal, abs, null);
+         if (standing.status === 'regular' && isGeneratedIndex(standing.bytes)) return;
+      } catch {
+         // Not known to be an index, so it is not written over.
+      }
+      throw new Error(
+         `wiring writes the context index to "${indexRel}", and the file there is "${document(same)}", ` +
+            `the document "${same}" leads to through a link; ` +
+            'give the index or the document a file of its own and run again; nothing was written',
+      );
+   }
+   if (untold !== undefined) {
+      throw new Error(
+         `wiring writes the context index to "${indexRel}", and leji could not tell whether the file there is "${document(untold)}", ` +
+            `the document "${untold}" leads to through a link; ` +
+            'check that both can be read and run again; nothing was written',
+      );
+   }
 }
 
 /** The note on a planned overwrite that rewrites Leji's own redirect from one form to the other. */
@@ -624,12 +1470,18 @@ function crlfAsLf(text: string): string {
  * LF, so a comment or `docs/.leji/` is not treated as equivalent. */
 function ensureLejiGitignored(rootAbs: string): void {
    const rootReal = guardRoot(rootAbs);
+   const next = gitignoreWithLeji(rootReal);
+   if (next === null) return;
    const abs = path.join(rootReal, '.gitignore');
-   const entry = `${LEJI_DIR}/`;
-   const text = readMergeSource(rootReal, abs, '.gitignore') ?? '';
-   if (crlfAsLf(text).split('\n').includes(entry)) return;
-   const next = text === '' ? entry + '\n' : text + (text.endsWith('\n') ? '' : '\n') + entry + '\n';
    guardedOrRefuse('.gitignore', writeFileGuarded(rootReal, abs, null, Buffer.from(next, 'latin1')));
+}
+
+/** The root .gitignore with the `.leji/` line added, or null when it has the line. */
+function gitignoreWithLeji(rootReal: string): string | null {
+   const entry = `${LEJI_DIR}/`;
+   const text = readMergeSource(rootReal, path.join(rootReal, '.gitignore'), '.gitignore') ?? '';
+   if (crlfAsLf(text).split('\n').includes(entry)) return null;
+   return text === '' ? entry + '\n' : text + (text.endsWith('\n') ? '' : '\n') + entry + '\n';
 }
 
 /** Refuse to write the transient onboarding workspace while any file under the
@@ -648,7 +1500,7 @@ function assertLejiWorkspacePrivate(root: string): void {
 /** Create leji.json with O_EXCL (`wx`) so check-then-write is atomic: a concurrent
  * run or a planted symlink can't be overwritten or followed. EEXIST surfaces as the
  * same "already exists" error as the entry point's initial guard. */
-function writeManifestExclusive(rootAbs: string, abs: string, content: string, mode: 'init' | 'adopt'): void {
+function writeManifestExclusive(rootAbs: string, abs: string, content: string | Buffer, mode: 'init' | 'adopt'): void {
    // Both callers build `abs` under the `rootAbs` they hand here, so it is spelled
    // under the resolved root the chokepoint is handed, which is the one it holds.
    const rootReal = guardRoot(rootAbs);
@@ -703,26 +1555,43 @@ const SOLO_STARTERS: readonly { category: CategoryId; file: string; template: st
    { category: 'practice', file: 'writing-style.md', template: 'writing-style.md' },
 ];
 
-// Titles double as the viewer's group labels (the sidebar groups by index-file
-// H1), so they carry the category emoji the sidebar used to add itself.
+// The titles of the two pages that keep the text of the releases before topic pages: the
+// governance page a wiring run adds, and the decisions page.
 const CATEGORY_INDEX_TITLES: Record<string, string> = {
-   domain: '📖 Domain',
-   system: '⚙️ System',
-   practice: '🛠️ Practice',
    governance: '🛡️ Governance',
    decisions: '🧭 Decisions',
 };
 
-/** A stub category index file: a `leji-index` block declaring the category's
- * source directory as governed content. */
-function categoryIndexFile(rootPath: string, category: string): string {
+/** A stub category index file: a `leji-index` block declaring `dir`, the category's
+ * source directory, as governed content. */
+function categoryIndexPage(category: string, dir: string): string {
    const title = CATEGORY_INDEX_TITLES[category] ?? category;
    return (
       `# ${title}\n\n` +
       `This index lists the ${category} content of the layer. Content lives where it sits; ` +
       `this file declares what counts as ${category} context.\n\n` +
       '```leji-index\n' +
-      `- path: ${joinUnderRoot(rootPath, category + '/')}\n` +
+      `- path: ${dir}\n` +
+      '```\n'
+   );
+}
+
+/** {@link categoryIndexPage} over the category's default folder. */
+function categoryIndexFile(rootPath: string, category: string): string {
+   return categoryIndexPage(category, joinUnderRoot(rootPath, category + '/'));
+}
+
+/** A new layer's index page: the topic, the category it is assigned to, and a
+ * `leji-index` block with one entry, the topic's folder. */
+function topicPage(category: CategoryId, mode: WorkingMode, dir: string): string {
+   const { title, sentence } = topicOf(category, mode);
+   if (sentence === null) return categoryIndexPage(category, dir);
+   return (
+      `# ${title}\n\n${sentence}\n\n` +
+      `This topic page is assigned to the \`${category}\` category in \`leji.json\`. Content lives where it sits; ` +
+      'the index block below declares what belongs to this topic.\n\n' +
+      '```leji-index\n' +
+      `- path: ${dir}\n` +
       '```\n'
    );
 }
@@ -748,65 +1617,81 @@ function buildManifest(answers: InitAnswers): Manifest {
          claimedAt: new Date().toISOString().slice(0, 10),
       },
    };
-   // Emit a machine block only for paths differing from their spec default (a
-   // collision-resolved alternate from `adopt`); otherwise the manifest stays
-   // minimal and resolvers find files at the defaults.
+   // Emit a machine block only for paths differing from their spec default (a name
+   // chosen beside a standing one); otherwise the manifest stays minimal and resolvers
+   // find files at the defaults.
    const def = defaultLayout(r);
    const machine: NonNullable<Manifest['machine']> = {};
    if (layout.indexPath !== def.indexPath) machine.indexPath = layout.indexPath;
    if (layout.changelogPath !== def.changelogPath) machine.changelogPath = layout.changelogPath;
    if (layout.agentsDir !== def.agentsDir) machine.agentProfilesPath = layout.agentsDir;
+   const decisionsDir = categoryDir(answers, 'decisions');
+   if (decisionsDir !== joinUnderRoot(r, 'decisions/')) machine.decisionRecordsPath = decisionsDir;
    if (Object.keys(machine).length > 0) manifest.machine = machine;
    for (const category of answers.categories) {
-      manifest.categories[category] = { indexes: [`${layout.contextDir}${category}.md`] };
+      manifest.categories[category] = { indexes: [categoryPagePath(layout, category, answers.mode)] };
    }
    return manifest;
 }
 
 function buildBootProfile(answers: InitAnswers): string {
-   let text = readTemplate('boot-profile.md');
-   text = text.replace(
-      '<One paragraph: what this repository/product is, who it serves, what stage it is at.>',
-      answers.description,
-   );
    const r = answers.rootPath;
-
-   // Rewrite the template's docs/ prefixes for the chosen root (joinUnderRoot('.', '')
-   // is '', so a "." root yields context-index.json, not .context-index.json).
-   text = text.replaceAll('docs/', joinUnderRoot(r, ''));
-   // The template names the default profiles directory and index. A layout that moved
-   // either must name the moved path, so the boot profile and the manifest agree. Only
-   // the code spans are matched, so a longer path that contains a default is never
-   // touched, and the swap runs after the root rewrite, which would mangle a chosen
-   // path under a root whose name contains `docs/`.
-   const chosen = answers.layout ?? defaultLayout(r);
-   const def = defaultLayout(r);
-   for (const [from, to] of [
-      [def.agentsDir, chosen.agentsDir],
-      [def.indexPath, chosen.indexPath],
-   ]) {
-      if (from !== to) text = text.replaceAll(`\`${from}\``, () => `\`${to}\``);
-   }
-
+   let text = readTemplate('boot-profile.md');
    if (answers.level === 'core') {
       // The index ships at every level, so its routing sentence and its regenerate
       // duty both stay: a core scaffold that denied the index would leave the
       // adopter no instruction for the `leji index --check` gate `leji ci` writes.
-      // Only the changelog line goes, since the changelog is an `indexed` artifact.
+      // Only the changelog line goes, since the changelog is an `indexed` artifact. It is
+      // found in the template's own text: a context root may hold a backtick.
       text = text.replace(/- Append an entry to `[^`]*context-changelog\.json`[^\n]*\n/, '');
    }
+   // Rewrite the template's docs/ prefixes for the chosen root (joinUnderRoot('.', '')
+   // is '', so a "." root yields context-index.json, not .context-index.json). Every
+   // replacement here is a function, so a `$` in a path or in the person's words is
+   // written as itself.
+   text = text.replaceAll('docs/', () => joinUnderRoot(r, ''));
+
+   // The template names the default folders and files. A layout that moved one must name
+   // the moved path, so the boot profile and the manifest agree. Only the code spans are
+   // matched, so a longer path that contains a default is never touched, and the swap runs
+   // after the root rewrite, which would mangle a chosen path under a root whose name
+   // contains `docs/`.
+   const chosen = answers.layout ?? defaultLayout(r);
+   const def = defaultLayout(r);
+   const invariants = joinUnderRoot(r, `${topicOf('system', answers.mode).folder}/invariants.md`);
+   if (!answers.categories.includes('system')) {
+      // No system category, so no invariants file to read first.
+      text = text.replace(
+         `- \`${invariants}\`: the constraints every change lives with`,
+         () => '- \\<path>: \\<why every task needs it>',
+      );
+   }
+   for (const [from, to] of [
+      [invariants, `${categoryDir(answers, 'system')}invariants.md`],
+      [joinUnderRoot(r, 'decisions/'), categoryDir(answers, 'decisions')],
+      [def.agentsDir, chosen.agentsDir],
+      [def.indexPath, chosen.indexPath],
+      [def.changelogPath, chosen.changelogPath],
+   ]) {
+      if (from !== to) text = text.replaceAll(`\`${from}\``, () => `\`${to}\``);
+   }
+
    if (answers.mode === 'solo') {
       // Route identity and writing work to the solo starters. Inserted after the
       // root rewrite (the routes carry final paths); one placeholder line stays
       // for the task types the onboarding discovers.
-      const identityRoute = `- identity, positioning, or public claims → \`${joinUnderRoot(r, 'domain/')}identity.md\``;
-      const styleRoute = `- writing or outward-facing communication → \`${joinUnderRoot(r, 'practice/')}writing-style.md\``;
+      const identityRoute = `- identity, positioning, or public claims → \`${categoryDir(answers, 'domain')}identity.md\``;
+      const styleRoute = `- writing or outward-facing communication → \`${categoryDir(answers, 'practice')}writing-style.md\``;
       text = text.replace(
          '- \\<task type> → \\<paths or category>\n- \\<task type> → \\<paths or category>\n',
-         `${identityRoute}\n${styleRoute}\n- \\<task type> → \\<paths or category>\n`,
+         () => `${identityRoute}\n${styleRoute}\n- \\<task type> → \\<paths or category>\n`,
       );
    }
-   return text;
+   // The person's own words go in last, so no rewrite above runs over them.
+   return text.replace(
+      '<One paragraph: what this repository/product is, who it serves, what stage it is at.>',
+      () => answers.description,
+   );
 }
 
 // A string written into YAML frontmatter must read back as the same string. A plain
@@ -858,10 +1743,7 @@ function buildCoreProfile(answers: InitAnswers): string {
    // Every role reads the boot profile the layer declares, so a layout that moved it
    // lists the moved one.
    const layout = answers.layout ?? defaultLayout(answers.rootPath);
-   const second = joinUnderRoot(
-      answers.rootPath,
-      answers.categories.includes('governance') ? 'governance/' : 'decisions/',
-   );
+   const second = categoryDir(answers, answers.categories.includes('governance') ? 'governance' : 'decisions');
    const reads = `  - ${yamlScalar(layout.bootProfilePath)}\n  - ${yamlScalar(second)}\n`;
    // The template's other text takes both rewrites, root and owner. The two entries
    // take neither: a rewrite run over a composed path changes a root that holds `docs/`
@@ -870,10 +1752,13 @@ function buildCoreProfile(answers: InitAnswers): string {
    // exists to catch.
    const fill = (part: string): string =>
       part
-         .replaceAll('docs/', joinUnderRoot(answers.rootPath, ''))
-         .replaceAll('<ownerName>', ownerInProse(answers.ownerName));
+         .replaceAll('docs/', () => joinUnderRoot(answers.rootPath, ''))
+         .replaceAll('<ownerName>', () => ownerInProse(answers.ownerName));
    return readTemplate(path.join('agents', 'core.md')).split(CORE_READS).map(fill).join(reads);
 }
+
+/** The file name of the first decision record, which the brief also names. */
+const FIRST_DECISION = '0001-adopt-leji.md';
 
 function buildFirstDecision(answers: InitAnswers): string {
    const today = new Date().toISOString().slice(0, 10);
@@ -930,20 +1815,67 @@ function buildChangelog(answers: InitAnswers, written: string[]): string {
    return JSON.stringify(changelog, null, 2) + '\n';
 }
 
-/** The transient onboarding brief, rewritten for the chosen root (joinUnderRoot('.', '')
- * is '', so a "." root yields `context/...`, not `.context/`) and stamped with the
- * working mode so the agent runs the right interview without re-asking. The
- * workspace paths it names are root-relative already and need no rewriting. */
-function buildBrief(answers: InitAnswers): string {
-   return readTemplate('onboarding-brief.md')
-      .replaceAll('<root>/', joinUnderRoot(answers.rootPath, ''))
-      .replaceAll('<mode>', answers.mode);
+/** What the brief calls the two solo pages where the run wrote neither. */
+const IDENTITY_IN_WORDS = 'the identity page';
+const STYLE_IN_WORDS = 'the writing-style page';
+
+/** The transient onboarding brief, stamped with the working mode so the agent runs the
+ * right interview without re-asking, and filled with the names this run chose, each
+ * relative to the context root (joinUnderRoot('.', '') is '', so a "." root yields
+ * `context/...`, not `.context/`). The template is filled in one pass, so a context root
+ * that holds a placeholder's text is written as it is. The workspace paths the brief names
+ * are root-relative already and need no rewriting. `rel` is the brief's own path, which
+ * it tells the agent to delete at the end.
+ *
+ * The two solo pages are named by path where this run wrote them, and in words in team
+ * mode, which writes neither.
+ *
+ * The brief tells the agent when to delete the scaffolded boot profile. Where the run
+ * kept one that stood before it, a paragraph says that file is the team's. */
+function buildBrief(answers: InitAnswers, keptBootProfile: boolean, rel: string): string {
+   const layout = answers.layout ?? defaultLayout(answers.rootPath);
+   const decisionsDir = categoryDir(answers, 'decisions');
+   const moved = decisionsDir !== joinUnderRoot(answers.rootPath, 'decisions/');
+   const solo = answers.mode === 'solo';
+   const identityDir = categoryDir(answers, 'domain');
+   const styleDir = categoryDir(answers, 'practice');
+   const fills = new Map<string, string>([
+      ['<mode>', answers.mode],
+      ['<brief>', rel],
+      ['<context-dir>', path.posix.basename(layout.contextDir)],
+      ['<first-decision>', `${moved ? `${path.posix.basename(decisionsDir)}/` : ''}${FIRST_DECISION}`],
+      ['<boot-profile>', path.posix.basename(layout.bootProfilePath)],
+      ['<identity>', solo ? `\`${path.posix.basename(identityDir)}/identity.md\`` : IDENTITY_IN_WORDS],
+      ['<writing-style>', solo ? `\`${path.posix.basename(styleDir)}/writing-style.md\`` : STYLE_IN_WORDS],
+      ['<root>/', joinUnderRoot(answers.rootPath, '')],
+      ['<identity-from-repository>', solo ? `\`${identityDir}identity.md\`` : IDENTITY_IN_WORDS],
+      ['<writing-style-from-repository>', solo ? `\`${styleDir}writing-style.md\`` : STYLE_IN_WORDS],
+   ]);
+   const text = readTemplate('onboarding-brief.md').replace(
+      new RegExp([...fills.keys()].join('|'), 'g'),
+      (placeholder) => fills.get(placeholder)!,
+   );
+   if (!keptBootProfile) return text;
+   const stamp = `**Working mode:** ${answers.mode}\n`;
+   return text.replace(
+      stamp,
+      () =>
+         `${stamp}\n\`${layout.bootProfilePath}\` was here before this layer and is the team's own. This run ` +
+         'scaffolded no boot profile, so what this brief says about the scaffolded boot profile does not apply to it: ' +
+         "never delete or replace it without the owner's yes.\n",
+   );
 }
 
 /** Path of the transient onboarding brief: the workspace role of the unified root
  * `.leji/`, under a dot-directory so it is excluded from the index, the viewer, and
- * the changelog. Root-relative whatever rootPath is. */
+ * the changelog. Root-relative whatever rootPath is. Where something stands there, a run
+ * takes the next name ({@link briefName}). */
 export const BRIEF_PATH = `${WORK_REL}/onboarding-brief.md`;
+
+/** The brief's name at the `n`th try: {@link BRIEF_PATH}, then `onboarding-brief-2.md`. */
+function briefName(n: number): string {
+   return n === 1 ? BRIEF_PATH : `${WORK_REL}/onboarding-brief-${n}.md`;
+}
 
 /** The CI workflow path, relative to the repository root. */
 export const CI_WORKFLOW_PATH = '.github/workflows/leji.yml';
@@ -962,16 +1894,19 @@ const AZURE_ACTIVATION_NOTE =
 /** Result of `ensureLocalHook`: created/updated our managed hook or block, left a
  * hook it must not write untouched (manual, with the block to add), or unchanged.
  * `managed` says whether the writer owns a standalone hook file (`.git/hooks` or
- * a custom core.hooksPath dir) or a marker-delimited block inside an existing hook. */
+ * a custom core.hooksPath dir), a marker-delimited block inside an existing hook, or
+ * nothing (`none`): a hook that already runs both checks from its own lines. */
 export interface HookResult {
    path: string;
    action: CiAction;
    snippet?: string;
-   managed: 'file' | 'block';
+   managed: 'file' | 'block' | 'none';
    /** Why a `manual` result was returned: a hooks dir resolving outside the repository
     * (`outside-root`), or an existing hook that is not a POSIX shell script leji can
-    * read (`non-shell-hook`), so shell lines are never written into it. Unset otherwise. */
-   reason?: 'outside-root' | 'non-shell-hook';
+    * read (`non-shell-hook`), so shell lines are never written into it. Or why an
+    * `unchanged` hook carries nothing of leji's: it runs both checks from its own lines
+    * (`runs-checks`). Unset otherwise. */
+   reason?: 'outside-root' | 'non-shell-hook' | 'runs-checks';
    /** With `non-shell-hook` only: the name the hook's `#!` line runs; `env` and every
     * word after it, when `env` carries another option or names nothing; or `''` for a
     * binary file. Bytes outside printable ASCII read as `?`. */
@@ -1114,8 +2049,8 @@ function huskyShape(rootAbs: string, hooksPath: string | null): 'underscore' | '
  */
 export type HookOwnership = 'personal' | 'shared' | 'outside-root' | 'external' | 'no-git';
 
-/** What stands at that target: leji's own managed hook or block, nothing at all, or
- * a hook this tool did not write. */
+/** What stands at that target: a hook that runs leji's checks (its own managed hook or
+ * block, or the hook's own lines), nothing at all, or any other hook. */
 export type HookState = 'current' | 'absent' | 'foreign';
 
 /** The read-only answer `leji start` reports and `ensureLocalHook` would act on. */
@@ -1126,7 +2061,8 @@ export interface HookStatus {
     * absolute path git resolved; empty when there is no repository, or git gave no
     * answer. */
    path: string;
-   managed: 'file' | 'block';
+   /** `none` for a `current` hook that runs both checks from its own lines. */
+   managed: 'file' | 'block' | 'none';
    /** What a person adds by hand where leji must not write: the block. */
    snippet: string;
    /** True only outside husky, for a hook the interpreter rule refuses (not a POSIX
@@ -1197,7 +2133,15 @@ export function hookStatus(root: string, runner?: string[]): HookStatus {
    else if (!carriesHookBlock(existing) && isStandaloneHook(existing)) [state, standalone] = ['current', true];
    else if (hookInterpreter(existing) !== null) nonShell = true;
    else state = carriesHookBlock(existing) ? 'current' : 'foreign';
-   const managed: 'file' | 'block' = shape ? 'block' : existing === null || standalone ? 'file' : 'block';
+   let managed: HookStatus['managed'] = shape ? 'block' : existing === null || standalone ? 'file' : 'block';
+   // A hook of the repository's own is asked the question the writers ask, over the bytes
+   // they would be handed, so one they would not write never reads as current here.
+   if (state === 'foreign' && !nonShell && inRepo) {
+      const handed = handedText(rootAbs, target);
+      if (handed !== null && runsOwnChecks(handed, target, shape !== 'underscore')) {
+         [state, managed] = ['current', 'none'];
+      }
+   }
    return {
       ownership,
       state,
@@ -1208,13 +2152,33 @@ export function hookStatus(root: string, runner?: string[]): HookStatus {
    };
 }
 
+/** `target` as the writers are handed it, spelled under the resolved root: git's
+ * relative output lies under the raw root and is moved; an absolute hooks path git
+ * reports under the resolved root already is handed on as it is, never moved twice. */
+function handedTarget(rootAbs: string, target: string): string {
+   const rel = toPosix(path.relative(rootAbs, target));
+   return rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) ? target : path.join(guardRoot(rootAbs), rel);
+}
+
+/** The bytes the writers would be handed at `target`, one code unit per byte, or null
+ * when they would be refused or the read fails. */
+function handedText(rootAbs: string, target: string): string | null {
+   try {
+      const read = verifiedTargetRead(guardRoot(rootAbs), handedTarget(rootAbs, target), null);
+      return read.status === 'regular' ? read.bytes.toString('latin1') : null;
+   } catch {
+      return null;
+   }
+}
+
 /** Write a managed pre-commit hook running the same checks CI runs, so drift is
  * caught before a commit instead of at the pipeline. The write location is git's
  * effective hooks dir (`rev-parse --git-path hooks`); core.hooksPath decides whether
  * a husky repo gets a managed block in the user-editable `.husky/pre-commit` (v8/v9)
  * or a standalone managed hook is written. A hooks dir resolving outside the repo (a
  * global `core.hooksPath`) is never written. The snippet comes back for a manual
- * hand-add, as does an existing unmanaged hook. */
+ * hand-add, as does an existing unmanaged hook. A hook that already runs both checks
+ * from its own lines is left as it is. */
 export function ensureLocalHook(root: string, runner?: string[]): HookResult {
    const rootAbs = path.resolve(root);
    const hooksDir = gitHooksDir(rootAbs);
@@ -1249,10 +2213,7 @@ export function ensureLocalHook(root: string, runner?: string[]): HookResult {
    if (!resolvedWithinRoot(rootAbs, target)) return manual();
    const rel = toPosix(path.relative(rootAbs, target));
    const guardRootAbs = guardRoot(rootAbs);
-   // The writers are handed the resolved root, so the target is spelled under it: git's
-   // relative output lies under the raw root and is moved; an absolute hooks path git
-   // reports under the resolved root already is handed on as it is, never moved twice.
-   const handed = rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) ? target : path.join(guardRootAbs, rel);
+   const handed = handedTarget(rootAbs, target);
    return shape
       ? ensureHuskyBlock(guardRootAbs, handed, rel, shape === 'direct', manual, argv)
       : ensureHookFile(guardRootAbs, handed, rel, manual, argv);
@@ -1261,8 +2222,9 @@ export function ensureLocalHook(root: string, runner?: string[]): HookResult {
 /** Write/refresh the managed pre-commit hook at `hookAbs` outside husky. Absent, the
  * standalone file is created; leji's own standalone file is refreshed whole; a hook
  * that is not a POSIX shell script leji can read is never touched, and the block
- * comes back to add by hand; any other hook keeps its own lines and gets the block,
- * replaced in place when it carries one and inserted after its `#!` line when not. */
+ * comes back to add by hand; a hook that runs both checks from its own lines is left as
+ * it is; any other hook keeps its own lines and gets the block, replaced in place when it
+ * carries one and inserted after its `#!` line when not. */
 function ensureHookFile(
    rootAbs: string,
    hookAbs: string,
@@ -1300,6 +2262,7 @@ function ensureHookFile(
    if (interpreter !== null) {
       return { path: rel, action: 'manual', snippet: block, managed: 'block', reason: 'non-shell-hook', interpreter };
    }
+   if (runsOwnChecks(existing, hookAbs, true)) return leftAsItIs(rel);
    const carried = Buffer.from(block, 'utf8').toString('latin1');
    const merged = carriesHookBlock(existing)
       ? mergeManagedBlock(existing, carried, HUSKY_MARKER_START, HUSKY_MARKER_END)
@@ -1311,7 +2274,8 @@ function ensureHookFile(
  * GitLab managed-block rules: replace an existing block in place (unchanged if
  * byte-identical), append it after one blank line to a file without it, or create
  * the file as `#!/bin/sh` + block (mode 0755) when absent. The rest of a
- * user-authored husky hook is left untouched. `requireExec` (a direct `.husky` hook
+ * user-authored husky hook is left untouched, and so is a whole one that runs both
+ * checks from its own lines. `requireExec` (a direct `.husky` hook
  * git runs itself): a file with no execute bit gets them, and a byte-current one is
  * a mode-only correction reported `updated`. */
 function ensureHuskyBlock(
@@ -1332,6 +2296,7 @@ function ensureHuskyBlock(
       return { path: rel, action: 'created', managed: 'block' };
    }
    const existing = hookRead.bytes.toString('latin1');
+   if (runsOwnChecks(existing, hookAbs, requireExec)) return leftAsItIs(rel);
    const carried = Buffer.from(block, 'utf8').toString('latin1');
    const merged = mergeManagedBlock(existing, carried, HUSKY_MARKER_START, HUSKY_MARKER_END);
    return writeHookBlock(rootAbs, hookAbs, rel, existing, merged, requireExec, manual);
@@ -1389,6 +2354,88 @@ function hookInterpreter(text: string): string | null {
    return printable(name);
 }
 
+/** The result for a hook that runs both checks from its own lines: nothing written. */
+function leftAsItIs(rel: string): HookResult {
+   return { path: rel, action: 'unchanged', managed: 'none', reason: 'runs-checks' };
+}
+
+/** Every manager whose runner the hook generator writes; `pip` stands for the plain
+ * `leji` on PATH. */
+const RUNNER_MANAGERS = ['pip', 'npm', 'pnpm', 'yarn', 'bun', 'uv', 'poetry', 'pdm', 'pipenv', 'go'];
+
+/** Each command that counts as a check, and the check it runs: every runner, plain or
+ * quoted as the managed block quotes it, then `validate` or `index --check`. */
+const CHECK_COMMANDS = new Map<string, 'validate' | 'index --check'>(
+   RUNNER_MANAGERS.flatMap((manager) => {
+      const runner = managerRunnerArgv(manager) ?? [];
+      return [runner.join(' '), shCommand(runner)].flatMap((leji) =>
+         (['validate', 'index --check'] as const).map((check) => [`${leji} ${check}`, check] as const),
+      );
+   }),
+);
+
+/** `line` without the spaces and tabs at both ends. */
+function trimBlanks(line: string): string {
+   let from = 0;
+   let to = line.length;
+   while (from < to && (line[from] === ' ' || line[from] === '\t')) from++;
+   while (to > from && (line[to - 1] === ' ' || line[to - 1] === '\t')) to--;
+   return line.slice(from, to);
+}
+
+/**
+ * True when the hook's own lines hold both `leji validate` and `leji index --check`, by
+ * exact text: this reads no shell syntax. A line counts when it is one check command, or
+ * several joined by ` && `, and nothing else, except that ` ||` and any text may follow
+ * the last one. A line after one that ends in a backslash continues it, so it does not
+ * count. A hook holding `<<` never does, since a here-document can hold the same text,
+ * nor does one holding a carriage return, since the shell fails on it.
+ */
+function holdsBothChecks(text: string): boolean {
+   if (text.includes('<<') || text.includes('\r')) return false;
+   const found = new Set<string>();
+   let continues = false;
+   for (const raw of text.split('\n')) {
+      const line = trimBlanks(raw);
+      const continued = continues;
+      continues = line.endsWith('\\');
+      if (continued) continue;
+      const checks = line
+         .split(' ||', 1)[0]
+         .split(' && ')
+         .map((command) => CHECK_COMMANDS.get(command));
+      if (checks.includes(undefined)) continue;
+      for (const check of checks) found.add(check!);
+   }
+   return found.size === 2;
+}
+
+/**
+ * The one answer the writers and `hookStatus` share: whether the hook at `hookAbs`, inside
+ * the repository, already runs both checks from its own lines, so it needs no block. A hook
+ * carrying the managed block is not asked. Where git runs the file itself (`gitRuns`), it
+ * must be a shell script git can run as it stands. Otherwise husky's dispatcher, beside it
+ * in `_`, runs it through `sh`: the file needs neither an execute bit nor a `#!` line, and
+ * git must be able to run the dispatcher.
+ */
+function runsOwnChecks(text: string, hookAbs: string, gitRuns: boolean): boolean {
+   if (carriesHookBlock(text)) return false;
+   if (gitRuns && hookInterpreter(text) !== null) return false;
+   if (!gitCanRun(gitRuns ? hookAbs : path.join(path.dirname(hookAbs), '_', 'pre-commit'))) return false;
+   return holdsBothChecks(text);
+}
+
+/** True when git can run the hook at `abs` as it stands: a regular file with its owner's
+ * execute bit. Windows has no execute bits. */
+function gitCanRun(abs: string): boolean {
+   try {
+      const stat = fs.statSync(abs);
+      return stat.isFile() && (process.platform === 'win32' || (stat.mode & 0o100) !== 0);
+   } catch {
+      return false;
+   }
+}
+
 /** `text` with the block after its `#!` line and before its own lines, one blank line
  * between them; with no `#!` line, the block first. Line endings are not touched. */
 function insertHookBlock(text: string, block: string): string {
@@ -1437,10 +2484,11 @@ function writeHookBlock(
    return { path: rel, action: 'updated', managed: 'block' };
 }
 
-/** True when `abs` has any executable bit set. */
+/** True when `abs` has any executable bit set. Windows has none, so there a file that can be
+ * read by `stat` lacks nothing. */
 function isExecutable(abs: string): boolean {
    try {
-      return (fs.statSync(abs).mode & 0o111) !== 0;
+      return (fs.statSync(abs).mode & 0o111) !== 0 || process.platform === 'win32';
    } catch {
       return false;
    }
@@ -1521,6 +2569,9 @@ export const KNOWN_GENERATED: Record<CiProvider, readonly string[]> = {
       'c875b8ed8744937546c3782b66b5c53791c9bbe9a3a29084cbb0ab5215bef50f', // node-fallback
       '899b37940bb82da053beff7482c2c82823d3bb4f7d08fb44f780982e54783b28', // python-fallback
       '39f4e23caaa4b8f3e3de513437bf591cca8c0403fdee2539c0d2bf2eed7a08be', // go-fallback
+      // 1.5.4: the variants whose bytes changed, in ciVariants() order.
+      'f562ad26e25773914ebdc1c333e0ee7d6a5b272f7f436e2c7efe12e537317065', // go-local
+      '7dafef6afae23b6dd7c28b438c736c94c4026d3516f587fa6f3c12782dd00f91', // go-fallback
    ],
    // GitLab owns a marked block inside a shared file, never a whole file, so it
    // recognizes its own output by the markers and registers no digests.
@@ -1546,6 +2597,9 @@ export const KNOWN_GENERATED: Record<CiProvider, readonly string[]> = {
       '3514fc7b3edaa77975399253115e387995523f45fcead919787bfc24514a3647', // pnpm-local
       'aa295426fee81a4742ef91d8e280de5f28e76615b003720155ae468e935ae6fa', // yarn-local
       '500d6445cf4c117d11177d8d16c548f08d384bfc43f00d8f1f2a0a7c92546c8b', // node-fallback
+      // 1.5.4: the variants whose bytes changed, in ciVariants() order.
+      'bfcff49425c3f3a7a96d69c4f92903e169ee6e1c0d4953b26a7434c0decc05a9', // go-local
+      '6d31c0e344f3b13f85b99430938d7e37dae3135d4e36b54640a9d192b7aea084', // go-fallback
    ],
    azure: [
       '71fb19e18660e84ec4a2b9364ea6a9dea0ca7aff8bb52ede8d5c3f4d77c68669',
@@ -1901,7 +2955,7 @@ function githubSetup(job: CiJob): string[] {
             ...(job.uvAction ? ['      - uses: astral-sh/setup-uv@v10.2.0'] : []),
          ];
       case 'go':
-         return ['      - uses: actions/setup-go@v7', '        with:', "          go-version: '1.24'"];
+         return ['      - uses: actions/setup-go@v7', '        with:', "          go-version: 'stable'"];
    }
 }
 
@@ -1936,7 +2990,7 @@ function ciImage(runtime: CiRuntime): string {
       case 'python':
          return 'python:3.12';
       case 'go':
-         return 'golang:1.24';
+         return 'golang:1';
    }
 }
 
@@ -2227,9 +3281,53 @@ function coreProfileEntry(rootAbs: string, rootReal: string, manifest: Manifest)
    return cores.length === 1 ? cores[0].relPath : fallback;
 }
 
+/** The bytes of `leji.json` as text, refused when they are not valid UTF-8: the text is
+ * written back, and a replaced byte would be lost. A leading byte order mark is kept. */
+function manifestText(bytes: Buffer): string {
+   try {
+      return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+   } catch {
+      throw new Error('leji.json is not valid UTF-8; nothing was written');
+   }
+}
+
+/** Refuse a `leji.json` that is not valid UTF-8, for `leji agent` to call before it loads
+ * the manifest. Only bytes that were read are judged: a manifest that is absent, refused
+ * or unreadable is the loader's to report. */
+export function assertManifestUtf8(root: string): void {
+   let read: VerifiedTargetRead;
+   try {
+      const rootReal = guardRoot(root);
+      read = verifiedTargetRead(rootReal, path.join(rootReal, 'leji.json'), null);
+   } catch {
+      return;
+   }
+   if (read.status === 'regular') manifestText(read.bytes);
+}
+
+/** True when `bound`, the path `leji.json` gives an agent, is the command's default path:
+ * the two are equal without their `.` segments and repeated slashes, or the containment
+ * walk places both at one location. */
+function isDefaultProfilePath(rootReal: string, bound: string, profileRel: string): boolean {
+   const plain = (p: string): string => stripSlash(path.posix.normalize(p));
+   if (plain(bound) === plain(profileRel)) return true;
+   const location = resolvedUnderRoot(rootReal, path.join(rootReal, bound));
+   return location !== null && location === resolvedUnderRoot(rootReal, path.join(rootReal, profileRel));
+}
+
+/** True when the verified read gives the bytes of a regular file at `rel`. */
+function readableFileStands(rootReal: string, rel: string): boolean {
+   try {
+      return verifiedTargetRead(rootReal, path.join(rootReal, rel), null).status === 'regular';
+   } catch {
+      return false;
+   }
+}
+
 /** Wire a named agent into an existing layer (the `leji agent` command): write a
  * starter profile and bind the agent in leji.json via an in-place text edit that
- * preserves the rest of the file. Never overwrites; re-running is a no-op. */
+ * preserves the rest of the file. Never overwrites; re-running is a no-op. A name
+ * already bound to another file is left with that file, and nothing is written. */
 export function addAgent(
    root: string,
    manifest: Manifest,
@@ -2267,9 +3365,22 @@ export function addAgent(
    if (manifestRead.status !== 'regular') {
       throw new Error(`refusing to write through a symlink that escapes the target: "leji.json"`);
    }
-   const original = manifestRead.bytes.toString('utf8');
-   const text = bindAgentInManifestText(original, name, profileRel).text;
-   const manifestChanged = text !== original;
+   const original = manifestText(manifestRead.bytes);
+   const { text, changed: manifestChanged } = bindAgentInManifestText(original, name, profileRel);
+   if (manifestChanged) checkAgentBinding(text, name, profileRel);
+   else {
+      // The name is bound already. Bound to another path, that file is the agent's profile:
+      // it must stand, and the default path is neither read nor written.
+      const bound = (JSON.parse(text) as { agents: Record<string, string> }).agents[name];
+      if (!isDefaultProfilePath(rootReal, bound, profileRel)) {
+         if (!readableFileStands(rootReal, bound)) {
+            throw new Error(
+               `leji.json binds agent "${name}" to ${JSON.stringify(bound)}, where no readable file stands; nothing was written`,
+            );
+         }
+         return { name, role, hostId, profilePath: bound, profileCreated: false, manifestChanged: false };
+      }
+   }
 
    // The profile half is judged next, still before either write: a pathname check
    // follows symlinks, so a dangling link at the profile name reads as absent and the
@@ -2312,9 +3423,10 @@ function assertCleanWorkingTree(root: string): void {
 }
 
 /** Bootstrap a context layer from the vendored templates. Interactive unless --yes.
- * Refuses when leji.json exists, and, outside a dry run, when the tree is dirty; it
- * overwrites no existing file except the generated index, which it regenerates. With
- * `dryRun`, computes the write plan and touches nothing. */
+ * Refuses when leji.json exists, and, outside a dry run, when the tree is dirty. The one
+ * change it makes to an existing file is the line `.leji/`, added to `.gitignore`; where
+ * a generated index already stands, the index is written under another name, which
+ * leji.json then declares. With `dryRun`, computes the write plan and touches nothing. */
 export async function initLayer(options: InitOptions): Promise<InitResult> {
    // Flag values are checked before anything on disk is read, the way the CLI
    // parser rejects --mode/--level.
@@ -2345,9 +3457,28 @@ export async function initLayer(options: InitOptions): Promise<InitResult> {
       );
    }
 
+   // From here on the root is the folder that stands, whatever its letter case.
+   answers.rootPath = rootAsStanding(root, answers.rootPath);
+
+   // Before anything is built, every name the scaffold takes is chosen against what
+   // stands there, so it neither classifies nor overwrites what stands at one.
+   const resolved = resolveLayout(root, {
+      rootPath: answers.rootPath,
+      categories: answers.categories,
+      mode: answers.mode,
+      keepBootProfile: true,
+   });
+   const layout = resolved.layout;
+   answers.layout = layout;
+   let governance: Pick<SettledGovernance, 'lines' | 'outside'> = { lines: [], outside: [] };
+   if (answers.categories.includes('governance')) {
+      const settled = settleGovernance(resolved, answers.mode, answers.governanceAsked ? 'asked' : 'default');
+      if (!settled.mapped) answers.categories = answers.categories.filter((c) => c !== 'governance');
+      governance = settled;
+   }
+   const notices = layoutNotices(resolved, answers.mode, governance);
+
    const manifest = buildManifest(answers);
-   const r = answers.rootPath;
-   const layout = answers.layout ?? defaultLayout(r);
 
    // Files init owns, in write order. leji.json first so the overwrite guard is
    // effective on a retry after an interrupted run.
@@ -2364,7 +3495,7 @@ export async function initLayer(options: InitOptions): Promise<InitResult> {
       if (category === 'decisions') continue;
       const stub = CATEGORY_STUBS[category];
       writes.push({
-         rel: `${joinUnderRoot(r, category + '/')}${stub.file}`,
+         rel: `${categoryDir(answers, category)}${stub.file}`,
          content: categoryStub(stub.title, stub.summary, stub.body),
       });
    }
@@ -2372,17 +3503,23 @@ export async function initLayer(options: InitOptions): Promise<InitResult> {
       // Solo starters live in their category directories, so the existing
       // category index files govern them with no extra wiring.
       for (const s of SOLO_STARTERS) {
-         writes.push({ rel: `${joinUnderRoot(r, s.category + '/')}${s.file}`, content: readTemplate(s.template) });
+         writes.push({ rel: `${categoryDir(answers, s.category)}${s.file}`, content: readTemplate(s.template) });
       }
    }
-   writes.push({ rel: `${joinUnderRoot(r, 'decisions/')}0001-adopt-leji.md`, content: buildFirstDecision(answers) });
+   writes.push({ rel: `${categoryDir(answers, 'decisions')}${FIRST_DECISION}`, content: buildFirstDecision(answers) });
    // Stub index file per category so the manifest's `indexes` resolve to real
    // content. (Phase B reworks adopt to author these from a tree scan.)
    for (const category of answers.categories) {
-      writes.push({ rel: `${layout.contextDir}${category}.md`, content: categoryIndexFile(r, category) });
+      writes.push({
+         rel: categoryPagePath(layout, category, answers.mode),
+         content: topicPage(category, answers.mode, categoryDir(answers, category)),
+      });
    }
    writes.push({ rel: `${layout.agentsDir}core.md`, content: buildCoreProfile(answers) });
-   writes.push({ rel: BRIEF_PATH, content: buildBrief(answers) });
+   const brief = (rel: string): string => buildBrief(answers, resolved.keptBootProfile, rel);
+   const awaited = awaitedBriefs(root);
+   const plannedRel = plannedBrief(root, awaited);
+   writes.push({ rel: plannedRel, content: brief(plannedRel) });
    if (answers.level === 'indexed') {
       // Changelog records the seeded paths (the planned set, minus changelog/index).
       // Dot-paths (the transient `.leji/` brief) are excluded from the governed
@@ -2402,10 +3539,29 @@ export async function initLayer(options: InitOptions): Promise<InitResult> {
    // gated: it is an `indexed` requirement, and seeding one at `core` over-scaffolds.
    const indexRel = effectiveIndexPath(manifest);
    const planWrites = [...writes, { rel: indexRel, content: '' }];
-   const plan = planWithIndexTruth(buildWritePlan(root, planWrites, wontModify), indexRel);
+   const plan = planWithBriefTruth(
+      planWithIndexTruth(buildWritePlan(root, planWrites, wontModify), indexRel),
+      plannedRel,
+   );
+
+   assertBriefsApart(root, plannedRel, []);
+   const seededChangelog = answers.level === 'indexed' ? [effectiveChangelogPath(manifest)] : [];
+   assertPagesWritable(root, writes, ['leji.json', plannedRel, ...seededChangelog]);
 
    if (options.dryRun) {
-      return { written: [], manifest, mode: answers.mode, plan, dryRun: true, detected, root, findings: [] };
+      notices.push(...earlierBriefNotices(plannedRel, awaited));
+      return {
+         written: [],
+         manifest,
+         mode: answers.mode,
+         plan,
+         dryRun: true,
+         detected,
+         root,
+         findings: [],
+         notices,
+         briefPath: plannedRel,
+      };
    }
 
    const written: string[] = [];
@@ -2423,10 +3579,13 @@ export async function initLayer(options: InitOptions): Promise<InitResult> {
    // tree that cannot be indexed would leave a layer claiming `indexed` with a
    // changelog, no index, and a `leji.json` that blocks re-running `init`.
    const changelogRel = answers.level === 'indexed' ? effectiveChangelogPath(manifest) : undefined;
+   let briefPath = plannedRel;
    for (const w of writes.slice(1)) {
       if (w.rel === changelogRel) continue;
-      writeFileOnce(root, w.rel, w.content, written);
+      if (w.rel === plannedRel) briefPath = createBrief(root, awaited, brief, written);
+      else writeFileOnce(root, w.rel, w.content, written);
    }
+   notices.push(...earlierBriefNotices(briefPath, awaited));
    // The onboarding workspace is a `.leji/` role and now exists, so the tool ignores
    // its own tree from inside: the nested counterpart to the root `.gitignore` line
    // above, and the one that covers a layer whose root file never received it.
@@ -2451,6 +3610,8 @@ export async function initLayer(options: InitOptions): Promise<InitResult> {
       detected,
       root,
       findings: index.findings,
+      notices,
+      briefPath,
    };
 }
 
@@ -2536,6 +3697,12 @@ export interface AdoptResult extends InitResult {
    wiredOnly: boolean;
    /** Vendor entrypoints converted to redirects by this run. */
    wired: string[];
+   /** Vendor entrypoints `--wire-adapters` left as they are: each leads through a link to
+    * a file that is no entrypoint, and is not already Leji's redirect. */
+   leftLinked?: string[];
+   /** Those of `leftLinked` whose text does not hold the boot profile's path, so the
+    * layer is not yet core-conformant. */
+   leftUnredirected?: string[];
    /** Vendor entrypoints this run added to `vendorAdapters` in leji.json (`--wire-adapters`
     * on an existing context layer only). */
    recorded?: string[];
@@ -2555,17 +3722,56 @@ function longestBacktickRun(content: string): number {
    return longest;
 }
 
-function migrationDoc(sourceRel: string, content: string): string {
+/** The archive of an entrypoint: its text, without the white space around it that `trim`
+ * takes. It holds the entrypoint's own bytes, so a file that is not UTF-8 is archived as it
+ * is, and never with U+FFFD in place of what the conversion then overwrites. */
+function migrationDoc(sourceRel: string, entry: Buffer, trim = (text: string): string => text.trim()): Buffer {
    const summary = `Agent instructions migrated verbatim from ${sourceRel}; refine into the right categories.`;
+   const text = entry.toString('utf8');
    // Fence the migrated content so raw HTML/Markdown is shown verbatim, never
    // rendered: it can't inject script into the Docsify preview. The fence is one
    // backtick longer than the longest run in the content.
-   const fence = '`'.repeat(Math.max(3, longestBacktickRun(content) + 1));
-   return (
-      `---\nsummary: ${summary}\n---\n\n# Imported agent instructions (${sourceRel})\n\n` +
-      `<!-- Migrated by \`leji adopt\` from ${sourceRel}. Split this into domain/system/practice/governance ` +
-      `as appropriate; the original file is unchanged. -->\n\n${fence}\n${content.trim()}\n${fence}\n`
-   );
+   const fence = '`'.repeat(Math.max(3, longestBacktickRun(text) + 1));
+   // What is trimmed is white space, so it decoded as itself and its length in bytes is known.
+   const body = trim(text);
+   const at = text.indexOf(body);
+   const from = Buffer.byteLength(text.slice(0, at));
+   const to = entry.length - Buffer.byteLength(text.slice(at + body.length));
+   return Buffer.concat([
+      Buffer.from(
+         `---\nsummary: ${summary}\n---\n\n# Imported agent instructions (${sourceRel})\n\n` +
+            `<!-- Migrated by \`leji adopt\` from ${sourceRel}. Split this into domain/system/practice/governance ` +
+            `as appropriate; the original file is unchanged. -->\n\n${fence}\n`,
+      ),
+      entry.subarray(from, to),
+      Buffer.from(`\n${fence}\n`),
+   ]);
+}
+
+/** What Python's `str.strip` and Go's `strings.TrimSpace` take for white space, which the
+ * Python and Go CLIs trimmed an entrypoint by up to 1.5.3. `String.trim` takes U+FEFF and
+ * neither U+0085 nor U+001C to U+001F. */
+const PYTHON_SPACE = /[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
+const GO_SPACE = /[\t-\r\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
+
+function trimOf(space: RegExp): (text: string) => string {
+   return (text) => {
+      let from = 0;
+      let to = text.length;
+      while (from < to && space.test(text[from])) from++;
+      while (to > from && space.test(text[to - 1])) to--;
+      return text.slice(from, to);
+   };
+}
+
+/** Every form of an entrypoint's archive: the one this version writes, as the Node CLI
+ * always has, then the ones the Python and Go CLIs wrote up to 1.5.3. */
+function migrationDocs(sourceRel: string, entry: Buffer): Buffer[] {
+   return [
+      migrationDoc(sourceRel, entry),
+      migrationDoc(sourceRel, entry, trimOf(PYTHON_SPACE)),
+      migrationDoc(sourceRel, entry, trimOf(GO_SPACE)),
+   ];
 }
 
 function adoptExistingDecision(answers: InitAnswers, migrated: string[]): string {
@@ -2625,7 +3831,15 @@ export async function adoptLayer(options: AdoptOptions): Promise<AdoptResult> {
    const mode: WorkingMode = options.mode ? assertMode(options.mode) : 'team';
    // Resolve every scaffold path against the existing tree so the layer never
    // clobbers existing content. (.leji/ is generated by `leji viewer`, not here.)
-   const adoptLayout = resolveLayout(root, detectedRoot);
+   // Every category is asked for; whether governance is mapped is settled below, once it
+   // is known what this run imports.
+   const resolved = resolveLayout(root, {
+      rootPath: detectedRoot,
+      categories: CATEGORY_ORDER,
+      mode,
+      keepBootProfile: false,
+   });
+   const adoptLayout = resolved.layout;
    // Vendor files are judged against a redirect to the boot profile this layer will
    // declare, the one `leji validate` checks them against, not the default name.
    const bootRel = adoptLayout.bootProfilePath;
@@ -2633,19 +3847,20 @@ export async function adoptLayer(options: AdoptOptions): Promise<AdoptResult> {
    // Migrate any vendor file that is not Leji's own redirect to this boot profile, so
    // its content is archived before --wire-adapters overwrites it. Leji's redirect, in
    // either form, or an empty file has nothing to preserve.
-   const lejiRedirect = (rel: string) => isLejiRedirect(vendor.get(rel)!, bootRel);
-   const notCalledFor = (rel: string) => vendor.get(rel)!.trim() !== redirect.trim();
-   const toMigrate = vendorPresent.filter((rel) => vendor.get(rel)!.trim().length > 0 && !lejiRedirect(rel));
-   const categories: CategoryId[] = ['domain', 'system'];
-   if (toMigrate.length > 0) categories.push('governance');
-   categories.push('decisions');
+   const textOf = (rel: string) => vendor.get(rel)!.text;
+   const lejiRedirect = (rel: string) => isLejiRedirect(vendor.get(rel)!.bytes, bootRel);
+   const notCalledFor = (rel: string) => !holdsRedirect(vendor.get(rel)!.bytes, redirect);
+   const toMigrate = vendorPresent.filter((rel) => textOf(rel).trim().length > 0 && !lejiRedirect(rel));
+   const governance = settleGovernance(resolved, mode, toMigrate.length > 0 ? 'import' : 'default');
+   const notices = layoutNotices(resolved, mode, governance);
+   const gitDir = existingDir(root);
    const answers: InitAnswers = {
       name: options.name ?? `${base}-context`,
       description: 'Shared context layer for this repository.',
       rootPath: detectedRoot,
-      ownerName: gitConfig('user.name') ?? UNNAMED_OWNER,
-      ownerContact: gitConfig('user.email') ?? '',
-      categories: normalizeCategories(categories, mode),
+      ownerName: gitConfig(gitDir, 'user.name') ?? UNNAMED_OWNER,
+      ownerContact: gitConfig(gitDir, 'user.email') ?? '',
+      categories: CATEGORY_ORDER.filter((c) => c !== 'governance' || governance.mapped),
       level: 'core',
       mode,
       layout: adoptLayout,
@@ -2657,8 +3872,14 @@ export async function adoptLayer(options: AdoptOptions): Promise<AdoptResult> {
 
    // Convert only EXISTING vendor entrypoints (never create new ones) not already the
    // redirect this run writes; each is in toMigrate or is Leji's own redirect in the
-   // other form, so nothing is lost.
-   const toConvert = options.wireAdapters ? vendorPresent.filter(notCalledFor) : [];
+   // other form, so nothing is lost. One that leads through a link to a document is left.
+   const toDocument = options.wireAdapters ? leadsToADocument(root, vendor, []) : [];
+   const toConvert = options.wireAdapters
+      ? vendorPresent.filter((rel) => notCalledFor(rel) && !toDocument.includes(rel))
+      : [];
+   const leftLinked = toDocument.filter((rel) => !lejiRedirect(rel));
+   const leftUnredirected = leftLinked.filter((rel) => !textOf(rel).includes(bootRel));
+   notices.push(...leftLinkedNotices(root, vendor, leftLinked));
    if (toConvert.length > 0) manifest.vendorAdapters = toConvert;
 
    const writes: PlannedWrite[] = [{ rel: 'leji.json', content: JSON.stringify(manifest, null, 2) + '\n' }];
@@ -2672,26 +3893,32 @@ export async function adoptLayer(options: AdoptOptions): Promise<AdoptResult> {
       if (category === 'decisions') continue;
       const stub = CATEGORY_STUBS[category];
       writes.push({
-         rel: `${joinUnderRoot(r, category + '/')}${stub.file}`,
+         rel: `${categoryDir(answers, category)}${stub.file}`,
          content: categoryStub(stub.title, stub.summary, stub.body),
       });
    }
    if (answers.mode === 'solo') {
-      // Solo starters are collision-safe: an existing identity.md or
-      // writing-style.md is skipped (skip-exists), never overwritten.
+      // Solo starters go in the category folders this run chose, so an existing
+      // identity.md or writing-style.md is never overwritten.
       for (const s of SOLO_STARTERS) {
-         writes.push({ rel: `${joinUnderRoot(r, s.category + '/')}${s.file}`, content: readTemplate(s.template) });
+         writes.push({ rel: `${categoryDir(answers, s.category)}${s.file}`, content: readTemplate(s.template) });
       }
    }
-   writes.push({ rel: `${joinUnderRoot(r, 'decisions/')}0001-adopt-leji.md`, content: buildFirstDecision(answers) });
+   writes.push({ rel: `${categoryDir(answers, 'decisions')}${FIRST_DECISION}`, content: buildFirstDecision(answers) });
    // Stub index file per category so the manifest's `indexes` resolve to real
-   // content. Each one selects the whole category directory, so a document already
-   // sitting there is governed without being listed by name.
+   // content. Each one selects the whole folder this run chose; only governance/ can
+   // hold documents already, and those are governed without being listed by name.
    for (const category of answers.categories) {
-      writes.push({ rel: `${layout.contextDir}${category}.md`, content: categoryIndexFile(r, category) });
+      writes.push({
+         rel: categoryPagePath(layout, category, answers.mode),
+         content: topicPage(category, answers.mode, categoryDir(answers, category)),
+      });
    }
    writes.push({ rel: `${layout.agentsDir}core.md`, content: buildCoreProfile(answers) });
-   writes.push({ rel: BRIEF_PATH, content: buildBrief(answers) });
+   const brief = (rel: string): string => buildBrief(answers, false, rel);
+   const awaited = awaitedBriefs(root);
+   const plannedRel = plannedBrief(root, awaited);
+   writes.push({ rel: plannedRel, content: brief(plannedRel) });
 
    const migrated: string[] = [];
    const migrationDocByVendor = new Map<string, string>();
@@ -2718,13 +3945,13 @@ export async function adoptLayer(options: AdoptOptions): Promise<AdoptResult> {
          docRel = `${joinUnderRoot(r, 'governance/')}imported-${slug}.md`;
       }
       plannedRels.add(docRel);
-      writes.push({ rel: docRel, content: migrationDoc(rel, vendor.get(rel)!) });
+      writes.push({ rel: docRel, content: migrationDoc(rel, vendor.get(rel)!.bytes) });
       migrationDocByVendor.set(rel, docRel);
       migrated.push(rel);
    }
    if (migrated.length > 0) {
       writes.push({
-         rel: `${joinUnderRoot(r, 'decisions/')}0002-adopt-existing-agent-context.md`,
+         rel: `${categoryDir(answers, 'decisions')}0002-adopt-existing-agent-context.md`,
          content: adoptExistingDecision(answers, migrated),
       });
    }
@@ -2737,13 +3964,24 @@ export async function adoptLayer(options: AdoptOptions): Promise<AdoptResult> {
    // Same reasoning as `init`: the generated index ships with every adoption so the
    // `leji ci` gate passes on the first run.
    const indexRel = effectiveIndexPath(manifest);
-   const plan = planWithIndexTruth(
-      buildWritePlan(root, [...writes, { rel: indexRel, content: '' }], wontModify, toConvert),
-      indexRel,
+   const plan = planWithBriefTruth(
+      planWithIndexTruth(
+         buildWritePlan(root, [...writes, { rel: indexRel, content: '' }], wontModify, toConvert),
+         indexRel,
+      ),
+      plannedRel,
    );
-   const draft = wontModify.some((rel) => !vendor.get(rel)!.includes(bootRel));
+   const draft = wontModify.some((rel) => !textOf(rel).includes(bootRel));
+
+   assertBriefsApart(
+      root,
+      plannedRel,
+      toConvert.map((rel) => ({ rel, real: vendor.get(rel)!.real })),
+   );
+   assertPagesWritable(root, writes, ['leji.json', plannedRel, ...toConvert]);
 
    if (options.dryRun) {
+      notices.push(...earlierBriefNotices(plannedRel, awaited));
       return {
          findings: [],
          written: [],
@@ -2757,7 +3995,11 @@ export async function adoptLayer(options: AdoptOptions): Promise<AdoptResult> {
          draft,
          wiredOnly: false,
          wired: toConvert,
+         leftLinked,
+         leftUnredirected,
          root,
+         notices,
+         briefPath: plannedRel,
       };
    }
 
@@ -2771,6 +4013,7 @@ export async function adoptLayer(options: AdoptOptions): Promise<AdoptResult> {
    writeManifestExclusive(root, path.join(root, 'leji.json'), writes[0].content, 'adopt');
    written.push('leji.json');
    const convert = new Set(toConvert);
+   let briefPath = plannedRel;
    for (const w of writes.slice(1)) {
       if (convert.has(w.rel)) {
          // Never overwrite a vendor entrypoint until its migrated copy is on disk:
@@ -2778,12 +4021,16 @@ export async function adoptLayer(options: AdoptOptions): Promise<AdoptResult> {
          const docRel = migrationDocByVendor.get(w.rel);
          if (docRel && !written.includes(docRel)) continue;
          const abs = safeResolve(guardRoot(root), w.rel);
-         guardedOrRefuse(w.rel, writeFileGuarded(guardRoot(root), abs, initRole(w.rel), w.content));
+         const location = vendor.get(w.rel)!.real;
+         guardedOrRefuse(w.rel, writeFileGuarded(guardRoot(root), abs, initRole(w.rel), w.content, { location }));
          written.push(w.rel);
+      } else if (w.rel === plannedRel) {
+         briefPath = createBrief(root, awaited, brief, written);
       } else {
          writeFileOnce(root, w.rel, w.content, written);
       }
    }
+   notices.push(...earlierBriefNotices(briefPath, awaited));
    // The onboarding workspace is a `.leji/` role and now exists, so the tool ignores
    // its own tree from inside: the nested counterpart to the root `.gitignore` line
    // above, and the one that covers a layer whose root file never received it.
@@ -2805,16 +4052,70 @@ export async function adoptLayer(options: AdoptOptions): Promise<AdoptResult> {
       draft,
       wiredOnly: false,
       wired: toConvert,
+      leftLinked,
+      leftUnredirected,
       root,
+      notices,
+      briefPath,
    };
 }
 
+/**
+ * Whether a write at `b` would be a write at `a`, whatever leads there. Where both stand,
+ * the disk's file numbers tell, so a link, a hard link and another letter case are all
+ * seen. Where neither does, {@link oneMissingPlace} tells. A place that cannot be resolved is
+ * no other's.
+ */
+function leadsToOneFile(rootReal: string, a: string, b: string): boolean {
+   const at = placedUnderRoot(rootReal, a);
+   const other = placedUnderRoot(rootReal, b);
+   if (at.outcome !== 'inside' || other.outcome !== 'inside' || at.absent !== other.absent) return false;
+   if (!at.absent) return sameFile(at.location, other.location);
+   return oneMissingPlace(rootReal, at.location, other.location) === true;
+}
+
+/** Whether two resolved places at which nothing stands are one: the names that are missing
+ * match, ASCII letters compared without regard to case, and the folders that stand above them
+ * are one by the disk's file numbers. Null when a lookup fails, so that it cannot be told. */
+function oneMissingPlace(rootReal: string, a: string, b: string): boolean | null {
+   const at = missingBelow(rootReal, a);
+   const other = missingBelow(rootReal, b);
+   if (at === null || other === null) return null;
+   const match = (name: string, i: number): boolean => asciiFolded(name) === asciiFolded(other.names[i]!);
+   return at.names.length === other.names.length && at.names.every(match) && sameFile(at.folder, other.folder);
+}
+
+/** The folder that stands above `location`, a resolved place under the root, and the names
+ * from there on, in one pass from the root down. Null when a lookup fails. */
+function missingBelow(rootReal: string, location: string): { folder: string; names: string[] } | null {
+   const names = path.relative(rootReal, location).split(path.sep);
+   let folder = rootReal;
+   for (const [i, name] of names.entries()) {
+      const next = path.join(folder, name);
+      try {
+         if (nothingStandsAt(next)) return { folder, names: names.slice(i) };
+      } catch {
+         return null;
+      }
+      folder = next;
+   }
+   return { folder, names: [] };
+}
+
 /** Where a vendor entrypoint's content is archived under `governance/`: the first
- * free `imported-<slug>.md`, which this run writes (`write` true), or the name where this
- * exact migration doc, with CRLF read as LF on both sides, is already on disk (the
- * normal case, `adopt` having archived it on the first pass), which this run reuses
- * (`write` false). Mirrors the slug and disambiguation rules `adoptLayer` uses. */
-function archivePath(root: string, rootPath: string, vendorRel: string, doc: string): { rel: string; write: boolean } {
+ * free `imported-<slug>.md`, which this run writes (`write` true), or the name where one
+ * of `docs`, the forms of this exact migration doc ({@link migrationDocs}), with CRLF read
+ * as LF on both sides, is already on disk (the normal case, `adopt` having archived it on
+ * the first pass), which this run reuses (`write` false). A name that leads to a file in
+ * `rewritten`, the paths this run writes after its archives, is neither: what it holds is
+ * gone when the run ends. Mirrors the slug and disambiguation rules `adoptLayer` uses. */
+function archivePath(
+   root: string,
+   rootPath: string,
+   vendorRel: string,
+   docs: Buffer[],
+   rewritten: string[],
+): { rel: string; write: boolean } {
    const rootReal = guardRoot(root);
    const base = path
       .basename(vendorRel)
@@ -2829,21 +4130,21 @@ function archivePath(root: string, rootPath: string, vendorRel: string, doc: str
       // verified bytes: a pathname existence check follows symlinks, so a dangling
       // candidate link would read as free and the write would follow it to its missing
       // destination. Nothing standing is free; the identical archive is already on
-      // disk; anything else (different bytes, or a standing entry this run cannot
-      // verify) is occupied, and the next name is tried.
+      // disk; anything else (different bytes, a file this run writes over later, or a
+      // standing entry it cannot verify) is occupied, and the next name is tried.
+      if (rewritten.some((other) => leadsToOneFile(rootReal, abs, path.join(rootReal, stripSlash(other))))) continue;
       if (nothingStandsAt(abs)) return { rel, write: true };
       const standing = verifiedTargetRead(rootReal, abs, null);
       // The doc wraps the vendor file as read: on a converting checkout the vendor file's
       // own lines in it keep CRLF while leji's lines around them are LF, and the archive
       // on disk has CRLF on every line. So both sides are read with CRLF as LF, on bytes,
       // one code unit each, so that the reading admits nothing but line endings.
-      if (
-         standing.status === 'regular' &&
-         (standing.bytes.toString('utf8') === doc ||
-            crlfAsLf(standing.bytes.toString('latin1')) === crlfAsLf(asByteText(doc)))
-      ) {
-         return { rel, write: false };
-      }
+      // Text decoded from them would not do: a byte that is not UTF-8 reads as U+FFFD, so an
+      // archive that lost a character would pass for the entrypoint's.
+      if (standing.status !== 'regular') continue;
+      const text = crlfAsLf(standing.bytes.toString('latin1'));
+      const same = (doc: Buffer): boolean => text === crlfAsLf(doc.toString('latin1'));
+      if (docs.some(same)) return { rel, write: false };
    }
 }
 
@@ -2856,11 +4157,10 @@ interface JsonMember {
    valueEnd: number;
 }
 
-/** The manifest the second step edits: its text, the value every decision reads, and
- * the members of its root object and of `categories`, with each object's closing brace. */
+/** The manifest's text as the second step edits it, and the members of its root object
+ * and of `categories`, with each object's closing brace. */
 interface WiringManifest {
    text: string;
-   parsed: Manifest;
    root: { members: JsonMember[]; close: number };
    categories: { members: JsonMember[]; close: number };
 }
@@ -3030,10 +4330,9 @@ function governanceIndexTarget(root: string, parsed: Manifest, planned: string[]
    }
 }
 
-/** The manifest's text as the second step edits it and the value every decision reads:
- * decoded as UTF-8 with nothing replaced, parsed, held to the loaders' rule that every
- * string is a well-formed Unicode scalar sequence, and scanned, refusing a member name
- * repeated in the root object or in `categories`. */
+/** The text of a manifest the loader's check has passed, as the second step edits it:
+ * decoded as UTF-8 with nothing replaced, and scanned, refusing a member name repeated in
+ * the root object or in `categories`. */
 function manifestTextForWiring(bytes: Buffer): WiringManifest {
    let text: string;
    try {
@@ -3043,20 +4342,39 @@ function manifestTextForWiring(bytes: Buffer): WiringManifest {
          'leji.json is not valid UTF-8, so it cannot be edited in place to record this run; nothing was written',
       );
    }
-   let parsed: unknown;
-   try {
-      parsed = JSON.parse(text);
-   } catch {
-      throw manifestEditRefused();
-   }
-   if (!allStringsScalar(parsed)) throw manifestEditRefused();
    const root = jsonObjectMembers(text, jsonSkipWs(text, 0));
    uniqueJsonMembers(root.members, 'in the manifest root');
    const categories = root.members.find((m) => m.key === 'categories');
    if (categories === undefined) throw manifestEditRefused();
    const members = jsonObjectMembers(text, categories.valueAt);
    uniqueJsonMembers(members.members, 'in "categories"');
-   return { text, parsed: parsed as Manifest, root, categories: members };
+   return { text, root, categories: members };
+}
+
+function manifestNotReadable(): Error {
+   return new Error(`leji.json is not a readable layer manifest; run \`leji validate\` for detail`);
+}
+
+/**
+ * The one manifest a wiring run uses, and its text for the edit. The manifest is read
+ * through the verified read, and its bytes pass the check `loadManifest` makes; a read that
+ * gives no such manifest ends the run. Where only the text cannot be edited in place,
+ * `refusal` says why, and a run with an entrypoint to convert or to leave ends with it.
+ */
+function verifiedWiringManifest(
+   rootReal: string,
+): { manifest: Manifest; wiring: WiringManifest } | { manifest: Manifest; refusal: unknown } {
+   const read = verifiedTargetRead(rootReal, path.join(rootReal, 'leji.json'), null);
+   if (read.status !== 'regular') {
+      throw new Error(`refusing to write through a symlink that escapes the target: "leji.json"`);
+   }
+   const { manifest } = loadManifestText(read.bytes.toString('utf8'));
+   if (!manifest) throw manifestNotReadable();
+   try {
+      return { manifest, wiring: manifestTextForWiring(read.bytes) };
+   } catch (refusal) {
+      return { manifest, refusal };
+   }
 }
 
 /**
@@ -3066,14 +4384,16 @@ function manifestTextForWiring(bytes: Buffer): WiringManifest {
  * `recorded` at the end of `vendorAdapters`, which is added as the last root member when
  * absent. Every byte of the text stays, in order, and the added lines end as the line
  * before the root's closing brace ends, so a CRLF manifest stays CRLF. The edited text
- * must parse to exactly the intended change.
+ * must parse to exactly the intended change and pass the check `loadManifest` makes. With
+ * the text comes the manifest it holds.
  */
 function wiringRecordedInManifestText(
+   manifest: Manifest,
    wiring: WiringManifest,
    recorded: string[],
    governanceIndex: string | null,
-): string {
-   const { text, parsed, root, categories } = wiring;
+): { text: string; manifest: Manifest } {
+   const { text, root, categories } = wiring;
    // Where the run of JSON whitespace that ends at `end` starts.
    const wsStart = (end: number): number => {
       let i = end;
@@ -3110,33 +4430,30 @@ function wiringRecordedInManifestText(
    for (const [at, inserted] of inserts.sort((a, b) => b[0] - a[0])) {
       edited = edited.slice(0, at) + inserted + edited.slice(at);
    }
-   const want = structuredClone(parsed);
+   const want = structuredClone(manifest);
    if (governanceIndex !== null) want.categories.governance = { indexes: [governanceIndex] };
-   if (recorded.length > 0) want.vendorAdapters = [...(parsed.vendorAdapters ?? []), ...recorded];
-   let got: unknown;
-   try {
-      got = JSON.parse(edited);
-   } catch {
-      throw manifestEditRefused();
-   }
-   if (!isDeepStrictEqual(got, want)) throw manifestEditRefused();
-   return edited;
+   if (recorded.length > 0) want.vendorAdapters = [...(manifest.vendorAdapters ?? []), ...recorded];
+   const got = loadManifestText(edited).manifest;
+   if (!got || !isDeepStrictEqual(got, want)) throw manifestEditRefused();
+   return { text: edited, manifest: got };
 }
 
 /**
  * `leji adopt --wire-adapters` against a repository that already has a layer: the
  * second half of the two-step adoption whose first half prints this command.
  * Converts every present vendor entrypoint that is not already the redirect the boot
- * profile calls for, archiving its content under `governance/` first unless it is
- * Leji's own redirect in the other form (the same
- * never-lose-content guarantee `adopt` gives) and skipping the archive when the
+ * profile calls for, except one that leads through a link to a file that is no
+ * entrypoint, which it leaves and names. An entrypoint's content is archived under
+ * `governance/` first unless it is Leji's own redirect in the other form (the same
+ * never-lose-content guarantee `adopt` gives) and the archive is skipped when the
  * identical migration doc is already there. It then leaves the context layer the
  * one-step adoption leaves: leji.json lists the entrypoints it converts in
  * `vendorAdapters`, and where the context layer maps no `governance` category and the
  * run relies on an archive, it writes the category index file the one-step adoption
  * writes and maps the category, so the archive is governed with the rest of the context
  * layer. A `governance` the context layer already maps is left as the team curated it.
- * It scaffolds nothing else.
+ * It scaffolds nothing else. Where the index it writes would replace a document that an
+ * entrypoint it leaves leads to, or that cannot be told, it stops before its first write.
  *
  * The clean-tree check `adopt` runs is deliberately skipped: the `adopt` run this
  * finishes is what left the tree dirty, so requiring a clean tree would reinstate
@@ -3145,17 +4462,28 @@ function wiringRecordedInManifestText(
  * interrupted run leaves it as it was and undoing a run is deleting what it inserted.
  */
 async function wireAdaptersIntoLayer(root: string, options: AdoptOptions): Promise<AdoptResult> {
-   const load = loadManifest(root);
-   const manifest = load.manifest;
-   if (!manifest) throw new Error(`leji.json is not a readable layer manifest; run \`leji validate\` for detail`);
+   // The ordinary load decides only that a manifest is there.
+   if (!loadManifest(root).manifest) throw manifestNotReadable();
+   // The manifest is read once more, before anything is decided from it and under --dry-run
+   // too, through the verified read. That one manifest is what this run decides, plans,
+   // writes and returns by, and its bytes are the bytes the edit keeps.
+   const rootReal = guardRoot(root);
+   const verified = verifiedWiringManifest(rootReal);
+   const manifest = verified.manifest;
    const r = manifest.rootPath;
    const bootRel = manifest.bootProfilePath;
    // This run writes no boot profile, so the redirect is the one the boot profile on disk calls for.
    const redirect = redirectCalledFor(root, bootRel, false);
    const vendor = verifiedVendorFiles(root);
    const vendorPresent = [...vendor.keys()];
-   const toConvert = vendorPresent.filter((rel) => vendor.get(rel)!.trim() !== redirect.trim());
-   const lejiRedirect = (rel: string) => isLejiRedirect(vendor.get(rel)!, bootRel);
+   const textOf = (rel: string) => vendor.get(rel)!.text;
+   const lejiRedirect = (rel: string) => isLejiRedirect(vendor.get(rel)!.bytes, bootRel);
+   const notCalledFor = vendorPresent.filter((rel) => !holdsRedirect(vendor.get(rel)!.bytes, redirect));
+   const toDocument = leadsToADocument(root, vendor, manifest.vendorAdapters ?? []);
+   const toConvert = notCalledFor.filter((rel) => !toDocument.includes(rel));
+   const leftLinked = toDocument.filter((rel) => !lejiRedirect(rel));
+   const leftUnredirected = leftLinked.filter((rel) => !textOf(rel).includes(bootRel));
+   if (toConvert.length > 0) assertIndexApart(root, effectiveIndexPath(manifest), vendor, leftLinked);
 
    // Archives first, so a vendor entrypoint is never overwritten before its content
    // is on disk; an empty file, or Leji's own redirect in the other form, has nothing
@@ -3164,45 +4492,44 @@ async function wireAdaptersIntoLayer(root: string, options: AdoptOptions): Promi
    const archived: string[] = [];
    // Every archive this run relies on, whether it writes it or finds it already there.
    const relied: string[] = [];
+   // What this run writes over, once its archives are on disk. The governance index file is
+   // not among them: it is written only where nothing stands, at a name no archive has.
+   const rewritten = ['leji.json', effectiveIndexPath(manifest), ...toConvert];
    for (const rel of toConvert) {
-      const content = vendor.get(rel)!;
+      const content = textOf(rel);
       if (content.trim() === '' || lejiRedirect(rel)) continue;
-      const doc = migrationDoc(rel, content);
-      const archive = archivePath(root, r, rel, doc);
+      const docs = migrationDocs(rel, vendor.get(rel)!.bytes);
+      const archive = archivePath(root, r, rel, docs, rewritten);
       relied.push(archive.rel);
       if (!archive.write) continue;
-      writes.push({ rel: archive.rel, content: doc });
+      writes.push({ rel: archive.rel, content: docs[0] });
       archived.push(rel);
    }
 
-   // With something to convert, the manifest is read once more, before any write and
-   // under --dry-run too, through the verified read: its bytes decide the record and
-   // are the bytes the edit keeps and writes back. A manifest the edit cannot be made on
-   // safely is refused whether or not this run would edit it.
-   const rootReal = guardRoot(root);
+   // A manifest the edit cannot be made on safely ends the run wherever an entrypoint is to
+   // convert or is left with its line, whether or not this run would edit it.
    let recorded: string[] = [];
    let governance: { rel: string; write: boolean } | null = null;
-   let edited: string | null = null;
-   if (toConvert.length > 0) {
-      const read = verifiedTargetRead(rootReal, path.join(rootReal, 'leji.json'), null);
-      if (read.status !== 'regular') {
-         throw new Error(`refusing to write through a symlink that escapes the target: "leji.json"`);
-      }
-      const wiring = manifestTextForWiring(read.bytes);
-      const listed = wiring.parsed.vendorAdapters ?? [];
+   let edited: { text: string; manifest: Manifest } | null = null;
+   if ('refusal' in verified) {
+      if (toConvert.length > 0 || leftLinked.length > 0) throw verified.refusal;
+   } else if (toConvert.length > 0) {
+      const listed = manifest.vendorAdapters ?? [];
       recorded = toConvert.filter((rel) => !listed.includes(rel));
-      if (relied.length > 0 && !Object.hasOwn(wiring.parsed.categories, 'governance')) {
-         governance = governanceIndexTarget(root, wiring.parsed, [...relied, ...toConvert]);
+      if (relied.length > 0 && !Object.hasOwn(manifest.categories, 'governance')) {
+         governance = governanceIndexTarget(root, manifest, [...relied, ...toConvert]);
       }
       if (recorded.length > 0 || governance !== null) {
-         edited = wiringRecordedInManifestText(wiring, recorded, governance?.rel ?? null);
+         edited = wiringRecordedInManifestText(manifest, verified.wiring, recorded, governance?.rel ?? null);
       }
    }
+   // The manifest as this run leaves it on disk.
+   const layer = edited?.manifest ?? manifest;
    // The manifest names the index file only after the file exists, and an entrypoint is
    // rewritten only after its archive and the manifest are on disk, so a run stopped
    // after any write is finished by running it again.
    if (governance?.write) writes.push({ rel: governance.rel, content: categoryIndexFile(r, 'governance') });
-   if (edited !== null) writes.push({ rel: 'leji.json', content: edited });
+   if (edited !== null) writes.push({ rel: 'leji.json', content: edited.text });
    for (const rel of toConvert) {
       writes.push({ rel, content: redirect, ...(lejiRedirect(rel) ? { note: REDIRECT_UPDATE_NOTE } : {}) });
    }
@@ -3215,28 +4542,30 @@ async function wireAdaptersIntoLayer(root: string, options: AdoptOptions): Promi
    const plan = buildWritePlan(root, writes, wontModify, edited === null ? toConvert : [...toConvert, 'leji.json']).map(
       (e) => (e.rel === 'leji.json' && e.status === 'overwrite' ? { ...e, note: manifestNote } : e),
    );
-   const changed: Manifest = { ...manifest };
-   if (governance !== null) changed.categories = { ...manifest.categories, governance: { indexes: [governance.rel] } };
-   if (recorded.length > 0) changed.vendorAdapters = [...(manifest.vendorAdapters ?? []), ...recorded];
    // `detected` is empty by construction: wiring finishes an adoption rather than
    // starting one, so this run makes no MCP-install or agent-launch offer.
    const base = {
-      manifest: changed,
+      manifest: layer,
       mode: 'team' as WorkingMode,
       plan,
       detected: [],
       detectedRoot: r,
       migrated: archived,
-      draft: false,
+      draft: leftUnredirected.length > 0,
       wiredOnly: true,
       wired: toConvert,
+      leftLinked,
+      leftUnredirected,
       recorded,
       ...(governance !== null ? { governanceIndex: governance.rel } : {}),
       root,
+      notices: leftLinkedNotices(root, vendor, leftLinked),
+      briefPath: BRIEF_PATH,
    };
    if (options.dryRun) return { ...base, findings: [], written: [], dryRun: true };
 
    const written: string[] = [];
+   const convert = new Set(toConvert);
    for (const w of writes) {
       const abs = safeResolve(rootReal, w.rel);
       // The manifest and the category index file are replaced whole by a rename, so an
@@ -3244,34 +4573,31 @@ async function wireAdaptersIntoLayer(root: string, options: AdoptOptions): Promi
       const atomic = w.rel === 'leji.json' || w.rel === governance?.rel;
       const verdict = atomic
          ? writeFileAtomicGuarded(rootReal, abs, initRole(w.rel), w.content)
-         : writeFileGuarded(rootReal, abs, initRole(w.rel), w.content);
+         : writeFileGuarded(rootReal, abs, initRole(w.rel), w.content, {
+              // An entrypoint is written only where its own text was read.
+              location: convert.has(w.rel) ? vendor.get(w.rel)!.real : undefined,
+           });
       guardedOrRefuse(w.rel, verdict);
       written.push(w.rel);
    }
    const findings: Finding[] = [];
    const outside: string[] = [];
    if (toConvert.length > 0) {
-      // The context layer as `leji index` reads it after these writes. The stored index
-      // is written when this run archived, when it mapped governance, or when the
-      // reader's own check finds it stale for any reason, so a retry after an interrupted
-      // run brings it current; then it is checked again, since a write can leave an index
-      // the check still rejects. Whether an archive is in the context layer is the
-      // generated index's answer, read whatever its findings.
-      const reloaded = loadManifest(root);
-      if (!reloaded.manifest) {
-         findings.push(...reloaded.findings);
-      } else {
-         const layer = reloaded.manifest;
-         const indexed = new Set((generateIndex(root, layer).index?.entries ?? []).map((e) => e.path));
-         outside.push(...relied.filter((rel) => !indexed.has(rel)));
-         if (archived.length > 0 || governance !== null || checkIndex(root, layer).stale) {
-            const index = writeIndex(root, layer);
-            findings.push(...index.findings);
-            if (!hasErrors(index.findings)) {
-               written.push(effectiveIndexPath(layer));
-               const after = checkIndex(root, layer);
-               if (after.stale) findings.push(...after.findings);
-            }
+      // The context layer as `leji index` reads it after these writes, by the manifest they
+      // leave. The stored index is written when this run archived, when it mapped
+      // governance, or when the reader's own check finds it stale for any reason, so a retry
+      // after an interrupted run brings it current; then it is checked again, since a write
+      // can leave an index the check still rejects. Whether an archive is in the context
+      // layer is the generated index's answer, read whatever its findings.
+      const indexed = new Set((generateIndex(root, layer).index?.entries ?? []).map((e) => e.path));
+      outside.push(...relied.filter((rel) => !indexed.has(rel)));
+      if (archived.length > 0 || governance !== null || checkIndex(root, layer).stale) {
+         const index = writeIndex(root, layer);
+         findings.push(...index.findings);
+         if (!hasErrors(index.findings)) {
+            written.push(effectiveIndexPath(layer));
+            const after = checkIndex(root, layer);
+            if (after.stale) findings.push(...after.findings);
          }
       }
    }
@@ -3284,17 +4610,40 @@ async function wireAdaptersIntoLayer(root: string, options: AdoptOptions): Promi
    };
 }
 
+/** The sentence that closes a wiring run which left `names` not redirecting. */
+function notYetConformant(names: string[]): string {
+   return `The layer is not yet core-conformant: ${names.join(', ')} ${names.length === 1 ? 'does' : 'do'} not redirect to the boot profile.`;
+}
+
+/** What the migration line says of the originals this run did not convert, with the space
+ * before it: nothing where it converted them all, and their names where it converted some. */
+function originalsUntouched(result: AdoptResult): string {
+   const wired = result.wired ?? [];
+   const untouched = result.migrated.filter((rel) => !wired.includes(rel));
+   if (untouched.length === 0) return '';
+   return untouched.length === result.migrated.length
+      ? ' (originals untouched)'
+      : ` (originals untouched: ${untouched.join(', ')})`;
+}
+
 /** Post-adopt guidance, printed by the CLI. */
 export function enteringAdopted(result: AdoptResult): string {
    if (result.wiredOnly) return enteringWired(result);
-   const lines = [enteringTheLayer(result.manifest, result.mode)];
+   const lines = [enteringTheLayer(result.manifest, result.mode, result.briefPath)];
    if (result.migrated.length > 0) {
       lines.push(
          '',
-         `Migrated ${result.migrated.join(', ')} into ${joinUnderRoot(result.manifest.rootPath, 'governance/')} (originals untouched); refine into the right categories.`,
+         `Migrated ${result.migrated.join(', ')} into ${joinUnderRoot(result.manifest.rootPath, 'governance/')}${originalsUntouched(result)}; refine into the right categories.`,
       );
    }
-   if (result.draft) {
+   if (result.leftUnredirected && result.leftUnredirected.length > 0) {
+      lines.push(
+         '',
+         'This is an adoption draft: NOT yet core-conformant, because an existing vendor entrypoint',
+         'does not redirect to the boot profile (the spec requires it).',
+         notYetConformant(result.leftUnredirected),
+      );
+   } else if (result.draft) {
       lines.push(
          '',
          'This is an adoption draft: NOT yet core-conformant, because an existing vendor entrypoint',
@@ -3308,7 +4657,9 @@ export function enteringAdopted(result: AdoptResult): string {
 
 /** What `adopt --wire-adapters` reports when it wired an existing layer. */
 function enteringWired(result: AdoptResult): string {
+   const unredirected = result.leftUnredirected ?? [];
    if (result.wired.length === 0) {
+      if (unredirected.length > 0) return notYetConformant(unredirected);
       return 'Every vendor entrypoint already redirects to the boot profile; nothing to wire.';
    }
    const lines = [`Wired ${result.wired.join(', ')} to redirect to ${result.manifest.bootProfilePath}.`];
@@ -3331,7 +4682,8 @@ function enteringWired(result: AdoptResult): string {
          `${result.archivesOutsideLayer.join(', ')} outside the context layer: no category in leji.json selects them. To include them, add them, or ${governanceDir}, to an index file of a category, then run leji index.`,
       );
    }
-   lines.push('', 'The layer should now be core-conformant. Confirm with:', '', '   leji validate');
+   if (unredirected.length > 0) lines.push('', notYetConformant(unredirected));
+   else lines.push('', 'The layer should now be core-conformant. Confirm with:', '', '   leji validate');
    return lines.join('\n');
 }
 
@@ -3401,7 +4753,9 @@ export interface HandoffIo {
     * version probe needs; `env`, when given, REPLACES the environment entirely
     * (nothing of this process's is inherited), which is how the probe stays
     * sanitized. A captured run's result is the direct child's own exit, even when a
-    * process it started still holds its stdout. */
+    * process it started still holds its stdout. A `quiet` run takes `timeoutMs` too:
+    * at the deadline the direct child is ended with SIGKILL and the result is
+    * `timedOut`, which nothing else sets; a child that ended by then keeps its own end. */
    run(
       bin: string,
       args: string[],
@@ -3413,13 +4767,37 @@ export interface HandoffIo {
          maxBytes?: number;
          env?: Record<string, string>;
       },
-   ): { error?: Error; status?: number | null; signal?: NodeJS.Signals | null; stdout?: string };
+   ): {
+      error?: Error;
+      status?: number | null;
+      signal?: NodeJS.Signals | null;
+      stdout?: string;
+      timedOut?: boolean;
+   };
    /** A line that carries text from the repository or from git, printed by the caller's
     * rule. Without one the line is printed as it is. The launch always receives the
     * prompt and the arguments unchanged. */
    printLine?(line: string): void;
 }
 
+/** How long a probe, or a host's registration query, may take. */
+export const PROBE_TIMEOUT_MS = 10_000;
+/** The result of a run that is not captured. The runtime reports the deadline whenever it
+ * passed before the child was reaped, whatever ended the child, so the deadline ended it
+ * only when the signal is the one the deadline sends. A child whose own exit or another
+ * signal came first keeps that; with neither, it never started. */
+export function plainResult(run: { error?: Error; status: number | null; signal: NodeJS.Signals | null }): {
+   error?: Error;
+   status: number | null;
+   signal: NodeJS.Signals | null;
+   timedOut: boolean;
+} {
+   const { error, status, signal } = run;
+   const late = (error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
+   const timedOut = late && signal === 'SIGKILL';
+   const ownEnd = late && !timedOut && (status !== null || signal !== null);
+   return { error: ownEnd ? undefined : error, status, signal, timedOut };
+}
 /** How long a captured run reads on after its direct child has exited on its own, for
  * bytes a process the child started is still writing. A run whose pipe has already
  * closed returns at once and never waits on it. */
@@ -3460,8 +4838,14 @@ export function handoffIoWithProbeGrace(probeGraceMs: number): HandoffIo {
       },
       run(bin, args, cwd, opts) {
          if (!opts.capture) {
-            const plain = spawnSync(bin, args, { stdio: opts.quiet ? 'ignore' : 'inherit', cwd });
-            return { error: plain.error, status: plain.status, signal: plain.signal };
+            const plain = spawnSync(bin, args, {
+               stdio: opts.quiet ? 'ignore' : 'inherit',
+               cwd,
+               timeout: opts.quiet ? opts.timeoutMs : undefined,
+               // The deadline's signal: SIGKILL, which a child cannot ignore.
+               killSignal: 'SIGKILL',
+            });
+            return plainResult(plain);
          }
          // A captured run is a probe: stdin closed so nothing can prompt, stderr
          // discarded, output and wall time bounded. Exceeding either bound comes back
@@ -3718,7 +5102,7 @@ export function handoffIoWithProbeGrace(probeGraceMs: number): HandoffIo {
             const until = performance.now() + (timeoutMs ?? 0) + probeGraceMs + PROBE_THREAD_START_MS;
             // The thread's start notify can still arrive here, so a wake is never taken
             // as the report: only the flag is.
-            for (let left = until - performance.now(); Atomics.load(flag, 0) === 1 && left > 0; ) {
+            for (let left = until - performance.now(); Atomics.load(flag, 0) === 1 && left > 0;) {
                Atomics.wait(flag, 0, 1, left);
                left = until - performance.now();
             }
@@ -3830,7 +5214,7 @@ async function chooseHost(hosts: PromptHost[], promptArg: string, io: HandoffIo)
  * Interactive only (TTY, not --yes, at least one prompt-capable host on PATH).
  * Returns true when an agent was launched (caller prints nothing further), false to
  * fall back to printed instructions. Never fires non-interactively, so scripted/CI
- * output and cross-SDK parity are unchanged. */
+ * output and cross-SDK parity are unchanged. `briefPath` is the brief this run wrote. */
 export async function handoffOffer(
    manifest: Manifest,
    detected: DetectedHost[],
@@ -3839,10 +5223,11 @@ export async function handoffOffer(
    agent?: string,
    cwd?: string,
    mcpOutcome: McpOfferOutcome = { next: 'default' },
+   briefPath: string = BRIEF_PATH,
 ): Promise<boolean> {
    if (!interactive) return false;
    const hosts = promptCapableHosts(detected);
-   const promptArg = `Read ./${BRIEF_PATH} and follow it.`;
+   const promptArg = `Read ./${briefPath} and follow it.`;
    // --agent forces a specific launchable host (skipping the prompt); otherwise the
    // detected hosts drive the offer.
    let chosen: PromptHost | null;
@@ -3955,6 +5340,27 @@ export async function offerDependency(opts: DependencyOfferOptions): Promise<Dep
    return outcome;
 }
 
+/** What a host's own registration query said. `no-answer` is a query still running at its
+ * deadline, which says nothing about the registration. */
+export type RegistrationAnswer = 'registered' | 'not-registered' | 'no-answer';
+
+/** Ask `host` whether the server is registered, through its own query run from `root`,
+ * for at most `PROBE_TIMEOUT_MS`. Its exit is all that is read: its streams are closed,
+ * and it inherits the whole environment, because a host finds its configuration there. */
+export function queryRegistration(host: PromptHost, root: string, io: HandoffIo): RegistrationAnswer {
+   const query = hostSpec(host.id)?.mcpCheck;
+   if (query === undefined) return 'not-registered';
+   const res = io.run(host.bin, query, root, { quiet: true, timeoutMs: PROBE_TIMEOUT_MS });
+   if (res.timedOut) return 'no-answer';
+   return !res.error && res.signal == null && res.status === 0 ? 'registered' : 'not-registered';
+}
+
+/** The line for hosts whose registration query did not answer, naming each query. */
+export function noAnswerText(hosts: PromptHost[]): string {
+   const queries = hosts.map((h) => [h.bin, ...(hostSpec(h.id)?.mcpCheck ?? [])].join(' '));
+   return `${queries.join(', ')} did not answer within ${PROBE_TIMEOUT_MS / 1000} s`;
+}
+
 /** Options for `offerMcpInstall`, the pre-handoff MCP registration offer. */
 export interface McpOfferOptions {
    /** Absolute layer root: the cwd for the check/register, so a project-scoped write
@@ -3977,7 +5383,8 @@ export type McpOfferOutcome = { next: 'default' } | { next: 'launch'; host: Prom
 /** Before the init/adopt handoff launches an agent, offer to register the local Leji
  * MCP server for the launchable host, so the launched session gains native spec +
  * validation tools. Interactive-only, and skipped when the server is already
- * registered (a quiet presence check), so it never nags or fires in scripts/CI.
+ * registered (a quiet presence check) or the check does not answer in time, so it never
+ * nags or fires in scripts/CI.
  * With several hosts detected the pick happens ONCE, here, and the returned outcome
  * carries it into `handoffOffer`, so the registered MCP server and the launched
  * agent never diverge. A failed check or register falls back to a printed manual
@@ -4009,13 +5416,16 @@ export async function offerMcpInstall(opts: McpOfferOptions): Promise<McpOfferOu
    if (!spec?.mcpAdd) return outcome;
    // Skip the offer when already registered (exit 0), so re-running init/adopt never
    // re-nags, but say so: a silent skip is indistinguishable from the offer being broken.
-   // A failed check (e.g. an older host CLI) falls through to the offer.
-   if (spec.mcpCheck) {
-      const chk = io.run(target.bin, spec.mcpCheck, opts.root, { quiet: true });
-      if (!chk.error && chk.status === 0) {
-         console.log(`Leji MCP server already registered for ${target.name}; skipping the install offer.`);
-         return outcome;
-      }
+   // A failed check (e.g. an older host CLI) falls through to the offer. A check that did
+   // not answer skips it, with the line that says so: the server may be registered.
+   const registration = queryRegistration(target, opts.root, io);
+   if (registration === 'registered') {
+      console.log(`Leji MCP server already registered for ${target.name}; skipping the install offer.`);
+      return outcome;
+   }
+   if (registration === 'no-answer') {
+      console.log(noAnswerText([target]));
+      return outcome;
    }
    const scopeNote =
       target.id === 'codex'
@@ -4059,7 +5469,7 @@ function bootPrompt(bootRel: string): string {
  * the finalize step removes it entirely. */
 export const PROPOSAL_MARKER = '# Proposal for approval';
 
-function approvalGuardScript(lejiRel: string): string {
+function approvalGuardScript(lejiRel: string, briefPath: string): string {
    return `#!/usr/bin/env node
 // Leji onboarding approval guard (transient; Claude Code PreToolUse hook on
 // AskUserQuestion). The approval prompt stays blocked until the proposal is
@@ -4072,7 +5482,7 @@ import path from 'node:path';
 const read = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } };
 const root = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
 const lejiDir = path.join(root, ${JSON.stringify(lejiRel)});
-if (read(path.join(lejiDir, 'onboarding-brief.md')) === null) process.exit(0);
+if (read(path.join(lejiDir, '${path.posix.basename(briefPath)}')) === null) process.exit(0);
 const MARKER = ${JSON.stringify(PROPOSAL_MARKER)};
 const proposal = read(path.join(lejiDir, 'proposal.md'));
 let printed = false;
@@ -4114,6 +5524,17 @@ process.exit(2);
 
 export type GuardAction = 'installed' | 'unchanged';
 
+/** Whether the file at `abs` holds `contents` already, so that it needs no write. One that
+ * cannot be read does not. */
+function holdsAlready(rootAbs: string, abs: string, rel: string, contents: string): boolean {
+   try {
+      const read = verifiedTargetRead(guardRoot(rootAbs), abs, initRole(rel));
+      return read.status === 'regular' && read.bytes.equals(Buffer.from(contents));
+   } catch {
+      return false;
+   }
+}
+
 /** Write the guard script under the onboarding workspace (`.leji/work/hooks/`) and
  * merge its PreToolUse entry into .claude/settings.json (created if absent, other
  * settings preserved). Idempotent: an existing guard entry is left untouched.
@@ -4121,13 +5542,23 @@ export type GuardAction = 'installed' | 'unchanged';
  * is kept only so the exported signature holds. `ignoreContext` is the invocation's
  * notice state for the self-managed `.leji/.gitignore`, which this function ensures
  * because it creates `.leji/work/hooks/`; omitted means a context local to this
- * call. */
-export function ensureApprovalGuard(root: string, rootPath: string, ignoreContext?: LejiIgnoreContext): GuardAction {
+ * call. `briefPath` is the brief whose removal ends the guard: the one this run wrote.
+ * Neither file is written over a brief ({@link guardAgainstBriefs}), and both are judged
+ * before the first is written. A file that needs no write is refused for no brief. */
+export function ensureApprovalGuard(
+   root: string,
+   rootPath: string,
+   ignoreContext?: LejiIgnoreContext,
+   briefPath: string = BRIEF_PATH,
+): GuardAction {
    void rootPath;
    const rootAbs = path.resolve(root);
    const lejiRel = WORK_REL;
    const scriptRel = `${lejiRel}/hooks/approval-guard.mjs`;
    const scriptAbs = path.join(guardRoot(rootAbs), scriptRel);
+   const script = approvalGuardScript(lejiRel, briefPath);
+   const scriptStands = holdsAlready(rootAbs, scriptAbs, scriptRel, script);
+   if (!scriptStands) guardAgainstBriefs(rootAbs, scriptAbs, scriptRel);
    guardWithinRoot(rootAbs, scriptAbs, scriptRel);
 
    const settingsRel = '.claude/settings.json';
@@ -4153,7 +5584,8 @@ export function ensureApprovalGuard(root: string, rootPath: string, ignoreContex
    const hooks = (settings.hooks ??= {}) as Record<string, unknown>;
    const pre = (hooks.PreToolUse ??= []) as { matcher?: string; hooks?: { command?: string }[] }[];
    const present = pre.some((e) => (e.hooks ?? []).some((h) => (h.command ?? '').includes('approval-guard.mjs')));
-   writeFileAtomic(rootAbs, scriptAbs, scriptRel, approvalGuardScript(lejiRel));
+   if (!present) guardAgainstBriefs(rootAbs, settingsAbs, settingsRel);
+   if (!scriptStands) writeFileAtomic(rootAbs, scriptAbs, scriptRel, script);
    // `.leji/work/hooks/` now exists: this is a role establisher like any other.
    ensureLejiIgnoreOrRefuse(rootAbs, ignoreContext);
    if (present) return 'unchanged';
@@ -4178,6 +5610,8 @@ export interface GuardOfferOptions {
    /** The invocation's notice state for the self-managed `.leji/.gitignore`, passed
     * through to the install this offer nests. */
    ignoreContext?: LejiIgnoreContext;
+   /** The brief this run wrote, passed through to the install; the fixed name when absent. */
+   briefPath?: string;
 }
 
 /** Offer the onboarding approval guard for a Claude Code handoff. Silent when
@@ -4203,7 +5637,7 @@ export async function offerApprovalGuard(opts: GuardOfferOptions): Promise<void>
    ).toLowerCase();
    // The guard writes two files here, so it takes a typed yes.
    if (!(answer === 'y' || answer === 'yes')) return;
-   const action = ensureApprovalGuard(opts.root, opts.rootPath, opts.ignoreContext);
+   const action = ensureApprovalGuard(opts.root, opts.rootPath, opts.ignoreContext, opts.briefPath);
    console.log(
       action === 'installed'
          ? 'Onboarding guard added (this repository only: .claude/settings.json hook + .leji/work/hooks/approval-guard.mjs; removed at finalize).'
@@ -4305,9 +5739,9 @@ export function enteringViaBoot(manifest: Manifest, hostArgs?: string[]): string
 }
 
 /** Post-init guidance, printed by the CLI. The team copy is unchanged from
- * pre-mode releases; solo swaps one sentence to name the interview. */
-export function enteringTheLayer(manifest: Manifest, mode: WorkingMode = 'team'): string {
-   const brief = BRIEF_PATH;
+ * pre-mode releases; solo swaps one sentence to name the interview. `brief` is the
+ * brief this run wrote. */
+export function enteringTheLayer(manifest: Manifest, mode: WorkingMode = 'team', brief: string = BRIEF_PATH): string {
    const how =
       mode === 'solo'
          ? [

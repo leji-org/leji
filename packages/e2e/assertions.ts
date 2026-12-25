@@ -656,6 +656,129 @@ export async function assertStampedScheme(page: Page, base: string, stamped: 'li
    await assertSchemeSurfaces(page, base, tones, other);
 }
 
+/** The widths the page label is judged at: a phone, the widest screen where the sidebar
+ * lies over the page, the narrowest with it open beside the page, and a desktop. */
+export const PAGE_LABEL_WIDTHS = [320, 768, 769, 1280] as const;
+
+/** A title of so many characters, made of words. */
+const titleOf = (length: number): string => 'shared product knowledge '.repeat(12).slice(0, length - 1) + '.';
+
+/** The widths the reader can hide the sidebar at to widen the label, each with the length
+ * of a title that fits only then. */
+const FITS_WITHOUT_SIDEBAR: Record<number, number> = { 769: 108, 1280: 200 };
+
+/** Category titles too long for the page label at some width, each with those of the
+ * widths that show it whole: one of 65 characters, one of 120, one of 300 made of words,
+ * and one unbroken word of 240. */
+const LONG_TITLES: { title: string; wholeAt: number[] }[] = [
+   { title: 'Product requirements, research notes and roadmaps for every team.', wholeAt: [768, 769, 1280] },
+   { title: titleOf(120), wholeAt: [768, 1280] },
+   { title: titleOf(300), wholeAt: [] },
+   { title: 'knowledge'.repeat(27).slice(0, 240), wholeAt: [] },
+];
+
+/**
+ * The label at the top right of a page stays on one line, inside the screen, clear of
+ * the page's heading and of the open sidebar, however long the category's title is.
+ *
+ * The titles are put into the configuration the page is served with, so the label is
+ * the one the viewer writes. The element holds the whole title, and where the title
+ * does not fit the end is drawn as an ellipsis; a title that fits is never cut. The
+ * longest title is read again with the text size doubled, which the sidebar's width does
+ * not follow and the space above the heading does. Where the sidebar stands beside the
+ * page, the reader's button hides it, which gives the label its room, and shows it again.
+ */
+export async function assertPageLabelFits(page: Page, base: string, width: number): Promise<void> {
+   const label = page.locator('.lj-cat');
+   const open = async (title?: string): Promise<void> => {
+      await page.goto('about:blank');
+      await page.unrouteAll();
+      if (title !== undefined) {
+         await page.route(`${base}/`, async (route) => {
+            const response = await route.fetch();
+            const body = (await response.text()).replace(
+               /(<script id="leji-docsify-config" type="application\/json">)([^<]*)/,
+               (_, tag: string, json: string) => {
+                  const config = JSON.parse(json) as { lejiCategories: Record<string, string> };
+                  config.lejiCategories.domain = title;
+                  return tag + JSON.stringify(config);
+               },
+            );
+            await route.fulfill({ response, body });
+         });
+      }
+      await page.goto(`${base}/#/domain/overview`);
+      await expect(page.locator('.markdown-section h1').first()).toHaveText('Overview');
+      await expect(label).toHaveText(title ?? 'Domain context');
+   };
+   const cut = (): Promise<boolean> => label.evaluate((node) => node.scrollWidth > node.clientWidth);
+   const edge = (selector: string, side: 'top' | 'right'): Promise<number> =>
+      page
+         .locator(selector)
+         .first()
+         .evaluate((node, s) => node.getBoundingClientRect()[s], side);
+   const doubleText = (): Promise<void> =>
+      page.evaluate(() => {
+         document.documentElement.style.fontSize = '200%';
+      });
+   const expectClear = async (at: string): Promise<void> => {
+      const box = await label.evaluate((node) => {
+         const text = document.createRange();
+         text.selectNodeContents(node);
+         const { left, right, bottom } = node.getBoundingClientRect();
+         // A cut line reports two boxes, the whole text's and the drawn part's, at one top.
+         const lines = new Set([...text.getClientRects()].map((rect) => rect.top)).size;
+         return { left, right, bottom, lines };
+      });
+      expect(box.lines, `${at}: lines`).toBe(1);
+      // Closed, as it is on a narrow screen, the sidebar ends at the screen's edge.
+      expect(box.left, `${at}: left edge`).toBeGreaterThanOrEqual(Math.max(0, await edge('.sidebar', 'right')));
+      expect(box.right, `${at}: right edge`).toBeLessThanOrEqual(width);
+      expect(box.bottom, `${at}: bottom edge`).toBeLessThanOrEqual(await edge('.markdown-section h1', 'top'));
+   };
+
+   await page.setViewportSize({ width, height: 720 });
+   await open();
+   expect(await cut(), `the short label is whole at ${width}px`).toBe(false);
+   for (const { title, wholeAt } of LONG_TITLES) {
+      await open(title);
+      const at = `a title of ${title.length} characters at ${width}px`;
+      await expectClear(at);
+      const tooLong = !wholeAt.includes(width);
+      expect(await cut(), `${at}: cut`).toBe(tooLong);
+      if (tooLong) {
+         // An ellipsis is drawn only where the overflow is hidden.
+         await expect(label).toHaveCSS('overflow', 'hidden');
+         await expect(label).toHaveCSS('text-overflow', 'ellipsis');
+      }
+      if (title.length === 300) {
+         await doubleText();
+         await expectClear(`${at}, the text size doubled`);
+      }
+   }
+
+   const fits = FITS_WITHOUT_SIDEBAR[width];
+   if (fits === undefined) return;
+   const toggleSidebar = async (right: number): Promise<void> => {
+      await page.locator('.sidebar-toggle').click();
+      await expect.poll(() => edge('.sidebar', 'right')).toBe(right);
+   };
+   for (const doubled of [false, true]) {
+      // Half the characters at twice the size take the same room.
+      for (const length of [doubled ? fits / 2 : fits, 300]) {
+         await open(titleOf(length));
+         if (doubled) await doubleText();
+         const at = `a title of ${length} characters at ${width}px${doubled ? ', the text size doubled' : ''}`;
+         expect(await cut(), `${at}, the sidebar shown: cut`).toBe(true);
+         await toggleSidebar(0);
+         await expectClear(`${at}, the sidebar hidden`);
+         expect(await cut(), `${at}, the sidebar hidden: cut`).toBe(length === 300);
+         await toggleSidebar(300);
+         await expectClear(`${at}, the sidebar shown again`);
+      }
+   }
+}
+
 /** The generated Manifest page: chrome that lives outside the content tree and is
  * reached through it, so it is the one page a broken content mount still hides. */
 export async function assertManifestPage(page: Page, base: string): Promise<void> {

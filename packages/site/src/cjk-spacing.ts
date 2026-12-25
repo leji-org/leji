@@ -100,7 +100,7 @@ function units(html: string): Unit[] {
    let spans = 0;
    const pushText = (raw: string) => {
       const text = decodeHTML(raw);
-      for (let i = 0; i < text.length; ) {
+      for (let i = 0; i < text.length;) {
          WHITESPACE.lastIndex = i;
          const run = WHITESPACE.exec(text);
          const ch = run ? ' ' : String.fromCodePoint(text.codePointAt(i)!);

@@ -10,6 +10,7 @@ import {
    DEFAULT_ACCENT,
    LIGHT_TONES,
    LIGHT_VIEWER_URL,
+   PAGE_LABEL_WIDTHS,
    VIEWER_CONSOLE_ALLOWANCES,
    VIEWER_URL,
    assertDecisionsPage,
@@ -20,6 +21,7 @@ import {
    assertLayerHome,
    assertLinkedRoute,
    assertManifestPage,
+   assertPageLabelFits,
    assertRelativeLinkInApp,
    assertRouteListUnavailable,
    assertSchemeSurfaces,
@@ -90,6 +92,16 @@ test.describe('viewer (served)', () => {
       expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
    });
 
+   for (const width of PAGE_LABEL_WIDTHS) {
+      test(`a long page label stays on one line, clear of the heading and the sidebar, at ${width}px`, async ({
+         page,
+      }) => {
+         const errors = collectConsoleErrors(page);
+         await assertPageLabelFits(page, VIEWER_URL, width);
+         expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
+      });
+   }
+
    test('the text tones are the brand set and the chrome is the default accent', async ({ page }) => {
       const errors = collectConsoleErrors(page);
       await assertTones(page, VIEWER_URL, {
@@ -128,6 +140,12 @@ test.describe('viewer (served, dark scheme)', () => {
    test('every surface takes the dark palette', async ({ page }) => {
       const errors = collectConsoleErrors(page);
       await assertSchemeSurfaces(page, VIEWER_URL, DARK_TONES, LIGHT_TONES);
+      expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
+   });
+
+   test('a long page label stays on one line, clear of the heading, at 320px', async ({ page }) => {
+      const errors = collectConsoleErrors(page);
+      await assertPageLabelFits(page, VIEWER_URL, 320);
       expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
    });
 });
