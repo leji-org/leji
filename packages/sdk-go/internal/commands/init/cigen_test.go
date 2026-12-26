@@ -1,8 +1,11 @@
 package initcmd
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -239,6 +242,51 @@ func TestCiMarker(t *testing.T) {
 		}
 		if !strings.HasPrefix(v.Bytes, CIMarker+"\n") {
 			t.Errorf("%s/%s missing the ownership marker", v.Provider, v.Key)
+		}
+	}
+}
+
+// earlierGoJobs names what earlier releases wrote for a Go job. The Azure job has not
+// changed since 1.4.0, so its earlier file is the one 1.3.x wrote.
+func earlierGoJobs(provider, key string) []string {
+	switch provider {
+	case "azure":
+		return []string{"legacy-1.3-azure-fallback.yml"}
+	case "github":
+		return []string{"legacy-1.4-github-" + key + ".yml", "legacy-1.5.2-github-" + key + ".yml"}
+	default:
+		return []string{"legacy-1.4-" + provider + "-" + key + ".yml"}
+	}
+}
+
+// Ownership: a Go job an earlier release wrote is refreshed, at every provider.
+func TestCiOwnershipRefreshesAnEarlierGoJob(t *testing.T) {
+	for key, files := range map[string]map[string]string{
+		"go-local":    {"go.mod": "module example.com/d\n\ngo 1.24.0\n\ntool github.com/leji-org/leji/packages/sdk-go/cmd/leji\n"},
+		"go-fallback": {"go.mod": "module example.com/d\n\ngo 1.24.0\n"},
+	} {
+		for _, provider := range CIProviders {
+			current := golden(t, provider+"-"+key+".yml")
+			for _, name := range earlierGoJobs(provider, key) {
+				earlier := golden(t, name)
+				digest := sha256.Sum256([]byte(earlier))
+				if provider != "gitlab" && !slices.Contains(knownGenerated[provider], hex.EncodeToString(digest[:])) {
+					t.Errorf("%s is not registered", name)
+				}
+				dir := plantRoot(t, files)
+				abs := filepath.Join(dir, ciRel[provider])
+				writeFile(t, abs, earlier)
+				r, err := EnsureCiWorkflow(dir, provider, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if r.Action != "updated" {
+					t.Errorf("%s: action %q, want updated", name, r.Action)
+				}
+				if got := readFile(t, abs); got != current {
+					t.Errorf("%s: not refreshed to the current job:\n%s", name, got)
+				}
+			}
 		}
 	}
 }

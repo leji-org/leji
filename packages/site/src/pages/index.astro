@@ -21,7 +21,7 @@ import lejiSyntaxTheme from '../styles/shiki-leji.json';
 // where the CLI's output moves, rather than by hand after someone notices.
 const heroSession = [
    { cmd: 'leji adopt --yes --wire-adapters' },
-   { out: 'Wrote 16 files (context root: docs/):' },
+   { out: 'Wrote 18 files (context root: docs/):' },
    { out: '   .leji/work/onboarding-brief.md   AGENTS.md   docs/agents/core.md   …', mark: 'dim' },
    { gap: true },
    { cmd: 'leji validate' },
@@ -41,9 +41,10 @@ const peekJson = `{
   "rootPath": "docs/",
   "bootProfilePath": "docs/boot-profile.md",
   "categories": {
-    "domain": { "indexes": ["docs/context/domain.md"] },
-    "system": { "indexes": ["docs/context/system.md"] },
-    "governance": { "indexes": ["docs/context/governance.md"] },
+    "domain": { "indexes": ["docs/context/product.md"] },
+    "system": { "indexes": ["docs/context/engineering.md"] },
+    "practice": { "indexes": ["docs/context/work.md"] },
+    "governance": { "indexes": ["docs/context/guardrails.md"] },
     "decisions": { "indexes": ["docs/context/decisions.md"] }
   },
   "owners": { "primary": { "name": "Acme Platform Team", "contact": "platform@acme.example" } },
@@ -118,9 +119,9 @@ const peekJson = `{
                      <span class="step-when">First</span>
                      <h3>Scaffolds around your tree</h3>
                      <p>
-                        <code>adopt</code> reuses your docs root, seeds the category index files, and copies what your agent
-                        entrypoint already says into the context layer. Nothing you wrote is moved, and no entrypoint is rewritten
-                        until you ask with <code>--wire-adapters</code>.
+                        <code>adopt</code> reuses your docs root, seeds the topic pages, and copies what your agent entrypoint
+                        already says into the context layer. Nothing you wrote is moved, and no entrypoint is rewritten until
+                        you ask with <code>--wire-adapters</code>.
                      </p>
                   </li>
                   <li class="adopt-step">

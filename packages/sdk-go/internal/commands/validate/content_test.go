@@ -44,14 +44,14 @@ func hasFinding(res validate.Result, rule, path string) bool {
 // content-thin boundary: two concrete bullets still flag, a third clears. Mirrors Node SDK.
 func TestContentThinCategoryBoundary(t *testing.T) {
 	two := initLayer(t)
-	writeFile(t, two, "docs/domain/glossary.md", "# Glossary\n\n- Real term one.\n- Real term two.\n")
-	if !hasFinding(validateLayer(t, two, true), "content-thin", "docs/context/domain.md") {
-		t.Fatal("two concrete bullets should still be content-thin for docs/context/domain.md")
+	writeFile(t, two, "docs/product/glossary.md", "# Glossary\n\n- Real term one.\n- Real term two.\n")
+	if !hasFinding(validateLayer(t, two, true), "content-thin", "docs/context/product.md") {
+		t.Fatal("two concrete bullets should still be content-thin for docs/context/product.md")
 	}
 
 	three := initLayer(t)
-	writeFile(t, three, "docs/domain/glossary.md", "# Glossary\n\n- One.\n- Two.\n- Three.\n")
-	if hasFinding(validateLayer(t, three, true), "content-thin", "docs/context/domain.md") {
+	writeFile(t, three, "docs/product/glossary.md", "# Glossary\n\n- One.\n- Two.\n- Three.\n")
+	if hasFinding(validateLayer(t, three, true), "content-thin", "docs/context/product.md") {
 		t.Fatal("three concrete bullets should clear the content-thin threshold")
 	}
 }
@@ -59,8 +59,8 @@ func TestContentThinCategoryBoundary(t *testing.T) {
 // content-placeholder catches angle-bracket stubs, not just TODO: markers. Mirrors Node SDK.
 func TestContentPlaceholderAngleBracket(t *testing.T) {
 	dir := initLayer(t)
-	writeFile(t, dir, "docs/system/invariants.md", "# Invariants\n\n- <describe an invariant here>\n")
-	if !hasFinding(validateLayer(t, dir, true), "content-placeholder", "docs/system/invariants.md") {
+	writeFile(t, dir, "docs/engineering/invariants.md", "# Invariants\n\n- <describe an invariant here>\n")
+	if !hasFinding(validateLayer(t, dir, true), "content-placeholder", "docs/engineering/invariants.md") {
 		t.Fatal("an angle-bracket placeholder should yield a content-placeholder finding for the doc")
 	}
 }
@@ -70,7 +70,7 @@ func TestContentPlaceholderAngleBracket(t *testing.T) {
 func TestContentUnconfirmedInferencesAndProposedDecisions(t *testing.T) {
 	dir := initLayer(t)
 	// An agent-drafted, owner-unconfirmed invariant marker.
-	writeFile(t, dir, "docs/system/invariants.md",
+	writeFile(t, dir, "docs/engineering/invariants.md",
 		"# System Invariants\n\n- TODO(confirm-invariant): money is integer minor units\n")
 	// An agent-proposed decision, not yet owner-accepted.
 	writeFile(t, dir, "docs/decisions/0002-proposed.md",
@@ -78,7 +78,7 @@ func TestContentUnconfirmedInferencesAndProposedDecisions(t *testing.T) {
 
 	res := validateLayer(t, dir, true)
 
-	if !hasFinding(res, "content-unconfirmed", "docs/system/invariants.md") {
+	if !hasFinding(res, "content-unconfirmed", "docs/engineering/invariants.md") {
 		t.Fatal("the TODO(confirm-…) marker should yield a content-unconfirmed finding")
 	}
 	proposed := false
@@ -98,7 +98,7 @@ func TestContentUnconfirmedInferencesAndProposedDecisions(t *testing.T) {
 		}
 	}
 	// The TODO(confirm-…) marker must NOT also trip the plain content-placeholder rule.
-	if hasFinding(res, "content-placeholder", "docs/system/invariants.md") {
+	if hasFinding(res, "content-placeholder", "docs/engineering/invariants.md") {
 		t.Fatal("TODO(confirm-…) must not also trip content-placeholder")
 	}
 }

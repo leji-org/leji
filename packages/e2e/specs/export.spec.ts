@@ -10,6 +10,7 @@ import {
    CUSTOM_ACCENT_TONES,
    DEFAULT_ACCENT,
    LIGHT_TONES,
+   PAGE_LABEL_WIDTHS,
    STATIC_URL,
    VIEWER_CONSOLE_ALLOWANCES,
    assertDecisionsPage,
@@ -19,6 +20,7 @@ import {
    assertLayerHome,
    assertLinkedRoute,
    assertManifestPage,
+   assertPageLabelFits,
    assertRelativeLinkInApp,
    assertTones,
    assertUnknownRouteInApp,
@@ -74,6 +76,16 @@ test.describe('viewer (static export)', () => {
       await assertDecisionsPage(page, STATIC_URL);
       expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
    });
+
+   for (const width of PAGE_LABEL_WIDTHS) {
+      test(`a long page label stays on one line, clear of the heading and the sidebar, at ${width}px`, async ({
+         page,
+      }) => {
+         const errors = collectConsoleErrors(page);
+         await assertPageLabelFits(page, STATIC_URL, width);
+         expectNoConsoleErrors(errors, VIEWER_CONSOLE_ALLOWANCES);
+      });
+   }
 
    test('the text tones are the brand set and the chrome is the default accent', async ({ page }) => {
       const errors = collectConsoleErrors(page);

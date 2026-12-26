@@ -357,19 +357,17 @@ test('validate reads the last categories member', () => {
    ]);
 });
 
-test('the agent binding reads the last agents member', () => {
+test('the agent binding refuses a repeated agents member', () => {
    const fixture = fs.readFileSync(path.join(repoRoot, 'fixtures', 'valid-minimal-core', 'leji.json'), 'utf8');
    const reviewer = '"reviewer": "docs/agents/reviewer.md"';
    const core = '"core": "docs/agents/core.md"';
    const agentsTwice = (first: string, last: string): string =>
       beforeOwners(fixture, `  "agents": {\n    ${first}\n  },\n  "agents": {\n    ${last}\n  },\n`);
-   // Bound in the earlier member alone: the manifest a parser reads binds no reviewer.
-   const earlier = agentsTwice(reviewer, core);
-   assert.equal(bindAgentInManifestText(earlier, 'reviewer', 'docs/agents/reviewer.md').changed, true);
-   // Bound in the last member: already bound, and the text comes back as given.
-   const later = agentsTwice(core, reviewer);
-   assert.deepEqual(bindAgentInManifestText(later, 'reviewer', 'docs/agents/reviewer.md'), {
-      text: later,
-      changed: false,
-   });
+   // Refused wherever the name is bound: in the earlier member, which no parser reads, or
+   // in the last.
+   for (const text of [agentsTwice(reviewer, core), agentsTwice(core, reviewer)]) {
+      assert.throws(() => bindAgentInManifestText(text, 'reviewer', 'docs/agents/reviewer.md'), {
+         message: 'leji.json: "agents" appears more than once; keep one and run leji agent again',
+      });
+   }
 });

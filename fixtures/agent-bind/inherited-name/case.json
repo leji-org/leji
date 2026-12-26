@@ -1,0 +1,6 @@
+{
+  "note": "a name every JavaScript object inherits is not a member of the map",
+  "name": "constructor",
+  "profile": "docs/agents/constructor.md",
+  "outcome": "bound"
+}

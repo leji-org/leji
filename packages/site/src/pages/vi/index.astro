@@ -14,7 +14,7 @@ import { translationStrings } from '../../data/i18n';
 import githubIcon from '../../assets/github.svg?raw';
 import lejiSyntaxTheme from '../../styles/shiki-leji.json';
 
-const source = '2c7f586e9ddae632af8b87cb3a241ff065408e4c';
+const source = 'f871c3c8e1038aafc3c6cef0b01f66669ec09e26';
 const strings = translationStrings('vi');
 
 // Captured verbatim from a real run: a repo with an existing docs/ tree and an
@@ -28,7 +28,7 @@ const strings = translationStrings('vi');
 // where the CLI's output moves, rather than by hand after someone notices.
 const heroSession = [
    { cmd: 'leji adopt --yes --wire-adapters' },
-   { out: 'Wrote 16 files (context root: docs/):' },
+   { out: 'Wrote 18 files (context root: docs/):' },
    { out: '   .leji/work/onboarding-brief.md   AGENTS.md   docs/agents/core.md   …', mark: 'dim' },
    { gap: true },
    { cmd: 'leji validate' },
@@ -48,9 +48,10 @@ const peekJson = `{
   "rootPath": "docs/",
   "bootProfilePath": "docs/boot-profile.md",
   "categories": {
-    "domain": { "indexes": ["docs/context/domain.md"] },
-    "system": { "indexes": ["docs/context/system.md"] },
-    "governance": { "indexes": ["docs/context/governance.md"] },
+    "domain": { "indexes": ["docs/context/product.md"] },
+    "system": { "indexes": ["docs/context/engineering.md"] },
+    "practice": { "indexes": ["docs/context/work.md"] },
+    "governance": { "indexes": ["docs/context/guardrails.md"] },
     "decisions": { "indexes": ["docs/context/decisions.md"] }
   },
   "owners": { "primary": { "name": "Acme Platform Team", "contact": "platform@acme.example" } },
@@ -133,7 +134,7 @@ const peekJson = `{
                      <span class="step-when">Trước hết</span>
                      <h3>Dựng khung quanh cây tệp của bạn</h3>
                      <p>
-                        <code>adopt</code> dùng lại thư mục gốc của tài liệu hiện có, tạo sẵn các tệp index danh mục và đưa
+                        <code>adopt</code> dùng lại thư mục gốc của tài liệu hiện có, tạo sẵn các trang theo chủ đề và đưa
                         nội dung từ điểm vào hiện tại của agent vào lớp ngữ cảnh. Không tệp nào bạn đã viết bị di chuyển;
                         điểm vào cũng chỉ được viết lại khi bạn yêu cầu bằng <code>--wire-adapters</code>.
                      </p>

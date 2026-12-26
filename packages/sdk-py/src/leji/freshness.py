@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from .diskname import name_key
 from .findings import Finding, sort_findings
 from .horizon import read_review_after
-from .layer import scan_agent_profiles, scan_categories
+from .layer import FileSet, scan_categories, scan_profile_set
 from .manifest import Manifest
 
 
@@ -27,6 +27,15 @@ def freshness_report(root: str, manifest: Manifest, strict: bool = False) -> Fre
     horizon = (dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=30)).isoformat()
 
     items: list[dict] = []
+    # Two paths can reach one file: each file is one item, under the first path.
+    files = FileSet(root)
+
+    def add(rel_path: str, review_after: str) -> None:
+        if rel_path in files:
+            return
+        items.append({"path": rel_path, "reviewAfter": review_after})
+        files.add(rel_path)
+
     for doc in scan_categories(root, manifest).docs:
         # Freshness is an intent mechanism: records are dated evidence and carry
         # no review horizon (a horizon on a record is a validation error).
@@ -34,11 +43,11 @@ def freshness_report(root: str, manifest: Manifest, strict: bool = False) -> Fre
             continue
         _, review_after = read_review_after(doc.frontmatter)
         if review_after:
-            items.append({"path": doc.rel_path, "reviewAfter": review_after})
-    for profile in scan_agent_profiles(root, manifest):
+            add(doc.rel_path, review_after)
+    for profile in scan_profile_set(root, manifest):
         _, review_after = read_review_after(profile.frontmatter)
         if review_after:
-            items.append({"path": profile.rel_path, "reviewAfter": review_after})
+            add(profile.rel_path, review_after)
     items.sort(key=lambda i: (i["reviewAfter"], name_key(i["path"])))
 
     expired = [i for i in items if i["reviewAfter"] < today]

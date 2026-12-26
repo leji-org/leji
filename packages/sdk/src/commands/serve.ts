@@ -3,11 +3,21 @@ import fs from '../lib/diskfs.js';
 import { jsonText } from '../lib/diskname.js';
 import * as http from 'node:http';
 import * as path from 'node:path';
-import { guardRoot, joinUnderRoot, openVerifiedSource, resolvedUnderRoot, stripSlash } from '../lib/fsx.js';
+import {
+   guardRoot,
+   joinUnderRoot,
+   openVerifiedSource,
+   placedUnderRoot,
+   resolvedUnderRoot,
+   sameFile,
+   stripSlash,
+} from '../lib/fsx.js';
+import { resolveCategoryAssignments } from '../lib/layer.js';
 import { VIEWER_REL, servablePath, writableTarget } from '../lib/layout.js';
 import { type Manifest, effectiveIndexPath, loadManifest } from '../lib/manifest.js';
-import { generateIndex } from './indexgen.js';
+import { generateIndex, indexBytesListPrivate } from './indexgen.js';
 import {
+   type CategoryNames,
    type IndexEntryLite,
    ACTIVE_EXTENSIONS,
    DECISIONS_REL,
@@ -95,6 +105,31 @@ export function urlPathToRel(urlPath: string): string {
    return cleaned.slice(start, end);
 }
 
+/** True when the file at `loc`, a location the walk gave, opens for reading now. Asked by
+ * opening it, the one question that answers alike for a mode, an access list and Windows;
+ * nothing is read. */
+function opens(loc: string): boolean {
+   try {
+      const { fd } = openVerifiedSource(
+         loc,
+         () => true,
+         (at) => at,
+      );
+      if (fd !== null) fs.closeSync(fd);
+      return fd !== null;
+   } catch {
+      return false;
+   }
+}
+
+/** One clean generation of the layer: what the overview's map is rendered from. The names
+ * are the ones that generation's sidebar gives the categories. */
+interface LayerIndex {
+   manifest: Manifest;
+   entries: IndexEntryLite[];
+   names: CategoryNames;
+}
+
 /**
  * Serve the viewer at the web root, bound to 127.0.0.1 (local preview, never
  * hosting). Two virtual mounts and nothing else (the servable roots): chrome
@@ -106,13 +141,14 @@ export function urlPathToRel(urlPath: string): string {
  *
  * `opts.entries` is an index snapshot for the initial layer map: a caller that has
  * just generated the viewer hands over what it projected, and a caller that passes
- * none gets one live generation at startup instead.
+ * none gets one live generation at startup instead. `opts.names` are the category names
+ * of that same generation; entries without names give the initial map the fixed ones.
  */
 export function serveViewer(
    root: string,
    port: number,
    rootRel = '',
-   opts: { log?: (line: string) => void; entries?: IndexEntryLite[] } = {},
+   opts: { log?: (line: string) => void; entries?: IndexEntryLite[]; names?: CategoryNames } = {},
 ): Promise<http.Server> {
    const rootAbs = guardRoot(root);
    const base = stripSlash(rootRel);
@@ -139,6 +175,49 @@ export function serveViewer(
    const sendPage = (res: http.ServerResponse, page: string): void => {
       res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
       res.end(page);
+   };
+
+   // The declared index, as the manifest names it: its repository path, and its own route,
+   // null when it is outside the content root. Both are cleaned, as a request's path is. A
+   // manifest that cannot be read right now leaves what was last known, and before the first
+   // one was read, the default.
+   let lastIndex: { rel: string; route: string | null } = {
+      rel: repoSpelling(contentRel, 'context-index.json'),
+      route: 'content/context-index.json',
+   };
+   const declaredIndex = (): { rel: string; route: string | null } => {
+      try {
+         const manifest = load();
+         if (manifest !== null) {
+            const rel = stripSlash(path.posix.normalize(effectiveIndexPath(manifest)));
+            const below = relativeToRoot(rel, path.posix.normalize(manifest.rootPath));
+            lastIndex = { rel, route: below === null ? null : `content/${below}` };
+         }
+      } catch {
+         // what was last known
+      }
+      return lastIndex;
+   };
+   declaredIndex();
+
+   /** True when `bytes`, read at the location `real`, are the stored index and it lists a
+    * document in leji's private folder: what an earlier release read there is not sent, and
+    * the request is answered as one for a file that is not there. The file decides it, by its
+    * place or its device and number, whatever spelling the request and the manifest use. A
+    * declared path at which nothing stands, a link loop included, is no other file; one that
+    * cannot be looked up for another reason cannot be told apart, and counts as this file.
+    * When the manifest or a document it indexes cannot be opened, no path counts as indexed
+    * today, so the listed one is private. */
+   const withheldIndex = (real: string, bytes: Buffer): boolean => {
+      try {
+         if (!indexBytesListPrivate(rootAbs, bytes, load)) return false;
+      } catch {
+         // it lists a path that leads there, and what the layer indexes cannot be told
+      }
+      const declared = placedUnderRoot(rootAbs, path.join(rootAbs, declaredIndex().rel));
+      if (declared.outcome === 'unplaceable' || ('absent' in declared && declared.absent)) return false;
+      if (declared.outcome !== 'inside') return true;
+      return declared.location === real || sameFile(declared.location, real);
    };
 
    // Serve `sub` (a clean relative path) from under `mountRoot`, whose repository
@@ -204,6 +283,10 @@ export function serveViewer(
             return;
          }
          const body = fs.readFileSync(real);
+         if (withheldIndex(real, body)) {
+            res.writeHead(404).end('not found');
+            return;
+         }
          const page = servedProfilePage(rootAbs, load, real, body, repoRel);
          if (page !== null) {
             sendPage(res, page);
@@ -222,30 +305,36 @@ export function serveViewer(
       }
    };
 
-   // Live-sidebar cache, invalidated by a tree fingerprint: one stat pass over
-   // leji.json, every markdown file the live route list walks under the content root,
-   // and every `agents`-bound profile path, each keyed by its location and by what
-   // stands there (paths, mtimes, sizes, no content reads). That covers every input of
-   // the route list, whose walk is wider than the sidebar's, and of the sidebar with
-   // it. The common unchanged-tree reload serves the cached string at stat cost;
-   // any create, delete, or edit still lands on the very next fetch. The walk skips
-   // dot entries, so the viewer's own artifacts never invalidate the cache.
+   // Live-sidebar cache, invalidated by a tree fingerprint: one pass over leji.json, every
+   // markdown file the live route list walks under the content root, the stored index, every
+   // category index file and document the index is made from wherever it stands, and every
+   // `agents`-bound profile path, each keyed by its location and by what stands there
+   // (paths, mtimes, sizes, and whether the file opens). For that it reads leji.json and every
+   // category index file, on each request, and no document. These are the inputs of the live
+   // index, of the route list, whose walk is wider than the sidebar's, and of the sidebar with
+   // it. The common unchanged-tree reload serves the cached string at that cost; a create, a
+   // delete, or an edit lands on the very next fetch, and so does a change of permissions that
+   // takes a file away from this process or gives it back. The key does not see an edit that
+   // keeps a file's size and mtime, a commit that dates a document again, or any change behind
+   // a path the walk cannot place, such as a link that leaves the root or one through a folder
+   // that cannot be listed: that path is keyed as gone, whatever stands there. The route walk
+   // skips dot entries, so the viewer's own artifacts never invalidate the cache.
    let sidebarCache: {
       key: string;
       body: string;
       indexJson: string | null;
       /** Null when the live route walk reached its cap: the route then has no list. */
       routesJson: string | null;
-      manifest: Manifest;
-      entries: IndexEntryLite[];
+      index: LayerIndex;
    } | null = null;
    const treeFingerprint = (): string => {
       const parts: string[] = [];
-      // The metadata of a location the route walk gave, read without following anything.
+      // The metadata of a location the route walk gave, read without following anything, and
+      // whether the file there opens: closing one changes neither its mtime nor its size.
       const meta = (loc: string): string => {
          try {
             const st = fs.lstatSync(loc);
-            return `${st.mtimeMs}\u0000${st.size}`;
+            return `${st.mtimeMs}\u0000${st.size}\u0000${st.isFile() && opens(loc)}`;
          } catch {
             return 'gone';
          }
@@ -279,6 +368,15 @@ export function serveViewer(
             parts.push(part.join('\u0000'));
          }
          if (capped) parts.push('capped');
+         // What the index is made from and the route walk does not list: the stored index, whose
+         // ids and summaries are carried, and an index file or a document outside the content root,
+         // or behind a link the server refuses.
+         const listed = new Set(entries.map((e) => joinUnderRoot(manifest.rootPath, e.rel)));
+         const indexes = Object.values(manifest.categories).flatMap((mapping) => mapping.indexes);
+         const { assignments } = resolveCategoryAssignments(rootAbs, manifest);
+         for (const rel of [effectiveIndexPath(manifest), ...indexes, ...assignments.keys()]) {
+            if (!listed.has(rel)) add(rel);
+         }
          for (const bound of Object.values(manifest.agents ?? {})) add(bound);
       }
       return parts.join('\n');
@@ -289,29 +387,28 @@ export function serveViewer(
     * overview map are projections of ONE tree state, never of four. Null when the layer
     * cannot be indexed right now (no manifest, an error finding, or a generator that
     * threw), which is each route's cue to fall back. */
-   const liveIndex = (cachedKey?: string): { manifest: Manifest; entries: IndexEntryLite[] } | null => {
+   const liveIndex = (cachedKey?: string): LayerIndex | null => {
       try {
          // Inside the guard, never in a default argument: a fingerprint pass over an
          // unreadable tree throws like anything else here, and that is a fallback.
          const key = cachedKey ?? treeFingerprint();
-         if (sidebarCache !== null && sidebarCache.key === key) {
-            return { manifest: sidebarCache.manifest, entries: sidebarCache.entries };
-         }
+         if (sidebarCache !== null && sidebarCache.key === key) return sidebarCache.index;
          const { manifest } = loadManifest(rootAbs);
          if (manifest === null) return null;
          const idx = generateIndex(rootAbs, manifest);
          if (idx.findings.some((f) => f.severity === 'error')) return null;
          const entries = idx.index?.entries ?? [];
          const routes = enumerateLiveRoutes(rootAbs, manifest);
+         const { text: body, names } = assembleSidebar(rootAbs, manifest, entries, []);
+         const index = { manifest, entries, names };
          sidebarCache = {
             key,
-            body: assembleSidebar(rootAbs, manifest, entries, []),
+            body,
             indexJson: idx.index ? jsonText(idx.index, 2) + '\n' : null,
             routesJson: routes === null ? null : buildRoutesJson(routes),
-            manifest,
-            entries,
+            index,
          };
-         return { manifest, entries };
+         return index;
       } catch {
          return null;
       }
@@ -323,14 +420,11 @@ export function serveViewer(
    // had rather than a page with a hole in it. The initial one is computed here, by
    // the same generation the sidebar route makes per fetch, unless the caller handed
    // over the snapshot its own generation just produced.
-   let lastGoodMap: { manifest: Manifest; entries: IndexEntryLite[] } | null = ((): {
-      manifest: Manifest;
-      entries: IndexEntryLite[];
-   } | null => {
+   let lastGoodMap: LayerIndex | null = ((): LayerIndex | null => {
       if (opts.entries === undefined) return liveIndex();
       try {
          const { manifest } = loadManifest(rootAbs);
-         return manifest === null ? null : { manifest, entries: opts.entries };
+         return manifest === null ? null : { manifest, entries: opts.entries, names: opts.names ?? {} };
       } catch {
          return null;
       }
@@ -419,19 +513,16 @@ export function serveViewer(
          return;
       }
       // The stored context index is served live (same fingerprint cache as the
-      // sidebar), so per-page classification badges never disagree with the tree.
-      if (rel.startsWith('content/')) {
+      // sidebar), so per-page classification badges never disagree with the tree. When
+      // there is no live one, the stored artifact is sent below as any file is.
+      if (rel.startsWith('content/') && rel === declaredIndex().route) {
          try {
-            const { manifest } = loadManifest(rootAbs);
-            const idxRel = manifest ? relativeToRoot(effectiveIndexPath(manifest), manifest.rootPath) : null;
-            if (manifest && idxRel !== null && rel === `content/${idxRel}`) {
-               const key = treeFingerprint();
-               liveIndex(key);
-               if (sidebarCache !== null && sidebarCache.key === key && sidebarCache.indexJson !== null) {
-                  res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-                  res.end(sidebarCache.indexJson);
-                  return;
-               }
+            const key = treeFingerprint();
+            liveIndex(key);
+            if (sidebarCache !== null && sidebarCache.key === key && sidebarCache.indexJson !== null) {
+               res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+               res.end(sidebarCache.indexJson);
+               return;
             }
          } catch {
             // fall through to the stored artifact
@@ -509,6 +600,10 @@ export function serveViewer(
             );
             return;
          }
+         if (withheldIndex(landed!, source)) {
+            res.writeHead(404).end('not found');
+            return;
+         }
          const page = servedProfilePage(rootAbs, load, landed!, source, repoSpelling(contentRel, OVERVIEW_REL));
          if (page !== null) {
             sendPage(res, page);
@@ -521,7 +616,8 @@ export function serveViewer(
          const index = liveIndex();
          if (index !== null) lastGoodMap = index;
          const map = index ?? lastGoodMap;
-         const rendered = map === null ? null : renderOverview(source.toString('utf8'), map.manifest, map.entries);
+         const rendered =
+            map === null ? null : renderOverview(source.toString('utf8'), map.manifest, map.entries, map.names);
          res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
          res.end(rendered !== null && rendered.markersFound ? rendered.text : source);
          return;

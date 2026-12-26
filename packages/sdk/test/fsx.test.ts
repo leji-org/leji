@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -17,7 +18,9 @@ import {
    readTextWithin,
    resolvedPath,
    resolvedWithinRoot,
+   type JudgedTarget,
    rmGuarded,
+   standingEntry,
    verifiedTargetRead,
    walkMd,
    writeFileAtomicGuarded,
@@ -780,6 +783,48 @@ test('a refused write establishes no directory', () => {
 });
 
 // --- the verified read ---------------------------------------------------------
+
+test('the guarded write: with an expected location, a target that resolves elsewhere is refused untouched', () => {
+   const root = repo();
+   const at = path.join(root, 'entry.md');
+   const file = path.join(root, 'file.md');
+   const other = path.join(root, 'other.md');
+   fs.writeFileSync(file, 'file\n');
+   fs.writeFileSync(other, 'other\n');
+   fs.symlinkSync('file.md', at);
+   const read = verifiedTargetRead(root, at, null);
+   assert.ok(read.status === 'regular' && read.linked, 'the walk followed a link');
+   const plain = verifiedTargetRead(root, file, null);
+   assert.ok(plain.status === 'regular' && !plain.linked, 'and here it followed none');
+   assert.equal(read.real, plain.real, 'one location, however it is reached');
+
+   assert.equal(writeFileGuarded(root, at, null, 'new\n', { location: read.real }).ok, true);
+   assert.equal(fs.readFileSync(file, 'utf8'), 'new\n', 'written where it was read');
+
+   const stays = listing(root);
+   for (const target of ['other.md', path.join('made', 'none.md')]) {
+      fs.rmSync(at);
+      fs.symlinkSync(target, at);
+      const verdict = writeFileGuarded(root, at, null, 'x', { location: read.real });
+      assert.deepEqual(verdict, { ok: false, unresolvable: true }, target);
+   }
+   assert.equal(fs.readFileSync(other, 'utf8'), 'other\n');
+   assert.equal(fs.readFileSync(file, 'utf8'), 'new\n');
+   assert.deepEqual(listing(root), stays, 'no folder was made for the refused write');
+});
+
+test('verifiedTargetRead: a link in a folder on the path is a link, and one the root is reached by is not', () => {
+   const root = repo();
+   fs.mkdirSync(path.join(root, 'real'));
+   fs.writeFileSync(path.join(root, 'real', 'a.md'), 'a\n');
+   fs.symlinkSync('real', path.join(root, 'folder'), 'dir');
+   const through = verifiedTargetRead(root, path.join(root, 'folder', 'a.md'), null);
+   assert.ok(through.status === 'regular' && through.linked);
+   const link = path.join(outside(), 'root');
+   fs.symlinkSync(root, link, 'dir');
+   const under = verifiedTargetRead(guardRoot(link), path.join(guardRoot(link), 'real', 'a.md'), null);
+   assert.ok(under.status === 'regular' && !under.linked);
+});
 
 test('verifiedTargetRead: absent, regular, dangling, socket, symlink to socket, directory', () => {
    const root = repo();
@@ -2143,7 +2188,9 @@ test('containment walk: the metadata exception reads only the walk', () => {
          'judged where it leads',
       );
       assert.equal(fs.readFileSync(inner, 'utf8'), 'written\n', 'the write lands at the walk location');
-      assert.ok(!calls.some((c) => c.path === path.join(root, '.leji')), 'nothing names the root .leji');
+      // The role rule asks which entry the root's .leji is, and follows no link to do it.
+      const named = calls.filter((c) => c.path === path.join(root, '.leji')).map((c) => c.fn);
+      assert.deepEqual([...new Set(named)], ['lstatSync'], 'only the role rule names the root .leji');
    }
    for (const c of calls) {
       assert.equal(c.meta, false, `a call from the metadata exception: ${c.fn}(${c.path})`);
@@ -2670,6 +2717,562 @@ test(
    },
 );
 
+// --- spelling a name its directory does not hold exactly ------------------------------
+//
+// A name whose directory holds only an entry equal to it ignoring letter case is spelled
+// as the one entry the walk reached, and is unsettled when that cannot be told. The
+// listing and the lookups are stood in for: each row says what the directory lists and
+// which file behind it each name reads as, so no row depends on how the disk reads names.
+
+/** What a name reads as: a file made for the row, or a lookup that fails with a code. */
+type Behind = 'file' | 'second' | 'another' | 'dir' | 'otherdir' | 'link' | { fails: string };
+
+/** Run `act` with `dir` listing the names of `held`, and each lookup of a name there
+ * reading what `held` puts behind it; `asked` reads the `walked` ones in turn, the last
+ * one from then on. Names are listed and matched by their bytes, and U+00FF in a name of
+ * `held` stands for the byte 0xff, which is not UTF-8. Hands back what `act` gave and the
+ * names looked up. */
+function standingIn<T>(
+   dir: string,
+   behind: string,
+   asked: string,
+   walked: Behind[],
+   held: Record<string, Behind>,
+   act: () => T,
+   numbers: (name: string) => { dev?: bigint; ino?: bigint } = () => ({}),
+): { result: T; lookups: string[] } {
+   const builtin = process.getBuiltinModule('node:fs');
+   const { lstatSync, readdirSync } = builtin;
+   const lookups: string[] = [];
+   const stored = (name: string): Buffer =>
+      Buffer.concat(name.split(/(\u00ff)/).map((part) => (part === '\u00ff' ? Buffer.of(0xff) : Buffer.from(part))));
+   let turn = 0;
+   const lstat = (p: fs.PathLike, options?: fs.StatSyncOptions): unknown => {
+      const here = Buffer.isBuffer(p) ? p : Buffer.from(String(p));
+      const name = [asked, ...Object.keys(held)].find((n) => bytesUnder(dir, stored(n)).equals(here));
+      if (name === undefined) return lstatSync(p, options);
+      const at = name === asked ? walked[Math.min(turn++, walked.length - 1)]! : held[name]!;
+      lookups.push(name);
+      if (typeof at === 'object') {
+         if (at.fails === 'ENOENT' && options?.throwIfNoEntry === false) return undefined;
+         throw Object.assign(new Error(`${at.fails}: injected`), { code: at.fails });
+      }
+      const st = lstatSync(path.join(behind, at), options)!;
+      const given = Object.entries(numbers(name)).map(([k, n]) => [k, options?.bigint === true ? n : Number(n)]);
+      return Object.assign(st, Object.fromEntries(given));
+   };
+   const list = (p: fs.PathLike, ...rest: unknown[]): unknown => {
+      if (p !== dir) return (readdirSync as (...args: unknown[]) => unknown)(p, ...rest);
+      const names = Object.keys(held);
+      if ((rest[0] as { encoding?: string } | undefined)?.encoding !== 'buffer')
+         return names.map((n) => String(stored(n)));
+      return names.map(stored);
+   };
+   Object.assign(builtin, { lstatSync: lstat, readdirSync: list });
+   syncBuiltinESMExports();
+   try {
+      return { result: act(), lookups };
+   } finally {
+      Object.assign(builtin, { lstatSync, readdirSync });
+      syncBuiltinESMExports();
+   }
+}
+
+/** A root holding an empty directory `box`, and beside the root what names can read as:
+ * two files, a second name of the first, two directories and a link. */
+function boxed(): { root: string; box: string; behind: string } {
+   const root = repo();
+   const behind = outside();
+   for (const d of [path.join(root, 'box'), path.join(behind, 'dir'), path.join(behind, 'otherdir')]) fs.mkdirSync(d);
+   for (const f of ['file', 'another']) fs.writeFileSync(path.join(behind, f), f);
+   fs.linkSync(path.join(behind, 'file'), path.join(behind, 'second'));
+   fs.symlinkSync('dir', path.join(behind, 'link'));
+   return { root, box: path.join(root, 'box'), behind };
+}
+
+test(
+   'spelling a name: the one entry the walk reached is taken, and anything else is unsettled',
+   { skip: POSIX_ONLY },
+   () => {
+      const { root, box, behind } = boxed();
+      const gone: Behind = { fails: 'ENOENT' };
+      const broken: Behind = { fails: 'EIO' };
+      const rows: [string, Behind[], Record<string, Behind>, string | null][] = [
+         ['the one entry, its file held elsewhere under a second name too', ['file'], { name: 'file' }, 'name'],
+         ['the entry reached, listed after another equal one', ['file'], { Name: 'another', name: 'file' }, 'name'],
+         ['the entry reached, a directory beside a link', ['dir'], { Name: 'link', name: 'dir' }, 'name'],
+         ['an entry gone since the listing', ['file'], { left: gone, name: 'file' }, 'name'],
+         ['a link', ['dir'], { name: 'link' }, null],
+         ['another directory', ['dir'], { name: 'otherdir' }, null],
+         ['another directory, the one reached under other letters', ['dir'], { name: 'otherdir', other: 'dir' }, null],
+         ['a link, the directory reached under other letters', ['dir'], { name: 'link', other: 'dir' }, null],
+         ['two names of one file', ['file'], { name: 'file', other: 'second' }, null],
+         ['a second name of the file that is not valid UTF-8', ['file'], { name: 'file', '\u00ff': 'second' }, null],
+         ['two equal names of one file', ['file'], { Name: 'file', name: 'second' }, null],
+         ['two entries that read as one directory', ['dir'], { name: 'dir', other: 'dir' }, null],
+         ['an entry whose lookup fails', ['file'], { name: 'file', other: broken }, null],
+         ['the name itself failing after the walk', ['file', broken], { name: 'file' }, null],
+         ['the name itself gone after the walk', ['file', gone], { name: 'file' }, null],
+         ['a link put at the name after the walk', ['dir', 'link'], { name: 'link' }, null],
+      ];
+      const target = path.join(box, 'NAME');
+      for (const [what, walked, held, want] of rows) {
+         const during = <T>(act: () => T): T => standingIn(box, behind, 'NAME', walked, held, act).result;
+         assert.equal(
+            during(() => locate(root, target)),
+            want === null ? null : path.join(box, want),
+            what,
+         );
+         if (want !== null) continue;
+         assert.deepEqual(
+            during(() => writeFileGuarded(root, target, null, 'x')),
+            UNRESOLVABLE,
+            `${what}: the write`,
+         );
+         assert.deepEqual(
+            during(() => verifiedTargetRead(root, target, null)),
+            READ_UNVERIFIABLE,
+            `${what}: the read`,
+         );
+      }
+      assert.deepEqual(listing(box), [], 'nothing was written');
+
+      // A name held exactly, or with no entry equal to it, is taken with no lookup more.
+      for (const held of [{ name: broken, NAME: 'file' }, { other: broken }] as Record<string, Behind>[]) {
+         const { result, lookups } = standingIn(box, behind, 'NAME', ['file'], held, () => locate(root, target));
+         assert.deepEqual([result, lookups], [target, ['NAME']], `as given: ${Object.keys(held).join(' ')}`);
+      }
+   },
+);
+
+test(
+   'spelling a name: an entry that is not valid UTF-8 is never taken for the name it reads as',
+   { skip: POSIX_ONLY },
+   () => {
+      // Shown as text, the byte 0xff and U+FFFD look the same. `asked` is the name as held
+      // in a string, where that byte is U+DCFF.
+      const { root, box, behind } = boxed();
+      const [text, bytes] = ['NAME\uFFFD', 'NAME\udcff'];
+      const rows: [string, string, Behind, Record<string, Behind>, string | null][] = [
+         ['two names of one file', text, 'file', { 'name\uFFFD': 'file', 'NAME\u00ff': 'second' }, null],
+         [
+            'two names of one file, listed the other way',
+            text,
+            'file',
+            { 'NAME\u00ff': 'second', 'name\uFFFD': 'file' },
+            null,
+         ],
+         ['the entry reached, beside a link', text, 'dir', { 'NAME\u00ff': 'link', 'name\uFFFD': 'dir' }, 'name\uFFFD'],
+         [
+            'the file reached only at the other bytes',
+            text,
+            'file',
+            { 'name\uFFFD': 'another', 'NAME\u00ff': 'file' },
+            null,
+         ],
+         ['held exactly', text, 'file', { 'NAME\u00ff': 'second', 'NAME\uFFFD': 'file' }, text],
+         ['asked by its bytes', bytes, 'dir', { 'NAME\uFFFD': 'link', 'name\u00ff': 'dir' }, 'name\udcff'],
+      ];
+      for (const [what, asked, at, held, want] of rows) {
+         const target = path.join(box, asked);
+         const key = asked === bytes ? 'NAME\u00ff' : asked;
+         const during = <T>(act: () => T): T => standingIn(box, behind, key, [at], held, act).result;
+         assert.equal(
+            during(() => locate(root, target)),
+            want === null ? null : path.join(box, want),
+            what,
+         );
+         if (want !== null) continue;
+         assert.deepEqual(
+            during(() => writeFileGuarded(root, target, null, 'x')),
+            UNRESOLVABLE,
+            `${what}: the write`,
+         );
+      }
+      assert.deepEqual(listing(box), [], 'nothing was written');
+   },
+);
+
+test(
+   'spelling a name: an entry is told apart by its device, and by a file number past 2^53',
+   { skip: POSIX_ONLY },
+   () => {
+      const { root, box, behind } = boxed();
+      const target = path.join(box, 'NAME');
+      const held: Record<string, Behind> = { name: 'file', other: 'another' };
+      const ino = 2n ** 53n;
+      for (const other of [
+         { dev: 1n, ino: ino + 1n },
+         { dev: 2n, ino },
+      ]) {
+         const numbers = (name: string) => (name === 'other' ? other : { dev: 1n, ino });
+         const { result } = standingIn(box, behind, 'NAME', ['file'], held, () => locate(root, target), numbers);
+         assert.equal(result, path.join(box, 'name'), `beside device ${other.dev}, number ${other.ino}`);
+      }
+   },
+);
+
+test(
+   'spelling a name: a second name of the file, stored in bytes that are not UTF-8, is counted',
+   { skip: POSIX_ONLY },
+   (t) => {
+      // The entries are the disk's own; only the other letter case of the first name is stood
+      // in for, so the disk need not ignore letter case.
+      for (const [name, other, second] of [
+         ['name', 'NAME', Buffer.of(0xff)],
+         ['name\uFFFD', 'NAME\uFFFD', Buffer.concat([Buffer.from('NAME'), Buffer.of(0xff)])],
+      ] as [string, string, Buffer][]) {
+         const root = repo();
+         const [stored, alias] = [path.join(root, name), path.join(root, other)];
+         fs.writeFileSync(stored, 'held\n');
+         try {
+            fs.linkSync(stored, bytesUnder(root, second));
+         } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== 'EILSEQ') throw e;
+            t.skip('the platform refuses a name that is not valid UTF-8 (EILSEQ)');
+            return;
+         }
+         const builtin = process.getBuiltinModule('node:fs');
+         const { lstatSync } = builtin;
+         const lstat = (p: fs.PathLike, options?: fs.StatSyncOptions): unknown =>
+            lstatSync(p === alias ? stored : p, options);
+         Object.assign(builtin, { lstatSync: lstat });
+         syncBuiltinESMExports();
+         try {
+            assert.equal(locate(root, alias), null, `${other}: the location form`);
+            assert.deepEqual(writeFileGuarded(root, alias, null, 'x'), UNRESOLVABLE, `${other}: the write`);
+         } finally {
+            Object.assign(builtin, { lstatSync });
+            syncBuiltinESMExports();
+         }
+         assert.equal(fs.readFileSync(stored, 'utf8'), 'held\n', `${other}: nothing was written`);
+      }
+   },
+);
+
+test('spelling a name: a link out of the root equal to a name only in letters is never written or read through', (t) => {
+   // `docs` leads to a directory stored in decomposed form through its composed spelling;
+   // the entry equal to that spelling ignoring letter case leads out of the root.
+   const root = repo();
+   const away = sentinelDir();
+   fs.mkdirSync(path.join(root, 'e\u0301'));
+   try {
+      fs.symlinkSync(away, path.join(root, '\u00c9'), 'dir');
+      assert.ok(fs.lstatSync(path.join(root, '\u00e9')).isDirectory());
+   } catch {
+      t.skip('needs a disk that tells letter case apart and Unicode forms alike');
+      return;
+   }
+   fs.symlinkSync('\u00e9', path.join(root, 'docs'), 'dir');
+   const [fresh, sentinel] = ['x.md', 'sentinel.txt'].map((n) => path.join(root, 'docs', n));
+   assert.equal(locate(root, fresh!), null, 'the location form');
+   assert.deepEqual(writeFileGuarded(root, fresh!, null, 'x'), UNRESOLVABLE, 'the plain write');
+   assert.deepEqual(writeFileAtomicGuarded(root, fresh!, null, 'x'), UNRESOLVABLE, 'the atomic write');
+   assert.deepEqual(rmGuarded(root, path.join(root, 'docs'), null), UNRESOLVABLE, 'the clear');
+   assert.deepEqual(verifiedTargetRead(root, sentinel!, null), READ_UNVERIFIABLE, 'the verified read');
+   assertSentinel(away, 'the link out of the root');
+});
+
+// --- names Win32 reads as another, and letter case it can tell apart ------------
+//
+// The Windows branch of the walk, run on every host: a child puts the Windows path rules
+// and a planted disk under the built module before it loads. The planted disk answers as
+// Win32 does: a name loses its final dots and spaces unless the path is an extended-length
+// one, and a directory ignores letter case unless it is marked to tell it apart. So a
+// walk that asked it for `kept.` would get `kept`. The Windows job runs the same rules on
+// real directories, in the tests named for Windows below.
+
+/** One planted entry: a file, a link by its text, a character device, or a directory. */
+type Planted =
+   | 'file'
+   | 'device'
+   | { link: string }
+   | {
+        /** What a listing gives. */
+        dir: Record<string, Planted>;
+        /** The directory tells letter case apart. */
+        exact?: boolean;
+        /** Entries a lookup finds and the listing does not give. */
+        unlisted?: Record<string, Planted>;
+        /** Lookups that fail, by name and code. */
+        fails?: Record<string, string>;
+        /** Entries on another device, by name. */
+        elsewhere?: string[];
+     };
+
+const WIN32_CHILD = `
+import * as path from 'node:path';
+import * as fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const spec = JSON.parse(process.env.LEJI_FSX_WIN32);
+// The module reads the separator and the platform as it loads; the loader needs the rest
+// as it is until then.
+path.default.sep = path.win32.sep;
+Object.defineProperty(process, 'platform', { value: 'win32' });
+syncBuiltinESMExports();
+const fsx = await import(spec.fsx);
+for (const key of ['join', 'resolve', 'normalize', 'relative', 'dirname', 'basename', 'isAbsolute', 'parse'])
+   path.default[key] = path.win32[key];
+process.cwd = () => spec.cwd ?? 'C:\\\\repo';
+const failure = (code) => Object.assign(new Error(code + ': planted'), { code });
+let ino = 100n;
+const plant = (entry, dev = 1n) => {
+   const node = { entry, dev, ino: ino++, held: new Map(), unlisted: new Map() };
+   if (entry.dir) {
+      for (const [n, e] of Object.entries(entry.dir)) node.held.set(n, plant(e, entry.elsewhere?.includes(n) ? 2n : 1n));
+      for (const [n, e] of Object.entries(entry.unlisted ?? {})) {
+         // One written as same:<name> is that listed entry's file and number on another device.
+         if (typeof e === 'string' && e.startsWith('same:')) node.unlisted.set(n, { ...node.held.get(e.slice(5)), dev: 3n });
+         else node.unlisted.set(n, plant(e));
+      }
+   }
+   return node;
+};
+const disk = plant({ dir: { repo: spec.tree } });
+const calls = [];
+const at = (p) => {
+   calls.push(p);
+   const extended = p.startsWith('\\\\\\\\?\\\\');
+   let node = disk;
+   for (const raw of (extended ? p.slice(4) : p).split('\\\\').slice(1)) {
+      if (raw === '') continue;
+      const name = extended || raw === '.' || raw === '..' ? raw : raw.replace(/[. ]+$/, '');
+      if (!node.entry.dir) throw failure('ENOENT');
+      const code = node.entry.fails?.[name];
+      if (code) throw failure(code);
+      const same = (n) => (node.entry.exact ? n === name : n.toLowerCase() === name.toLowerCase());
+      const found = node.unlisted.get(name) ?? node.held.get(name) ?? [...node.held].find(([n]) => same(n))?.[1];
+      if (!found) throw failure('ENOENT');
+      node = found;
+   }
+   return node;
+};
+const kinds = (entry) => ({
+   isFile: () => entry === 'file',
+   isDirectory: () => entry.dir !== undefined,
+   isSymbolicLink: () => typeof entry.link === 'string',
+   isCharacterDevice: () => entry === 'device',
+});
+const writes = [];
+const fake = {
+   lstatSync: (p, o) => {
+      let node;
+      try {
+         node = at(p);
+      } catch (e) {
+         if (e.code === 'ENOENT' && o?.throwIfNoEntry === false) return undefined;
+         throw e;
+      }
+      return { ...kinds(node.entry), dev: o?.bigint ? node.dev : Number(node.dev), ino: o?.bigint ? node.ino : Number(node.ino) };
+   },
+   readlinkSync: (p) => {
+      const node = at(p);
+      if (typeof node.entry.link !== 'string') throw failure('EINVAL');
+      return node.entry.link;
+   },
+   readdirSync: (p) => [...at(p).held].map(([name, node]) => ({ name, ...kinds(node.entry) })),
+   writeFileSync: (p) => void writes.push(p),
+   mkdirSync: () => undefined,
+   rmSync: (p) => void writes.push('removed ' + p),
+   unlinkSync: (p) => void writes.push('removed ' + p),
+};
+for (const [name, value] of Object.entries(fs.default)) if (typeof value === 'function' && name.endsWith('Sync')) {
+   fs.default[name] = fake[name] ?? (() => { throw new Error('unplanted call: ' + name); });
+}
+fs.default.realpathSync.native = (p) => (at(p), p);
+syncBuiltinESMExports();
+const results = spec.asked.map((asked) => {
+   calls.length = 0;
+   const located = fsx.resolvedUnderRoot('C:\\\\repo', asked);
+   const walked = [...calls];
+   writes.length = 0;
+   const write = fsx.writeFileGuarded('C:\\\\repo', asked, null, 'x');
+   const wrote = [...writes];
+   writes.length = 0;
+   const cleared = spec.clear ? fsx.rmGuarded('C:\\\\repo', asked, null) : null;
+   return { located, write, wrote, cleared, removed: [...writes], calls: walked };
+});
+process.stdout.write(JSON.stringify(results));
+`;
+
+interface OnWin32 {
+   located: string | null;
+   write: TargetVerdict;
+   wrote: string[];
+   cleared: TargetVerdict | null;
+   removed: string[];
+   calls: string[];
+}
+
+/** The verdicts for each of `asked` with `tree` planted at `C:\repo`. */
+function onWin32(tree: Planted, asked: string[], opts: { cwd?: string; clear?: boolean } = {}): OnWin32[] {
+   const spec = { tree, asked, ...opts, fsx: new URL('../dist/lib/fsx.js', import.meta.url).href };
+   const r = spawnSync(process.execPath, ['--input-type=module', '-e', WIN32_CHILD], {
+      env: { ...process.env, LEJI_FSX_WIN32: JSON.stringify(spec) },
+      encoding: 'utf8',
+      timeout: CHILD_DEADLINE_MS,
+   });
+   assert.equal(r.status, 0, `the planted walk failed: ${r.stderr}`);
+   return JSON.parse(r.stdout) as OnWin32[];
+}
+
+/** Each of `asked` is unsettled, and no write is made. */
+function unsettledOnWin32(tree: Planted, asked: string[], opts: { cwd?: string } = {}): OnWin32[] {
+   const results = onWin32(tree, asked, opts);
+   for (const [i, r] of results.entries()) {
+      assert.deepEqual([r.located, r.write, r.wrote], [null, UNRESOLVABLE, []], asked[i]);
+   }
+   return results;
+}
+
+test('Win32 names, planted: a name ending in a dot or a space is unsettled wherever the walk meets it', () => {
+   const tree: Planted = {
+      dir: {
+         docs: { dir: { kept: 'file', 'kept.': 'file' } },
+         sub: { dir: {} },
+         'cwd.': { dir: {} },
+         relative: { link: 'sub.' },
+         past: { link: 'sub\\new\\x ' },
+         rooted: { link: 'C:\\repo\\sub.' },
+         outside: { link: 'C:\\repo.\\sub' },
+      },
+   };
+   const given = ['docs\\kept.', 'docs\\kept ', 'docs\\kept. .', 'docs.\\kept', 'gone\\x.', 'gone.\\x', 'docs\\...'];
+   for (const r of unsettledOnWin32(tree, [
+      ...given,
+      ...given.map((g) => `C:\\repo\\${g}`),
+      'C:/repo/docs/kept.',
+      '\\\\?\\C:\\repo\\docs\\kept.',
+   ])) {
+      assert.ok(!r.calls.some((c) => /[. ]($|\\)/.test(c)), `no call names it: ${r.calls.join(' ')}`);
+   }
+   // Judged before any normalizing: a `..` after the name would cancel it unread.
+   unsettledOnWin32(tree, ['docs.\\..\\docs\\kept', 'C:\\repo\\gone \\..\\docs\\kept']);
+   unsettledOnWin32(tree, ['relative', 'past', 'rooted', 'outside']);
+   // The working directory's own names are met once the candidate is spelled whole, one
+   // that no listing holds included.
+   for (const cwd of ['C:\\repo\\cwd.', 'C:\\repo\\gone\\cwd.']) unsettledOnWin32(tree, ['x'], { cwd });
+   // `.` and `..` are read as written, and so is a dot or a space elsewhere in a name.
+   const [dot, up, inner, hidden] = onWin32(tree, ['docs\\.\\kept', 'sub\\..\\docs\\kept', 'docs\\a. b', '.x']);
+   assert.deepEqual([dot!.located, up!.located], ['C:\\repo\\docs\\kept', 'C:\\repo\\docs\\kept']);
+   assert.deepEqual([inner!.located, hidden!.located], ['C:\\repo\\docs\\a. b', 'C:\\repo\\.x']);
+});
+
+test('Win32 names, planted: a listed name ending in a dot or a space refuses the clear', () => {
+   for (const name of ['kept.', 'kept ', 'NUL']) {
+      const [r] = onWin32({ dir: { out: { dir: { sub: { dir: { [name]: 'file' } } } } } }, ['out'], { clear: true });
+      assert.deepEqual([r!.cleared, r!.removed], [UNRESOLVABLE, []], name);
+   }
+   const [r] = onWin32({ dir: { out: { dir: { sub: { dir: { kept: 'file' } } } } } }, ['out'], { clear: true });
+   assert.deepEqual([r!.cleared, r!.removed], [{ ok: true }, ['removed C:\\repo\\out']], 'a plain name');
+});
+
+test('Win32 names, planted: a name held in another letter case is that entry, absent, or unsettled', () => {
+   const held: Record<string, Planted> = { NAME: 'file' };
+   const taken = (dir: Planted, asked = 'name'): string | null => {
+      const [r] = onWin32({ dir: { box: dir, away: { dir: {} } } }, [`box\\${asked}`]);
+      if (r!.located === null) assert.deepEqual([r!.write, r!.wrote], [UNRESOLVABLE, []]);
+      else assert.deepEqual(r!.wrote, [r!.located], 'the write lands at the location');
+      return r!.located;
+   };
+   assert.equal(taken({ dir: held }), 'C:\\repo\\box\\NAME', 'one entry, reached under the name');
+   assert.equal(taken({ dir: held, exact: true }), 'C:\\repo\\box\\name', 'one entry, the name absent');
+   assert.equal(taken({ dir: { NAME: { dir: {} } } }, 'name\\x'), 'C:\\repo\\box\\NAME\\x', 'a directory');
+   assert.equal(taken({ dir: { NAME: { link: '..\\away' } } }, 'name\\x'), 'C:\\repo\\away\\x', 'a link');
+   assert.equal(taken({ dir: held, unlisted: { name: 'file' } }), null, 'another entry reached');
+   assert.equal(taken({ dir: held, unlisted: { name: 'same:NAME' as Planted } }), null, 'another device');
+   for (const code of ['EPERM', 'EIO', 'EBUSY']) {
+      assert.equal(taken({ dir: held, fails: { name: code } }), null, `the lookup fails: ${code}`);
+   }
+   assert.equal(taken({ dir: { NAME: 'file', Name: 'file' }, exact: true }), null, 'two entries equal to it');
+   assert.equal(taken({ dir: { NAME: 'file', name: 'file' }, exact: true }), 'C:\\repo\\box\\name', 'the exact one');
+   assert.equal(taken({ dir: { other: 'file' } }), 'C:\\repo\\box\\name', 'no entry equal to it');
+});
+
+test(
+   'containment walk: Windows refuses a name ending in a dot or a space beside the plain one',
+   { skip: WINDOWS_ONLY },
+   () => {
+      const root = repo();
+      const docs = path.join(root, 'docs');
+      fs.mkdirSync(docs);
+      const plain = path.join(docs, 'kept.md');
+      fs.writeFileSync(plain, 'plain\n');
+      const ended = ['kept.md.', 'kept.md '];
+      for (const name of ended) fs.writeFileSync(verbatim(path.join(docs, name)), `${name}|\n`);
+      fs.mkdirSync(verbatim(path.join(root, 'docs.')));
+      // The tree is what the test needs: each name is an entry of its own.
+      assert.deepEqual(fs.readdirSync(docs).sort(), ['kept.md', ...ended].sort(), 'the entries stand apart');
+      assert.deepEqual(fs.readdirSync(root).sort(), ['docs', 'docs.']);
+      // Two links made the same way, whose target texts differ in the final dot alone.
+      for (const [name, text] of [
+         ['link', 'kept.md.'],
+         ['plain-link', 'kept.md'],
+      ] as const) {
+         linkText(text, path.join(docs, name));
+         assert.equal(
+            fs.readlinkSync(path.join(docs, name)),
+            text,
+            `${name}: the stored target is the text as written`,
+         );
+      }
+      const plainLink = path.join(docs, 'plain-link');
+      assert.equal(locate(root, plainLink), plain, 'the link to the plain name: the location form');
+      assert.deepEqual(
+         verifiedTargetRead(root, plainLink, null),
+         { status: 'regular', real: plain, linked: true, bytes: fs.readFileSync(plain) },
+         'the link to the plain name: the read',
+      );
+      for (const target of [
+         ...ended.map((name) => `${docs}\\${name}`),
+         `${root}\\docs.\\kept.md`,
+         `${docs}\\gone\\new.`,
+         `${docs}\\link`,
+      ]) {
+         assert.equal(locate(root, target), null, `${target}: the location form`);
+         assert.deepEqual(writeFileGuarded(root, target, null, 'x'), UNRESOLVABLE, `${target}: the write`);
+         assert.deepEqual(verifiedTargetRead(root, target, null), READ_UNVERIFIABLE, `${target}: the read`);
+      }
+      assert.equal(fs.readFileSync(plain, 'utf8'), 'plain\n', 'the plain file is unchanged');
+      for (const name of ended) assert.equal(fs.readFileSync(verbatim(path.join(docs, name)), 'utf8'), `${name}|\n`);
+      assert.equal(writeFileGuarded(root, plain, null, 'written\n').ok, true, 'the plain name is written');
+      for (const name of ended) fs.unlinkSync(verbatim(path.join(docs, name)));
+      fs.rmdirSync(verbatim(path.join(root, 'docs.')));
+   },
+);
+
+test(
+   'containment walk: Windows creates an absent name beside one in another letter case',
+   { skip: WINDOWS_ONLY },
+   () => {
+      const root = repo();
+      const apart = path.join(root, 'apart');
+      const plain = path.join(root, 'plain');
+      for (const dir of [apart, plain]) fs.mkdirSync(dir);
+      const set = spawnSync('fsutil', ['file', 'setCaseSensitiveInfo', apart, 'enable'], { encoding: 'utf8' });
+      assert.equal(set.status, 0, `fsutil makes the directory tell letter case apart: ${set.stdout}${set.stderr}`);
+      for (const dir of [apart, plain]) fs.writeFileSync(path.join(dir, '.GITIGNORE'), 'upper\n');
+      // The tree is what the test needs: the name is absent in one directory only.
+      assert.equal(fs.existsSync(path.join(apart, '.gitignore')), false, 'letter case is told apart');
+      assert.equal(fs.existsSync(path.join(plain, '.gitignore')), true, 'letter case is ignored');
+
+      const own = path.join(apart, '.gitignore');
+      assert.equal(locate(root, own), own, 'the name as asked');
+      assert.equal(verifiedTargetRead(root, own, null).status, 'absent');
+      assert.deepEqual(writeFileGuarded(root, own, null, 'lower\n'), { ok: true });
+      assert.deepEqual(listing(apart), ['.GITIGNORE', '.gitignore'], 'a file of its own');
+      assert.equal(fs.readFileSync(own, 'utf8'), 'lower\n');
+      assert.equal(fs.readFileSync(path.join(apart, '.GITIGNORE'), 'utf8'), 'upper\n', 'the other keeps its bytes');
+      assert.equal(locate(root, path.join(apart, '.GitIgnore')), null, 'two entries equal to a third spelling');
+
+      const same = path.join(plain, '.gitignore');
+      assert.equal(locate(root, same), path.join(plain, '.GITIGNORE'), 'the one entry, as the folder holds it');
+      assert.deepEqual(writeFileGuarded(root, same, null, 'lower\n'), { ok: true });
+      assert.deepEqual(listing(plain), ['.GITIGNORE'], 'no second file');
+      assert.equal(fs.readFileSync(path.join(plain, '.GITIGNORE'), 'utf8'), 'lower\n');
+   },
+);
+
 // --- the guarded clear ----------------------------------------------------------
 //
 // A clear removes what lies under its judged target without following anything there:
@@ -2747,6 +3350,63 @@ test('guarded clear: a symbolic link below the target is removed as itself', () 
    assert.deepEqual(rmGuarded(root, target, null), { ok: true }, 'a target holding links');
    assert.equal(fs.existsSync(target), false, 'the target is gone');
    assertSentinel(away, 'the links');
+});
+
+test('guarded clear: a target that is not the location and the entry judged is not cleared', () => {
+   const root = repo();
+   const [docs, out, link] = [path.join(root, 'docs'), path.join(root, 'out'), path.join(root, 'link')];
+   for (const dir of [docs, out]) {
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'kept.txt'), 'kept\n');
+   }
+   fs.symlinkSync('docs', link, 'dir');
+   const at = (location: string) => ({ location, entry: standingEntry(location) });
+   const own = standingEntry(out)!;
+   for (const [what, target, judged] of [
+      ['a link to another location', link, at(out)],
+      ['another location', docs, at(out)],
+      ['another location with the entry judged', out, { location: docs, entry: own }],
+      ['another entry', out, { location: out, entry: standingEntry(docs) }],
+      ['another device', out, { location: out, entry: { ...own, dev: own.dev + 1n } }],
+      ['another file number', out, { location: out, entry: { ...own, ino: own.ino + 1n } }],
+      ['an entry where there was none', out, { location: out, entry: null }],
+   ] as [string, string, JudgedTarget][]) {
+      assert.deepEqual(rmGuarded(root, target, null, judged), UNRESOLVABLE, what);
+      for (const dir of [docs, out]) assert.ok(fs.existsSync(path.join(dir, 'kept.txt')), `${what}: ${dir} stands`);
+   }
+   assert.deepEqual(rmGuarded(root, out, null, at(out)), { ok: true }, 'the location and the entry judged');
+   assert.equal(fs.existsSync(out), false);
+   assert.deepEqual(rmGuarded(root, out, null, { location: out, entry: own }), { ok: true }, 'an entry gone since');
+   assert.deepEqual(rmGuarded(root, out, null, at(out)), { ok: true }, 'nothing, then and now');
+   // A lookup of the entry that fails, or gives no number, leaves what stands there unread.
+   // It stands below a folder, since the role rule reads the first name under the root itself.
+   const below = path.join(root, 'in', 'docs');
+   fs.mkdirSync(below, { recursive: true });
+   fs.writeFileSync(path.join(below, 'kept.txt'), 'kept\n');
+   const judged = at(below);
+   const builtin = (fs as unknown as { default: { lstatSync: unknown } }).default;
+   const real = fs.lstatSync as (...a: unknown[]) => object;
+   for (const unread of [
+      () => {
+         throw Object.assign(new Error('EIO: planted'), { code: 'EIO' });
+      },
+      () => Object.assign(real(below, { bigint: true }), { ino: 0n }),
+   ]) {
+      builtin.lstatSync = (p: string, options?: { bigint?: boolean }) =>
+         p === below && options?.bigint === true ? unread() : real(p, options);
+      syncBuiltinESMExports();
+      try {
+         assert.throws(() => standingEntry(below), 'the lookup says so');
+         const zero = { location: below, entry: { ...judged.entry!, ino: 0n } };
+         for (const was of [judged, zero]) assert.deepEqual(rmGuarded(root, below, null, was), UNRESOLVABLE, 'unread');
+      } finally {
+         builtin.lstatSync = real;
+         syncBuiltinESMExports();
+      }
+      assert.ok(fs.existsSync(path.join(below, 'kept.txt')), 'what could not be read stands');
+   }
+   assert.deepEqual(rmGuarded(root, link, null, at(docs)), { ok: true }, 'reached through a link');
+   assert.equal(fs.existsSync(docs), false);
 });
 
 test('guarded clear: a junction below the target is removed as itself', { skip: WINDOWS_ONLY }, () => {
@@ -3207,6 +3867,58 @@ test('location form: a step the walk cannot take is unsettled', { skip: POSIX_ON
       fs.chmodSync(path.join(root, 'shut'), 0o700);
    }
 });
+
+test("location form: what stands at a path's own name, a link there followed", () => {
+   const standsAt = exported.entryUnderRoot as (root: string, abs: string) => unknown;
+   const root = repo();
+   const away = outside();
+   fs.mkdirSync(path.join(root, 'docs'));
+   fs.writeFileSync(path.join(root, 'docs', 'a.md'), 'a\n');
+   const links: Record<string, string> = {
+      out: away,
+      'to-file.md': path.join('docs', 'a.md'),
+      'to-folder.md': 'docs',
+      'to-nothing.md': path.join('docs', 'gone.md'),
+      'to-outside.md': path.join(away, 'gone.md'),
+      'to-itself.md': 'to-itself.md',
+      'below-a-file.md': path.join('docs', 'a.md', 'b.md'),
+   };
+   for (const [rel, target] of Object.entries(links)) fs.symlinkSync(target, path.join(root, rel));
+   const at = (...names: string[]): string => path.join(root, ...names);
+   const cases: [string, unknown][] = [
+      ['docs/gone.md', null],
+      ['gone/a.md', null],
+      ['out/a.md', null],
+      ['docs/a.md', { kind: 'file', location: at('docs', 'a.md') }],
+      ['docs', { kind: 'dir', location: at('docs') }],
+      ['to-file.md', { kind: 'file', location: at('docs', 'a.md') }],
+      ['to-folder.md', { kind: 'dir', location: at('docs') }],
+      ['to-nothing.md', { kind: 'absent', location: at('docs', 'gone.md') }],
+      ['to-outside.md', { kind: 'escapes' }],
+      ['to-itself.md', { kind: 'unreachable' }],
+      ['below-a-file.md', { kind: 'unreachable' }],
+   ];
+   for (const [rel, want] of cases) assert.deepEqual(standsAt(root, at(...rel.split('/'))), want, rel);
+   assert.equal(standsAt(at('nowhere'), at('nowhere', 'a.md')), null, 'a root that does not stand');
+});
+
+test(
+   'location form: a link that a failed lookup stops is told apart from one that can reach nothing',
+   { skip: POSIX_ONLY || AS_ROOT },
+   () => {
+      const standsAt = exported.entryUnderRoot as (root: string, abs: string) => unknown;
+      const root = repo();
+      fs.mkdirSync(path.join(root, 'shut'));
+      fs.symlinkSync(path.join('shut', 'hop.md'), path.join(root, 'via.md'));
+      fs.chmodSync(path.join(root, 'shut'), 0o000);
+      try {
+         assert.deepEqual(standsAt(root, path.join(root, 'via.md')), { kind: 'unsettled' });
+         assert.equal(standsAt(root, path.join(root, 'shut', 'hop.md')), null, 'nor is a name in the folder looked at');
+      } finally {
+         fs.chmodSync(path.join(root, 'shut'), 0o700);
+      }
+   },
+);
 
 test('location form: a loop, or a chain past the hop budget, is unplaceable', () => {
    const root = repo();

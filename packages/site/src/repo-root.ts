@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 const MARKER = 'leji.json';
 
 function findRepoRoot(from: string): string {
-   for (let at = from; ; ) {
+   for (let at = from; ;) {
       if (fs.existsSync(path.join(at, MARKER))) return at;
       const up = path.dirname(at);
       if (up === at) throw new Error(`no ${MARKER} above ${from}: the site is being built outside the repository`);

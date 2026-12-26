@@ -4,6 +4,7 @@ injected fake, which records instead of running."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 from leji.cigen import (
     CI_MARKER,
     CI_PROVIDERS,
+    KNOWN_GENERATED,
     build_ci_file,
     ci_variants,
     hook_body,
@@ -185,6 +187,33 @@ def test_ci_ownership_upgrades_a_legacy_file(tmp_path: Path) -> None:
             result = ensure_ci_workflow(str(root), provider)
             assert result.action == "updated", earlier
             assert target.read_text(encoding="utf-8") == golden(f"{provider}-pnpm-local.yml")
+
+
+def _earlier_go(provider: str, key: str) -> list[str]:
+    """What earlier releases wrote for a Go job. The Azure job has not changed since 1.4.0,
+    so its earlier file is the one 1.3.x wrote."""
+    if provider == "azure":
+        return ["legacy-1.3-azure-fallback.yml"]
+    names = [f"legacy-1.4-{provider}-{key}.yml"]
+    return [*names, f"legacy-1.5.2-github-{key}.yml"] if provider == "github" else names
+
+
+@pytest.mark.parametrize("provider", CI_PROVIDERS)
+def test_ci_ownership_refreshes_an_earlier_go_job(tmp_path: Path, provider: str) -> None:
+    for key, files in (
+        ("go-local", LOCAL_ROOTS["go"]),
+        ("go-fallback", {"go.mod": "module example.com/d\n\ngo 1.24.0\n"}),
+    ):
+        for name in _earlier_go(provider, key):
+            earlier = (GOLDENS / name).read_bytes()
+            if provider != "gitlab":
+                assert hashlib.sha256(earlier).hexdigest() in KNOWN_GENERATED[provider], name
+            root = plant(tmp_path, dict(files), f"{key}-{name}")
+            target = root / CI_REL[provider]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(earlier)
+            assert ensure_ci_workflow(str(root), provider).action == "updated", name
+            assert target.read_bytes() == (GOLDENS / f"{provider}-{key}.yml").read_bytes(), name
 
 
 def test_ci_ownership_idempotent_and_manager_change(tmp_path: Path) -> None:

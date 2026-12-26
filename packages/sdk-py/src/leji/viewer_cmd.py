@@ -33,6 +33,7 @@ from .fsx import (
     guarded_write,
     open_verified_source,
     placed_under_root,
+    private_paths,
     read_all,
     resolved_under_root,
     resolved_within_root,
@@ -96,6 +97,15 @@ CATEGORY_EMOJI = {
     "governance": "🛡️",
     "decisions": "🧭",
 }
+
+
+def _fixed_category_name(manifest: Manifest, category: str) -> str:
+    """A category's name where the sidebar gives none: its emoji, the configured one
+    where it is set, and its label."""
+    configured = ((manifest.get("viewer") or {}).get("categoryEmojis") or {}).get(category)
+    emoji = configured if configured is not None else CATEGORY_EMOJI[category]
+    return f"{emoji} {CATEGORY_LABELS[category]}"
+
 
 # Vendored assets loaded only when mermaid is enabled; skipped otherwise.
 MERMAID_ASSETS = frozenset({"mermaid.min.js", "docsify-mermaid.js"})
@@ -465,6 +475,10 @@ class ViewerResult:
     #: generation (the export's overview map) reads one snapshot rather than making a
     #: second one. Empty when the run refused to project anything.
     index_entries: list[dict] = field(default_factory=list)
+    #: The names this run's sidebar gives the categories, by category id, for the same
+    #: callers; a category without one keeps its fixed name. Empty when the run refused
+    #: to project anything.
+    category_names: dict[str, str] = field(default_factory=dict)
 
 
 def _relative_to_root(rel_path: str, root_path: str) -> str | None:
@@ -693,8 +707,9 @@ def build_sidebar(
 
 def _group_label(root: str, index_rel: str) -> str:
     """An index file's group label: its first H1 (frontmatter title wins), else a
-    prettified filename. The author's H1 carries any emoji or phrasing."""
-    return _doc_title(root, index_rel)
+    prettified filename. The author's H1 carries any emoji or phrasing. An index file in
+    leji's private folder is labelled as one with neither."""
+    return _stem_title(index_rel) if private_paths(root)(index_rel) else _doc_title(root, index_rel)
 
 
 def _build_group_tree(entries: list[SidebarEntry], label: str = "") -> list[str]:
@@ -767,6 +782,38 @@ def _build_group_tree(entries: list[SidebarEntry], label: str = "") -> list[str]
     return lines
 
 
+@dataclass
+class _IndexPage:
+    """What one index file put in the sidebar's groups: the category that declares it, its
+    label, and the rootPath-relative paths of the documents its selectors won."""
+
+    category: str
+    label: str
+    rels: list[str]
+
+
+def _sidebar_names(manifest: Manifest, pages: list[_IndexPage], pinned: set[str]) -> dict[str, str]:
+    """The names the printed sidebar gives the categories. An index file counts when at
+    least one of its own documents is still listed in a group, so one whose documents are
+    all pinned gives nothing, also where another file keeps a group of the same label in
+    print. A category takes the one label its counting index files share; with several
+    labels, or with an emoji set for it in `viewer.categoryEmojis`, an empty one included,
+    it takes none."""
+    configured = (manifest.get("viewer") or {}).get("categoryEmojis") or {}
+    names: dict[str, str] = {}
+    for category in CATEGORY_IDS:
+        if category in configured:
+            continue
+        labels = {
+            page.label
+            for page in pages
+            if page.category == category and any(rel not in pinned for rel in page.rels)
+        }
+        if len(labels) == 1:
+            names[category] = labels.pop()
+    return names
+
+
 def build_sidebar_groups(root: str, manifest: Manifest, entries: list[dict]) -> list[SidebarGroup]:
     """Compute the spine groups: one per curated index file, in manifest order
     (categories in canonical order, index files in their declared array order),
@@ -776,10 +823,19 @@ def build_sidebar_groups(root: str, manifest: Manifest, entries: list[dict]) -> 
     per-category index files under one shared label. Documents outside rootPath
     are not servable and are skipped. An agent profile is labeled by its
     frontmatter `name` in whichever group lists it."""
+    return _groups_and_pages(root, manifest, entries)[0]
+
+
+def _groups_and_pages(
+    root: str, manifest: Manifest, entries: list[dict]
+) -> tuple[list[SidebarGroup], list[_IndexPage]]:
+    """`build_sidebar_groups`, and what each index file put in the groups before those of
+    one label were merged."""
     assignments, _findings, _shadowed = resolve_category_assignments(root, manifest)
     by_path = {e["path"]: e for e in entries}
     profiles = {p.rel_path: p.frontmatter for p in _servable_profile_set(root, manifest)}
     groups: list[SidebarGroup] = []
+    pages: list[_IndexPage] = []
     seen: set[str] = set()
     for category in CATEGORY_IDS:
         for index_rel in (manifest["categories"].get(category) or {}).get("indexes", []):
@@ -825,13 +881,11 @@ def build_sidebar_groups(root: str, manifest: Manifest, entries: list[dict]) -> 
             members: list[SidebarEntry] = [c[2] for c in claimed]
             if not members:
                 continue
+            label = _group_label(root, index_rel)
             groups.append(
-                SidebarGroup(
-                    label=_group_label(root, index_rel),
-                    entries=members,
-                    decisions=category == "decisions",
-                )
+                SidebarGroup(label=label, entries=members, decisions=category == "decisions")
             )
+            pages.append(_IndexPage(category, label, [e.rel for e in members]))
     # Agent profiles are artifacts outside category content, so the sidebar
     # surfaces them from the profile scan as their own group (label curated via
     # viewer.agentsLabel; first in derived order, reorderable by groupOrder).
@@ -849,11 +903,11 @@ def build_sidebar_groups(root: str, manifest: Manifest, entries: list[dict]) -> 
             SidebarEntry(rel=rel, title=_profile_label(p.frontmatter, root, p.rel_path, rel))
         )
     if agent_members:
-        label = (manifest.get("viewer") or {}).get("agentsLabel")
+        agents_label = (manifest.get("viewer") or {}).get("agentsLabel")
         groups.insert(
             0,
             SidebarGroup(
-                label=label if label is not None else DEFAULT_AGENTS_LABEL,
+                label=agents_label if agents_label is not None else DEFAULT_AGENTS_LABEL,
                 entries=agent_members,
             ),
         )
@@ -883,7 +937,7 @@ def build_sidebar_groups(root: str, manifest: Manifest, entries: list[dict]) -> 
             for i, g in enumerate(merged)
         }
         merged.sort(key=lambda g: ranks[id(g)])
-    return merged
+    return merged, pages
 
 
 def _doc_title(root: str, rel_path: str) -> str:
@@ -897,6 +951,11 @@ def _doc_title(root: str, rel_path: str) -> str:
     heading = first_heading(fm.body)
     if heading is not None:
         return heading
+    return _stem_title(rel_path)
+
+
+def _stem_title(rel_path: str) -> str:
+    """The display title of a document that gives none: its prettified filename."""
     base = posixpath.basename(rel_path)
     stem = base.removesuffix(".md") or base
     return re.sub(r"[-_]+", " ", stem).strip(_JS_WS) or stem
@@ -992,7 +1051,8 @@ def _reference_tree(root: str, manifest: Manifest, governed_paths: set[str]) -> 
     (in the index), NOT viewer/layer chrome (boot profile, agent profiles, the
     category index files, overview.md, the generated _sidebar.md), and stays under
     rootPath. Generated artifacts live in the root `.leji/`, which the walk skips as
-    a dot-dir even when rootPath is `.`."""
+    a dot-dir even when rootPath is `.`; a path that leads into leji's private folder is
+    left out."""
     root_dir_rel = strip_slash(manifest["rootPath"]) or "."
     profiles_dir = effective_agent_profiles_path(manifest)
     index_files: set[str] = set()
@@ -1004,7 +1064,7 @@ def _reference_tree(root: str, manifest: Manifest, governed_paths: set[str]) -> 
     manifest_page_rel = "_manifest.md" if root_dir_rel == "." else f"{root_dir_rel}/_manifest.md"
     decisions_page_rel = DECISIONS_REL if root_dir_rel == "." else f"{root_dir_rel}/{DECISIONS_REL}"
     nodes: list[TreeNode] = []
-    for rel in walk_tree(root, root_dir_rel):
+    for rel in walk_tree(root, root_dir_rel, private_paths(root)):
         if rel in governed_paths:
             continue
         if rel == manifest["bootProfilePath"]:
@@ -1035,28 +1095,32 @@ MAP_END = "<!-- leji:generated-map:end -->"
 _MAP_PLACEHOLDER = "<!-- the layer map is rendered here by the viewer and by leji export -->"
 
 
-def build_layer_map(manifest: Manifest, entries: list[dict]) -> str:
+def build_layer_map(
+    manifest: Manifest, entries: list[dict], names: dict[str, str] | None = None
+) -> str:
     """A deterministic mermaid map of the layer: boot profile -> populated
     categories with document counts. Deliberately category-altitude: per-document
     nodes turn unreadable past a handful of docs, so the map never lists
-    documents (the sidebar already does that legibly)."""
+    documents (the sidebar already does that legibly). A category is named as `names`
+    has it, made safe for a node label; one it does not name, or whose name has nothing
+    left there, keeps its fixed name."""
     lines = ["flowchart LR", f'  boot["{BOOT_EMOJI} Boot profile"]']
     for category in CATEGORY_IDS:
         count = sum(1 for e in entries if e.get("category") == category)
         if count == 0:
             continue
-        viewer_cfg = manifest.get("viewer") or {}
-        configured = (viewer_cfg.get("categoryEmojis") or {}).get(category)
-        emoji = configured if configured is not None else CATEGORY_EMOJI[category]
+        given = _mermaid_name((names or {}).get(category, ""))
+        name = _fixed_category_name(manifest, category) if given == _NO_MERMAID_LABEL else given
         cat_id = "cat_" + category
         docs = "1 doc" if count == 1 else f"{count} docs"
-        lines.append(f'  {cat_id}["{emoji} {CATEGORY_LABELS[category]} · {docs}"]')
+        lines.append(f'  {cat_id}["{name} · {docs}"]')
         lines.append(f"  boot --> {cat_id}")
     return "\n".join(lines)
 
 
-def _map_block(manifest: Manifest, entries: list[dict]) -> str:
-    return MAP_START + "\n```mermaid\n" + build_layer_map(manifest, entries) + "\n```\n" + MAP_END
+def _map_block(manifest: Manifest, entries: list[dict], names: dict[str, str] | None) -> str:
+    layer_map = build_layer_map(manifest, entries, names)
+    return MAP_START + "\n```mermaid\n" + layer_map + "\n```\n" + MAP_END
 
 
 class RenderedOverview(NamedTuple):
@@ -1067,7 +1131,9 @@ class RenderedOverview(NamedTuple):
     markers_found: bool
 
 
-def render_overview(source: str, manifest: Manifest, entries: list[dict]) -> RenderedOverview:
+def render_overview(
+    source: str, manifest: Manifest, entries: list[dict], names: dict[str, str] | None = None
+) -> RenderedOverview:
     """The overview homepage as it is READ, never as it is stored: the source bytes
     with the marked span replaced by the map this index projects. The one function
     behind both consumers (the local server renders it per fetch, the export renders
@@ -1082,7 +1148,7 @@ def render_overview(source: str, manifest: Manifest, entries: list[dict]) -> Ren
     if start < 0 or end <= start:
         return RenderedOverview(source, False)
     return RenderedOverview(
-        source[:start] + _map_block(manifest, entries) + source[end + len(MAP_END) :], True
+        source[:start] + _map_block(manifest, entries, names) + source[end + len(MAP_END) :], True
     )
 
 
@@ -1175,6 +1241,10 @@ def _pin_drift_label(r: dict) -> str:
     return "unknown"
 
 
+# What _mermaid_label answers for a string with nothing left to show.
+_NO_MERMAID_LABEL = "?"
+
+
 def _mermaid_label(s: str) -> str:
     """Escape a string for a quoted mermaid node label `["..."]`: collapse
     control/whitespace, map `"` to the mermaid entity, and replace the structural
@@ -1184,7 +1254,74 @@ def _mermaid_label(s: str) -> str:
     t = _MERMAID_STRUCT_RE.sub(" ", t)
     t = re.sub(r" +", " ", t)
     t = t.strip(_JS_WS)
-    return t if t != "" else "?"
+    return t if t != "" else _NO_MERMAID_LABEL
+
+
+# What goes between the two parts of a notation: U+2060, which shows nothing and allows no
+# line break.
+_SPLIT = "\\1\u2060\\2"
+
+# Mermaid's own form of a character entity.
+_MERMAID_ENTITY_RE = re.compile(r"(#)([A-Za-z0-9_]+;)")
+
+# The HTML entities a browser reads without their semicolon too.
+_BARE_ENTITIES = (
+    "AElig|AMP|COPY|ETH|GT|LT|QUOT|REG|THORN|[AEIOUYaeiouy]acute|[AEIOUaeiou]circ"
+    "|[AEIOUaeiou]grave|[ANOano]tilde|[AEIOUaeiouy]uml|[Aa]ring|[Cc]cedil|[Oo]slash|acute"
+    "|aelig|amp|brvbar|cedil|cent|copy|curren|deg|divide|eth|frac12|frac14|frac34|gt|iexcl"
+    "|iquest|laquo|lt|macr|micro|middot|nbsp|not|ordf|ordm|para|plusmn|pound|quot|raquo|reg"
+    "|sect|shy|sup[123]|szlig|thorn|times|uml|yen"
+)
+
+# The space characters a browser's \s matches in a name with no control character, as a
+# set.
+_SPACES = " \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+
+# What mermaid reads in a node label or, for the last three, anywhere in the source of a
+# diagram, each in the two parts it stops being read as when they are split: an icon, a line
+# break, an HTML entity, the two marks mermaid writes for an entity of its own, a comment
+# after a line separator, a direction line, and the name of another kind of diagram.
+_NOTATIONS = [
+    re.compile(r"(fa[bklrs]?:)(fa-)"),
+    re.compile(r"(\\)(n)"),
+    re.compile(rf"(&)(#[0-9]|#[Xx][0-9A-Fa-f]|[A-Za-z][A-Za-z0-9]*;|{_BARE_ENTITIES})"),
+    re.compile("(\ufb02)(\u00b0)"),
+    re.compile("(\u00b6)(\u00df)"),
+    re.compile(f"([\u2028\u2029][{_SPACES}]*%)(%)"),
+    re.compile(f"(d)(irection[{_SPACES}]+(?:TB|BT|RL|LR|TD))"),
+    re.compile("(C4)(Container|Component|Dynamic|Deployment)"),
+]
+
+# What docsify turns into a backtick and into a colon before mermaid has the diagram, each
+# with where it is split. It writes the second for a name's own colons too, so a name can
+# hold the start of one and a colon. Two of them can share characters, so a name with one is
+# split at every start.
+_PLACEHOLDERS = [
+    (re.compile("@DOCSIFY_QM@"), re.compile("(@)(DOCSIFY_QM)")),
+    (re.compile("__colon(?:__|_?:)"), re.compile("(__)(colon)")),
+]
+
+# What mermaid takes for a style line, and drops the last semicolon of, and the words in it
+# that make it one.
+_STYLE_LINE_RE = re.compile(f"(?:style|classDef)[^\u2028\u2029]*:[^{_SPACES}]*#[^\u2028\u2029]*;")
+_STYLE_WORD_RE = re.compile("(sty|class)(le|Def)")
+
+
+def _mermaid_name(s: str) -> str:
+    """A category's name as a node label: _mermaid_label, with every notation docsify or
+    mermaid would read in it split, so the map shows the characters the title holds. A name
+    with no notation is _mermaid_label's. Mirrors the Node SDK's mermaidName."""
+    # Mermaid's own entities go first: the label writes one for a quote.
+    t = _mermaid_label(_MERMAID_ENTITY_RE.sub(_SPLIT, s))
+    for placeholder, start in _PLACEHOLDERS:
+        if placeholder.search(t):
+            t = start.sub(_SPLIT, t)
+    for notation in _NOTATIONS:
+        t = notation.sub(_SPLIT, t)
+    # A formula stands between two pairs of dollar signs.
+    if t.count("$$") >= 2:
+        t = t.replace("$", "$\u2060")
+    return _STYLE_LINE_RE.sub(lambda line: _STYLE_WORD_RE.sub(_SPLIT, line[0]), t)
 
 
 def build_manifest_page(manifest: Manifest, statuses: list[dict]) -> str:
@@ -2173,17 +2310,14 @@ def _docsify_config(
     base: str,
     findings: list[Finding],
     tones: dict[str, dict[str, str]] | None,
+    names: dict[str, str],
 ) -> str:
     """The Docsify config blob in the Node SDK's exact key order, script-escaped.
     Appends the homepage viewer-path-missing warning when the configured homepage
-    does not resolve. ``tones`` are the ones the context layer's primary derives, or None."""
+    does not resolve. ``tones`` are the ones the context layer's primary derives, or None;
+    ``names`` are the ones the sidebar gives the categories."""
     viewer_cfg = manifest.get("viewer") or {}
     agents_label = viewer_cfg.get("agentsLabel")
-    category_emojis = viewer_cfg.get("categoryEmojis") or {}
-
-    def emoji_for(c: str) -> str:
-        configured = category_emojis.get(c)
-        return configured if configured is not None else CATEGORY_EMOJI[c]
 
     # Resolved before the dict literal so the mermaid text color can be computed from
     # the accent; the two resolutions keep their original order, so do the warnings
@@ -2209,7 +2343,10 @@ def _docsify_config(
                 effective_agent_profiles_path(manifest), manifest["rootPath"]
             ),
             "lejiAgentsLabel": agents_label if agents_label is not None else DEFAULT_AGENTS_LABEL,
-            "lejiCategories": {c: f"{emoji_for(c)} {CATEGORY_LABELS[c]}" for c in CATEGORY_IDS},
+            "lejiCategories": {
+                c: names[c] if c in names else _fixed_category_name(manifest, c)
+                for c in CATEGORY_IDS
+            },
             # The homepage is rootPath-relative; teams whose layer has a real
             # landing page point at it instead of the seeded overview.
             "homepage": homepage,
@@ -2229,13 +2366,21 @@ def _docsify_config(
     )
 
 
+class _AssembledSidebar(NamedTuple):
+    """The sidebar's text, and the names it gives the categories."""
+
+    text: str
+    names: dict[str, str]
+
+
 def _assemble_sidebar(
     root: str, manifest: Manifest, entries: list[dict], findings: list[Finding]
-) -> str:
+) -> _AssembledSidebar:
     """Assemble the current sidebar for a layer entirely in memory: pins (with
     boot-pin replacement), pin-filtered groups, and the homepage-excluded
     reference tree. Used by generation and by the serve path, which rebuilds it
-    per fetch so a long-running viewer never shows a deleted or moved document."""
+    per fetch so a long-running viewer never shows a deleted or moved document. With it,
+    the names it gives the categories, so nothing reads a title a second time."""
     governed_paths = {e["path"] for e in entries}
 
     # Pinned pages: resolved to servable rels. A pin is a path string (label
@@ -2245,6 +2390,7 @@ def _assemble_sidebar(
     viewer_cfg = manifest.get("viewer") or {}
     pins: list[SidebarEntry] = []
     pinned_root_rel: set[str] = set()
+    is_private = private_paths(root)
     boot_pinned = False
     for pin in viewer_cfg.get("pins") or []:
         pin_path = pin if isinstance(pin, str) else pin["path"]
@@ -2280,12 +2426,14 @@ def _assemble_sidebar(
         if repo_rel == manifest["bootProfilePath"]:
             boot_pinned = True
         pinned_root_rel.add(rel)
-        pins.append(
-            SidebarEntry(
-                rel=rel,
-                title=pin_label if pin_label is not None else _sidebar_label(root, repo_rel, rel),
-            )
-        )
+        # A pin into leji's private folder is labelled as a page with no title is.
+        if pin_label is not None:
+            title = pin_label
+        elif is_private(repo_rel):
+            title = _filename_label(rel)
+        else:
+            title = _sidebar_label(root, repo_rel, rel)
+        pins.append(SidebarEntry(rel=rel, title=title))
 
     # The generated Manifest page is always pinned as system chrome, ahead of the
     # user's own pins. Served via a dedicated route from the viewer dir under a
@@ -2299,13 +2447,14 @@ def _assemble_sidebar(
     # the top zone only, dropped from their group listing like the tree below.
     # `decisions` travels with the rebuilt group: it is a property of which index
     # file contributed it, not of which of its entries survived the pin filter.
+    all_groups, pages = _groups_and_pages(root, manifest, entries)
     groups = [
         SidebarGroup(
             label=g.label,
             entries=[e for e in g.entries if e.rel not in pinned_root_rel],
             decisions=g.decisions,
         )
-        for g in build_sidebar_groups(root, manifest, entries)
+        for g in all_groups
     ]
     # The homepage already has a fixed entry point (the sidebar title links to it),
     # so like a pin it never re-lists in the reference tree.
@@ -2315,7 +2464,10 @@ def _assemble_sidebar(
         for n in _reference_tree(root, manifest, governed_paths)
         if n.rel not in pinned_root_rel and n.rel != homepage_rel
     ]
-    return build_sidebar(manifest, groups, tree, pins, boot_pinned=boot_pinned)
+    return _AssembledSidebar(
+        build_sidebar(manifest, groups, tree, pins, boot_pinned=boot_pinned),
+        _sidebar_names(manifest, pages, pinned_root_rel),
+    )
 
 
 def _mermaid_enabled(manifest: Manifest) -> bool:
@@ -2323,13 +2475,20 @@ def _mermaid_enabled(manifest: Manifest) -> bool:
     return (manifest.get("viewer") or {}).get("mermaid") is not False
 
 
-def _build_index_html(root: str, manifest: Manifest, base: str, findings: list[Finding]) -> str:
+def _build_index_html(
+    root: str,
+    manifest: Manifest,
+    base: str,
+    findings: list[Finding],
+    names: dict[str, str],
+) -> str:
     """The SPA shell for one flavor of the chrome: the template with this layer's
     config baked in, every URL it emits written against ``base``. The served flavor
     (``"/"``) and the export flavor (``""``) come from this one function, so the
     export never gets its HTML rewritten after the fact. ``findings`` collects the
     two resolution warnings (homepage, accent) in their established order; the export
-    invocation discards them, having already reported the generation run's."""
+    invocation discards them, having already reported the generation run's. ``names`` are
+    the ones the generation's sidebar gave the categories."""
     viewer_cfg = manifest.get("viewer") or {}
     # Display title: viewer.title override, else the context layer name.
     display_title = effective_viewer_title(manifest)
@@ -2372,7 +2531,7 @@ def _build_index_html(root: str, manifest: Manifest, base: str, findings: list[F
         if primary is not None and SAFE_CSS_COLOR.fullmatch(primary)
         else None
     )
-    config = _docsify_config(root, manifest, name_html, base, findings, tones)
+    config = _docsify_config(root, manifest, name_html, base, findings, tones, names)
     # The authored link, measured on the light grounds this page paints, or None. The
     # guard runs whatever scheme the page carries, so its finding is raised even where
     # the value it judges is then emitted nowhere. Resolved after the config so the
@@ -2484,9 +2643,13 @@ def generate_viewer(
     entries = (result.index or {}).get("entries", [])
     findings_early: list[Finding] = []
 
+    # The sidebar first, since the page takes its category names; the page's warnings are
+    # still reported ahead of the sidebar's.
+    sidebar_findings: list[Finding] = []
+    sidebar, category_names = _assemble_sidebar(root, manifest, entries, sidebar_findings)
     # The served flavor: the chrome under `.leji/viewer/` is never export-flavored.
-    doc_html = _build_index_html(root, manifest, SERVED_BASE, findings_early)
-    sidebar = _assemble_sidebar(root, manifest, entries, findings_early)
+    doc_html = _build_index_html(root, manifest, SERVED_BASE, findings_early, category_names)
+    findings_early.extend(sidebar_findings)
 
     root_dir = strip_slash(manifest["rootPath"]) or "."
     root_abs = str(Path(guard_root(root)))
@@ -2496,13 +2659,14 @@ def generate_viewer(
     # Check-before-act: the generation target (the `.leji/viewer/` role) is
     # realpath-resolved and validated BEFORE a single byte is written. A `.leji/viewer`
     # that resolves into a DIFFERENT private role (`.leji/work/`, `.leji/mounts/`, a
-    # future role), or out of the repository altogether, is refused here, so a
-    # symlinked viewer can never be written through into the trust domain or out of the
-    # tree; only its own directory passes. Unresolvable (permission/I/O error, not mere
-    # absence) fails the check rather than being rebuilt lexically. The target is walked
-    # from the resolved root; a walk that leaves the root or cannot settle has no
-    # location, and the guarded write, handed the same root and the same path, says which
-    # of the two it was, its operation never running.
+    # future role), out of the repository altogether, or to any other place inside it, is
+    # refused here, so a symlinked viewer can never be written through into the trust
+    # domain, out of the tree, or over the repository's own files; only its own directory
+    # passes, by its own path. Unresolvable (permission/I/O error, not mere absence) fails
+    # the check rather than being rebuilt lexically. The target is walked from the resolved
+    # root; a walk that leaves the root or cannot settle has no location, and the guarded
+    # write, handed the same root and the same path, says which of the two it was, its
+    # operation never running.
     resolved_root = guard_root(root_abs)
     viewer_candidate = role_abs(resolved_root, VIEWER_REL)
     viewer_target = resolved_under_root(resolved_root, viewer_candidate)
@@ -2511,16 +2675,21 @@ def generate_viewer(
         if viewer_target is None
         else writable_target(resolved_root, viewer_target, VIEWER_REL)
     )
-    if viewer_target is None or not verdict.ok:
+    if viewer_target != viewer_candidate or not verdict.ok:
         if verdict.outside_root:
             message = (
                 f"refusing to generate the viewer: {VIEWER_REL}/ resolves outside the "
                 "repository; remove the symlink"
             )
-        elif viewer_target is None or verdict.ok:
+        elif viewer_target is None:
             message = (
                 f"refusing to generate the viewer: {VIEWER_REL}/ cannot be resolved "
                 "(permission or I/O error); remove the symlink"
+            )
+        elif verdict.ok:
+            message = (
+                f"refusing to generate the viewer: {VIEWER_REL}/ resolves outside "
+                f"{VIEWER_REL}/; remove the symlink"
             )
         else:
             message = (
@@ -2531,12 +2700,17 @@ def generate_viewer(
         return ViewerResult(written=written, findings=findings, entries=0)
 
     # Every `.leji/viewer/` write goes back through the chokepoint with the viewer's
-    # own role, so each file is judged on its RESOLVED path immediately before it is
-    # written and lands there: the role was validated as a whole above, and this keeps
-    # a symlink planted inside the tree from redirecting a single file elsewhere.
+    # own role and directory, so each file is judged on its RESOLVED path immediately
+    # before it is written and lands there: the role was validated as a whole above, and
+    # this keeps a symlink planted inside the tree from redirecting a single file
+    # elsewhere, to the repository's own files included.
     def write_viewer_file(rel: str, content: bytes | str) -> None:
         if not write_file_guarded(
-            resolved_root, str(Path(resolved_root) / rel), VIEWER_REL, content
+            resolved_root,
+            str(Path(resolved_root) / rel),
+            VIEWER_REL,
+            content,
+            within=viewer_candidate,
         ).ok:
             findings.append(
                 Finding(
@@ -2687,5 +2861,9 @@ def generate_viewer(
     write_viewer_file(f"{viewer_dir}/{NOT_FOUND_REL}", NOT_FOUND_PAGE)
 
     return ViewerResult(
-        written=written, findings=findings, entries=len(entries), index_entries=entries
+        written=written,
+        findings=findings,
+        entries=len(entries),
+        index_entries=entries,
+        category_names=category_names,
     )

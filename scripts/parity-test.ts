@@ -33,7 +33,8 @@ const nodeCli = path.join(repoRoot, 'packages', 'sdk', 'dist', 'cli.js');
 // makes it enterable by this user alone, so nothing below it can be created first,
 // replaced or read by another account on a shared temp directory, and two runs on one
 // machine never share a path.
-const runRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-parity-'));
+// Its real path, as git prints it: macOS reaches its temp folder through a link.
+const runRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'leji-parity-')));
 // An exit listener, not a `finally` around main(): directories are made while this
 // module loads, before main() runs, and a failure there is outside any `finally` around
 // it. Node runs the listener on every exit that is not a signal: when the process ends
@@ -170,6 +171,9 @@ function shownBytes(name: Buffer): string {
    return `${out} (not UTF-8)`;
 }
 
+/** Where one scenario has its context index: a file with an archive's name. */
+const INDEX_NAMED_AS_AN_ARCHIVE = 'docs/other/imported-agents.md';
+
 /** Field-aware key for one file: symlinks by target, the index by its content
  * with the volatile `generatedAt` nulled, everything else by exact bytes (text
  * verbatim for a readable diff; binary, or bytes that are not UTF-8, by hash).
@@ -182,7 +186,7 @@ function fileKey(abs: string | Buffer, rel: string): string {
    let body: string;
    if (!isUtf8(buf)) {
       body = `binary sha256:${crypto.createHash('sha256').update(buf).digest('hex')}`;
-   } else if (rel.endsWith('context-index.json')) {
+   } else if (rel.endsWith('context-index.json') || rel === INDEX_NAMED_AS_AN_ARCHIVE) {
       try {
          const obj = JSON.parse(buf.toString('utf8'));
          if (obj && typeof obj === 'object') obj.generatedAt = '<GENERATED_AT>';
@@ -275,20 +279,61 @@ interface Scenario {
     * invisible to the comparison. Opt-in, and the returned text must be stable
     * across captures: an absolute per-capture path in it would read as divergence. */
    alsoSnapshot?: (dir: string) => string;
+   /** Every file the run leaves, sorted, held against the Node tree: the comparison
+    * alone passes three CLIs that agree on a wrong name. */
+   expectTree?: string[];
+   /** What entries of that tree must hold, by name: a file's whole text, or
+    * `symlink -> <target>`. For a scenario about a file the command must not change, given
+    * from the setup's own input. */
+   expectEntries?: Record<string, string>;
+   /** Lines that must each be a whole line of Node's standard output. */
+   expectOut?: string[];
+   /** For each category given, every path the context index that the run leaves holds under
+    * it: which of the documents that stand are in the layer. */
+   expectIndexed?: Record<string, string[]>;
+   /** Node's exit code, and its output streams whole, each where it is given: for a refusal,
+    * and for a case that shows in what is not printed. */
+   expectRun?: Partial<RunResult>;
 }
 
-function nodeRun(args: string[], cwd: string): void {
-   run(process.execPath, [nodeCli, ...args], cwd, neutralEnv);
+function nodeRun(args: string[], cwd: string, input?: string): void {
+   run(process.execPath, [nodeCli, ...args], cwd, neutralEnv, input);
 }
 /** Seed a core layer with the Node CLI (identical input for read commands). */
 function seedLayer(dir: string): void {
    nodeRun(['init', '--yes', '--name', 'demo-context'], dir);
+}
+/** The index page a seeded layer's manifest declares for `category`. A setup takes the
+ * page from here, so that no rename leaves it writing a file the layer never reads. */
+function seededPage(dir: string, category: string): string {
+   const { categories } = JSON.parse(fs.readFileSync(path.join(dir, 'leji.json'), 'utf8'));
+   const page: string | undefined = categories?.[category]?.indexes?.[0];
+   if (page === undefined) throw new Error(`setup: the seeded leji.json declares no ${category} page`);
+   return page;
+}
+/** The folder that page lists, repository-relative with its trailing slash. */
+function seededFolder(dir: string, category: string): string {
+   const page = seededPage(dir, category);
+   const entry = /^- path: (.+\/)$/m.exec(fs.readFileSync(path.join(dir, page), 'utf8'));
+   if (entry === null) throw new Error(`setup: ${page} lists no folder`);
+   return entry[1];
 }
 /** A seeded layer that already has one agent wired, for the `agent` append /
  * idempotency scenarios (the first binding must be identical across SDKs). */
 function seedWithAgent(dir: string): void {
    seedLayer(dir);
    nodeRun(['agent', '--host', 'codex', '--name', 'reviewer'], dir);
+}
+/** A seeded layer whose manifest holds `block` directly before `owners`. */
+function layerWithAgents(block: string): (dir: string) => void {
+   return (dir) => {
+      seedLayer(dir);
+      const mp = path.join(dir, 'leji.json');
+      fs.writeFileSync(
+         mp,
+         fs.readFileSync(mp, 'utf8').replace('  "owners":', () => `${block}\n  "owners":`),
+      );
+   };
 }
 /** A seeded layer whose boot profile and profiles directory are moved to the given
  * paths, the manifest declaring both (`machine` placed before `owners`). */
@@ -321,6 +366,397 @@ function everyScaffoldNameTaken(dir: string): void {
    fs.writeFileSync(path.join(dir, 'docs', 'context-index.json'), '{}\n');
    fs.writeFileSync(path.join(dir, 'docs', 'context-changelog.json'), '{}\n');
 }
+/** A team's own documents at the names a layer takes where nothing stands. The index is no
+ * JSON, so a snapshot shows its text as it is. */
+const EXISTING_CONTENT: Record<string, string> = {
+   'docs/engineering/invariants.md': '# Our invariants\n',
+   'docs/business/identity.md': '# Who we are\n',
+   'docs/decisions/0001-use-postgres.md': '# Use Postgres\n',
+   'docs/context/engineering.md': '# The engineering around ours\n',
+   'docs/context-index.json': 'An index of our own.\n',
+};
+/** A setup that writes the given files. */
+function standing(files: Record<string, string>): (dir: string) => void {
+   return (dir) => {
+      for (const [rel, text] of Object.entries(files)) {
+         fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+         fs.writeFileSync(path.join(dir, rel), text);
+      }
+   };
+}
+/** The line for a folder that stands where the run would put `category`'s. */
+function passedOverLine(standingDir: string, used: string, page: string): string {
+   const records = page.endsWith('/decisions.md')
+      ? "; its records need leji's frontmatter and numbers of their own"
+      : '';
+   return `${standingDir} already exists and is left outside the layer; ${used} is used instead. To include it, add it to ${page}${records}.`;
+}
+/** A folder named for a topic, passed over for the next name of that topic. */
+function passedOverTopic(topic: string, contextDir = 'docs/context/'): string {
+   return passedOverLine(`docs/${topic}/`, `docs/leji-${topic}/`, `${contextDir}${topic}.md`);
+}
+/** The lines for {@link EXISTING_CONTENT}. A team layer has no Business page, so nothing is
+ * said of that folder. */
+const EXISTING_CONTENT_LINES = {
+   team: ['engineering', 'decisions'].map((topic) => passedOverTopic(topic, 'docs/leji-context/')),
+   solo: ['business', 'engineering', 'decisions'].map((topic) => passedOverTopic(topic, 'docs/leji-context/')),
+};
+/** What a scaffold over {@link EXISTING_CONTENT} writes, by working mode. */
+const WRITTEN_BESIDE_EXISTING = {
+   team: [
+      '.gitignore',
+      '.leji/.gitignore',
+      '.leji/work/onboarding-brief.md',
+      'AGENTS.md',
+      'docs/agents/core.md',
+      'docs/boot-profile.md',
+      'docs/governance/operating-rules.md',
+      'docs/leji-context-index.json',
+      'docs/leji-context/decisions.md',
+      'docs/leji-context/engineering.md',
+      'docs/leji-context/guardrails.md',
+      'docs/leji-context/product.md',
+      'docs/leji-context/work.md',
+      'docs/leji-decisions/0001-adopt-leji.md',
+      'docs/leji-engineering/invariants.md',
+      'docs/product/glossary.md',
+      'docs/work/conventions.md',
+      'leji.json',
+   ],
+   solo: [
+      '.gitignore',
+      '.leji/.gitignore',
+      '.leji/work/onboarding-brief.md',
+      'AGENTS.md',
+      'docs/agents/core.md',
+      'docs/boot-profile.md',
+      'docs/governance/operating-rules.md',
+      'docs/leji-business/glossary.md',
+      'docs/leji-business/identity.md',
+      'docs/leji-context-index.json',
+      'docs/leji-context/business.md',
+      'docs/leji-context/decisions.md',
+      'docs/leji-context/engineering.md',
+      'docs/leji-context/guardrails.md',
+      'docs/leji-context/work.md',
+      'docs/leji-decisions/0001-adopt-leji.md',
+      'docs/leji-engineering/invariants.md',
+      'docs/work/conventions.md',
+      'docs/work/writing-style.md',
+      'leji.json',
+   ],
+};
+/** What stands after a scaffold at the core level where nothing stood, by working mode, and
+ * after an `adopt` that imported an `AGENTS.md`. */
+const WRITTEN_BY_DEFAULT = {
+   team: [
+      '.gitignore',
+      '.leji/.gitignore',
+      '.leji/work/onboarding-brief.md',
+      'AGENTS.md',
+      'docs/agents/core.md',
+      'docs/boot-profile.md',
+      'docs/context-index.json',
+      'docs/context/decisions.md',
+      'docs/context/engineering.md',
+      'docs/context/guardrails.md',
+      'docs/context/product.md',
+      'docs/context/work.md',
+      'docs/decisions/0001-adopt-leji.md',
+      'docs/engineering/invariants.md',
+      'docs/governance/operating-rules.md',
+      'docs/product/glossary.md',
+      'docs/work/conventions.md',
+      'leji.json',
+   ],
+   solo: [
+      '.gitignore',
+      '.leji/.gitignore',
+      '.leji/work/onboarding-brief.md',
+      'AGENTS.md',
+      'docs/agents/core.md',
+      'docs/boot-profile.md',
+      'docs/business/glossary.md',
+      'docs/business/identity.md',
+      'docs/context-index.json',
+      'docs/context/business.md',
+      'docs/context/decisions.md',
+      'docs/context/engineering.md',
+      'docs/context/guardrails.md',
+      'docs/context/work.md',
+      'docs/decisions/0001-adopt-leji.md',
+      'docs/engineering/invariants.md',
+      'docs/governance/operating-rules.md',
+      'docs/work/conventions.md',
+      'docs/work/writing-style.md',
+      'leji.json',
+   ],
+   teamImport: [
+      '.gitignore',
+      '.leji/.gitignore',
+      '.leji/work/onboarding-brief.md',
+      'AGENTS.md',
+      'docs/agents/core.md',
+      'docs/boot-profile.md',
+      'docs/context-index.json',
+      'docs/context/decisions.md',
+      'docs/context/engineering.md',
+      'docs/context/guardrails.md',
+      'docs/context/product.md',
+      'docs/context/work.md',
+      'docs/decisions/0001-adopt-leji.md',
+      'docs/decisions/0002-adopt-existing-agent-context.md',
+      'docs/engineering/invariants.md',
+      'docs/governance/imported-agents.md',
+      'docs/governance/operating-rules.md',
+      'docs/product/glossary.md',
+      'docs/work/conventions.md',
+      'leji.json',
+   ],
+   soloImport: [
+      '.gitignore',
+      '.leji/.gitignore',
+      '.leji/work/onboarding-brief.md',
+      'AGENTS.md',
+      'docs/agents/core.md',
+      'docs/boot-profile.md',
+      'docs/business/glossary.md',
+      'docs/business/identity.md',
+      'docs/context-index.json',
+      'docs/context/business.md',
+      'docs/context/decisions.md',
+      'docs/context/engineering.md',
+      'docs/context/guardrails.md',
+      'docs/context/work.md',
+      'docs/decisions/0001-adopt-leji.md',
+      'docs/decisions/0002-adopt-existing-agent-context.md',
+      'docs/engineering/invariants.md',
+      'docs/governance/imported-agents.md',
+      'docs/governance/operating-rules.md',
+      'docs/work/conventions.md',
+      'docs/work/writing-style.md',
+      'leji.json',
+   ],
+};
+const MODES = ['team', 'solo'] as const;
+/** What `init` writes in an empty repository when the answers decline practice and governance. */
+const WRITTEN_WITHOUT_WORK_AND_GUARDRAILS = [
+   '.gitignore',
+   '.leji/.gitignore',
+   '.leji/work/onboarding-brief.md',
+   'AGENTS.md',
+   'docs/agents/core.md',
+   'docs/boot-profile.md',
+   'docs/context-index.json',
+   'docs/context/decisions.md',
+   'docs/context/engineering.md',
+   'docs/context/product.md',
+   'docs/decisions/0001-adopt-leji.md',
+   'docs/engineering/invariants.md',
+   'docs/product/glossary.md',
+   'leji.json',
+];
+/** A run's files where it maps no governance: no Guardrails page and no starter. */
+const withoutGuardrails = (written: string[]): string[] =>
+   written.filter((rel) => !rel.endsWith('/guardrails.md') && rel !== 'docs/governance/operating-rules.md');
+/** The Guardrails page of a new layer, which a later import leaves as it is. */
+const GUARDRAILS_PAGE =
+   '# \u{1F6E1}\u{FE0F} Guardrails\n\n' +
+   'What an agent may do on its own, what needs a person, and how this layer itself changes.\n\n' +
+   'This topic page is assigned to the `governance` category in `leji.json`. Content lives where it sits; ' +
+   'the index block below declares what belongs to this topic.\n\n' +
+   '```leji-index\n- path: docs/governance/\n```\n';
+/** The lines for a `docs/governance/` that stands: selected, or left outside. */
+const GOVERNANCE_SELECTED =
+   'docs/governance/ already exists and is selected for the governance category; check what it holds.';
+const governanceLeft = (standingDir: string): string =>
+   `${standingDir} already exists and is left outside the layer; no Guardrails page is written. ` +
+   'To include it, list it in an index page and map that page to governance in leji.json.';
+/** A team's notes in the folder leji keeps imported entrypoints in. */
+const GOVERNANCE_NOTES = { 'docs/governance/notes.md': '# Notes\n' };
+const RULES_PAGE = 'docs/governance/operating-rules.md';
+const BOOT_PAGE = 'docs/boot-profile.md';
+/** A run over `files` and `links`, and its dry run: both end at the page `rel`, with the
+ * refusal of its write and nothing changed. */
+function refusedAtPage(
+   what: string,
+   rel: string,
+   files: Record<string, string>,
+   links: Record<string, string>,
+   run: { args: string[]; stdin?: string },
+): Scenario[] {
+   return [[], ['--dry-run']].map((flags) => ({
+      name: `${[...run.args, ...flags].join(' ')} (${what}: refused, and nothing is written)`,
+      setup: linkedPages(files, links),
+      args: [...run.args, ...flags],
+      stdin: run.stdin,
+      expectTree: [...Object.keys(files), ...Object.keys(links)],
+      expectEntries: entriesOf(files, links),
+      expectRun: {
+         exit: 2,
+         stderr: `leji: refusing to write through a symlink that escapes the target: "${rel}"\n`,
+      },
+   }));
+}
+/** The layer the released 1.5.3 wrote with `init --yes`, under the names it had there. */
+const RELEASED_LAYERS = path.join(repoRoot, 'fixtures', 'scaffold-1.5.3');
+function releasedLayer(dir: string): void {
+   fs.cpSync(path.join(RELEASED_LAYERS, 'init'), dir, { recursive: true });
+   fs.renameSync(path.join(dir, '.leji-seed'), path.join(dir, '.leji'));
+   fs.renameSync(path.join(dir, '.leji', 'gitignore'), path.join(dir, '.leji', '.gitignore'));
+}
+/** What the released Python and Go CLIs archived of an `AGENTS.md` whose text each of the
+ * three trims to something else. */
+const RELEASED_ARCHIVE = (
+   JSON.parse(fs.readFileSync(path.join(repoRoot, 'fixtures', 'archives-1.5.3', 'recorded.json'), 'utf8')) as {
+      archives: { entrypoint: string; python: string; go: string }[];
+   }
+).archives.find((a) => a.entrypoint === '\u001c# Rules\ufeff\n')!;
+/** The layers that one version set up and another wires, with what the released 1.5.3 left of
+ * each: `files`, and `crlf` for those that hold other text in a checkout with CRLF. */
+interface Wired {
+   layer: string;
+   adds?: string;
+   files: Record<string, string>;
+   crlf: Record<string, string>;
+}
+const ACROSS_VERSIONS = JSON.parse(
+   fs.readFileSync(path.join(repoRoot, 'fixtures', 'wired-1.5.3', 'recorded.json'), 'utf8'),
+) as {
+   entrypoints: Record<string, string>;
+   layers: Record<string, { over?: string; without?: string[]; files: Record<string, string> }>;
+   wired: Wired[];
+};
+/** The files of such a layer as a checkout has them, so without leji's private folder. */
+function acrossLayer(id: string): Record<string, string> {
+   const layer = ACROSS_VERSIONS.layers[id];
+   if (!layer) {
+      const root = path.join(repoRoot, 'fixtures', id);
+      const names = (fs.readdirSync(root, { recursive: true }) as string[]).filter(
+         (rel) => !rel.startsWith('.leji-seed') && fs.statSync(path.join(root, rel)).isFile(),
+      );
+      return Object.fromEntries(names.map((rel) => [rel, fs.readFileSync(path.join(root, rel), 'utf8')]));
+   }
+   const files = { ...(layer.over ? acrossLayer(layer.over) : {}), ...layer.files };
+   for (const rel of layer.without ?? []) delete files[rel];
+   return files;
+}
+/** One of them before its wire step, with the entrypoint a team added, and as 1.5.3 left it. */
+function acrossVersions(wired: Wired, eol: 'LF' | 'CRLF'): Record<'before' | 'ends', Record<string, string>> {
+   const before = acrossLayer(wired.layer);
+   if (wired.adds) before[wired.adds] = ACROSS_VERSIONS.entrypoints[wired.adds];
+   if (eol === 'CRLF') for (const rel of Object.keys(before)) before[rel] = before[rel].replaceAll('\n', '\r\n');
+   return { before, ends: { ...before, ...wired.files, ...(eol === 'CRLF' ? wired.crlf : {}) } };
+}
+/** How each ends once it is wired: exit 0, and the files 1.5.3 left, by their text but for
+ * the index, which holds the run's dates and is read by the paths it holds for governance. */
+function wiredAs153(
+   ends: Record<string, string>,
+): Pick<Scenario, 'expectTree' | 'expectEntries' | 'expectIndexed' | 'expectRun'> {
+   const { 'docs/context-index.json': _dated, ...entries } = ends;
+   const governance = Object.keys(ends).filter((rel) => rel.startsWith('docs/governance/'));
+   return {
+      expectTree: Object.keys(ends),
+      expectEntries: entries,
+      expectIndexed: { governance },
+      expectRun: { exit: 0 },
+   };
+}
+/** The page that release wrote for governance, which wiring still writes for a layer that
+ * maps none. */
+const RELEASED_GOVERNANCE_PAGE = fs.readFileSync(
+   path.join(RELEASED_LAYERS, 'adopt', 'docs', 'context', 'governance.md'),
+   'utf8',
+);
+/** The answers to the questions `init` asks of piped input: a name, a description, the
+ * context root and an owner, then these for the four categories and the indexed level. */
+function answering(...categoriesThenLevel: string[]): string {
+   return (
+      ['demo-context', 'A demo layer.', 'docs', 'Demo Owner', 'owner@example.invalid', ...categoriesThenLevel].join(
+         '\n',
+      ) + '\n'
+   );
+}
+/** The whole onboarding brief of a run in solo mode where nothing stood, under the context
+ * root `root`: filled under a root that is no placeholder, which then gives way to it. */
+function soloBrief(root: string): string {
+   let text = fs.readFileSync(path.join(repoRoot, 'templates', 'onboarding-brief.md'), 'utf8');
+   for (const [placeholder, value] of [
+      ['<mode>', 'solo'],
+      ['<brief>', BRIEF],
+      ['<context-dir>', 'context'],
+      ['<first-decision>', '0001-adopt-leji.md'],
+      ['<boot-profile>', 'boot-profile.md'],
+      ['<identity>', '`business/identity.md`'],
+      ['<writing-style>', '`work/writing-style.md`'],
+      ['<root>/', 'ROOT/'],
+      ['<identity-from-repository>', '`ROOT/business/identity.md`'],
+      ['<writing-style-from-repository>', '`ROOT/work/writing-style.md`'],
+   ]) {
+      text = text.replaceAll(placeholder, value);
+   }
+   return text.replaceAll('ROOT/', () => `${root}/`);
+}
+/** The archive `adopt` writes of an `AGENTS.md` with this text. */
+const agentsArchive = (text: string): string =>
+   '---\nsummary: Agent instructions migrated verbatim from AGENTS.md; refine into the right categories.\n---\n\n' +
+   '# Imported agent instructions (AGENTS.md)\n\n' +
+   '<!-- Migrated by `leji adopt` from AGENTS.md. Split this into domain/system/practice/governance ' +
+   'as appropriate; the original file is unchanged. -->\n\n' +
+   `\`\`\`\n${text}\n\`\`\`\n`;
+/** A layer whose `init` was told no to governance. */
+function initWithoutGovernance(dir: string): void {
+   nodeRun(['init'], dir, answering('y', 'y', 'y', 'n', 'n'));
+}
+/** The onboarding brief, and the name a run gives its own where one stands. */
+const BRIEF = '.leji/work/onboarding-brief.md';
+const NEXT_BRIEF = '.leji/work/onboarding-brief-2.md';
+const EARLIER_BRIEF_LINE = `The name ${BRIEF} is taken; this run's brief is ${NEXT_BRIEF}.`;
+/** A folder that has the default context root's name in another letter case. */
+const NOTES_UNDER_DOCS = { 'Docs/handbook/notes.md': '# Notes\n' };
+/** A team's document an entrypoint links to. */
+const LINKED_DOCUMENT = '# Our invariants\n\nEvery invoice is immutable.\n';
+/** A setup that writes `files`, then makes each of `links` (name to target text), in the
+ * place of a file that stands there. With `layer`, `leji init` runs first, so the context
+ * layer stands before them. */
+function linkedEntrypoint(
+   files: Record<string, string>,
+   links: Record<string, string>,
+   layer = false,
+): (dir: string) => void {
+   return (dir) => {
+      if (layer) nodeRun(['init', '--yes', '--name', 'demo-context'], dir);
+      standing(files)(dir);
+      for (const [rel, target] of Object.entries(links)) {
+         fs.rmSync(path.join(dir, rel), { force: true });
+         fs.symlinkSync(target, path.join(dir, rel));
+      }
+   };
+}
+/** The repository {@link linkedEntrypoint} makes, the folder of each link made first. */
+function linkedPages(files: Record<string, string>, links: Record<string, string>): (dir: string) => void {
+   return (dir) => {
+      for (const rel of Object.keys(links)) fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      linkedEntrypoint(files, links)(dir);
+   };
+}
+/** Those files and links, as {@link Scenario.expectEntries} spells them. */
+function entriesOf(files: Record<string, string>, links: Record<string, string>): Record<string, string> {
+   const linked = Object.entries(links).map(([rel, target]) => [rel, `symlink -> ${target}`]);
+   return { ...files, ...Object.fromEntries(linked) };
+}
+/** The line for an entrypoint `adopt --wire-adapters` leaves. */
+function leftLinkedLine(rel: string, document: string): string {
+   return (
+      `${rel} leads through a link to ${document}, so leji does not convert it. ` +
+      `To wire it, replace the link so that ${rel} is a file of its own, then run leji adopt --wire-adapters in this repository.`
+   );
+}
+const NOT_REDIRECTING = 'The layer is not yet core-conformant: CLAUDE.md does not redirect to the boot profile.';
+const FULL_REDIRECT =
+   "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\n";
+/** A plan's line for each file it creates. */
+const planCreates = (...rels: string[]): string[] => rels.map((rel) => `   create      ${rel}`);
 /** The default boot-profile name taken, beside a `CLAUDE.md` that is exactly Leji's
  * redirect to `target`, spelled out so a change to the redirect text shows here. */
 function vendorRedirectTo(target: string): (dir: string) => void {
@@ -342,12 +778,11 @@ function adoptedWithUnwiredEntrypoint(dir: string): void {
    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'Always run tests.\n');
    nodeRun(['adopt', '--yes'], dir);
 }
-/** A repository adopted before its entrypoint existed: the first step archived nothing
- * and mapped no governance category, then `CLAUDE.md` was written. The wiring run
- * archives it, maps the category and lists the entrypoint in leji.json, as the
- * one-step adoption does. */
+/** A layer the released 1.5.3 wrote before the entrypoint existed: it archived nothing and
+ * mapped no governance category, then `CLAUDE.md` was written. The wiring run archives it,
+ * maps the category and lists the entrypoint in leji.json. */
 function adoptedBeforeEntrypointExisted(dir: string): void {
-   nodeRun(['adopt', '--yes'], dir);
+   releasedLayer(dir);
    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'Always run tests.\n');
 }
 /** A repository adopted with a boot profile that carries the resuming section, then
@@ -406,25 +841,25 @@ function indexedNoChangelog(dir: string): void {
  * `docs\bad.md`, so every one of these messages must compare byte for byte. */
 function seedLayerBadIndexPaths(dir: string): void {
    seedLayer(dir);
+   const folder = seededFolder(dir, 'domain');
    fs.writeFileSync(
-      path.join(dir, 'docs', 'context', 'domain.md'),
-      '# Domain\n\n```leji-index\n- path: docs\\bad.md\n- path: /abs/bad.md\n- path: ../up/bad.md\n- path: docs/domain/\n- path: docs/domain/\n```\n',
+      path.join(dir, seededPage(dir, 'domain')),
+      `# Domain\n\n\`\`\`leji-index\n- path: docs\\bad.md\n- path: /abs/bad.md\n- path: ../up/bad.md\n- path: ${folder}\n- path: ${folder}\n\`\`\`\n`,
    );
 }
 /**
- * A seeded layer whose domain index file opens with a UTF-8 byte order mark, and
- * carries an entry whose trailing comment is preceded by U+00A0 rather than by a
- * space. Both were reproduced divergences of the `leji-index` grammar before it
- * moved to the ASCII alphabet: the BOM parsed in Node and failed with
- * `index-file-parse` in Go and Python, and the NBSP opened a comment in Node and
- * Python but not in Go, so one entry named two different paths. Written as escapes,
- * never as literals, so the fixture is legible in a diff.
+ * A seeded layer whose domain index file opens with a UTF-8 byte order mark directly
+ * before the fence, and carries an entry whose trailing comment is preceded by U+00A0
+ * rather than by a space. The `leji-index` grammar removes the mark, so the fence opens
+ * the block, and its white space is the ASCII space and tab alone, so the U+00A0 opens no
+ * comment: it and the text after it belong to the entry's path. Written as escapes, never
+ * as literals, so the fixture is legible in a diff.
  */
 function seedLayerNonAsciiIndexWhitespace(dir: string): void {
    seedLayer(dir);
    fs.writeFileSync(
-      path.join(dir, 'docs', 'context', 'domain.md'),
-      '\ufeff# Domain\n\n```leji-index\n- path: docs/domain/\u00a0# a note\n```\n',
+      path.join(dir, seededPage(dir, 'domain')),
+      `\ufeff\`\`\`leji-index\n- path: ${seededFolder(dir, 'domain')}\u00a0# a note\n\`\`\`\n\n# Domain\n`,
    );
 }
 /**
@@ -440,7 +875,7 @@ function seedLayerBlankLineCharacters(dir: string): void {
    seedLayer(dir);
    for (const cp of [0x85, 0xfeff, 0x1c, 0x1d, 0x1e, 0x1f, 0xa0, 0x2028]) {
       fs.writeFileSync(
-         path.join(dir, 'docs', 'domain', `blank-line-u${cp.toString(16).padStart(4, '0')}.md`),
+         path.join(dir, seededFolder(dir, 'domain'), `blank-line-u${cp.toString(16).padStart(4, '0')}.md`),
          `# Blank line\n\n<div>\ninside\n${String.fromCodePoint(cp)}\nafter <span>x</span>.\n`,
       );
    }
@@ -456,7 +891,7 @@ function seedLayerBlankLineCharacters(dir: string): void {
 function seedLayerNonAsciiRawTextTag(dir: string): void {
    seedLayer(dir);
    fs.writeFileSync(
-      path.join(dir, 'docs', 'domain', 'raw-text-tag-name.md'),
+      path.join(dir, seededFolder(dir, 'domain'), 'raw-text-tag-name.md'),
       '# Raw text\n\n<\u017fcript>\ninside [^a]\n\n<script>\ninside [^b]\n</\u017fcript>\nafter [^c]\n',
    );
 }
@@ -473,11 +908,11 @@ function seedLayerNonAsciiRawTextTag(dir: string): void {
 function seedLayerIndexEntryHolding(ch: string): (dir: string) => void {
    return (dir) => {
       seedLayer(dir);
-      const rel = `docs/domain/k${ch}x`;
+      const rel = `${seededFolder(dir, 'domain')}k${ch}x`;
       fs.mkdirSync(path.join(dir, rel), { recursive: true });
       fs.writeFileSync(path.join(dir, rel, 'note.md'), '---\nsummary: A note.\n---\n\n# Note\n\nA note.\n');
       fs.writeFileSync(
-         path.join(dir, 'docs', 'context', 'domain.md'),
+         path.join(dir, seededPage(dir, 'domain')),
          `# Domain\n\n\`\`\`leji-index\n- path: ${rel}/\n\`\`\`\n`,
       );
    };
@@ -879,7 +1314,7 @@ function repeatedCategoriesManifest(dir: string): void {
    const before = fs.readFileSync(mp, 'utf8');
    const after = before.replace(
       '  "owners"',
-      '  "categories": {\n    "domain": {\n      "indexes": [\n        "docs/context/domain.md"\n      ]\n    }\n  },\n  "owners"',
+      `  "categories": {\n    "domain": {\n      "indexes": [\n        "${seededPage(dir, 'domain')}"\n      ]\n    }\n  },\n  "owners"`,
    );
    if (after === before) throw new Error('repeatedCategoriesManifest: the seeded manifest has no owners member');
    fs.writeFileSync(mp, after);
@@ -1259,6 +1694,103 @@ function linksInContent(dir: string): void {
    fs.symlinkSync('domain', path.join(dir, 'docs', 'team'));
    fs.symlinkSync('..', path.join(dir, 'docs', 'domain', 'loop'));
    fs.symlinkSync(path.join('..', 'leji.json'), path.join(dir, 'docs', 'escape.md'));
+}
+/** Edit the manifest of the layer in `dir`. */
+function editManifest(dir: string, edit: (m: Record<string, any>) => void): void {
+   const mp = path.join(dir, 'leji.json');
+   const m = JSON.parse(fs.readFileSync(mp, 'utf8'));
+   edit(m);
+   fs.writeFileSync(mp, JSON.stringify(m, null, 2) + '\n');
+}
+
+/** Two documents of `category`, listed by one index page each, whose text above its list is
+ * given in `heads`. */
+function indexPages(dir: string, category: string, heads: string[]): void {
+   const indexes = heads.map((head, i) => {
+      const page = `docs/context/${category}-${i + 1}.md`;
+      const doc = `docs/${category}/named-${i + 1}.md`;
+      writeAt(dir, page, `${head}\n\n\`\`\`leji-index\n- path: ${doc}\n\`\`\`\n`);
+      writeAt(dir, doc, `# Named ${i + 1}\n\nText.\n`);
+      return page;
+   });
+   editManifest(dir, (m) => (m.categories[category] = { indexes }));
+}
+
+/** Index pages whose titles hold an emoji of several code points, text that a diagram or a
+ * page would read as its own, and nothing the map can keep. */
+function categoriesNamedByTheSidebar(dir: string): void {
+   seedLayer(dir);
+   indexPages(dir, 'domain', ['# 👩🏽‍🚀 Product ⚙️', '# 👩🏽‍🚀 Product ⚙️']);
+   indexPages(dir, 'system', ['---\ntitle: "The \\"core\\"\\n#quot; #60;b> </script> [a](b) `c`"\n---\n\n# Unused']);
+   indexPages(dir, 'practice', ['# ()']);
+   indexPages(dir, 'governance', [
+      '# fa:fa-user $$x$$ C:\\new &lt;i> Wine&parade ﬂ°lt¶ß a\u2028 %% b, style:"y", direction LR, C4Container',
+   ]);
+}
+
+/** Two labels, an emoji set for the category, and a category whose documents are all pinned. */
+function categoriesWithFixedNames(dir: string): void {
+   seedLayer(dir);
+   indexPages(dir, 'domain', ['# Product', '# Sales']);
+   indexPages(dir, 'system', ['# Platform']);
+   indexPages(dir, 'practice', ['# Withdrawn']);
+   editManifest(dir, (m) => (m.viewer = { categoryEmojis: { system: '' }, pins: ['docs/practice/named-1.md'] }));
+}
+/** The example layer with one decision record in leji's private folder, then `reach`,
+ * which links or names that folder. No SDK writes anything it read there. */
+function privateRecord(reach: (dir: string) => void): (dir: string) => void {
+   return (dir) => {
+      copyExample(dir);
+      const folder = path.join(dir, '.leji', 'work', 'private');
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(
+         path.join(folder, '0002-private.md'),
+         '---\nid: private-record\ntitle: A private record\nstatus: accepted\ndate: 2026-01-02\nsummary: Private.\n---\n\n# Private\n',
+      );
+      reach(dir);
+   };
+}
+const privateDecisionsFolder = privateRecord((dir) => {
+   fs.rmSync(path.join(dir, 'docs', 'decisions'), { recursive: true });
+   fs.symlinkSync(path.join('..', '.leji', 'work', 'private'), path.join(dir, 'docs', 'decisions'));
+});
+const privateDecisionFile = privateRecord((dir) => {
+   fs.symlinkSync(
+      path.join('..', '..', '.leji', 'work', 'private', '0002-private.md'),
+      path.join(dir, 'docs', 'decisions', '0002-linked.md'),
+   );
+   const index = path.join(dir, 'docs', 'context', 'decisions.md');
+   fs.writeFileSync(
+      index,
+      fs
+         .readFileSync(index, 'utf8')
+         .replace('- path: docs/decisions/\n', '- path: docs/decisions/\n- path: docs/decisions/0002-linked.md\n'),
+   );
+});
+const privatePinAndIndexFile = privateRecord((dir) => {
+   const folder = path.join('.leji', 'work', 'private');
+   fs.symlinkSync(path.join('..', folder, '0002-private.md'), path.join(dir, 'docs', 'pinned-page.md'));
+   fs.renameSync(path.join(dir, 'docs', 'context', 'domain.md'), path.join(dir, folder, 'domain.md'));
+   fs.symlinkSync(path.join('..', '..', folder, 'domain.md'), path.join(dir, 'docs', 'context', 'domain.md'));
+   editManifest(dir, (m) => (m.viewer = { ...(m.viewer ?? {}), pins: ['docs/pinned-page.md'] }));
+});
+const privateRecordsPath = privateRecord((dir) =>
+   editManifest(dir, (m) => (m.machine.decisionRecordsPath = '.leji/work/private/')),
+);
+/** The example layer with its `leji.json` moved to `rel` and a link left in its place. */
+const manifestLinkedTo =
+   (rel: string) =>
+   (dir: string): void => {
+      copyExample(dir);
+      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      fs.renameSync(path.join(dir, 'leji.json'), path.join(dir, rel));
+      fs.symlinkSync(rel, path.join(dir, 'leji.json'));
+   };
+/** The example layer with its decisions folder a link to another folder of the layer. */
+function ordinaryFolderLink(dir: string): void {
+   copyExample(dir);
+   fs.renameSync(path.join(dir, 'docs', 'decisions'), path.join(dir, 'docs', 'records'));
+   fs.symlinkSync('records', path.join(dir, 'docs', 'decisions'));
 }
 /** The example layer plus inheriting profiles whose files the export carries under a
  * spelling that is not a profile's own: the file behind a bound link, files the profiles
@@ -2004,6 +2536,25 @@ function gitFixture(name: string): (dir: string) => void {
       git('-c', 'user.name=Parity Tester', '-c', 'user.email=parity@example.com', 'commit', '-q', '-m', 'seed');
    };
 }
+
+/** A layer whose core profile is bound from `core`, outside the profiles directory, and
+ * declares a review horizon that has passed. */
+function expiredBoundCore(core: string): (dir: string) => void {
+   return (dir) => {
+      fs.cpSync(path.join(repoRoot, 'fixtures', 'valid-profile-core-bound-outside'), dir, { recursive: true });
+      const text = fs.readFileSync(path.join(dir, 'docs/roles/core.md'), 'utf8');
+      fs.renameSync(path.join(dir, 'docs/roles/core.md'), path.join(dir, core));
+      fs.writeFileSync(
+         path.join(dir, core),
+         text.replace('\nrole: ', '\nfreshness:\n  reviewAfter: 2020-01-01\nrole: '),
+      );
+      const file = path.join(dir, 'leji.json');
+      const manifest = JSON.parse(fs.readFileSync(file, 'utf8')) as { agents: Record<string, string> };
+      manifest.agents.core = core;
+      fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
+   };
+}
+
 /** A committed governed layer whose `leji-badge.svg` is the *previous* level's
  * canonical badge: the level-change regeneration path. The tool recognizes its own
  * output by bytes alone, so this one overwrites where a foreign file refuses. */
@@ -2130,6 +2681,15 @@ function viewerSymlinkedOutside(dir: string): void {
    fs.mkdirSync(path.join(dir, '.leji'), { recursive: true });
    fs.symlinkSync(ESCAPE_DIR, path.join(dir, '.leji', 'viewer'));
 }
+/** The example layer whose viewer role is a link to a folder of the repository that has an
+ * `index.html` of its own: generation refuses the role and leaves that page as it was. */
+function viewerLinkedInside(dir: string): void {
+   copyExample(dir);
+   fs.mkdirSync(path.join(dir, '.leji'), { recursive: true });
+   fs.mkdirSync(path.join(dir, 'team'));
+   fs.writeFileSync(path.join(dir, 'team', 'index.html'), 'a page of the team\n');
+   fs.symlinkSync(path.join('..', 'team'), path.join(dir, '.leji', 'viewer'));
+}
 /** The example layer whose default output entry is a DANGLING symlink: a standing
  * entry, never an absence, so the build refuses before resolving it and the link's
  * destination is never created. */
@@ -2175,6 +2735,98 @@ function outParentOutAndBack(dir: string): void {
    fs.symlinkSync(`../outside/../${path.basename(dir)}/landing`, path.join(dir, 'via-out'));
    plantOutsideSentinel(dir);
 }
+/** Whether the disk takes `other`, another spelling, for the entry `name` in `dir`. Where it
+ * does and where it does not are two outcomes, each alike in the three SDKs, so a scenario
+ * over such a pair runs on every disk. */
+function oneEntry(dir: string, name: string, other: string): boolean {
+   const [a, b] = [name, other].map((n) => fs.lstatSync(path.join(dir, n), { bigint: true, throwIfNoEntry: false }));
+   return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+}
+/** `.LEJI/mounts/other` stored under that spelling, holding one document. Where the disk
+ * takes `.LEJI` for `.leji` it is the tool's private tree, else a folder of the team's. */
+function storedLejiVariant(dir: string): void {
+   fs.mkdirSync(path.join(dir, '.LEJI', 'mounts', 'other'), { recursive: true });
+   fs.writeFileSync(path.join(dir, '.LEJI', 'mounts', 'other', 'held.md'), '# Held\n');
+}
+/** An empty repository holding {@link storedLejiVariant}, with `docs` linked into it. */
+function docsLinkedIntoLejiVariant(dir: string): void {
+   storedLejiVariant(dir);
+   fs.symlinkSync('.LEJI/mounts/other', path.join(dir, 'docs'));
+}
+/** An empty repository with `docs` linked into a tree that is not there, named `.leji` with
+ * characters a lookup can ignore: U+200B, U+00AD and U+FE0F. */
+function docsLinkedIntoAbsentLejiVariant(dir: string): void {
+   fs.symlinkSync('.l\u200be\u00adj\ufe0fi/mounts/other', path.join(dir, 'docs'));
+}
+/** A layer whose context root is the repository. */
+function wholeRepository(dir: string): void {
+   fs.writeFileSync(path.join(dir, 'boot-profile.md'), '# Boot\n');
+   fs.writeFileSync(path.join(dir, 'map.md'), '# Map\n\n```leji-index\n- path: boot-profile.md\n```\n');
+   fs.writeFileSync(
+      path.join(dir, 'leji.json'),
+      JSON.stringify({
+         leji: '1.0',
+         name: 'demo',
+         rootPath: '.',
+         bootProfilePath: 'boot-profile.md',
+         categories: { domain: { indexes: ['map.md'] } },
+         owners: { primary: { name: 'Team' } },
+      }),
+   );
+}
+/** The layer `base` makes, with `.leji/dist` a link to `target`. */
+const distLinked =
+   (base: (dir: string) => void, target: string) =>
+   (dir: string): void => {
+      base(dir);
+      fs.mkdirSync(path.join(dir, '.leji', 'work'), { recursive: true });
+      fs.symlinkSync(target, path.join(dir, '.leji', 'dist'));
+   };
+/** The layer `base` makes, with a file of its own in `.leji/dist`. */
+const distOccupied =
+   (base: (dir: string) => void) =>
+   (dir: string): void => {
+      base(dir);
+      fs.mkdirSync(path.join(dir, '.leji', 'dist'), { recursive: true });
+      fs.writeFileSync(path.join(dir, '.leji', 'dist', 'mine.txt'), 'mine\n');
+   };
+/** The whole-repository layer with `.leji/dist` linked to a folder of it that carries an
+ * earlier export's index.html. */
+function wholeRepositoryDistLinked(dir: string): void {
+   distLinked(wholeRepository, '../notes')(dir);
+   fs.mkdirSync(path.join(dir, 'notes'));
+   fs.writeFileSync(path.join(dir, 'notes', 'index.html'), '<!--\n  Leji viewer (leji viewer build).\n');
+}
+/** The example layer holding {@link storedLejiVariant}. */
+function exampleWithLejiVariant(dir: string): void {
+   copyExample(dir);
+   storedLejiVariant(dir);
+}
+/** The context root in another letter case, to a disk that folds it as Unicode does. */
+const DOCS_VARIANT = 'doc\u017f';
+/** The example layer whose context root carries an earlier export's index.html, so nothing
+ * but the output rule keeps an export from clearing it. Where the disk holds
+ * {@link DOCS_VARIANT} apart from it, that name is an earlier export of its own. */
+function docsWithAnEarlierExport(dir: string): void {
+   copyExample(dir);
+   const index = '<!--\n  Leji viewer (leji viewer build).\n';
+   fs.writeFileSync(path.join(dir, 'docs', 'index.html'), index);
+   if (oneEntry(dir, 'docs', DOCS_VARIANT)) return;
+   fs.mkdirSync(path.join(dir, DOCS_VARIANT));
+   fs.writeFileSync(path.join(dir, DOCS_VARIANT, 'index.html'), index);
+}
+/** The same layer with `.leji/dist` linked to the context root. */
+function distLinkedToDocs(dir: string): void {
+   docsWithAnEarlierExport(dir);
+   fs.mkdirSync(path.join(dir, '.leji'), { recursive: true });
+   fs.symlinkSync('../docs', path.join(dir, '.leji', 'dist'));
+}
+/** The example layer whose context root is a link to itself, which no walk settles. */
+function docsInALoop(dir: string): void {
+   copyExample(dir);
+   fs.renameSync(path.join(dir, 'docs'), path.join(dir, 'kept'));
+   fs.symlinkSync('docs', path.join(dir, 'docs'));
+}
 /** An empty repository whose `.gitignore` is a symlink escaping the root: the ignore
  * line init merges goes through the chokepoint, so the write is refused and no layer
  * is scaffolded. */
@@ -2202,6 +2854,24 @@ function gitignoreLejiLineCrlf(dir: string): void {
  * link's destination is never created. */
 function manifestNameDangling(dir: string): void {
    fs.symlinkSync('never-created.json', path.join(dir, 'leji.json'));
+}
+/** A seeded layer that binds `reviewer` to `rel`, with a profile standing there or not. */
+function reviewerBoundTo(rel: string, stands: boolean): (dir: string) => void {
+   return (dir) => {
+      layerWithAgents(`  "agents": { "reviewer": ${JSON.stringify(rel)} },`)(dir);
+      if (!stands) return;
+      const core = fs.readFileSync(path.join(dir, 'docs', 'agents', 'core.md'), 'utf8');
+      fs.writeFileSync(path.join(dir, rel), core.replace(/^(id|role): core$/gm, '$1: reviewer'));
+   };
+}
+/** A seeded layer whose `leji.json` holds, in place of `from`, the bytes of the latin1
+ * string `to`. */
+function manifestWithBytes(from: string, to: string): (dir: string) => void {
+   return (dir) => {
+      layerWithAgents('  "agents": {},')(dir);
+      const mp = path.join(dir, 'leji.json');
+      fs.writeFileSync(mp, fs.readFileSync(mp, 'latin1').replace(from, to), 'latin1');
+   };
 }
 /** A seeded layer whose agent profile name is a dangling symlink: both halves of the
  * binding are judged before either is written, so neither is. */
@@ -3222,6 +3892,14 @@ const STUBS_TWO_ONE_REGISTERED = startStubs({ leji: VERSION_STUB, claude: 'exit 
 const STUBS_TWO_BOTH_REGISTERED = startStubs({ leji: VERSION_STUB, claude: 'exit 0', codex: 'exit 0' });
 /** The state after the personal fixes: the host reports the server registered. */
 const STUBS_REGISTERED = startStubs({ leji: VERSION_STUB, claude: 'exit 0' });
+/** A host that answers its version at once and never its registration query. The query
+ * outlasts its 10 s bound and ends by itself after 60, so nothing here holds the run. The
+ * comparison fails when one CLI waits for it and another does not. It passes when all
+ * three wait, which each SDK's own tests of the bound catch. */
+const STUBS_QUERY_HANGS = startStubs({
+   leji: VERSION_STUB,
+   claude: '[ "$1" = mcp ] && exec /bin/sleep 60\necho 1.0.0',
+});
 /** The Python and Go variants, where the runner is the manager's own. */
 const STUBS_UV = startStubs({ uv: VERSION_STUB, leji: VERSION_STUB, claude: 'exit 1' });
 const STUBS_GO = startStubs({ go: VERSION_STUB, leji: VERSION_STUB, claude: 'exit 1' });
@@ -3389,6 +4067,13 @@ const START_PREFLIGHT_SCENARIOS: Scenario[] = [
       args: ['start', '--agent', 'bogus', '--json'],
       env: { PATH: STUBS_RESOLVABLE },
    },
+   {
+      name: 'doctor --json (host query never answers)',
+      mode: 'real',
+      setup: preflightFixture('node-declared'),
+      args: ['doctor', '--json'],
+      env: { PATH: STUBS_QUERY_HANGS },
+   },
    // A root named with a space, inspected from the directory above it: each fix names
    // that root single-quoted, so it runs as printed.
    {
@@ -3403,15 +4088,13 @@ const START_PREFLIGHT_SCENARIOS: Scenario[] = [
    },
    // A hooks path holding a character outside ASCII: each document writes it as itself,
    // in UTF-8.
-   ...(['start', 'doctor'] as const).map(
-      (command): Scenario => ({
-         name: `${command} --json (a hooks path holding a character outside ASCII)`,
-         mode: 'real',
-         setup: preflightFixture('node-declared', hooksPathAt('gitöhooks')),
-         args: [command, '--json'],
-         env: { PATH: STUBS_RESOLVABLE },
-      }),
-   ),
+   ...(['start', 'doctor'] as const).map((command): Scenario => ({
+      name: `${command} --json (a hooks path holding a character outside ASCII)`,
+      mode: 'real',
+      setup: preflightFixture('node-declared', hooksPathAt('gitöhooks')),
+      args: [command, '--json'],
+      env: { PATH: STUBS_RESOLVABLE },
+   })),
 ];
 
 // --- control characters, and names a shell would read, in `leji start` and `leji doctor`
@@ -3975,6 +4658,7 @@ function horizonFileSystem(): HorizonFileSystem {
  * output is the same for any current date from 2026-03-01 to late 2998. */
 function horizonLayer(dir: string): void {
    seedLayer(dir);
+   const domain = seededFolder(dir, 'domain');
    const can = horizonFileSystem();
    const write = (rel: string, text: string): void => {
       fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
@@ -4005,41 +4689,38 @@ function horizonLayer(dir: string): void {
       ['final-newline', '"2020-01-01\\n"'],
       ['non-ascii-year', '"\u{662}\u{660}\u{662}\u{660}-01-01"'],
    ];
-   for (const [name, value] of values) write(`docs/domain/${name}.md`, doc(name, value));
-   write(
-      'docs/domain/year-record.md',
-      `---\nkind: record\ndate: 2026-07-01\n${horizon('"2020"')}---\n\n# Year record\n`,
-   );
+   for (const [name, value] of values) write(`${domain}${name}.md`, doc(name, value));
+   write(`${domain}year-record.md`, `---\nkind: record\ndate: 2026-07-01\n${horizon('"2020"')}---\n\n# Year record\n`);
    write('docs/agents/year-profile.md', profile('year-profile'));
    // The profiles directory declared with an inner `./`, and a category entry over a
    // directory below it; the other profiles there stay outside the categories.
    write('docs/agents/cat/p-x.md', profile('p-x'));
    const agents: Record<string, string> = {
-      'r-dot': 'docs/domain/./p-dot.md',
-      'r-slash': 'docs/domain//p-slash.md',
+      'r-dot': `${domain}./p-dot.md`,
+      'r-slash': `${domain}/p-slash.md`,
       'r-fe': 'docs/extra/p-fe.md',
       'r-lead': 'docs/extra/p-lead.md',
    };
    const entries = ['docs/agents/cat/', 'docs/extra/./p-fe.md', './docs/extra/p-lead.md', 'docs/agents//p-in.md'];
-   write('docs/domain/p-dot.md', profile('p-dot'));
-   write('docs/domain/p-slash.md', profile('p-slash'));
+   write(`${domain}p-dot.md`, profile('p-dot'));
+   write(`${domain}p-slash.md`, profile('p-slash'));
    write('docs/extra/p-fe.md', profile('p-fe'));
    write('docs/extra/p-lead.md', profile('p-lead'));
    write('docs/agents/p-in.md', profile('p-in'));
    if (can.caseFolds) {
-      agents['r-case'] = 'docs/domain/P-Case.md';
-      write('docs/domain/p-case.md', profile('p-case'));
+      agents['r-case'] = `${domain}P-Case.md`;
+      write(`${domain}p-case.md`, profile('p-case'));
       entries.push('docs/Agents/p-in-case.md');
       write('docs/agents/p-in-case.md', profile('p-in-case'));
    }
    if (can.nfdOpensNfc) {
-      agents['r-nfd'] = `docs/domain/${HORIZON_NFD}`;
-      write(`docs/domain/${HORIZON_NFC}`, profile('p-cafe'));
+      agents['r-nfd'] = `${domain}${HORIZON_NFD}`;
+      write(`${domain}${HORIZON_NFC}`, profile('p-cafe'));
    }
    if (can.symlinks) {
       agents['r-link'] = 'docs/shelf/p-link.md';
-      write('docs/domain/p-linked.md', profile('p-linked'));
-      link('../domain/p-linked.md', 'docs/shelf/p-link.md');
+      write(`${domain}p-linked.md`, profile('p-linked'));
+      link(path.posix.relative('docs/shelf', `${domain}p-linked.md`), 'docs/shelf/p-link.md');
       agents['r-rtarget'] = 'docs/shelf/p-rtarget.md';
       write('docs/shelf/p-rtarget.md', profile('p-rtarget'));
       link('../shelf/p-rtarget.md', 'docs/links/p-rlink.md');
@@ -4052,7 +4733,7 @@ function horizonLayer(dir: string): void {
    if (can.hardLinks) {
       agents['r-hard'] = 'docs/shelf/p-hard-src.md';
       write('docs/shelf/p-hard-src.md', profile('p-hard'));
-      fs.linkSync(path.join(dir, 'docs/shelf/p-hard-src.md'), path.join(dir, 'docs/domain/p-hard.md'));
+      fs.linkSync(path.join(dir, 'docs/shelf/p-hard-src.md'), path.join(dir, `${domain}p-hard.md`));
    }
    const mp = path.join(dir, 'leji.json');
    const m = JSON.parse(fs.readFileSync(mp, 'utf8')) as {
@@ -4068,9 +4749,90 @@ function horizonLayer(dir: string): void {
    fs.writeFileSync(ip, `${fs.readFileSync(ip, 'utf8')}\n\`\`\`leji-index\n${block}\n\`\`\`\n`);
 }
 
+/** The two routes by which a {@link horizonLayer} reaches its files, each path as it is
+ * declared: what its domain category selects, and what its `agents` map binds. A file on
+ * both is reported once, under the bound path. */
+function horizonRoutes(): { selected: string[]; bound: string[] } {
+   const can = horizonFileSystem();
+   return {
+      selected: [
+         './docs/extra/p-lead.md',
+         'docs/agents//p-in.md',
+         'docs/agents/cat/p-x.md',
+         'docs/extra/./p-fe.md',
+         'docs/product/date-time.md',
+         'docs/product/empty.md',
+         'docs/product/february-30.md',
+         'docs/product/final-newline.md',
+         'docs/product/future.md',
+         'docs/product/glossary.md',
+         'docs/product/month-13.md',
+         'docs/product/no-value.md',
+         'docs/product/non-ascii-year.md',
+         'docs/product/number.md',
+         'docs/product/p-dot.md',
+         'docs/product/p-slash.md',
+         'docs/product/past.md',
+         'docs/product/text.md',
+         'docs/product/unpadded.md',
+         'docs/product/year-month-ahead.md',
+         'docs/product/year-month.md',
+         'docs/product/year-record.md',
+         'docs/product/year.md',
+         ...(can.caseFolds ? ['docs/Agents/p-in-case.md', 'docs/product/p-case.md'] : []),
+         ...(can.nfdOpensNfc ? [`docs/product/${HORIZON_NFC}`] : []),
+         ...(can.symlinks ? ['docs/links/n-link.md', 'docs/links/p-rlink.md', 'docs/product/p-linked.md'] : []),
+         ...(can.hardLinks ? ['docs/product/p-hard.md'] : []),
+      ],
+      bound: [
+         'docs/product/./p-dot.md',
+         'docs/product//p-slash.md',
+         'docs/extra/p-fe.md',
+         'docs/extra/p-lead.md',
+         ...(can.caseFolds ? ['docs/product/P-Case.md'] : []),
+         ...(can.nfdOpensNfc ? [`docs/product/${HORIZON_NFD}`] : []),
+         ...(can.symlinks ? ['docs/shelf/p-link.md', 'docs/shelf/p-rtarget.md'] : []),
+         ...(can.hardLinks ? ['docs/shelf/p-hard-src.md'] : []),
+      ],
+   };
+}
+/** `freshness --json` over a {@link horizonLayer}: of the values its documents hold, three
+ * are horizons, and two of those have passed. */
+const HORIZON_FRESHNESS =
+   JSON.stringify(
+      {
+         command: 'freshness',
+         ok: true,
+         findings: [
+            ['docs/product/february-30.md', '2026-02-30'],
+            ['docs/product/past.md', '2020-01-01'],
+         ].map(([at, day]) => ({
+            rule: 'freshness-expired',
+            severity: 'warning',
+            path: at,
+            message: `review horizon ${day} has passed`,
+         })),
+         summary: { errors: 0, warnings: 2 },
+         declared: 3,
+         expired: [
+            { path: 'docs/product/past.md', reviewAfter: '2020-01-01' },
+            { path: 'docs/product/february-30.md', reviewAfter: '2026-02-30' },
+         ],
+         upcoming: [],
+      },
+      null,
+      2,
+   ) + '\n';
+
 const SCENARIOS: Scenario[] = [
    // --- init / adopt (neutralized) ---
-   { name: 'init core', setup: () => {}, args: ['init', '--yes', '--name', 'demo-context'] },
+   {
+      name: 'init core',
+      setup: () => {},
+      args: ['init', '--yes', '--name', 'demo-context'],
+      expectTree: WRITTEN_BY_DEFAULT.team,
+      expectEntries: { 'docs/context/guardrails.md': GUARDRAILS_PAGE },
+   },
    { name: 'init indexed', setup: () => {}, args: ['init', '--yes', '--level', 'indexed', '--name', 'demo-context'] },
    { name: 'init --agent', setup: () => {}, args: ['init', '--yes', '--name', 'demo', '--agent', 'claude-code'] },
    {
@@ -4092,6 +4854,80 @@ const SCENARIOS: Scenario[] = [
       name: 'agent is idempotent (re-run same args)',
       setup: seedWithAgent,
       args: ['agent', '--host', 'codex', '--name', 'reviewer'],
+   },
+   // The layouts of `agents` a line-by-line edit gets wrong, and the repeat that is refused.
+   { name: 'agent (agents is {})', setup: layerWithAgents('  "agents": {},'), args: ['agent', '--name', 'reviewer'] },
+   { name: 'agent (agents is { })', setup: layerWithAgents('  "agents": { },'), args: ['agent', '--name', 'reviewer'] },
+   {
+      name: 'agent (agents holds one entry on one line)',
+      setup: layerWithAgents('  "agents": { "core": "docs/agents/core.md" },'),
+      args: ['agent', '--name', 'reviewer'],
+   },
+   {
+      name: 'agent (a repeated agents is refused and nothing is written)',
+      setup: layerWithAgents('  "agents": {},\n  "agents": { "core": "docs/agents/core.md" },'),
+      args: ['agent', '--name', 'reviewer'],
+   },
+   // A name bound to another file: that file is the profile, and nothing is written.
+   {
+      name: 'agent (the name is bound to another file that stands)',
+      setup: reviewerBoundTo('docs/agents/custom-reviewer.md', true),
+      args: ['agent', '--name', 'reviewer'],
+   },
+   {
+      name: 'agent --json (the name is bound to another file that stands)',
+      setup: reviewerBoundTo('docs/agents/custom-reviewer.md', true),
+      args: ['agent', '--name', 'reviewer', '--json'],
+   },
+   {
+      name: 'agent (the name is bound to another file that is missing)',
+      setup: reviewerBoundTo('docs/agents/custom-reviewer.md', false),
+      args: ['agent', '--name', 'reviewer'],
+   },
+   {
+      name: 'agent --json (the name is bound to another file that is missing)',
+      setup: reviewerBoundTo('docs/agents/custom-reviewer.md', false),
+      args: ['agent', '--name', 'reviewer', '--json'],
+   },
+   {
+      name: 'agent (the name is bound to a missing path the message escapes)',
+      setup: reviewerBoundTo('docs/agents/\u001b "\u00e9".md', false),
+      args: ['agent', '--name', 'reviewer'],
+   },
+   {
+      name: 'agent (the name is bound to a path with a null character in it)',
+      setup: reviewerBoundTo('docs/agents/custom\u0000-reviewer.md', false),
+      args: ['agent', '--name', 'reviewer'],
+   },
+   // The default path in another spelling: its missing profile is written.
+   {
+      name: 'agent (the name is bound to the default path spelled with a dot and repeated slashes)',
+      setup: reviewerBoundTo('docs//agents/./reviewer.md', false),
+      args: ['agent', '--name', 'reviewer'],
+   },
+   {
+      name: 'agent (the name is bound to the default path through a linked folder)',
+      setup: (d) => {
+         reviewerBoundTo('docs/profiles/reviewer.md', false)(d);
+         fs.symlinkSync('agents', path.join(d, 'docs', 'profiles'));
+      },
+      args: ['agent', '--name', 'reviewer'],
+   },
+   // A manifest that is not valid UTF-8 is refused before it is loaded.
+   {
+      name: 'agent (leji.json holds a byte that is not UTF-8 inside a string)',
+      setup: manifestWithBytes('"demo-context"', '"demo\xff"'),
+      args: ['agent', '--name', 'reviewer'],
+   },
+   {
+      name: 'agent --json (leji.json holds a byte that is not UTF-8 inside a string)',
+      setup: manifestWithBytes('"demo-context"', '"demo\xff"'),
+      args: ['agent', '--name', 'reviewer', '--json'],
+   },
+   {
+      name: 'agent (leji.json holds a byte that is not UTF-8 outside a string)',
+      setup: manifestWithBytes('  "owners"', '\xff "owners"'),
+      args: ['agent', '--name', 'reviewer'],
    },
    { name: 'agent with no manifest', setup: () => {}, args: ['agent', '--host', 'codex', '--name', 'reviewer'] },
    { name: 'agent without --host (resident, no vendor file)', setup: seedLayer, args: ['agent', '--name', 'porter'] },
@@ -4344,6 +5180,26 @@ const SCENARIOS: Scenario[] = [
       name: 'adopt --wire-adapters against a layer adopted before the entrypoint existed (governance mapped, the entrypoint listed)',
       setup: adoptedBeforeEntrypointExisted,
       args: ['adopt', '--yes', '--wire-adapters'],
+      expectTree: [
+         '.gitignore',
+         '.leji/.gitignore',
+         '.leji/work/onboarding-brief.md',
+         'AGENTS.md',
+         'CLAUDE.md',
+         'docs/agents/core.md',
+         'docs/boot-profile.md',
+         'docs/context-index.json',
+         'docs/context/decisions.md',
+         'docs/context/domain.md',
+         'docs/context/governance.md',
+         'docs/context/system.md',
+         'docs/decisions/0001-adopt-leji.md',
+         'docs/domain/glossary.md',
+         'docs/governance/imported-claude.md',
+         'docs/system/invariants.md',
+         'leji.json',
+      ],
+      expectEntries: { 'docs/context/governance.md': RELEASED_GOVERNANCE_PAGE },
    },
    {
       name: 'adopt --dry-run',
@@ -4375,10 +5231,7 @@ const SCENARIOS: Scenario[] = [
       },
       args: ['adopt', '--yes'],
    },
-   // `init` does not rename: it points at the declared index path, so an existing
-   // file there is regenerated. The plan must say `overwrite`, because the default
-   // classification (`skip-exists`) would promise a file is left alone that the
-   // index write then replaces.
+   // `init` does the same: an index that stands is the team's until leji.json declares it.
    {
       name: 'init --dry-run over an existing index',
       setup: (d) => {
@@ -4386,6 +5239,8 @@ const SCENARIOS: Scenario[] = [
          fs.writeFileSync(path.join(d, 'docs', 'context-index.json'), '{}\n');
       },
       args: ['init', '--yes', '--name', 'demo-context', '--dry-run'],
+      expectTree: ['docs/context-index.json'],
+      expectOut: planCreates('docs/leji-context-index.json'),
    },
    // `leji index` on a tree that cannot be indexed. The generator declines to write,
    // so no SDK may claim the file as written or seed a changelog off it. TypeScript
@@ -4408,10 +5263,12 @@ const SCENARIOS: Scenario[] = [
    // pinned in one SDK only and the other two can regress while parity stays green.
    {
       name: 'adopt a tree that cannot be indexed',
+      // An entrypoint to import maps docs/governance/ whole, what it already holds included.
       setup: (d) => {
-         fs.mkdirSync(path.join(d, 'docs', 'domain'), { recursive: true });
+         fs.writeFileSync(path.join(d, 'CLAUDE.md'), 'Ask before a deploy.\n');
+         fs.mkdirSync(path.join(d, 'docs', 'governance'), { recursive: true });
          fs.writeFileSync(
-            path.join(d, 'docs', 'domain', 'glossary.md'),
+            path.join(d, 'docs', 'governance', 'glossary.md'),
             '---\nid: Not_Valid_ID\n---\n\n# Glossary\n\nTenant: an account.\n',
          );
       },
@@ -4436,7 +5293,32 @@ const SCENARIOS: Scenario[] = [
    ...CI_HOOK_SCENARIOS,
    { name: 'start with no manifest', setup: () => {}, args: ['start'] },
    // --- working mode (solo / team) ---
-   { name: 'init --mode solo', setup: () => {}, args: ['init', '--yes', '--mode', 'solo', '--name', 'demo-context'] },
+   {
+      name: 'init --mode solo',
+      setup: () => {},
+      args: ['init', '--yes', '--mode', 'solo', '--name', 'demo-context'],
+      expectTree: WRITTEN_BY_DEFAULT.solo,
+   },
+   ...MODES.map((mode): Scenario => ({
+      name: `adopt --yes --mode ${mode} (nothing stands, and nothing is imported)`,
+      setup: () => {},
+      args: ['adopt', '--yes', '--mode', mode],
+      expectTree: WRITTEN_BY_DEFAULT[mode],
+   })),
+   {
+      name: 'adopt --yes --mode solo (an AGENTS.md is imported)',
+      setup: standing({ 'AGENTS.md': 'Ask before a deploy.\n' }),
+      args: ['adopt', '--yes', '--mode', 'solo'],
+      expectTree: WRITTEN_BY_DEFAULT.soloImport,
+      expectEntries: { 'AGENTS.md': 'Ask before a deploy.\n' },
+   },
+   {
+      name: 'init with piped answers (an empty line for every question gives the files of --yes)',
+      setup: () => {},
+      args: ['init'],
+      stdin: '\n'.repeat(10),
+      expectTree: WRITTEN_BY_DEFAULT.team,
+   },
    {
       name: 'init --mode team (explicit)',
       setup: () => {},
@@ -4476,12 +5358,797 @@ const SCENARIOS: Scenario[] = [
       args: ['adopt', '--yes', '--mode', 'solo', '--dry-run'],
    },
    {
-      name: 'adopt --mode solo (existing identity.md skipped)',
-      setup: (d) => {
-         fs.mkdirSync(path.join(d, 'docs', 'domain'), { recursive: true });
-         fs.writeFileSync(path.join(d, 'docs', 'domain', 'identity.md'), '# Mine already\n');
-      },
+      name: 'adopt --mode solo (an existing business folder is left alone)',
+      setup: standing({ 'docs/business/identity.md': '# Mine already\n' }),
       args: ['adopt', '--yes', '--mode', 'solo'],
+      expectTree: [
+         ...WRITTEN_BY_DEFAULT.solo.map((rel) => rel.replace('docs/business/', 'docs/leji-business/')),
+         'docs/business/identity.md',
+      ],
+      expectOut: [passedOverTopic('business')],
+   },
+   // --- folders and files that stand at the scaffold's names ---
+   ...(['init', 'adopt'] as const).flatMap((command): Scenario[] => [
+      ...MODES.map((mode): Scenario => ({
+         name: `${command} --yes --mode ${mode} (existing content is left alone and the next names are used)`,
+         setup: standing(EXISTING_CONTENT),
+         args: [command, '--yes', '--mode', mode],
+         expectTree: [...Object.keys(EXISTING_CONTENT), ...WRITTEN_BESIDE_EXISTING[mode]],
+         expectEntries: EXISTING_CONTENT,
+         expectOut: EXISTING_CONTENT_LINES[mode],
+      })),
+      {
+         name: `${command} --dry-run (existing content: the plan and the lines name the next names)`,
+         setup: standing(EXISTING_CONTENT),
+         args: [command, '--yes', '--dry-run'],
+         expectTree: Object.keys(EXISTING_CONTENT),
+         expectOut: [
+            ...planCreates(...WRITTEN_BESIDE_EXISTING.team.filter((rel) => rel.startsWith('docs/leji-'))),
+            ...EXISTING_CONTENT_LINES.team,
+         ],
+      },
+      {
+         name: `${command} --dry-run --json (existing content: the document carries no line)`,
+         setup: standing(EXISTING_CONTENT),
+         args: [command, '--yes', '--dry-run', '--json'],
+         expectTree: Object.keys(EXISTING_CONTENT),
+      },
+      {
+         name: `${command} --yes (a folder in another letter case is left alone)`,
+         setup: standing({ 'docs/Engineering/invariants.md': '# Our invariants\n' }),
+         args: [command, '--yes'],
+         expectTree: [
+            ...WRITTEN_BY_DEFAULT.team.map((rel) => rel.replace('docs/engineering/', 'docs/leji-engineering/')),
+            'docs/Engineering/invariants.md',
+         ],
+         expectOut: [passedOverLine('docs/Engineering/', 'docs/leji-engineering/', 'docs/context/engineering.md')],
+      },
+   ]),
+   {
+      name: 'init --yes (a boot profile that stands is kept, and the last line names what it may point to)',
+      setup: standing({
+         'docs/boot-profile.md': '# Ours\n\n## Identity\n\nAcme sends invoices.\n',
+         'docs/decisions/0001-use-postgres.md': '# Use Postgres\n',
+      }),
+      args: ['init', '--yes', '--name', 'demo-context'],
+      expectTree: [
+         ...WRITTEN_BY_DEFAULT.team.map((rel) => rel.replace('docs/decisions/', 'docs/leji-decisions/')),
+         'docs/decisions/0001-use-postgres.md',
+      ],
+      expectOut: [
+         passedOverTopic('decisions'),
+         'docs/boot-profile.md already exists and is kept as the boot profile. It may point to files outside the layer: docs/decisions/.',
+      ],
+   },
+   ...(
+      [
+         ['a governance folder is left outside, and the last line names it', GOVERNANCE_NOTES],
+         ['the AGENTS.md that points to it is kept too', { 'AGENTS.md': FULL_REDIRECT }],
+      ] as [string, Record<string, string>][]
+   ).map(([what, beside]): Scenario => {
+      const files = { 'docs/boot-profile.md': '# Ours\n\n## Identity\n\nAcme sends invoices.\n', ...beside };
+      const left = beside === GOVERNANCE_NOTES;
+      return {
+         name: `init --yes (a boot profile that stands is kept: ${what})`,
+         setup: standing(files),
+         args: ['init', '--yes', '--name', 'demo-context'],
+         expectTree: left
+            ? [...withoutGuardrails(WRITTEN_BY_DEFAULT.team), ...Object.keys(beside)]
+            : WRITTEN_BY_DEFAULT.team,
+         expectEntries: files,
+         expectOut: left
+            ? [
+                 governanceLeft('docs/governance/'),
+                 'docs/boot-profile.md already exists and is kept as the boot profile. It may point to files outside the layer: docs/governance/.',
+              ]
+            : [],
+      };
+   }),
+   {
+      name: 'init --yes (two engineering folders that stand: the third name is numbered)',
+      setup: standing({ 'docs/engineering/a.md': '# A\n', 'docs/leji-engineering/b.md': '# B\n' }),
+      args: ['init', '--yes', '--name', 'demo-context'],
+      expectTree: [
+         ...WRITTEN_BY_DEFAULT.team.map((rel) => rel.replace('docs/engineering/', 'docs/engineering-2/')),
+         'docs/engineering/a.md',
+         'docs/leji-engineering/b.md',
+      ],
+      expectOut: ['docs/engineering/', 'docs/leji-engineering/'].map((dir) =>
+         passedOverLine(dir, 'docs/engineering-2/', 'docs/context/engineering.md'),
+      ),
+   },
+   {
+      name: 'init --mode solo (business and work folders that stand: the starters go in the next names)',
+      setup: standing({ 'docs/business/identity.md': '# Us\n', 'docs/work/notes.md': '# Notes\n' }),
+      args: ['init', '--yes', '--mode', 'solo', '--name', 'demo-context'],
+      expectTree: [
+         ...WRITTEN_BY_DEFAULT.solo.map((rel) => rel.replace(/^docs\/(business|work)\//, 'docs/leji-$1/')),
+         'docs/business/identity.md',
+         'docs/work/notes.md',
+      ],
+      expectOut: ['business', 'work'].map((topic) => passedOverTopic(topic)),
+   },
+   {
+      name: 'init with piped answers (no system category: the boot profile names no invariants file)',
+      setup: () => {},
+      args: ['init'],
+      stdin: answering('y', 'n', 'n', 'n', 'n'),
+      expectTree: [
+         '.gitignore',
+         '.leji/.gitignore',
+         '.leji/work/onboarding-brief.md',
+         'AGENTS.md',
+         'docs/agents/core.md',
+         'docs/boot-profile.md',
+         'docs/context-index.json',
+         'docs/context/decisions.md',
+         'docs/context/product.md',
+         'docs/decisions/0001-adopt-leji.md',
+         'docs/product/glossary.md',
+         'leji.json',
+      ],
+   },
+   // The description names a folder the run also passes over, and holds the characters a
+   // replacement text can read as a pattern. It is written as typed.
+   {
+      name: 'init with piped answers (a description that names a standing folder is written as typed)',
+      setup: standing({ 'docs/decisions/0001-use-postgres.md': '# Use Postgres\n' }),
+      args: ['init'],
+      stdin:
+         [
+            'demo-context',
+            'Our ADRs live in `docs/decisions/`, and $& costs $$5.',
+            'docs',
+            'Demo Owner',
+            'owner@example.invalid',
+            'y',
+            'y',
+            'n',
+            'n',
+            'n',
+         ].join('\n') + '\n',
+      expectTree: [
+         ...WRITTEN_WITHOUT_WORK_AND_GUARDRAILS.map((rel) => rel.replace('docs/decisions/', 'docs/leji-decisions/')),
+         'docs/decisions/0001-use-postgres.md',
+      ],
+      expectOut: [passedOverTopic('decisions')],
+   },
+   // --- what stands where Guardrails keeps its documents ---
+   // A plain folder is selected only where the person said yes, Enter included, or where an
+   // entrypoint is imported into it; else it is left outside, with one line.
+   ...(
+      [
+         { how: 'init --yes', args: ['init', '--yes'] },
+         { how: 'adopt --yes, nothing to import', args: ['adopt', '--yes'] },
+         { how: 'init, a typed yes', args: ['init'], stdin: answering('y', 'y', 'y', 'yes', 'n'), selected: true },
+         { how: 'init, an empty line for every question', args: ['init'], stdin: '\n'.repeat(10), selected: true },
+         { how: 'adopt --yes, an AGENTS.md is imported', args: ['adopt', '--yes'], imports: true, selected: true },
+      ] as { how: string; args: string[]; stdin?: string; imports?: boolean; selected?: boolean }[]
+   ).flatMap(({ how, args, stdin, imports = false, selected = false }): Scenario[] => {
+      const files = { ...GOVERNANCE_NOTES, ...(imports ? { 'AGENTS.md': 'Ask before a deploy.\n' } : {}) };
+      const written = imports ? WRITTEN_BY_DEFAULT.teamImport : WRITTEN_BY_DEFAULT.team;
+      const line = selected ? GOVERNANCE_SELECTED : governanceLeft('docs/governance/');
+      const run = { setup: standing(files), stdin, expectEntries: files };
+      return [
+         {
+            ...run,
+            name: `a standing docs/governance/ is ${selected ? 'selected' : 'left outside'} (${how})`,
+            args,
+            expectTree: [...(selected ? written : withoutGuardrails(written)), ...Object.keys(GOVERNANCE_NOTES)],
+            expectOut: [line],
+            expectIndexed: {
+               governance: selected
+                  ? [
+                       ...Object.keys(GOVERNANCE_NOTES),
+                       ...(imports ? ['docs/governance/imported-agents.md'] : []),
+                       'docs/governance/operating-rules.md',
+                    ]
+                  : [],
+            },
+         },
+         {
+            ...run,
+            name: `a standing docs/governance/ is ${selected ? 'selected' : 'left outside'} (${how}, --dry-run)`,
+            args: [...args, '--dry-run'],
+            expectTree: Object.keys(files),
+            expectOut: [
+               line,
+               ...planCreates('docs/context/work.md', ...(selected ? ['docs/context/guardrails.md'] : [])),
+            ],
+         },
+      ];
+   }),
+   {
+      name: 'init --yes (a governance folder in another letter case is left outside)',
+      setup: standing({ 'docs/Governance/notes.md': '# Notes\n' }),
+      args: ['init', '--yes', '--name', 'demo-context'],
+      expectTree: [...withoutGuardrails(WRITTEN_BY_DEFAULT.team), 'docs/Governance/notes.md'],
+      expectEntries: { 'docs/Governance/notes.md': '# Notes\n' },
+      expectOut: [governanceLeft('docs/Governance/')],
+      expectIndexed: { governance: [] },
+   },
+   // An import goes into a plain folder of exactly that name or a new one. Over anything
+   // else the command ends before its first write.
+   ...(
+      [
+         ['a governance folder in another letter case', 'docs/Governance', { 'docs/Governance/notes.md': '# Notes\n' }],
+         ['docs/governance links to another folder', 'docs/governance', { 'docs/work/notes.md': '# Notes\n' }],
+      ] as [string, string, Record<string, string>][]
+   ).map(([what, stands, notes]): Scenario => {
+      const files = { ...notes, 'AGENTS.md': 'Ask before a deploy.\n' };
+      const links: Record<string, string> = stands === 'docs/governance' ? { [stands]: 'work' } : {};
+      return {
+         name: `adopt --yes (${what}: an import is refused, and nothing is written)`,
+         setup: linkedEntrypoint(files, links),
+         args: ['adopt', '--yes'],
+         expectTree: [...Object.keys(files), ...Object.keys(links)],
+         expectEntries: {
+            ...files,
+            ...Object.fromEntries(Object.entries(links).map(([rel, target]) => [rel, `symlink -> ${target}`])),
+         },
+         expectRun: {
+            exit: 2,
+            stdout: '',
+            stderr: `leji: ${stands} already exists, and leji adopt puts imported entrypoints in docs/governance/. Rename or move it, then run the command again. Nothing was written.\n`,
+         },
+      };
+   }),
+   // --- a page that cannot be written ---
+   // What stands at a planned page's own name can mean that no write makes the page: the dry
+   // run and the run both end there, before the first write.
+   ...(
+      [
+         ['a broken link', { [RULES_PAGE]: 'gone.md' }, {}],
+         ['a link outside', { [RULES_PAGE]: ESCAPE_TARGET }, {}],
+         ['a folder', {}, { [`${RULES_PAGE}/notes.md`]: '# Notes\n' }],
+      ] as [string, Record<string, string>, Record<string, string>][]
+   ).flatMap(([what, links, held]): Scenario[] =>
+      (['init', 'adopt'] as const).flatMap((command) => {
+         const imports = command === 'adopt' ? { 'AGENTS.md': 'Ask before a deploy.\n' } : {};
+         const files = { ...GOVERNANCE_NOTES, ...imports, ...held };
+         return refusedAtPage(`${what} at the operating rules`, RULES_PAGE, files, links, {
+            args: command === 'init' ? ['init'] : ['adopt', '--yes'],
+            stdin: command === 'init' ? '\n'.repeat(10) : undefined,
+         });
+      }),
+   ),
+   ...(
+      [
+         ['a broken link at AGENTS.md', 'AGENTS.md', { 'AGENTS.md': 'nothing-here.md' }],
+         ['a broken link at the boot profile', BOOT_PAGE, { [BOOT_PAGE]: 'gone.md' }],
+         [
+            'broken links at AGENTS.md and leji.json, to one missing file',
+            'AGENTS.md',
+            { 'AGENTS.md': 'missing.md', 'leji.json': 'missing.md' },
+         ],
+         [
+            'broken links at AGENTS.md and .gitignore, to one missing file',
+            'AGENTS.md',
+            { 'AGENTS.md': 'missing.md', '.gitignore': 'missing.md' },
+         ],
+         ['a link to itself', BOOT_PAGE, { [BOOT_PAGE]: 'boot-profile.md' }],
+         ['a link to a child of a file', BOOT_PAGE, { [BOOT_PAGE]: '../README.md/child.md' }],
+         ['a link to the index, not yet written', BOOT_PAGE, { [BOOT_PAGE]: 'context-index.json' }],
+         ['a link to a child of leji.json', 'AGENTS.md', { 'AGENTS.md': 'leji.json/child.md' }],
+      ] as [string, string, Record<string, string>][]
+   ).flatMap(([what, rel, links]) =>
+      refusedAtPage(what, rel, { 'README.md': '# Ours\n' }, links, { args: ['init', '--yes'] }),
+   ),
+   // The context root is a link to a file the run writes first, or into leji's private folder.
+   ...(['init', 'adopt'] as const).flatMap((command) =>
+      ['leji.json', '.gitignore', '.leji/mounts'].flatMap((target) =>
+         [false, true].flatMap((linked) =>
+            refusedAtPage(
+               `docs is a link to ${target}${linked ? ', and AGENTS.md to the boot profile there' : ''}`,
+               BOOT_PAGE,
+               { 'README.md': '# Ours\n', ...(target === '.leji/mounts' ? { '.leji/mounts/a.md': 'A\n' } : {}) },
+               { docs: target, ...(linked ? { 'AGENTS.md': BOOT_PAGE } : {}) },
+               { args: [command, '--yes'] },
+            ),
+         ),
+      ),
+   ),
+   // A link that gives the page, now or once the run has written the file it leads to, is
+   // left as it is.
+   ...(
+      [
+         ['AGENTS.md links to the boot profile', { 'AGENTS.md': BOOT_PAGE }, false],
+         ['the operating rules link to the boot profile', { [RULES_PAGE]: '../boot-profile.md' }, true],
+         ['the operating rules link to leji.json', { [RULES_PAGE]: '../../leji.json' }, true],
+         ['the operating rules link to a file of the repository', { [RULES_PAGE]: '../../README.md' }, true],
+      ] as [string, Record<string, string>, boolean][]
+   ).flatMap(([what, links, asks]) => {
+      const files = { 'README.md': '# Ours\n' };
+      const run = {
+         setup: linkedPages(files, links),
+         stdin: asks ? '\n'.repeat(10) : undefined,
+         expectEntries: entriesOf(files, links),
+      };
+      const args = asks ? ['init'] : ['init', '--yes'];
+      return [
+         {
+            ...run,
+            name: `${args.join(' ')} --dry-run (${what})`,
+            args: [...args, '--dry-run'],
+            expectTree: [...Object.keys(files), ...Object.keys(links)],
+            expectRun: { exit: 0, stderr: '' },
+         },
+         {
+            ...run,
+            name: `${args.join(' ')} (${what})`,
+            args,
+            expectTree: [...WRITTEN_BY_DEFAULT.team, ...Object.keys(files)],
+            expectRun: { exit: 0, stderr: '' },
+         },
+      ];
+   }),
+   // What the write makes of these two depends on the disk, so the dry run alone is compared:
+   // it refuses neither.
+   ...(
+      [
+         ['in another letter case', 'docs', 'docs/BOOT-PROFILE.md'],
+         ['in another letter case outside ASCII', '\u00c9quipe', '\u00e9quipe/boot-profile.md'],
+      ] as const
+   ).map(([what, root, target]): Scenario => ({
+      name: `init --dry-run with piped answers (AGENTS.md links to the boot profile ${what})`,
+      setup: linkedPages({}, { 'AGENTS.md': target }),
+      args: ['init', '--dry-run'],
+      stdin: ['demo-context', '', root, ...Array<string>(7).fill('')].join('\n') + '\n',
+      expectTree: ['AGENTS.md'],
+      expectEntries: { 'AGENTS.md': `symlink -> ${target}` },
+      expectRun: { exit: 0, stderr: '' },
+   })),
+   // A repository folder that is not there yet holds no page to refuse.
+   ...(['init', 'adopt'] as const).flatMap((command): Scenario[] => {
+      const args = [command, '--yes', '--dir', 'new'];
+      return [
+         {
+            name: `${command} --yes --dry-run (the repository folder does not exist yet)`,
+            setup: () => {},
+            args: [...args, '--dry-run'],
+            expectTree: [],
+            expectRun: { exit: 0, stderr: '' },
+         },
+         {
+            name: `${command} --yes (the repository folder does not exist yet)`,
+            setup: () => {},
+            args,
+            expectTree: WRITTEN_BY_DEFAULT.team.map((rel) => `new/${rel}`),
+            expectRun: { exit: 0, stderr: '' },
+         },
+      ];
+   }),
+   // A byte order mark at the start of an entrypoint is white space, so it is no content of
+   // its own and the archive does not hold it.
+   {
+      name: 'adopt --yes (a byte order mark before the redirect: nothing is imported, and docs/governance/ is left outside)',
+      setup: standing({ ...GOVERNANCE_NOTES, 'AGENTS.md': '\u{FEFF}' + FULL_REDIRECT }),
+      args: ['adopt', '--yes'],
+      expectTree: [...withoutGuardrails(WRITTEN_BY_DEFAULT.team), ...Object.keys(GOVERNANCE_NOTES)],
+      expectEntries: { ...GOVERNANCE_NOTES, 'AGENTS.md': '\u{FEFF}' + FULL_REDIRECT },
+      expectOut: [governanceLeft('docs/governance/')],
+      expectIndexed: { governance: [] },
+   },
+   {
+      name: 'adopt --yes (a byte order mark before content: the archive starts at the content)',
+      setup: standing({ 'AGENTS.md': '\u{FEFF}# Rules\n\nAsk before a deploy.\n' }),
+      args: ['adopt', '--yes'],
+      expectTree: WRITTEN_BY_DEFAULT.teamImport,
+      expectEntries: {
+         'AGENTS.md': '\u{FEFF}# Rules\n\nAsk before a deploy.\n',
+         'docs/governance/imported-agents.md': agentsArchive('# Rules\n\nAsk before a deploy.'),
+      },
+   },
+   // An archive the released Python or Go CLI wrote is still that entrypoint's archive, so no
+   // other is written beside it.
+   ...(['python', 'go'] as const).map((writer): Scenario => ({
+      name: `adopt --wire-adapters (an archive that the released ${writer === 'go' ? 'Go' : 'Python'} CLI wrote is used)`,
+      setup: (d) => {
+         fs.writeFileSync(path.join(d, 'AGENTS.md'), RELEASED_ARCHIVE.entrypoint);
+         nodeRun(['adopt', '--yes'], d);
+         const archive = path.join(d, 'docs', 'governance', 'imported-agents.md');
+         if (!fs.existsSync(archive)) throw new Error('setup: adopt wrote no archive');
+         fs.writeFileSync(archive, RELEASED_ARCHIVE[writer]);
+      },
+      args: ['adopt', '--yes', '--wire-adapters'],
+      expectTree: WRITTEN_BY_DEFAULT.teamImport,
+      expectEntries: {
+         'AGENTS.md': FULL_REDIRECT,
+         'docs/governance/imported-agents.md': RELEASED_ARCHIVE[writer],
+      },
+   })),
+   // The index is written after the archives, so an archive that leads to it is gone when the
+   // run ends, and the next free name takes the words.
+   {
+      name: 'adopt --wire-adapters (an archive that is a link to the index is not used)',
+      setup: (d) => {
+         fs.writeFileSync(path.join(d, 'AGENTS.md'), '# Rules\n');
+         nodeRun(['adopt', '--yes'], d);
+         const archive = path.join(d, 'docs', 'governance', 'imported-agents.md');
+         fs.renameSync(archive, path.join(d, 'docs', 'context-index.json'));
+         fs.symlinkSync('../context-index.json', archive);
+      },
+      args: ['adopt', '--yes', '--wire-adapters'],
+      expectTree: [...WRITTEN_BY_DEFAULT.teamImport, 'docs/governance/imported-agents-2.md'],
+      expectEntries: {
+         'AGENTS.md': FULL_REDIRECT,
+         'docs/governance/imported-agents-2.md': agentsArchive('# Rules'),
+         'docs/governance/imported-agents.md': 'symlink -> ../context-index.json',
+      },
+   },
+   // An index to come in another folder is another file, so the archive keeps its name there.
+   {
+      name: 'adopt --wire-adapters (an index to come in another folder leaves the archive its name)',
+      setup: (d) => {
+         seedLayer(d);
+         const page = seededPage(d, 'governance');
+         const file = path.join(d, 'leji.json');
+         const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+         manifest.machine = { ...manifest.machine, indexPath: INDEX_NAMED_AS_AN_ARCHIVE };
+         fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n');
+         fs.rmSync(path.join(d, 'docs', 'context-index.json'));
+         fs.mkdirSync(path.join(d, 'docs', 'other'));
+         const selected = '```leji-index\n- path: docs/governance/imported-agents.md\n```\n';
+         fs.writeFileSync(path.join(d, page), `# Guardrails\n\n${selected}`);
+         fs.writeFileSync(path.join(d, 'AGENTS.md'), '# Rules\n');
+      },
+      args: ['adopt', '--yes', '--wire-adapters'],
+      expectTree: [
+         ...WRITTEN_BY_DEFAULT.team.filter((rel) => rel !== 'docs/context-index.json'),
+         'docs/governance/imported-agents.md',
+         INDEX_NAMED_AS_AN_ARCHIVE,
+      ],
+      expectEntries: {
+         'AGENTS.md': FULL_REDIRECT,
+         'docs/governance/imported-agents.md': agentsArchive('# Rules'),
+      },
+      expectRun: { exit: 0 },
+   },
+   // The white space round an answer: a byte order mark is, and U+0085 is not.
+   ...[
+      { what: 'a byte order mark before a yes is a yes', answer: '\u{FEFF}yes', selected: true },
+      { what: 'U+0085 alone is no yes', answer: '\u0085', selected: false },
+      // A line ends at LF alone, so what follows one of these is in the same answer.
+      { what: 'a no after a lone CR is a no', answer: '\rn', selected: false },
+      { what: 'a no after U+2028 is a no', answer: '\u2028n', selected: false },
+      { what: 'a yes between U+2029 and U+2028 is a yes', answer: '\u2029yes\u2028', selected: true },
+   ].map(({ what, answer, selected }): Scenario => ({
+      name: `init with piped answers (${what}: docs/governance/ is ${selected ? 'selected' : 'not asked for'})`,
+      setup: standing(GOVERNANCE_NOTES),
+      args: ['init'],
+      stdin: answering('y', 'y', 'y', answer, 'n'),
+      expectTree: [
+         ...(selected ? WRITTEN_BY_DEFAULT.team : withoutGuardrails(WRITTEN_BY_DEFAULT.team)),
+         ...Object.keys(GOVERNANCE_NOTES),
+      ],
+      expectOut: selected ? [GOVERNANCE_SELECTED] : [],
+   })),
+   {
+      name: 'init with piped answers (a byte order mark before the context root is no part of it)',
+      setup: () => {},
+      args: ['init'],
+      stdin:
+         ['demo-context', '', '\u{FEFF}kb', 'Demo Owner', 'owner@example.invalid', '', '', '', '', ''].join('\n') +
+         '\n',
+      expectTree: WRITTEN_BY_DEFAULT.team.map((rel) => rel.replace(/^docs\//, 'kb/')),
+   },
+   {
+      name: 'init with piped answers (U+2029 before the context root is no line end)',
+      setup: () => {},
+      args: ['init'],
+      stdin:
+         ['demo-context', '', '\u2029kb', 'Demo Owner', 'owner@example.invalid', '', '', '', '', ''].join('\n') + '\n',
+      expectTree: WRITTEN_BY_DEFAULT.team.map((rel) => rel.replace(/^docs\//, 'kb/')),
+   },
+   // The brief is filled in one pass, so a context root that has a placeholder's text stays.
+   {
+      name: 'init --mode solo with piped answers (a context root named as a placeholder of the brief is written as it is)',
+      setup: () => {},
+      args: ['init', '--mode', 'solo'],
+      stdin:
+         [
+            'demo-context',
+            '',
+            '<writing-style-from-repository>',
+            'Demo Owner',
+            'owner@example.invalid',
+            '',
+            '',
+            '',
+         ].join('\n') + '\n',
+      expectTree: WRITTEN_BY_DEFAULT.solo.map((rel) => rel.replace(/^docs\//, '<writing-style-from-repository>/')),
+      expectEntries: { [BRIEF]: soloBrief('<writing-style-from-repository>') },
+   },
+   // A later import into the new layer's own folder: the Guardrails page lists it whole.
+   ...[false, true].map((imported): Scenario => {
+      const first = imported ? 'an adopt that imported an AGENTS.md' : 'init --yes';
+      return {
+         name: `adopt --wire-adapters (a CLAUDE.md added after ${first}: archived, in the index, and the Guardrails page unchanged)`,
+         setup: (d) => {
+            if (imported) fs.writeFileSync(path.join(d, 'AGENTS.md'), 'Run the tests.\n');
+            nodeRun(imported ? ['adopt', '--yes'] : ['init', '--yes', '--name', 'demo-context'], d);
+            if (!fs.existsSync(path.join(d, 'leji.json'))) throw new Error(`setup: ${first} wrote no layer`);
+            fs.writeFileSync(path.join(d, 'CLAUDE.md'), 'Ask before a deploy.\n');
+         },
+         args: ['adopt', '--yes', '--wire-adapters'],
+         expectTree: [
+            ...(imported ? WRITTEN_BY_DEFAULT.teamImport : WRITTEN_BY_DEFAULT.team),
+            'CLAUDE.md',
+            'docs/governance/imported-claude.md',
+         ],
+         expectEntries: {
+            'docs/context/guardrails.md': GUARDRAILS_PAGE,
+            'AGENTS.md': FULL_REDIRECT,
+            'CLAUDE.md': FULL_REDIRECT,
+         },
+         expectIndexed: {
+            governance: [
+               ...(imported ? ['docs/governance/imported-agents.md'] : []),
+               'docs/governance/imported-claude.md',
+               'docs/governance/operating-rules.md',
+            ],
+         },
+      };
+   }),
+   // --- a layer that 1.5.3 set up, or wired ---
+   ...(['LF', 'CRLF'] as const).flatMap((eol) =>
+      ACROSS_VERSIONS.wired.flatMap((wired): Scenario[] => {
+         const { before, ends } = acrossVersions(wired, eol);
+         const wire = ['adopt', '--yes', '--wire-adapters'];
+         if (!wired.layer.startsWith('topics/')) {
+            // The files a stopped 1.5.3 left: none of them, then its archive, then its page too
+            // where it writes one.
+            const [archive, page] = ['docs/governance/imported-claude.md', 'docs/context/governance.md'];
+            const stops = !wired.adds ? [[]] : page in wired.files ? [[], [archive], [archive, page]] : [[], [archive]];
+            return stops.map((left) => ({
+               name:
+                  `adopt --wire-adapters (${wired.layer}${wired.adds ? ` with ${wired.adds} added` : ''}, ${eol}` +
+                  `${left.length ? `, its own wire step stopped after ${left.at(-1)}` : ''}: ends as 1.5.3 ends)`,
+               setup: standing({ ...before, ...Object.fromEntries(left.map((rel) => [rel, ends[rel]])) }),
+               args: wire,
+               ...wiredAs153(ends),
+            }));
+         }
+         // Of the layers with topic pages, those that hold an entrypoint of each kind: one
+         // imported at setup, and one added after it.
+         if (!wired.layer.includes('/adopt') || !wired.adds) return [];
+         const what = `(${wired.layer}, ${eol}, wired by 1.5.3`;
+         return [
+            {
+               name: `adopt --wire-adapters ${what}: nothing is left to wire)`,
+               setup: standing(ends),
+               args: wire,
+               expectOut: ['Every vendor entrypoint already redirects to the boot profile; nothing to wire.'],
+               ...wiredAs153(ends),
+            },
+            ...[['validate'], ['index', '--check']].map((args) => ({
+               name: `${args.join(' ')} ${what})`,
+               setup: standing(ends),
+               args,
+               expectTree: Object.keys(ends),
+               expectRun: { exit: 0 },
+            })),
+         ];
+      }),
+   ),
+   // --- the context root in another letter case ---
+   ...[
+      { how: '--yes', args: ['init', '--yes', '--name', 'demo-context'], written: WRITTEN_BY_DEFAULT.team },
+      {
+         how: 'with piped answers, "docs/" among them',
+         args: ['init'],
+         stdin:
+            [
+               'demo-context',
+               'A demo layer.',
+               'docs/',
+               'Demo Owner',
+               'owner@example.invalid',
+               'y',
+               'y',
+               'n',
+               'n',
+               'n',
+            ].join('\n') + '\n',
+         written: WRITTEN_WITHOUT_WORK_AND_GUARDRAILS,
+      },
+   ].map(({ how, written, ...run }): Scenario => ({
+      name: `init ${how} (a folder Docs that stands is the context root)`,
+      setup: standing(NOTES_UNDER_DOCS),
+      ...run,
+      expectTree: [...written.map((rel) => rel.replace(/^docs\//, 'Docs/')), ...Object.keys(NOTES_UNDER_DOCS)],
+      expectEntries: { 'AGENTS.md': FULL_REDIRECT.replace('docs/', 'Docs/') },
+   })),
+   {
+      name: 'init --yes --dry-run (an AGENTS.md that names docs/boot-profile.md keeps the root docs/ beside a folder Docs)',
+      setup: standing({ ...NOTES_UNDER_DOCS, 'AGENTS.md': FULL_REDIRECT }),
+      args: ['init', '--yes', '--dry-run'],
+      expectTree: [...Object.keys(NOTES_UNDER_DOCS), 'AGENTS.md'],
+      expectOut: planCreates('docs/boot-profile.md'),
+   },
+   {
+      // On a disk that folds letter case the files land in the folder that stands.
+      name: 'init --yes (an AGENTS.md that names docs/boot-profile.md keeps the root docs/ beside a folder Docs)',
+      setup: standing({ ...NOTES_UNDER_DOCS, 'AGENTS.md': FULL_REDIRECT }),
+      args: ['init', '--yes', '--name', 'demo-context'],
+      expectTree: [
+         ...WRITTEN_BY_DEFAULT.team.map((rel) =>
+            horizonFileSystem().caseFolds ? rel.replace(/^docs\//, 'Docs/') : rel,
+         ),
+         ...Object.keys(NOTES_UNDER_DOCS),
+      ],
+      expectEntries: { 'AGENTS.md': FULL_REDIRECT },
+      expectOut: ['   docs/boot-profile.md'],
+   },
+   // --- an onboarding brief from an earlier run ---
+   ...(['init', 'adopt'] as const).flatMap((command): Scenario[] => [
+      {
+         name: `${command} --yes (an earlier onboarding brief is left, and this run's takes the next name)`,
+         setup: standing({ [BRIEF]: 'An earlier brief.\n' }),
+         args: [command, '--yes'],
+         expectTree: [...WRITTEN_BY_DEFAULT.team, NEXT_BRIEF],
+         expectEntries: { [BRIEF]: 'An earlier brief.\n' },
+         expectOut: [EARLIER_BRIEF_LINE, `   claude "Read ./${NEXT_BRIEF} and follow it."`],
+      },
+      {
+         name: `${command} --yes --dry-run (an earlier onboarding brief: the plan and the line name the next name)`,
+         setup: standing({ [BRIEF]: 'An earlier brief.\n' }),
+         args: [command, '--yes', '--dry-run'],
+         expectTree: [BRIEF],
+         expectOut: [...planCreates(NEXT_BRIEF), EARLIER_BRIEF_LINE],
+      },
+      {
+         name: `${command} --yes (an earlier onboarding brief that links to a document: both are left)`,
+         setup: (d) => {
+            standing({ 'handbook/onboarding.md': LINKED_DOCUMENT })(d);
+            fs.mkdirSync(path.join(d, '.leji', 'work'), { recursive: true });
+            fs.symlinkSync('../../handbook/onboarding.md', path.join(d, BRIEF));
+         },
+         args: [command, '--yes'],
+         expectTree: [...WRITTEN_BY_DEFAULT.team, NEXT_BRIEF, 'handbook/onboarding.md'],
+         expectEntries: {
+            [BRIEF]: 'symlink -> ../../handbook/onboarding.md',
+            'handbook/onboarding.md': LINKED_DOCUMENT,
+         },
+         expectOut: [EARLIER_BRIEF_LINE],
+      },
+   ]),
+   {
+      name: 'adopt --wire-adapters (a CLAUDE.md added after an init that declined governance over existing content)',
+      setup: (d) => {
+         standing(EXISTING_CONTENT)(d);
+         initWithoutGovernance(d);
+         fs.writeFileSync(path.join(d, 'CLAUDE.md'), 'Ask before a deploy.\n');
+      },
+      args: ['adopt', '--yes', '--wire-adapters'],
+      expectTree: [
+         ...Object.keys(EXISTING_CONTENT),
+         ...withoutGuardrails(WRITTEN_BESIDE_EXISTING.team),
+         'CLAUDE.md',
+         'docs/governance/imported-claude.md',
+         'docs/leji-context/governance.md',
+      ],
+      expectEntries: { 'docs/leji-context/governance.md': RELEASED_GOVERNANCE_PAGE },
+   },
+   // An entrypoint that leads through a link to a document is left, in the adopting run and
+   // in the later one: the document, the link and, where nothing else is to convert, every
+   // other file.
+   ...[[], ['--dry-run']].map((flags): Scenario => ({
+      name: `${['adopt --yes --wire-adapters', ...flags].join(' ')} (a CLAUDE.md that links to a document is left)`,
+      setup: linkedEntrypoint(
+         { 'docs/handbook.md': LINKED_DOCUMENT, 'GEMINI.md': 'Ask before a deploy.\n' },
+         { 'CLAUDE.md': 'docs/handbook.md' },
+      ),
+      args: ['adopt', '--yes', '--wire-adapters', ...flags],
+      expectTree:
+         flags.length > 0
+            ? ['CLAUDE.md', 'GEMINI.md', 'docs/handbook.md']
+            : [
+                 ...WRITTEN_BY_DEFAULT.team,
+                 'CLAUDE.md',
+                 'GEMINI.md',
+                 'docs/decisions/0002-adopt-existing-agent-context.md',
+                 'docs/governance/imported-claude.md',
+                 'docs/governance/imported-gemini.md',
+                 'docs/handbook.md',
+              ],
+      expectEntries: {
+         'CLAUDE.md': 'symlink -> docs/handbook.md',
+         'docs/handbook.md': LINKED_DOCUMENT,
+         'GEMINI.md': flags.length > 0 ? 'Ask before a deploy.\n' : FULL_REDIRECT,
+      },
+      expectOut: [leftLinkedLine('CLAUDE.md', 'docs/handbook.md'), ...(flags.length > 0 ? [] : [NOT_REDIRECTING])],
+   })),
+   ...[[], ['--dry-run']].map((flags): Scenario => ({
+      name: `${['adopt --wire-adapters', ...flags].join(' ')} against an existing layer (a CLAUDE.md that links to a document is left, and nothing is written)`,
+      setup: linkedEntrypoint({ 'docs/handbook.md': LINKED_DOCUMENT }, { 'CLAUDE.md': 'docs/handbook.md' }, true),
+      args: ['adopt', '--yes', '--wire-adapters', ...flags],
+      expectTree: [...WRITTEN_BY_DEFAULT.team, 'CLAUDE.md', 'docs/handbook.md'],
+      expectEntries: {
+         'CLAUDE.md': 'symlink -> docs/handbook.md',
+         'docs/handbook.md': LINKED_DOCUMENT,
+         'AGENTS.md': FULL_REDIRECT,
+      },
+      expectOut: [leftLinkedLine('CLAUDE.md', 'docs/handbook.md'), ...(flags.length > 0 ? [] : [NOT_REDIRECTING])],
+   })),
+   {
+      name: 'adopt --wire-adapters against an existing layer that maps no governance (a linked .github is left and a plain GEMINI.md converted)',
+      setup: (d) => {
+         initWithoutGovernance(d);
+         linkedEntrypoint(
+            { 'shared/github/copilot-instructions.md': LINKED_DOCUMENT, 'GEMINI.md': 'Ask before a deploy.\n' },
+            { '.github': 'shared/github' },
+         )(d);
+      },
+      args: ['adopt', '--yes', '--wire-adapters'],
+      expectTree: [
+         ...withoutGuardrails(WRITTEN_BY_DEFAULT.team),
+         '.github',
+         'GEMINI.md',
+         'docs/context/governance.md',
+         'docs/governance/imported-gemini.md',
+         'shared/github/copilot-instructions.md',
+      ],
+      expectEntries: {
+         '.github': 'symlink -> shared/github',
+         'docs/context/governance.md': RELEASED_GOVERNANCE_PAGE,
+         'shared/github/copilot-instructions.md': LINKED_DOCUMENT,
+         'GEMINI.md': FULL_REDIRECT,
+      },
+      expectOut: [
+         leftLinkedLine('.github/copilot-instructions.md', 'shared/github/copilot-instructions.md'),
+         NOT_REDIRECTING.replace('CLAUDE.md', '.github/copilot-instructions.md'),
+      ],
+   },
+   {
+      name: 'adopt --wire-adapters against an existing layer (the context index would replace the document a CLAUDE.md links to, so the run stops and nothing is written)',
+      setup: linkedEntrypoint(
+         { 'docs/handbook.md': LINKED_DOCUMENT, 'GEMINI.md': 'Ask before a deploy.\n' },
+         { 'docs/context-index.json': 'handbook.md', 'CLAUDE.md': 'docs/handbook.md' },
+         true,
+      ),
+      args: ['adopt', '--yes', '--wire-adapters'],
+      expectTree: [...WRITTEN_BY_DEFAULT.team, 'CLAUDE.md', 'GEMINI.md', 'docs/handbook.md'],
+      expectEntries: {
+         'CLAUDE.md': 'symlink -> docs/handbook.md',
+         'docs/context-index.json': 'symlink -> handbook.md',
+         'docs/handbook.md': LINKED_DOCUMENT,
+         'GEMINI.md': 'Ask before a deploy.\n',
+      },
+      expectRun: {
+         exit: 2,
+         stdout: '',
+         stderr:
+            'leji: wiring writes the context index to "docs/context-index.json", and the file there is "docs/handbook.md", ' +
+            'the document "CLAUDE.md" leads to through a link; ' +
+            'give the index or the document a file of its own and run again; nothing was written\n',
+      },
+   },
+   {
+      name: 'adopt --yes --wire-adapters (a CLAUDE.md that links to AGENTS.md is converted with it)',
+      setup: linkedEntrypoint({ 'AGENTS.md': 'Ask before a deploy.\n' }, { 'CLAUDE.md': 'AGENTS.md' }),
+      args: ['adopt', '--yes', '--wire-adapters'],
+      expectEntries: { 'CLAUDE.md': 'symlink -> AGENTS.md', 'AGENTS.md': FULL_REDIRECT },
+   },
+   {
+      name: 'adopt --wire-adapters against an existing layer (a CLAUDE.md that links to a file listed in vendorAdapters is converted)',
+      setup: (d) => {
+         linkedEntrypoint({ 'team/agents.md': 'Ask first.\n' }, { 'CLAUDE.md': 'team/agents.md' }, true)(d);
+         const at = path.join(d, 'leji.json');
+         const manifest = JSON.parse(fs.readFileSync(at, 'utf8'));
+         fs.writeFileSync(at, JSON.stringify({ ...manifest, vendorAdapters: ['team/agents.md'] }, null, 2) + '\n');
+      },
+      args: ['adopt', '--yes', '--wire-adapters'],
+      expectEntries: { 'CLAUDE.md': 'symlink -> team/agents.md', 'team/agents.md': FULL_REDIRECT },
+      expectOut: ['Listed CLAUDE.md in vendorAdapters in leji.json.'],
+   },
+   {
+      name: 'adopt --wire-adapters against an existing layer (a CLAUDE.md that links to a document that is already the redirect is left with no line)',
+      setup: linkedEntrypoint({ 'team/pointer.md': FULL_REDIRECT }, { 'CLAUDE.md': 'team/pointer.md' }, true),
+      args: ['adopt', '--yes', '--wire-adapters'],
+      expectTree: [...WRITTEN_BY_DEFAULT.team, 'CLAUDE.md', 'team/pointer.md'],
+      expectEntries: { 'CLAUDE.md': 'symlink -> team/pointer.md', 'team/pointer.md': FULL_REDIRECT },
+      expectOut: ['Every vendor entrypoint already redirects to the boot profile; nothing to wire.'],
    },
    // --- read commands on the indexed example (neutralized) ---
    { name: 'validate --content', setup: seedLayer, args: ['validate', '--content'] },
@@ -4493,7 +6160,7 @@ const SCENARIOS: Scenario[] = [
       setup: (d) => {
          seedLayer(d);
          fs.writeFileSync(
-            path.join(d, 'docs', 'system', 'invariants.md'),
+            path.join(d, seededFolder(d, 'system'), 'invariants.md'),
             '# System Invariants\n\n- TODO(confirm-invariant): money is integer minor units\n',
          );
       },
@@ -5051,6 +6718,26 @@ const SCENARIOS: Scenario[] = [
       name: 'validate (a manifest that repeats the categories key reads the last member)',
       setup: repeatedCategoriesManifest,
       args: ['validate'],
+      // The page the last member names is there: no finding says it is missing.
+      expectRun: {
+         stdout:
+            'error   categories-minimum leji.json: a layer must map at least domain or system, plus decisions, to claim any conformance level\n' +
+            'warning git-required leji.json: context layer is not in a git repository; core conformance requires git (a degraded, no-git copy cannot claim conformance)\n' +
+            'failed (1 error, 1 warning)\n',
+      },
+   },
+   {
+      // A text and a number spelled alike are two different items: the fault is the
+      // number's type, and no CLI calls the list a repeat.
+      name: 'validate (a list holding "1" and 1 has a wrong type and no duplicate)',
+      setup: layerWithAgents('  "actors": { "primary": { "roles": ["1", 1], "commands": { "1": "run <prompt>" } } },'),
+      args: ['validate'],
+      expectRun: {
+         exit: 1,
+         stdout:
+            'error   manifest-schema leji.json: /actors/primary/roles/1 must be of type string\n' +
+            'failed (1 error, 0 warnings)\n',
+      },
    },
    {
       name: 'validate --federation=available (unhydrated)',
@@ -5080,11 +6767,13 @@ const SCENARIOS: Scenario[] = [
       name: 'validate --json (BOM and U+00A0 in an index file: one grammar, one answer)',
       setup: seedLayerNonAsciiIndexWhitespace,
       args: ['validate', '--json'],
+      expectOut: ['      "message": "entry \\"docs/product/\u00a0# a note\\" does not exist"'],
    },
    {
       name: 'index --check --json (BOM and U+00A0 in an index file)',
       setup: seedLayerNonAsciiIndexWhitespace,
       args: ['index', '--check', '--json'],
+      expectOut: ['      "message": "entry \\"docs/product/\u00a0# a note\\" does not exist"'],
    },
    // The `leji-index` grammar's line rule: lines split on LF alone, so a carriage return
    // that no line feed follows, U+2028 or U+2029 inside an entry is part of its path.
@@ -5099,6 +6788,7 @@ const SCENARIOS: Scenario[] = [
       name: 'index (an index entry holding a carriage return alone: its document is indexed)',
       setup: seedLayerIndexEntryHolding('\r'),
       args: ['index'],
+      expectIndexed: { domain: ['docs/product/k\rx/note.md'] },
    },
    {
       name: 'validate --json (an index entry holding U+2028: the path is read whole)',
@@ -5109,6 +6799,7 @@ const SCENARIOS: Scenario[] = [
       name: 'index (an index entry holding U+2028: its document is indexed)',
       setup: seedLayerIndexEntryHolding('\u2028'),
       args: ['index'],
+      expectIndexed: { domain: ['docs/product/k\u2028x/note.md'] },
    },
    {
       name: 'validate --json (an index entry holding U+2029: the path is read whole)',
@@ -5119,6 +6810,7 @@ const SCENARIOS: Scenario[] = [
       name: 'index (an index entry holding U+2029: its document is indexed)',
       setup: seedLayerIndexEntryHolding('\u2029'),
       args: ['index'],
+      expectIndexed: { domain: ['docs/product/k\u2029x/note.md'] },
    },
    // Task-path normalization (Requirement 6). `./x` and `x/` used to route nothing
    // and signal no category, which is how `--federation=required` passed open.
@@ -5333,6 +7025,25 @@ const SCENARIOS: Scenario[] = [
    { name: 'index --json (unindexed count, no trailing line)', setup: unindexedUnderRoot, args: ['index', '--json'] },
    { name: 'index generate (in-repo symlinked md skipped)', setup: symlinkedMdInCategory, args: ['index'] },
    { name: 'index generate (id vanished warning)', setup: vanishedId, args: ['index'] },
+   {
+      name: 'index leaves out a decisions folder linked to a private folder',
+      setup: privateDecisionsFolder,
+      args: ['index'],
+   },
+   { name: 'index leaves out one file linked to a private folder', setup: privateDecisionFile, args: ['index'] },
+   { name: 'index leaves out a private decision records path', setup: privateRecordsPath, args: ['index'] },
+   { name: 'index with a decisions folder linked to an ordinary folder', setup: ordinaryFolderLink, args: ['index'] },
+   ...[['validate'], ['index'], ['export', '--out', 'site']].map((args): Scenario => ({
+      name: `${args[0]} refuses a leji.json that links into the private folder`,
+      setup: manifestLinkedTo('.leji/work/private/leji.json'),
+      args,
+      expectOut: ["error   manifest-parse leji.json: leji.json leads into leji's private folder"],
+   })),
+   {
+      name: 'viewer with a leji.json that links to an ordinary file',
+      setup: manifestLinkedTo('config/leji.json'),
+      args: ['viewer'],
+   },
    { name: 'index --check', setup: copyExample, args: ['index', '--check'] },
    {
       name: 'index --check (governed documents with CRLF line endings, an index written from LF)',
@@ -5397,12 +7108,36 @@ const SCENARIOS: Scenario[] = [
       setup: horizonLayer,
       args: ['route', '--categories', 'domain', '--as-of', '2026-06-27'],
    },
-   { name: 'freshness --json reads a review horizon by one rule', setup: horizonLayer, args: ['freshness', '--json'] },
-   { name: 'index reads a review horizon by one rule', setup: horizonLayer, args: ['index'] },
+   {
+      name: 'freshness --json reads a review horizon by one rule',
+      setup: horizonLayer,
+      args: ['freshness', '--json'],
+      expectRun: { stdout: HORIZON_FRESHNESS },
+   },
+   {
+      name: 'freshness --json reports a core profile bound outside every category',
+      setup: expiredBoundCore('docs/roles/core.md'),
+      args: ['freshness', '--json'],
+   },
+   {
+      name: 'freshness --json reports a core profile bound from a category directory once',
+      setup: expiredBoundCore('docs/domain/core.md'),
+      args: ['freshness', '--json'],
+   },
+   {
+      name: 'index reads a review horizon by one rule',
+      setup: horizonLayer,
+      args: ['index'],
+      expectIndexed: { domain: horizonRoutes().selected },
+   },
    {
       name: 'validate --json reports a value that is not a review horizon',
       setup: horizonLayer,
       args: ['validate', '--json'],
+      expectOut: horizonRoutes().bound.map((rel) => `      "path": "${rel}",`),
+      expectEntries: horizonFileSystem().symlinks
+         ? { 'docs/shelf/p-link.md': 'symlink -> ../product/p-linked.md' }
+         : {},
    },
    {
       name: 'validate --json reports a value that is not a review horizon after index',
@@ -5884,10 +7619,23 @@ const SCENARIOS: Scenario[] = [
       args: ['ci', '--hooks'],
    },
    {
-      name: 'ci --hooks (gates without the block -> merged)',
+      name: 'ci --hooks (gates without the block -> left as it is)',
       mode: 'real',
       setup: hooksOwnGates,
       args: ['ci', '--hooks'],
+   },
+   {
+      name: 'ci --hooks (gates without the block -> left as it is, --json)',
+      mode: 'real',
+      setup: hooksOwnGates,
+      args: ['ci', '--hooks', '--json'],
+   },
+   {
+      name: 'doctor --json (gates without the block -> the hook row is ok)',
+      mode: 'real',
+      setup: hooksOwnGates,
+      args: ['doctor', '--json'],
+      env: { PATH: STUBS_RESOLVABLE },
    },
    {
       name: 'ci --hooks (existing hook at 0700 -> merged, mode kept)',
@@ -6018,6 +7766,23 @@ const SCENARIOS: Scenario[] = [
    { name: 'viewer', setup: copyExample, args: ['viewer'] },
    { name: 'viewer with links inside the content root', setup: linksInContent, args: ['viewer'] },
    {
+      name: 'viewer labels a private pin and a private index file by file name',
+      setup: privatePinAndIndexFile,
+      args: ['viewer'],
+   },
+   {
+      name: 'viewer names the categories in the map and the page as the sidebar does',
+      setup: categoriesNamedByTheSidebar,
+      args: ['viewer'],
+   },
+   {
+      name: 'viewer keeps the fixed category names where the sidebar gives none',
+      setup: categoriesWithFixedNames,
+      args: ['viewer'],
+   },
+   { name: 'viewer leaves out a private decision records path', setup: privateRecordsPath, args: ['viewer'] },
+   { name: 'viewer with a decisions folder linked to an ordinary folder', setup: ordinaryFolderLink, args: ['viewer'] },
+   {
       name: 'viewer (empty theme primary warns, default accent)',
       setup: (d) =>
          seedLayerWithManifest(d, (m) => {
@@ -6062,6 +7827,32 @@ const SCENARIOS: Scenario[] = [
    },
    { name: 'export skips a symlinked content file', setup: symlinkInContent, args: ['export'] },
    { name: 'export with links inside the content root', setup: linksInContent, args: ['export'] },
+   {
+      name: 'export names the categories in the map and the page as the sidebar does',
+      setup: categoriesNamedByTheSidebar,
+      args: ['export'],
+   },
+   {
+      name: 'export keeps the fixed category names where the sidebar gives none',
+      setup: categoriesWithFixedNames,
+      args: ['export'],
+   },
+   {
+      name: 'export after index, with a decisions folder linked to a private folder',
+      setup: (dir) => {
+         privateDecisionsFolder(dir);
+         nodeRun(['index'], dir);
+      },
+      args: ['export'],
+   },
+   {
+      name: 'export stops at a stored index that lists private documents',
+      setup: (dir) => {
+         privateDecisionsFolder(dir);
+         fs.mkdirSync(path.join(dir, 'site'));
+      },
+      args: ['export', '--out', 'site'],
+   },
    {
       name: 'export (a carried file of a profile that inherits is written as its page)',
       setup: carriedInheritingProfiles,
@@ -6108,6 +7899,18 @@ const SCENARIOS: Scenario[] = [
       args: ['export'],
    },
    {
+      name: 'viewer (.leji/viewer linked to a folder of the repository)',
+      setup: viewerLinkedInside,
+      args: ['viewer'],
+      expectEntries: { 'team/index.html': 'a page of the team\n', '.leji/viewer': 'symlink -> ../team' },
+      expectRun: {
+         exit: 1,
+         stdout:
+            'error   viewer-target-refused .leji/viewer: refusing to generate the viewer: .leji/viewer/ resolves outside .leji/viewer/; remove the symlink\n' +
+            'failed (1 error, 0 warnings)\n',
+      },
+   },
+   {
       name: 'export (dangling .leji/dist refused before it is resolved)',
       setup: distDangling,
       args: ['export'],
@@ -6144,6 +7947,89 @@ const SCENARIOS: Scenario[] = [
       setup: outParentOutAndBack,
       args: ['export', '--out', 'via-out/site'],
       alsoSnapshot: snapshotLejiOutside,
+   },
+   // The private tree under another spelling, and an output that is the context root under
+   // another spelling or through the default's link: refused where the disk takes the two
+   // for one entry, ordinary where it holds them apart, and alike in the three either way.
+   {
+      name: 'init (docs linked into a stored .LEJI/mounts)',
+      setup: docsLinkedIntoLejiVariant,
+      args: ['init', '--yes', '--name', 'demo-context'],
+   },
+   {
+      name: 'init (docs linked into an absent .leji spelled with ignored characters)',
+      setup: docsLinkedIntoAbsentLejiVariant,
+      args: ['init', '--yes', '--name', 'demo-context'],
+   },
+   { name: 'export (a stored .LEJI beside the layer)', setup: exampleWithLejiVariant, args: ['export'] },
+   {
+      name: 'export --out .LEJI/dist (a stored .LEJI)',
+      setup: exampleWithLejiVariant,
+      args: ['export', '--out', '.LEJI/dist'],
+   },
+   {
+      name: 'badge --out .LEJI/x.svg (a stored .LEJI)',
+      setup: exampleWithLejiVariant,
+      args: ['badge', '--out', '.LEJI/x.svg'],
+   },
+   {
+      name: 'export --out (the context root in another letter case)',
+      setup: docsWithAnEarlierExport,
+      args: ['export', '--out', DOCS_VARIANT],
+   },
+   {
+      name: 'export --out (a folder inside the context root in another letter case)',
+      setup: docsWithAnEarlierExport,
+      args: ['export', '--out', `${DOCS_VARIANT}/site`],
+   },
+   {
+      name: 'export --out site (the context root in a loop of links)',
+      setup: docsInALoop,
+      args: ['export', '--out', 'site'],
+   },
+   { name: 'export (.leji/dist linked to the context root)', setup: distLinkedToDocs, args: ['export'] },
+   {
+      name: 'export (.leji/dist linked to a folder of a layer that is the repository)',
+      setup: wholeRepositoryDistLinked,
+      args: ['export'],
+   },
+   // Each refusal that says what to do, in a layer that leaves room for another output
+   // folder and in one that is the repository, where the advice is the default output's.
+   {
+      name: 'export (.leji/dist linked into a private role)',
+      setup: distLinked(copyExample, 'work'),
+      args: ['export'],
+   },
+   { name: 'export (.leji/dist occupied)', setup: distOccupied(copyExample), args: ['export'] },
+   {
+      name: 'export (a layer that is the repository, .leji/dist dangling)',
+      setup: distLinked(wholeRepository, '../missing'),
+      args: ['export'],
+   },
+   {
+      name: 'export (a layer that is the repository, .leji/dist linked into a private role)',
+      setup: distLinked(wholeRepository, 'work'),
+      args: ['export'],
+   },
+   {
+      name: 'export (a layer that is the repository, .leji/dist occupied)',
+      setup: distOccupied(wholeRepository),
+      args: ['export'],
+   },
+   {
+      name: 'export --out .leji/dist (a layer that is the repository, a dangling link)',
+      setup: distLinked(wholeRepository, '../missing'),
+      args: ['export', '--out', '.leji/dist'],
+   },
+   {
+      name: 'export --out .leji/work (a layer that is the repository)',
+      setup: distOccupied(wholeRepository),
+      args: ['export', '--out', '.leji/work'],
+   },
+   {
+      name: 'export --out site (a layer that is the repository)',
+      setup: wholeRepository,
+      args: ['export', '--out', 'site'],
    },
    // --- the layer map is rendered, not written ---
    // The committed overview.md is never written after its seed, and the map lives in
@@ -6310,7 +8196,17 @@ const SCENARIOS: Scenario[] = [
    // An alias has help of its own (`view` is `viewer serve`), so the renderer that
    // folds it into one line in the top-level list must still resolve it here.
    { name: 'view --help', setup: () => {}, args: ['view', '--help'] },
-   { name: 'index file with rejected path shapes', setup: seedLayerBadIndexPaths, args: ['validate'] },
+   {
+      name: 'index file with rejected path shapes',
+      setup: seedLayerBadIndexPaths,
+      args: ['validate'],
+      expectOut: [
+         ...['docs\\bad.md', '/abs/bad.md', '../up/bad.md'].map(
+            (rel, i) => `line ${i + 4}: invalid path "${rel}" (must be a repository-relative POSIX path)`,
+         ),
+         'line 8: duplicate path "docs/product/"',
+      ].map((message) => `error   index-file-parse docs/context/product.md: ${message}`),
+   },
    // Input the documented contract forbids. These silently produced a plausible,
    // empty result before: the caller could not tell "nothing routes here" from "you
    // typed it wrong", which the routing rules explicitly forbid presenting as scoped.
@@ -6431,6 +8327,30 @@ const SCENARIOS: Scenario[] = [
       args: ['init', '--yes', '--name', 'demo', '--dry-run'],
    },
    { name: 'adopt refuses on a dirty git tree', mode: 'real', setup: dirtyGitRepo, args: ['adopt', '--yes'] },
+   // The three CLIs can agree on the wrong owner, so the owner is judged as well as compared.
+   {
+      name: 'init --dir from a repository with another git identity (the owner is the identity of the repository set up)',
+      mode: 'real',
+      setup: (d) => {
+         const inner = path.join(d, 'inner');
+         fs.mkdirSync(inner);
+         for (const [repo, name] of [
+            [d, 'Outer'],
+            [inner, 'Inner'],
+         ]) {
+            git(repo, 'init', '-q');
+            git(repo, 'config', 'user.name', name);
+            git(repo, 'config', 'user.email', `${name.toLowerCase()}@example.invalid`);
+         }
+      },
+      args: ['init', '--dir', 'inner', '--yes', '--name', 'inner'],
+      alsoSnapshot: (d) => {
+         const { owners } = JSON.parse(fs.readFileSync(path.join(d, 'inner', 'leji.json'), 'utf8'));
+         const owner = `${owners.primary.name} <${owners.primary.contact}>`;
+         if (owner !== 'Inner <inner@example.invalid>') throw new Error(`init --dir inner named the owner ${owner}`);
+         return `=== owner ===\n${owner}`;
+      },
+   },
    {
       name: 'init --mode solo in a real git repo',
       mode: 'real',
@@ -7007,6 +8927,68 @@ function compare(sc: Scenario, env: NodeJS.ProcessEnv, sdks: Record<string, Runn
    return pairs;
 }
 
+/** What the snapshot holds for `rel`: a file's text without its mode, or a link's target
+ * line. Undefined when it has no such entry. */
+function entryIn(tree: string, rel: string): string | undefined {
+   const header = `=== ${rel} ===\n`;
+   const from = tree.startsWith(header) ? 0 : tree.indexOf(`\n${header}`) + 1;
+   if (!tree.startsWith(header, from)) return undefined;
+   const body = tree.slice(from + header.length);
+   const next = body.search(/\n=== .* ===(\n|$)/);
+   return (next < 0 ? body : body.slice(0, next)).replace(/^\[[x-]\]\n/, '');
+}
+
+/** The paths a snapshot's context index holds for a category, sorted. The index is the one
+ * its `leji.json` declares. Undefined when it has none to read. */
+function indexedPaths(tree: string, category: string): string[] | undefined {
+   const manifest = entryIn(tree, 'leji.json');
+   if (manifest === undefined) return undefined;
+   const { rootPath, machine } = JSON.parse(manifest);
+   const index = entryIn(tree, machine?.indexPath ?? `${rootPath}context-index.json`);
+   if (index === undefined) return undefined;
+   const { entries } = JSON.parse(index) as { entries: { path: string; category: string }[] };
+   return entries
+      .filter((e) => e.category === category)
+      .map((e) => e.path)
+      .sort();
+}
+
+/** What a scenario expects of Node's own capture and does not find: the files, read from
+ * the snapshot's header lines, what named entries hold, the paths the index holds, the
+ * output lines, and the exit code and whole streams. */
+function expectationProblems(sc: Scenario, node: Captured): string[] {
+   const problems: string[] = [];
+   if (sc.expectTree) {
+      const want = [...sc.expectTree].sort().join('\n');
+      const got = [...node.tree.matchAll(/^=== (.*) ===$/gm)].map((m) => m[1]).sort();
+      if (got.join('\n') !== want) {
+         const missing = sc.expectTree.filter((rel) => !got.includes(rel));
+         const extra = got.filter((rel) => !sc.expectTree!.includes(rel));
+         problems.push(
+            `node: the files are not the expected ones (missing: ${missing.join(', ')}; extra: ${extra.join(', ')})`,
+         );
+      }
+   }
+   for (const [rel, want] of Object.entries(sc.expectEntries ?? {})) {
+      const got = entryIn(node.tree, rel);
+      if (got !== want) problems.push(`node: ${rel} holds ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+   }
+   const lines = node.stdout.split('\n');
+   for (const line of sc.expectOut ?? []) {
+      if (!lines.includes(line)) problems.push(`node: no output line is ${JSON.stringify(line)}`);
+   }
+   for (const [category, paths] of Object.entries(sc.expectIndexed ?? {})) {
+      const got = JSON.stringify(indexedPaths(node.tree, category));
+      const want = JSON.stringify([...paths].sort());
+      if (got !== want) problems.push(`node: the index holds ${got} for ${category}, not ${want}`);
+   }
+   for (const [part, want] of Object.entries(sc.expectRun ?? {})) {
+      const got = node[part as keyof RunResult];
+      if (got !== want) problems.push(`node: ${part} is ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+   }
+   return problems;
+}
+
 /** Every difference found between the captures of each pair. */
 function differences(pairs: Pair[]): string[] {
    return pairs.flatMap((p) => diffProblems(p.ref, p.other, p.sdk));
@@ -7049,7 +9031,7 @@ function compareOnOneDate(
    const began = today();
    const first = compare(sc, env, sdks);
    const ended = today();
-   if (ended === began) return { problems: differences(first) };
+   if (ended === began) return { problems: [...expectationProblems(sc, first[0].ref), ...differences(first)] };
    const found = differences(first).length;
    const masked = first.map((p) => ({
       ...p,
@@ -7062,7 +9044,7 @@ function compareOnOneDate(
    const second = compare(sc, env, sdks);
    const last = today();
    if (last === ended) {
-      problems.push(...differences(second));
+      problems.push(...expectationProblems(sc, second[0].ref), ...differences(second));
    } else {
       problems.push(
          `the UTC date changed during both comparisons (${began} to ${ended}, then to ${last}); no comparison was taken on one date`,
@@ -7091,6 +9073,48 @@ function selfTest(): void {
    }
    if (textOrBytes(Buffer.from('a\u{FFFD}\n')) !== 'a\u{FFFD}\n') {
       throw new Error('parity self-test failed: output that is valid UTF-8 was not compared as text');
+   }
+   // A scenario's expectations: the exact files, and each line whole.
+   const expecting = (expectTree: string[], expectOut: string[]): number =>
+      expectationProblems({ name: 'self-test', setup: () => {}, args: [], expectTree, expectOut }, a).length;
+   if (expecting(['f'], ['x']) !== 0 || expecting(['g'], []) !== 1 || expecting([], ['']) !== 2) {
+      throw new Error('parity self-test failed: a scenario expectation was not held against the Node capture');
+   }
+   // What named entries hold: each file whole, first, between others and last, and a link.
+   const holding: Captured = { ...a, tree: '=== a ===\n[-]\nA\n\n=== b ===\nsymlink -> a\n=== c ===\n[x]\nC' };
+   const wrongEntries = (expectEntries: Record<string, string>): number =>
+      expectationProblems({ name: 'self-test', setup: () => {}, args: [], expectEntries }, holding).length;
+   if (
+      wrongEntries({ a: 'A\n', b: 'symlink -> a', c: 'C' }) !== 0 ||
+      wrongEntries({ a: 'A', b: 'symlink -> c', c: 'C\n', d: '' }) !== 4
+   ) {
+      throw new Error('parity self-test failed: an expected entry was not held against the Node capture');
+   }
+   // What the index holds, where it stands by default and where leji.json declares it, and
+   // the exit code and streams whole.
+   const indexed = (machine: string, at: string): Captured => ({
+      ...a,
+      tree: `=== ${at} ===\n[-]\n{"entries":[{"path":"docs/b.md","category":"domain"},{"path":"docs/a.md","category":"domain"}]}\n=== leji.json ===\n[-]\n{"rootPath":"docs/"${machine}}`,
+   });
+   const wrong = (expected: Pick<Scenario, 'expectIndexed' | 'expectRun'>, c: Captured): number =>
+      expectationProblems({ name: 'self-test', setup: () => {}, args: [], ...expected }, c).length;
+   for (const c of [
+      indexed('', 'docs/context-index.json'),
+      indexed(',"machine":{"indexPath":"docs/other-index.json"}', 'docs/other-index.json'),
+   ]) {
+      if (
+         wrong({ expectIndexed: { domain: ['docs/a.md', 'docs/b.md'], system: [] } }, c) !== 0 ||
+         wrong({ expectIndexed: { domain: ['docs/a.md'], system: ['docs/b.md'] } }, c) !== 2
+      ) {
+         throw new Error('parity self-test failed: the expected index paths were not held against the Node capture');
+      }
+   }
+   if (
+      wrong({ expectIndexed: { domain: [] } }, a) !== 1 ||
+      wrong({ expectRun: { exit: 0, stdout: 'x', stderr: '' } }, a) !== 0 ||
+      wrong({ expectRun: { exit: 2, stdout: '', stderr: 'x' } }, a) !== 3
+   ) {
+      throw new Error('parity self-test failed: an expected exit or stream was not held against the Node capture');
    }
    // The one-date rule, on captures that carry a date as the CLIs' do: the setup writes
    // a record holding it and an index holding that record's content hash, and each
@@ -7192,6 +9216,12 @@ function main(): number {
    if (process.argv.includes('--list')) {
       for (const sc of SCENARIOS) console.log(sc.name);
       console.log(`\n${SCENARIOS.length} scenarios registered.`);
+      return 0;
+   }
+   // `--self-test` proves the comparator can fail, and builds and runs nothing else.
+   if (process.argv.includes('--self-test')) {
+      selfTest();
+      console.log('parity self-test passed.');
       return 0;
    }
    selfTest();

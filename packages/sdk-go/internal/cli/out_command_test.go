@@ -27,7 +27,8 @@ const (
 		"remove it or pick another --out"
 	outOutside = "it resolves outside the repository; every write stays inside the repository root, " +
 		"so copy the exported folder to your host instead"
-	outRoot = "--out must be a path inside the repository, and must not be the repository root, the " +
+	outUnresolved = "the output path cannot be resolved (permission or I/O error)"
+	outRoot       = "--out must be a path inside the repository, and must not be the repository root, the " +
 		"context root, inside the context root, or a directory containing the context root"
 )
 
@@ -108,6 +109,7 @@ func TestWindowsOutCommandGivesTheReferenceOutcome(t *testing.T) {
 		{"absolute, forward slashes", forward(Rv + `\occupied`), outOccupied, ""},
 		{"a namespace prefix on the resolved root", `\\?\` + R + `\occupied`, outOccupied, ""},
 		{"relative, no drive", "occupied", outOccupied, ""},
+		{"relative, with a dot and a step back", `.\hop\..\occupied`, outOccupied, ""},
 		{"absolute, through the resolved root", R + `\occupied`, outOccupied, ""},
 		{"drive-relative, climbing out and back by the received root's name", X + `..\via\occupied`, outOccupied, ""},
 		{"rooted, outside the root", rooted(away), outOutside, away},
@@ -119,6 +121,29 @@ func TestWindowsOutCommandGivesTheReferenceOutcome(t *testing.T) {
 		// A namespace prefix is not a spelling of the received root, so it is not rebased.
 		{"a namespace prefix on the received root", `\\?\` + Rv + `\occupied`, outOutside, ""},
 		{"rooted, the received root", rooted(Rv), outRoot, ""},
+	}
+	// A name ending in a dot or a space is refused, also where a step back drops it. The
+	// folders stand, each an entry of its own that only a path taken as written opens.
+	for _, name := range []string{"hop.", "hop "} {
+		folder := `\\?\` + R + `\` + name
+		if err := os.Mkdir(folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(folder) })
+	}
+	site := filepath.Join(R, "site")
+	for _, c := range [][2]string{
+		{"at the end, a dot", "site."},
+		{"at the end, a space", "site "},
+		{"dropped by a step back, a dot", "hop./../site"},
+		{"dropped by a step back, a space", "hop /../site"},
+		{"dropped by a step back, backslashes", `hop.\..\site`},
+		{"absolute, through the received root, a dot", Rv + `\hop.\..\site`},
+		{"absolute, through the resolved root, a dot", R + `\hop.\..\site`},
+		{"rooted, a dot", rooted(Rv) + `\hop.\..\site`},
+		{"drive-relative, the root's drive, a dot", X + `hop.\..\site`},
+	} {
+		cases = append(cases, outCase{c[0], c[1], outUnresolved, site})
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

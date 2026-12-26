@@ -8,22 +8,22 @@
   "categories": {
     "domain": {
       "indexes": [
-        "docs/context/domain.md"
+        "docs/context/product.md"
       ]
     },
     "system": {
       "indexes": [
-        "docs/context/system.md"
+        "docs/context/engineering.md"
       ]
     },
     "practice": {
       "indexes": [
-        "docs/context/practice.md"
+        "docs/context/work.md"
       ]
     },
     "governance": {
       "indexes": [
-        "docs/context/governance.md"
+        "docs/context/guardrails.md"
       ]
     },
     "decisions": {

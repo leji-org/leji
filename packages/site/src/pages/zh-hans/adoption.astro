@@ -17,7 +17,7 @@ const strings = translationStrings('zh-hans');
 // Commands, flags, paths, and code stay unchanged; authored sample comments translate.
 const scaffoldCode = `leji adopt --dry-run       # 脚手架的写入计划；不会写入任何内容
 leji adopt                 # 既有仓库：围绕现有内容生成脚手架
-leji init                  # 新仓库：生成 leji.json、引导配置、类别起始内容与第一份决策
+leji init                  # 新仓库：生成 leji.json、引导配置、主题页与第一份决策
 leji adopt --wire-adapters # 在厂商入口（CLAUDE.md、AGENTS.md）上完成接入`;
 
 const startCode = `leji start                                  # 检测宿主，并在上下文层中打开它
@@ -68,7 +68,7 @@ leji viewer build      # 导出自包含的静态文件夹，供内部部署`;
          > 取自可用的 git 身份。
       </li>
       <li>
-         一份引导配置、各类别索引、一份入门简报，以及一份完整的、<code>status: accepted</code> 的首个决策。
+         一份引导配置、主题页、一份入门简报，以及一份完整的、<code>status: accepted</code> 的首个决策。
       </li>
       <li>在没有 <code>AGENTS.md</code> 时，写一份指针式的 <code>AGENTS.md</code>。</li>
    </ul>
@@ -87,8 +87,35 @@ leji viewer build      # 导出自包含的静态文件夹，供内部部署`;
 
    <h2><span class="step-num">02</span>把它变成你自己的</h2>
    <p>
-      首先，为已有内容分类。每一份生成的索引文件选中的都是它所属的整个类别目录，因此已经放在其中的内容，在脚手架落地的那一刻就受治理；写在其他位置的内容，则要等有人把它列入索引，才会进入上下文层。你可以把入门简报交给智能体，批准它提出的映射方案，也可以自行编辑索引文件。
+      首先，为已有内容分类。类别负责分类，主题页负责组织：类别说明一份文档为何存在，主题页则是一份索引文件，列出同一主题的文档。新的上下文层一开始就为它包含的每个类别各设一个主题页：<code
+         >domain</code
+      > 对应 Product（<code>solo</code> 模式下为 Business），<code>system</code> 对应 Engineering，<code>practice</code> 对应
+      Work，<code>governance</code> 对应 Guardrails，<code>decisions</code> 对应 Decisions。回答 <code>leji init</code> 的提问时，你可以略去其中一些类别。
    </p>
+   <p>
+      出现新主题时就添加页面，并把每个页面列入 <code>leji.json</code> 中对应类别的 <code>indexes</code
+      >。跨越多个类别的主题，每个类别各用一个页面：例如，<code>system</code> 用 <code>engineering.md</code>，<code
+         >practice</code
+      > 用 <code>engineering-practice.md</code>。主题页不同于挂载的 <code>topics</code
+      >，后者用来把任务路由到同级上下文层。
+   </p>
+   <p>
+      你以前写下的内容，即使放在与某个主题同名的文件夹里，也要等有人列出它，才会进入上下文层的索引。即便如此，<code
+         >leji export</code
+      > 仍会发布这些页面。如果 <code>docs/engineering/</code> 已经存在，并且上下文层包含 <code>system</code> 类别，脚手架会使用{
+         ' '
+      }
+      <code>docs/leji-engineering/</code> 或下一个可用的名称，并打印出如何纳入你的文件夹。
+   </p>
+   <p>
+      <code>docs/governance/</code> 是例外，因为 <code>leji adopt</code> 会把导入的入口文件放在那里。如果它已作为普通文件夹存在，那么在{
+         ' '
+      }
+      <code>leji adopt</code> 导入入口文件时，或者当 <code>leji init</code> 询问是否映射治理类别，而你按下回车或回答“是”时，其中的文档就会进入上下文层。在其他情况下，它留在索引之外，也不会写入
+      Guardrails 页面。如果那里是一个链接、一个文件，或者一个名称仅大小写不同的文件夹（例如 <code>docs/Governance/</code
+      >），并且有入口文件需要导入，那么用来创建上下文层的 <code>leji adopt</code> 会在写入之前停止。
+   </p>
+   <p>把入门简报交给智能体，批准它提出的映射方案，或者自行编辑主题页。</p>
    <p>
       什么都不需要搬动。一个类别映射到若干整理好的索引文件，而其中一条条目选中的既可以是单个文件，也可以是整个目录，因此既有的{
          ' '
@@ -98,7 +125,10 @@ leji viewer build      # 导出自包含的静态文件夹，供内部部署`;
    <p>
       把你的决策历史一并带过来。既有的 ADR 目录，只要其中的记录带上<a href="/zh-hans/schemas/decision-record/"
          >决策记录 schema</a
-      > 所要求的 frontmatter 就能适配；脚手架已经把 <code>&lt;rootPath&gt;/decisions/0001-adopt-leji.md</code> 写成了第一份。
+      > 所要求的 frontmatter 就能适配；脚手架已经写好了第一份记录 <code>0001-adopt-leji.md</code>，位于 <code
+         >&lt;rootPath&gt;/decisions/</code
+      >，或 <code>leji.json</code> 中 <code>machine.decisionRecordsPath</code> 所指的文件夹。如果你的某份记录已经使用编号
+      1，请给这两份中的一份换个编号：<code>leji validate</code> 对每个编号只接受一次。
    </p>
    <p>
       接下来，接好发现路径。在既有的 <code>CLAUDE.md</code>、<code>GEMINI.md</code>、<code>.cursor/rules</code> 或{' '}
@@ -114,7 +144,8 @@ leji viewer build      # 导出自包含的静态文件夹，供内部部署`;
          >Read ./&lt;bootProfilePath&gt; first. It is the canonical context entrypoint for this repository. If this
          conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before
          any other step.</code
-      > 此后校验就能在 <code>core</code> 通过。
+      > 此后校验就能在 <code>core</code> 通过。如果 Leji 已知的入口文件通过链接指向一个并非智能体入口的文件，Leji 不会转换它；运行顺利结束时会说明如何接通它，除非那个文件的内容已经是
+      Leji 自己的重定向语句。如果某个已知的入口文件不是 UTF-8 文本，Python 版 CLI 会报错停止，不做任何更改。
    </p>
    <p>
       <code>AGENTS.md</code> 是那个可通用的适配器，许多宿主都原生读取它。<code>init</code> 与 <code>adopt</code> 在它不存在时创建一个只含指针的文件；<code
@@ -132,7 +163,7 @@ leji viewer build      # 导出自包含的静态文件夹，供内部部署`;
          href="https://github.com/leji-org/leji/blob/main/templates/decision-record.md"
          target="_blank"
          rel="noopener">templates/decision-record.md</a
-      >。在声明 <code>core</code> 之前，清掉 <code>leji validate</code> 点名的每一处占位内容；不需要的 <code
+      >。在声明 <code>core</code> 之前，清掉 <code>leji validate --content</code> 点名的每一处占位内容；不需要的 <code
          >agents</code
       > 条目或类别就删掉。
    </p>

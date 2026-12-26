@@ -21,8 +21,10 @@ Details:
      profile, it does not load it, so instructions that must apply before every
      task belong in the boot profile rather than that profile. This note prints
      once, when the binding is written.
-   - Idempotent: an existing profile or binding is left untouched. Requires an
-     existing context layer.
+   - Idempotent: an existing profile or binding is left untouched, and a name
+     already bound to another file gets no second profile. Requires an existing
+     context layer.
+   - A manifest that repeats `agents` is refused, and nothing is written.
 
 Options:
    --name <name>       Name for the agent; also its profile id and agents-map

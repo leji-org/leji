@@ -26,7 +26,14 @@ export output), `work/` (the transient onboarding workspace), and `mounts/` (the
 federation store and projection cache). It is gitignored. Exactly one role is servable,
 `viewer/`, which is what the local preview server (`leji view`, `leji viewer serve`)
 serves as the chrome around your content; every other role is denied by name, and no
-export carries a byte of any of them.
+export carries a byte of any of them. A document that a path of the layer reaches in one of
+them, through a link or by name, is left out when the index, the viewer and the export are
+made. `leji export` stops while the stored index it would copy has an entry whose path leads
+into or through one of them, unless the layer indexes that path today: such a path passes
+through the private tree and ends at an ordinary document. A `leji.json` that is a link into
+one of them is refused before it is read, as one that leads out of the repository is, and so
+is one whose place cannot be checked, and such a repository is not handed to its own
+installed CLI.
 
 When `.leji/.gitignore` is absent, the CLI creates it containing `*`. An existing file
 is preserved, with a notice if its contents differ; that file may not ignore the
@@ -45,9 +52,20 @@ Every write and every clear is judged on the RESOLVED target, immediately before
    host reads from.
 2. **Its own role, or no role.** A target that lands under root `.leji/` is refused unless
    the acting command owns that exact role. The export writes into `.leji/dist/` and
-   nowhere else under `.leji/`; the viewer writes into `.leji/viewer/`; content such as
+   nowhere else under `.leji/`; the viewer writes into `.leji/viewer/`, by that path and
+   nowhere else: where a link takes the folder, or a file generated in it, out of that
+   path, even to a place inside the repository, it is refused; content such as
    `overview.md` has no `.leji/` role at all, so any `.leji/` landing refuses it. The
    metadata-file exception below is the one target this rule allows outside every role.
+   The tree is `.leji/` by its exact name, and a first name under the root that the disk
+   takes for it: the same entry by device and file number, neither link followed. Under
+   such a name the whole tree is refused, whatever role the command owns, and none of it is
+   served. A lookup that fails for another reason than absence counts as the tree. Where
+   neither name stands, one equal to `.leji` without letter case, and without the
+   characters a lookup can ignore, counts as it too, so a first write cannot make the tree
+   under another name. Those characters are Unicode's Default_Ignorable_Code_Point, which a
+   Linux folder that folds case ignores; the ones HFS+ ignores are among them. Where the
+   disk holds the two apart, a repository's own `.LEJI/` is a folder like any other.
 3. **Unresolvable is refused.** A path that cannot be resolved because of a permission or
    I/O error is not rebuilt from its spelling and written to. Only genuine absence is
    treated as a not-yet-created target, resolved through its nearest existing ancestor so
@@ -56,8 +74,16 @@ Every write and every clear is judged on the RESOLVED target, immediately before
 The rule is applied resolved against resolved, so a redirecting symlink, a symlink chain,
 or a case-variant spelling such as `.LEJI/` on a case-insensitive filesystem is judged by
 where it actually lands, never by how it was written. A refusal is hard: the command
-reports it as a usage error, a build error, or an error finding, and nothing is written,
-cleared, or renamed.
+reports it as a usage error, a build error, or an error finding, and the refused target is
+not written, cleared, or renamed.
+
+`leji export` judges its output twice, before it generates the viewer and again directly
+before it clears the output. Refused by the first, it writes and clears nothing. Refused by
+the second, it clears nothing and exports nothing, but the regenerated viewer stays in
+`.leji/viewer/`, with an `overview.md` it created where the layer had none. The clear is
+handed the location the second judgment gave and what stood there, by device and file
+number, and refuses where its own walk finds another location, another entry, or an entry
+where there was none.
 
 A declared path that resolves outside the root is reported as the escape before anything
 is said about what stands at its target: a link out of the tree whose target is missing is
@@ -84,8 +110,8 @@ target before writing it uses the verified read: a regular file is compared or m
 from its own bytes, absence is the create path, and a refusal is that command's refusal
 or its manual outcome, with nothing written. A command whose semantics is create-if-absent
 writes exclusively (`O_EXCL`) through the chokepoint and treats the `exists` verdict as
-its skip. A dangling symlink is a standing entry under both forms: never written through,
-never read as absent.
+its skip or, for the onboarding brief, as the step to the next free name. A dangling
+symlink is a standing entry under both forms: never written through, never read as absent.
 
 ### One chokepoint for writes
 
@@ -99,14 +125,14 @@ write of their own. They call the guarded conveniences built on the chokepoint:
 | --- | --- |
 | `writeFileGuarded` | write bytes, with an optional mode and an exclusive (`O_EXCL`) create |
 | `mkdirpGuarded` | create a directory and its parents, returning the resolved directory |
-| `rmGuarded` | clear a target recursively |
+| `rmGuarded` | clear a target recursively, and only the location and entry the caller judged when it hands them |
 | `renameGuarded` | rename, with BOTH ends judged before either is touched |
 | `chmodGuarded` | set a mode |
 | `openWriteGuarded` | open a judged destination for writing and hand back the descriptor |
 | `writeFileAtomicGuarded` | a file of its own, created exclusively in the destination's directory, then a rename; a failure removes only that file |
 
-Parent directories are created only inside a write that actually happens, so a refused run
-establishes nothing. A per-file check is not a formality on a tree that was already
+Parent directories are created only inside a write that actually happens, so a refused
+write establishes nothing. A per-file check is not a formality on a tree that was already
 judged: a descendant swapped to a symlink after the output directory was established is
 caught at the file it would have redirected.
 

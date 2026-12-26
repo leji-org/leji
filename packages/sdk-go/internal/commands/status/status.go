@@ -76,15 +76,16 @@ func isChrome(m *manifest.Manifest, rel string) bool {
 }
 
 // unindexedIn is markdown under rootPath that no category index lists, given the
-// governed set. The one definition of "unindexed"; callers that already resolved
-// the assignments pass them in rather than resolving the tree twice.
+// governed set, with what leads into leji's private folder left out. The one definition of
+// "unindexed"; callers that already resolved the assignments pass them in rather than
+// resolving the tree twice.
 func unindexedIn(root string, m *manifest.Manifest, governed map[string]bool) []string {
 	rootDir := fsx.StripSlash(m.RootPath)
 	if rootDir == "" {
 		rootDir = "."
 	}
 	var unindexed []string
-	for _, rel := range fsx.WalkTree(root, rootDir) {
+	for _, rel := range fsx.WalkTree(root, rootDir, fsx.PrivatePaths(root)) {
 		if governed[rel] || isChrome(m, rel) {
 			continue
 		}

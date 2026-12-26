@@ -27,13 +27,13 @@ Leji を導入すると、スキャフォールドの状態だったリポジト
 \`leji adopt\` は \`docs/\`、\`doc/\`、\`documentation/\` をそのまま再利用し、既存の成果物を動かしません。書き出すのは次のものです。
 
 - ディレクトリ名から取った \`name\`、設定済みの \`rootPath\`、利用可能な git identity から取った \`owners\` を持つ \`leji.json\`。
-- ブートプロファイル、カテゴリインデックス、オンボーディングブリーフ、そして \`status: accepted\` を持つ完成した最初の決定記録。
+- ブートプロファイル、トピックページ、オンボーディングブリーフ、そして \`status: accepted\` を持つ完成した最初の決定記録。
 - 既存のものがない場合の、ポインタだけの \`AGENTS.md\`。
 
 \`\`\`bash
 leji adopt --dry-run       # スキャフォールドの書き込み計画。実際には何も書き込まない
 leji adopt                 # 既存リポジトリ：現在の構成を生かしてスキャフォールドする
-leji init                  # 新規リポジトリ：leji.json、ブートプロファイル、カテゴリの初期ファイル、最初の決定を作る
+leji init                  # 新規リポジトリ：leji.json、ブートプロファイル、トピックページ、最初の決定を作る
 leji adopt --wire-adapters # ベンダーのエントリポイント（CLAUDE.md、AGENTS.md）をつないで導入を完了する
 \`\`\`
 
@@ -45,19 +45,27 @@ leji adopt --wire-adapters # ベンダーのエントリポイント（CLAUDE.md
 
 ## <span class="step-num">02</span>自分たちのものにする
 
-まず、既存文書を分類します。用意された各インデックスファイルはそのカテゴリのディレクトリ全体を選択するため、すでにそこに置かれている文書は、スキャフォールドが配置された時点で統制の対象になります。それ以外の場所に書いたものは、誰かが一覧に追加するまでコンテキストレイヤーの外に残ります。オンボーディングブリーフをエージェントに渡して、提示されたマッピングを承認するか、インデックスファイルを自分で編集してください。
+まず、既存文書を分類します。カテゴリは文書を分類するためのもの、トピックページは文書を整理するためのものです。カテゴリは文書の目的を示し、トピックページは 1 つのトピックに関する文書を一覧にしたインデックスファイルです。新しいコンテキストレイヤーには、含まれるカテゴリごとに 1 つのトピックページが最初から用意されます。\`domain\` には Product（\`solo\` モードでは Business）、\`system\` には Engineering、\`practice\` には Work、\`governance\` には Guardrails、\`decisions\` には Decisions です。\`leji init\` の質問では、一部のカテゴリを外すこともできます。
+
+トピックが現れたらページを追加し、それぞれを \`leji.json\` の該当カテゴリの \`indexes\` に記載します。複数のカテゴリにまたがるトピックには、カテゴリごとに 1 ページを用意します。たとえば、\`system\` には \`engineering.md\`、\`practice\` には \`engineering-practice.md\` です。トピックページは、作業を兄弟コンテキストレイヤーへ振り分けるマウントの \`topics\` とは別のものです。
+
+以前に書いたものは、トピックと同じ名前のフォルダにあっても、誰かが一覧に追加するまでコンテキストレイヤーのインデックスには入りません。それでも \`leji export\` は、そのページを公開します。\`docs/engineering/\` がすでにあり、コンテキストレイヤーに \`system\` カテゴリが含まれる場合、スキャフォールドは \`docs/leji-engineering/\` か、次に空いている名前を使い、既存のフォルダを含める方法を表示します。
+
+例外は \`docs/governance/\` です。\`leji adopt\` が、取り込んだエントリポイントをそこに置くためです。通常のフォルダとしてすでにある場合、その中の文書がコンテキストレイヤーに入るのは、\`leji adopt\` がエントリポイントを取り込むとき、または \`leji init\` のガバナンスの質問で Enter を押すか「はい」と答えたときです。それ以外の場合、フォルダはインデックスの外に残り、Guardrails ページは書き出されません。その場所にあるのがリンクやファイル、または \`docs/Governance/\` のように \`docs/governance/\` と大文字・小文字だけが異なる名前のフォルダで、取り込むエントリポイントもある場合、コンテキストレイヤーを新しく作るための \`leji adopt\` は、書き込む前に停止します。
+
+オンボーディングブリーフをエージェントに渡して、提示されたマッピングを承認するか、トピックページを自分で編集してください。
 
 ファイルを移動する必要はありません。カテゴリは人が選んだインデックスファイルに対応づけられ、各エントリは単一のファイルかディレクトリ全体のいずれかを指します。既存の \`docs/\` ツリーは、現在の場所にそのまま残せます（[コンテンツカテゴリ](/ja/spec/content-categories/)）。
 
-決定の履歴もあわせて取り込みます。既存の ADR ディレクトリは、各記録に[決定記録スキーマ](/ja/schemas/decision-record/)が求めるフロントマターがあれば、そのまま利用できます。最初の 1 件となる \`<rootPath>/decisions/0001-adopt-leji.md\` は、スキャフォールドによってすでに作成されています。
+決定の履歴もあわせて取り込みます。既存の ADR ディレクトリは、各記録に[決定記録スキーマ](/ja/schemas/decision-record/)が求めるフロントマターがあれば、そのまま利用できます。最初の 1 件となる \`0001-adopt-leji.md\` は、\`<rootPath>/decisions/\` か、\`leji.json\` の \`machine.decisionRecordsPath\` が示すフォルダに、スキャフォールドによってすでに作成されています。あなたの記録の中にすでに番号 1 のものがある場合は、2 つのうちどちらかに別の番号を付けてください。\`leji validate\` は、それぞれの番号を一度しか受け付けません。
 
 次に、発見される経路をつなぎます。既存の \`CLAUDE.md\`、\`GEMINI.md\`、\`.cursor/rules\`、\`AGENTS.md\` の上に導入した場合、それらのファイルは設計上そのまま残されます。つまり導入はまだ下書きの状態です。古いエントリポイントはまだブートプロファイルへ誘導せず、\`leji validate\` は \`vendor-adapter-redirect\` を報告し、\`leji conformance\` は宣言した \`core\` に対して \`none\` と判定します。
 
-\`leji adopt --wire-adapters\` はその内容をコンテキストレイヤーへ移し、エントリポイントを次の一行に置き換えます。\`Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\` これで検証は \`core\` を通過できます。
+\`leji adopt --wire-adapters\` はその内容をコンテキストレイヤーへ移し、エントリポイントを次の一行に置き換えます。\`Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\` これで検証は \`core\` を通過できます。Leji が認識するエントリポイントが、リンクを介して、エージェントのエントリポイントではないファイルにつながる場合、Leji はそのエントリポイントを変換しません。そのファイルの内容がすでに Leji 自身の誘導文である場合を除き、エラーなく終わった実行では、つなぐ方法が示されます。Leji が認識するエントリポイントが UTF-8 のテキストでない場合、Python の CLI はエラーで停止し、何も変更しません。
 
 \`AGENTS.md\` は移植性のあるアダプタで、多くのホストがそのまま読みます。\`init\` と \`adopt\` は、それがない場合にポインタだけのファイルを作ります。\`--no-agents\` を付けると省略されます。単一ベンダー向けのエントリポイントが作られることはありません。
 
-手作業で導入する場合は、[\`templates/leji.json\`](https://github.com/leji-org/leji/blob/main/templates/leji.json) と [\`templates/boot-profile.md\`](https://github.com/leji-org/leji/blob/main/templates/boot-profile.md) をコピーし、インデックスを作り、[\`templates/decision-record.md\`](https://github.com/leji-org/leji/blob/main/templates/decision-record.md) を使ってください。\`core\` を宣言する前に、\`leji validate\` が名指ししたプレースホルダーをすべて取り除き、不要な \`agents\` エントリやカテゴリは削除してください。
+手作業で導入する場合は、[\`templates/leji.json\`](https://github.com/leji-org/leji/blob/main/templates/leji.json) と [\`templates/boot-profile.md\`](https://github.com/leji-org/leji/blob/main/templates/boot-profile.md) をコピーし、インデックスを作り、[\`templates/decision-record.md\`](https://github.com/leji-org/leji/blob/main/templates/decision-record.md) を使ってください。\`core\` を宣言する前に、\`leji validate --content\` が名指ししたプレースホルダーをすべて取り除き、不要な \`agents\` エントリやカテゴリは削除してください。
 
 <span id="put-it-to-work"></span>
 

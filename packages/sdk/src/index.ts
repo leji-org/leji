@@ -25,6 +25,7 @@ import { statusReport, unindexedPaths } from './commands/status.js';
 import {
    addAgent,
    adoptLayer,
+   assertManifestUtf8,
    ensureCiWorkflow,
    type CiProvider,
    enterLayer,
@@ -710,6 +711,14 @@ function adoptedForDisplay(result: AdoptResult): AdoptResult {
       governanceIndex: result.governanceIndex === undefined ? undefined : escapeControls(result.governanceIndex),
       archivesOutsideLayer: result.archivesOutsideLayer?.map(escapeControls),
    };
+}
+
+/** The lines a scaffold prints about the standing folders and files whose names it did
+ * not take, after a blank line, or nothing when there are none. */
+function printNotices(notices: string[]): void {
+   if (notices.length === 0) return;
+   console.log('');
+   for (const line of notices) console.log(escapeControls(line));
 }
 
 function printFindings(findings: Finding[]): void {
@@ -1670,6 +1679,7 @@ export async function run(argv: string[]): Promise<number> {
                // The generation above just projected the index: the first layer map is
                // that snapshot rather than a second generation of the same tree.
                entries: result.indexEntries,
+               names: result.categoryNames,
             });
             const address = server.address();
             const port =
@@ -1700,6 +1710,9 @@ export async function run(argv: string[]): Promise<number> {
                      out.reason = h.reason;
                      if (h.reason === 'non-shell-hook') out.interpreter = h.interpreter;
                      out.snippet = h.snippet;
+                  } else if (h.reason === 'runs-checks') {
+                     out.managed = h.managed;
+                     out.reason = h.reason;
                   }
                   out.ecosystem = ecosystem;
                   console.log(jsonText(out, 2));
@@ -1714,6 +1727,12 @@ export async function run(argv: string[]): Promise<number> {
                           ? `${h.path} was not modified (its #! line runs ${h.interpreter}, not a POSIX shell leji recognizes); have the hook run these two checks itself:`
                           : `${h.path} was not modified (it is a binary file, not a shell script); have the hook run these two checks itself:`;
                   console.log(`${escapeControls(lead)}\n\n${h.snippet}`);
+               } else if (h.reason === 'runs-checks') {
+                  console.log(
+                     escapeControls(
+                        `${h.path} already runs \`leji validate\` and \`leji index --check\`; no leji block added.`,
+                     ),
+                  );
                } else if (h.managed === 'block') {
                   const lead =
                      h.action === 'unchanged'
@@ -1808,6 +1827,7 @@ export async function run(argv: string[]): Promise<number> {
                console.error(USAGE);
                return 2;
             }
+            assertManifestUtf8(flags.root);
             const { manifest, findings } = loadManifest(flags.root);
             if (!manifest) return emit('agent', findings, flags.json);
             const r = addAgent(flags.root, manifest, { host: flags.host, name: flags.name, role: flags.role });
@@ -1960,6 +1980,7 @@ export async function run(argv: string[]): Promise<number> {
                      ),
                );
                console.log('\n' + renderWritePlan(shown.plan));
+               printNotices(result.notices);
                console.log('\nNo files written (--dry-run). Re-run without --dry-run to apply.');
                console.log('\n' + renderEcosystemBlock(ecosystem));
                return 0;
@@ -1969,6 +1990,7 @@ export async function run(argv: string[]): Promise<number> {
                '\n' + escapeControls(`Wrote ${result.written.length} files (context root: ${result.detectedRoot}):`),
             );
             for (const rel of result.written) console.log(escapeControls(`   ${rel}`));
+            printNotices(result.notices);
             const indexFailed = reportScaffoldIndex(result.findings);
             // Under --json this run returned above, so the offers below never run in it:
             // none prompts, and no package manager runs.
@@ -1990,6 +2012,7 @@ export async function run(argv: string[]): Promise<number> {
                interactive,
                agent: flags.agent,
                ignoreContext,
+               briefPath: result.briefPath,
             });
             if (
                !(await handoffOffer(
@@ -2000,6 +2023,7 @@ export async function run(argv: string[]): Promise<number> {
                   flags.agent,
                   result.root,
                   mcp,
+                  result.briefPath,
                ))
             ) {
                console.log(enteringAdopted(shown));
@@ -2025,6 +2049,7 @@ export async function run(argv: string[]): Promise<number> {
             if (result.dryRun) {
                if (flags.json) return emitScaffold('init', result.findings, [], ecosystem, true);
                console.log('\n' + renderWritePlan(result.plan));
+               printNotices(result.notices);
                console.log('\nNo files written (--dry-run). Re-run without --dry-run to create them.');
                console.log('\n' + renderEcosystemBlock(ecosystem));
                return 0;
@@ -2032,6 +2057,7 @@ export async function run(argv: string[]): Promise<number> {
             if (flags.json) return emitScaffold('init', result.findings, result.written, ecosystem);
             console.log(`\nWrote ${result.written.length} files:`);
             for (const rel of result.written) console.log(`   ${rel}`);
+            printNotices(result.notices);
             // The index could not be generated: the scaffold is on disk but its
             // generated CI would fail, so say why and exit nonzero rather than
             // report a success the layer does not have.
@@ -2051,6 +2077,7 @@ export async function run(argv: string[]): Promise<number> {
                interactive,
                agent: flags.agent,
                ignoreContext,
+               briefPath: result.briefPath,
             });
             if (
                !(await handoffOffer(
@@ -2061,9 +2088,10 @@ export async function run(argv: string[]): Promise<number> {
                   flags.agent,
                   result.root,
                   mcp,
+                  result.briefPath,
                ))
             ) {
-               console.log(enteringTheLayer(result.manifest, result.mode));
+               console.log(enteringTheLayer(result.manifest, result.mode, result.briefPath));
             }
             return indexFailed || dependencyAddFailed(dependency) ? 1 : 0;
          }

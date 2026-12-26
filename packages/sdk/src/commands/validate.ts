@@ -429,7 +429,7 @@ function checkAgentsMap(root: string, manifest: Manifest, findings: Finding[]): 
    const profilesDir = effectiveAgentProfilesPath(manifest);
    for (const [role, rel] of Object.entries(manifest.agents ?? {})) {
       if (!checkDeclaredFile(root, rel, `agents.${role} profile`, findings)) continue;
-      // Targets under agentProfilesPath are covered by the directory scan; those
+      // Targets under agentProfilesPath are covered by the profile scans; those
       // outside it still owe valid agent-profile frontmatter.
       if (underPath(rel, profilesDir)) continue;
       const text = readTextWithin(path.resolve(root), path.join(root, rel));
@@ -776,6 +776,13 @@ function checkProfilesAndDecisions(root: string, manifest: Manifest, findings: F
    // the profile). Resolved against the whole roster, bound out-of-directory
    // profiles included.
    const profileSet = scanProfileSet(root, manifest);
+   // The agents-map check reports the profiles bound outside the directory; a bound path
+   // under it that the directory scan did not collect is in the set alone.
+   const profilesDir = effectiveAgentProfilesPath(manifest);
+   const scanned = new Set(profiles.map((p) => p.relPath));
+   for (const p of profileSet) {
+      if (underPath(p.relPath, profilesDir) && !scanned.has(p.relPath)) findings.push(...p.findings);
+   }
    findings.push(...profileInheritanceFindings(profileSet));
    checkProfileReads(root, profileSet, findings);
 
@@ -1355,7 +1362,7 @@ export function validateLayer(root: string, opts: { content?: boolean } = {}): V
    }
 
    if (levelAtLeast(level, 'governed')) {
-      const profiles = scanAgentProfiles(root, manifest);
+      const profiles = scanProfileSet(root, manifest);
       if (profiles.filter((p) => p.findings.length === 0).length === 0) {
          findings.push(
             finding(

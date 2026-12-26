@@ -1,0 +1,35 @@
+{
+  "$schema": "https://leji.org/schemas/v1.0/context-manifest.schema.json",
+  "leji": "1.0",
+  "name": "acme-billing-context",
+  "description": "Shared context layer for this repository.",
+  "rootPath": "docs/",
+  "bootProfilePath": "docs/boot-profile.md",
+  "categories": {
+    "domain": {
+      "indexes": [
+        "docs/context/domain.md"
+      ]
+    },
+    "system": {
+      "indexes": [
+        "docs/context/system.md"
+      ]
+    },
+    "decisions": {
+      "indexes": [
+        "docs/context/decisions.md"
+      ]
+    }
+  },
+  "owners": {
+    "primary": {
+      "name": "Acme Platform Team",
+      "contact": "platform@acme.example"
+    }
+  },
+  "conformance": {
+    "claimedLevel": "core",
+    "claimedAt": "2026-12-22"
+  }
+}

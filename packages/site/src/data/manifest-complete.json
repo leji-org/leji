@@ -7,16 +7,16 @@
   "bootProfilePath": "docs/boot-profile.md",
   "categories": {
     "domain": {
-      "indexes": ["docs/context/domain.md"]
+      "indexes": ["docs/context/product.md"]
     },
     "system": {
-      "indexes": ["docs/context/system.md"]
+      "indexes": ["docs/context/engineering.md"]
     },
     "practice": {
-      "indexes": ["docs/context/practice.md"]
+      "indexes": ["docs/context/work.md"]
     },
     "governance": {
-      "indexes": ["docs/context/governance.md"]
+      "indexes": ["docs/context/guardrails.md"]
     },
     "decisions": {
       "indexes": ["docs/context/decisions.md"]

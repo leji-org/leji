@@ -185,10 +185,7 @@ def _normalized_message(kind: str, prop: str | None, want: object) -> str | None
         return f"is missing required property {_q(prop)}"
     if kind == "additionalProperties":
         return f"has unexpected property {_q(prop)}; this object declares a closed set"
-    # Anchored at the document root by the caller, not at the offending object: Go's
-    # validator records no instance location for a property-name failure, and a
-    # cross-SDK guarantee that holds in two of three is not a guarantee. The property
-    # name is the actionable part; the path precision is the deliberate trade.
+    # Reported at the document root, the same in the three SDKs.
     if kind == "propertyNames":
         return f"has an invalid property name {_q(prop)}"
     if kind == "type":

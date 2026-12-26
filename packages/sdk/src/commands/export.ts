@@ -3,14 +3,22 @@ import * as path from 'node:path';
 import { type Finding, sortFindings } from '../lib/findings.js';
 import { withoutYamlWarnings } from '../lib/frontmatter.js';
 import {
+   type JudgedTarget,
+   type StandingEntry,
    guardRoot,
    guardedWrite,
+   joinUnderRoot,
    mkdirpGuarded,
    openVerifiedSource,
    openWriteGuarded,
+   placedOnDisk,
+   placedUnderRoot,
+   reservedBeforeNormalizing,
    resolvedUnderRoot,
    resolvedWithinRoot,
    rmGuarded,
+   sameFile,
+   standingEntry,
    stripSlash,
    verifiedTargetRead,
    writeFileGuarded,
@@ -26,9 +34,10 @@ import {
    writableTarget,
 } from '../lib/layout.js';
 import { type LejiIgnoreContext, ensureLejiIgnoreFile, newLejiIgnoreContext } from '../lib/leji-ignore.js';
-import { type Manifest } from '../lib/manifest.js';
+import { type Manifest, effectiveIndexPath } from '../lib/manifest.js';
 import { renderLintFindings } from '../lib/renderlint.js';
 import { diskBytes } from '../lib/diskname.js';
+import { storedIndexListsPrivate } from './indexgen.js';
 import {
    ACTIVE_EXTENSIONS,
    DECISIONS_REL,
@@ -65,25 +74,49 @@ export const PROTECT_WARNING =
  * under either name, is clearable by any of the three. */
 const EXPORT_MARKER = '<!--\n  Leji viewer (leji viewer build).\n';
 
-/** True when the export may clear `dir`: it is absent, an empty directory, or a
- * previous export. Anything else (a file, a populated directory the exporter did
- * not write) is content the tool has no business deleting.
+/** True when the export may clear `dir`, where `entry` stands: nothing, an empty directory,
+ * or a previous export. Anything else (a file, a populated directory the exporter did
+ * not write) is content the tool has no business deleting. The lookup that gave `entry` is
+ * the only thing that shows absence: a listing that fails, for any reason, shows nothing
+ * about what the folder holds, so it is not clearable.
  *
  * The marker decides a recursive delete, so it is read through the verified read: the
  * bytes that authorize clearing the tree come from the descriptor the rule cleared,
  * never from a pathname that a planted `index.html` link could point elsewhere. A
- * marker file that cannot be verified is simply not a previous export. */
-function clearableExport(rootAbs: string, dir: string): boolean {
-   let stat: fs.Stats;
+ * marker file that cannot be verified is simply not a previous export, and neither is a
+ * link: the page it leads to marks the folder that page is in, not this one. */
+function clearableExport(rootAbs: string, dir: string, entry: StandingEntry | null): boolean {
+   if (entry === null) return true;
+   if (!entry.directory) return false;
+   const page = path.join(dir, 'index.html');
    try {
-      stat = fs.statSync(dir);
+      if (fs.readdirSync(dir).length === 0) return true;
+      if (standingEntry(page)?.link !== false) return false;
    } catch {
-      return true; // absent
+      return false;
    }
-   if (!stat.isDirectory()) return false;
-   if (fs.readdirSync(dir).length === 0) return true;
-   const marker = verifiedTargetRead(rootAbs, path.join(dir, 'index.html'), DIST_REL);
+   const marker = verifiedTargetRead(rootAbs, page, DIST_REL);
    return marker.status === 'regular' && marker.bytes.toString('utf8').startsWith(EXPORT_MARKER);
+}
+
+/** True when `folder` is `inner` or stands above it, compared as entries: by device and
+ * file number, `folder` with `inner` and with each folder above it up to the repository
+ * root, the root itself aside. Both are locations the walk gave, so no link stands in
+ * either, and none is followed. An absent folder is passed over; a lookup that fails for
+ * another reason, or gives no file number, counts as true, since what it would show cannot
+ * be ruled out. */
+function standsIn(rootAbs: string, inner: string, folder: string): boolean {
+   try {
+      const held = standingEntry(folder);
+      if (held === null) return false;
+      for (let at = inner; at !== rootAbs && at !== path.dirname(at); at = path.dirname(at)) {
+         const st = standingEntry(at);
+         if (st !== null && st.dev === held.dev && st.ino === held.ino) return true;
+      }
+      return false;
+   } catch {
+      return true;
+   }
 }
 
 export interface BuildResult {
@@ -122,10 +155,12 @@ export const STRICT_LINT_RULES: ReadonlySet<string> = new Set(['render-unsupport
  * the local server serves (chrome at the web root, layer markdown under /content/),
  * so any static host serves it as-is. The pipeline is fixed: judge the output path,
  * regenerate the chrome (server flavor, always), run the pre-write checks, and only
- * on a clean result clear and write the target. Every refusal of the output path
- * comes before the chrome is regenerated, so a refused export writes nothing
- * anywhere, and a failing check leaves a pre-existing export byte-untouched. The
- * exported index.html carries the protect-your-context warning as a comment.
+ * on a clean result judge the output path again, then clear and write the target. An
+ * export refused by the first judgment writes nothing anywhere. One refused by the
+ * second, which reads what generation or anything else changed since, leaves the
+ * generated viewer and an `overview.md` it created, and clears nothing. A failing check
+ * leaves a pre-existing export byte-untouched. The exported index.html carries the
+ * protect-your-context warning as a comment.
  */
 export function buildViewer(root: string, manifest: Manifest, outRel?: string, opts: BuildOptions = {}): BuildResult {
    // One context for the whole run, whether the caller supplied it or not: this
@@ -155,100 +190,140 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
       requested === received || requested.startsWith(received + path.sep)
          ? path.join(rootAbs, requested.slice(received.length))
          : requested;
-   const outsideRefusal = `refusing to build the viewer into "${outRel ?? DIST_REL}": it resolves outside the repository; every write stays inside the repository root, so copy the exported folder to your host instead`;
-   // Check-before-act: the output target is walked from the root BEFORE it is judged
-   // or written. A walk that leaves the root or cannot settle has no location, and the
-   // guarded write, handed the same root and the same path, says which of the two it
-   // was; its operation never runs, since the walk refused. An unresolvable path
-   // (permission/I/O error, a loop, not mere absence) fails the check rather than being
-   // rebuilt lexically and written to.
-   const outAbs = resolvedUnderRoot(rootAbs, requestedOut);
-   if (outAbs === null) {
-      const verdict = guardedWrite(rootAbs, requestedOut, DIST_REL, () => {});
-      throw new Error(
-         verdict.outsideRoot === true
-            ? outsideRefusal
-            : `refusing to build the viewer into "${outRel ?? DIST_REL}": the output path cannot be resolved (permission or I/O error)`,
-      );
-   }
-   // The ORIGINAL entry is judged as well as its location, because a dangling symlink is
-   // a standing entry and never an absence: judged by its location alone,
-   // `.leji/dist -> missing` hands every check below the link's MISSING destination,
-   // which reads as an unoccupied target the export then clears and creates: a write
-   // through the link. The walk above judged this path inside the root, so nothing
-   // these two calls follow leaves it.
-   let danglingOut = false;
-   try {
-      danglingOut =
-         fs.lstatSync(requestedOut, { throwIfNoEntry: false })?.isSymbolicLink() === true &&
-         fs.statSync(requestedOut, { throwIfNoEntry: false }) === undefined;
-   } catch {
-      danglingOut = false;
-   }
-   if (danglingOut) {
-      throw new Error(
-         `refusing to build the viewer into "${outRel ?? DIST_REL}": it is a dangling symlink; remove the symlink or pass --out`,
-      );
-   }
-   const outDisplay = path.relative(rootAbs, outAbs);
-
-   // Check-before-act: the output target is validated against the write rule
-   // BEFORE any clean or write, UNCONDITIONALLY: the default `.leji/dist` and a
-   // caller `--out` alike, with no `outRel === undefined` fast path around it. It must
-   // resolve INSIDE the repository (a `.leji/dist` symlinked out of the tree is
-   // refused, not followed: the export folder is yours to copy wherever your host
-   // reads it from), and either to its own role (`.leji/dist/`) or clear of `.leji/`
-   // altogether; a DIFFERENT private role (`mounts`, `work`, `viewer`, a future one)
-   // is refused. Resolved-vs-resolved, so neither a redirecting symlink nor a
-   // `.LEJI/` spelling reaches a private role by looking like something else.
-   const insideContent = (child: string, parent: string): boolean => child.startsWith(parent + path.sep);
-   const outVerdict = writableTarget(rootAbs, outAbs, DIST_REL);
-   if (!outVerdict.ok) {
-      throw new Error(
-         outVerdict.outsideRoot === true
-            ? outsideRefusal
-            : `refusing to build the viewer into "${outRel ?? DIST_REL}": it resolves into ${LEJI_DIR}/${outVerdict.role} (private), reserved for the tool's own roles; remove the symlink or pass --out`,
-      );
-   }
-   // The role reservation is EXACT for a caller-supplied `--out`: `.leji/dist` is the
-   // one reserved name it may resolve to, never a path underneath it. (The check-before-act check
-   // above allows a target anywhere inside its own role, which is what a generation
-   // target needs; an export target is the single directory the role names.)
-   if (outRel !== undefined && insideContent(outAbs, distAbs)) {
-      throw new Error(
-         `refusing to build the viewer into "${outRel}": ${DIST_REL} is the reserved export target itself, never a path inside it`,
-      );
-   }
-   // These collision checks measure a caller-supplied `--out` only: the default
-   // `.leji/dist` is answered by the role reservation above, and repository containment
-   // is answered for both by the write rule. A `--out` must additionally stay clear of
-   // the context root in BOTH directions, so an export never deletes governed content
-   // or the layer that contains it, and it says so as a usage error before work starts.
-   // A location is compared with a location: the content root's, or its spelling when
-   // its walk was refused.
-   const contentAt = contentLoc ?? contentAbs;
+   const unresolvedRefusal = `refusing to build the viewer into "${outRel ?? DIST_REL}": the output path cannot be resolved (permission or I/O error)`;
+   // On Windows a name can open another entry than it spells, one ending in a dot or a space
+   // among them, and the cleaning above drops such a name where a `..` follows it. So the
+   // text is asked as it was given, as the walk asks any path it is handed.
    if (
+      path.sep === '\\' &&
       outRel !== undefined &&
-      (outAbs === rootAbs ||
+      [received, rootAbs].every((spelling) => reservedBeforeNormalizing(spelling, outRel))
+   ) {
+      throw new Error(unresolvedRefusal);
+   }
+   const outsideRefusal = `refusing to build the viewer into "${outRel ?? DIST_REL}": it resolves outside the repository; every write stays inside the repository root, so copy the exported folder to your host instead`;
+   // Every check of the output path, whole: the location it resolves to now with what stands
+   // there, or the refusal it throws. It runs before anything is generated and again before
+   // the clear.
+   const judgeOutput = (): JudgedTarget => {
+      // Check-before-act: the output target is walked from the root BEFORE it is judged
+      // or written. A walk that leaves the root or cannot settle has no location, and the
+      // guarded write, handed the same root and the same path, says which of the two it
+      // was; its operation never runs, since the walk refused. An unresolvable path
+      // (permission/I/O error, a loop, not mere absence) fails the check rather than being
+      // rebuilt lexically and written to.
+      const outAbs = resolvedUnderRoot(rootAbs, requestedOut);
+      if (outAbs === null) {
+         const verdict = guardedWrite(rootAbs, requestedOut, DIST_REL, () => {});
+         throw new Error(verdict.outsideRoot === true ? outsideRefusal : unresolvedRefusal);
+      }
+      // What stands at that location, read once and before every check below, so the entry
+      // they allow is the entry the clear is handed. A lookup that fails for another reason
+      // than absence says nothing about it, and refuses.
+      let entry: StandingEntry | null;
+      let link: boolean;
+      try {
+         entry = standingEntry(outAbs);
+         link = standingEntry(requestedOut)?.link === true;
+      } catch {
+         throw new Error(unresolvedRefusal);
+      }
+      // Placed only now, after the output's entry is read: documents moved to the output
+      // before that are found there by this, and ones moved there later are another entry to
+      // the clear.
+      //
+      // Every folder of the repository is inside a context root that is the repository, and
+      // none can be compared with one that cannot be placed. There no `--out` is left to
+      // pass, so a refusal advises one only elsewhere; with the repository as the context
+      // root, what is left is the default output, with no link in its place.
+      const content = placedUnderRoot(rootAbs, contentAbs);
+      const contentAt = content.outcome === 'inside' ? content.location : contentAbs;
+      const placed = content.outcome === 'inside' || content.outcome === 'escapes';
+      const defaultOnly = outRel !== undefined && contentAt === rootAbs;
+      const advice = (undo: string, other: string): string => {
+         if (defaultOnly) return requestedOut === distAbs ? `${undo} and leave out --out` : 'leave out --out';
+         return placed && contentAt !== rootAbs ? `${undo} or ${other}` : undo;
+      };
+      // The ORIGINAL entry is judged as well as its location, because a dangling symlink is
+      // a standing entry and never an absence: judged by its location alone,
+      // `.leji/dist -> missing` hands every check below the link's MISSING destination,
+      // which reads as an unoccupied target the export then clears and creates: a write
+      // through the link.
+      if (link && entry === null) {
+         throw new Error(
+            `refusing to build the viewer into "${outRel ?? DIST_REL}": it is a dangling symlink; ${advice('remove the symlink', 'pass --out')}`,
+         );
+      }
+
+      // Check-before-act: the output target is validated against the write rule
+      // BEFORE any clean or write, UNCONDITIONALLY: the default `.leji/dist` and a
+      // caller `--out` alike, with no `outRel === undefined` fast path around it. It must
+      // resolve INSIDE the repository (a `.leji/dist` symlinked out of the tree is
+      // refused, not followed: the export folder is yours to copy wherever your host
+      // reads it from), and either to its own role (`.leji/dist/`) or clear of `.leji/`
+      // altogether; a DIFFERENT private role (`mounts`, `work`, `viewer`, a future one)
+      // is refused. Resolved-vs-resolved, so neither a redirecting symlink nor a
+      // `.LEJI/` spelling reaches a private role by looking like something else.
+      const insideContent = (child: string, parent: string): boolean => child.startsWith(parent + path.sep);
+      const outVerdict = writableTarget(rootAbs, outAbs, DIST_REL);
+      if (!outVerdict.ok) {
+         throw new Error(
+            outVerdict.outsideRoot === true
+               ? outsideRefusal
+               : `refusing to build the viewer into "${outRel ?? DIST_REL}": it resolves into ${LEJI_DIR}/${outVerdict.role} (private), reserved for the tool's own roles; ${advice('remove the symlink', 'pass --out')}`,
+         );
+      }
+      // The role reservation is EXACT for a caller-supplied `--out`: `.leji/dist` is the
+      // one reserved name it may resolve to, never a path underneath it. (The check-before-act check
+      // above allows a target anywhere inside its own role, which is what a generation
+      // target needs; an export target is the single directory the role names.)
+      if (outRel !== undefined && insideContent(outAbs, distAbs)) {
+         throw new Error(
+            `refusing to build the viewer into "${outRel}": ${DIST_REL} is the reserved export target itself, never a path inside it`,
+         );
+      }
+      // The output must stay clear of the context root in BOTH directions, so an export
+      // never deletes governed content or the layer that contains it, and it says so as a
+      // usage error before work starts. The default `.leji/dist` is held to it as a `--out`
+      // is, since a link can put it anywhere in the repository; where it stands at its own
+      // place, it may stand inside the context root, as it does in a layer whose root is the
+      // repository. A location is compared with a location: the content root's, or its
+      // spelling when its walk left the repository. A context root that cannot be placed
+      // refuses, since nothing can be compared with it; and two locations spelled apart are
+      // compared as entries, since the disk can take one for the other.
+      const ownPlace = outRel === undefined && outAbs === distAbs;
+      if (
+         outAbs === rootAbs ||
          outAbs === contentAt ||
          !resolvedWithinRoot(rootAbs, outAbs) ||
-         insideContent(outAbs, contentAt) ||
-         insideContent(contentAt, outAbs))
-   ) {
-      throw new Error(
-         `refusing to build the viewer into "${outRel}": --out must be a path inside the repository, and must not be the repository root, the context root, inside the context root, or a directory containing the context root`,
-      );
-   }
-   // Never remove a directory this command did not write: the export clears a
-   // previous export, and refuses anything else that is already occupied.
-   if (!clearableExport(rootAbs, outAbs)) {
-      throw new Error(
-         `refusing to build the viewer into "${outRel ?? outDisplay}": the target exists and is neither empty nor a previous viewer export; remove it or pick another --out`,
-      );
-   }
+         (!ownPlace && insideContent(outAbs, contentAt)) ||
+         insideContent(contentAt, outAbs) ||
+         (content.outcome === 'inside'
+            ? standsIn(rootAbs, contentAt, outAbs) || (!ownPlace && standsIn(rootAbs, outAbs, contentAt))
+            : !placed)
+      ) {
+         const rule =
+            'must be a path inside the repository, and must not be the repository root, the context root, inside the context root, or a directory containing the context root';
+         throw new Error(
+            outRel === undefined
+               ? `refusing to build the viewer into "${DIST_REL}": it ${rule}; ${advice('remove the symlink', 'pass --out')}`
+               : `refusing to build the viewer into "${outRel}": --out ${rule}${defaultOnly ? '; leave out --out' : ''}`,
+         );
+      }
+      // Never remove a directory this command did not write: the export clears a
+      // previous export, and refuses anything else that is already occupied.
+      if (!clearableExport(rootAbs, outAbs, entry)) {
+         throw new Error(
+            `refusing to build the viewer into "${outRel ?? path.relative(rootAbs, outAbs)}": the target exists and is neither empty nor a previous viewer export; ${advice('remove it', 'pick another --out')}`,
+         );
+      }
+      return { location: outAbs, entry };
+   };
+   let outAbs = judgeOutput().location;
+   const outDisplay = path.relative(rootAbs, outAbs);
 
-   // The output path has passed every check, so the chrome is regenerated only now: a
-   // refused export has written nothing, the viewer included.
+   // The output path has passed every check, so the chrome is regenerated only now: an
+   // export refused above has written nothing, the viewer included.
    const gen = generateViewer(root, manifest, ignoreContext);
    // Never run the destructive export when generation failed: the viewer was not
    // written, so there is nothing to export.
@@ -260,7 +335,7 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
    // pass above has already refused a `.leji/viewer/` that does not resolve inside its
    // own role.
    const viewerLoc = resolvedUnderRoot(rootAbs, path.join(rootAbs, VIEWER_REL));
-   const outContent = path.join(outAbs, 'content');
+   let outContent = path.join(outAbs, 'content');
 
    // Every destination act below goes through the write chokepoint with the export's
    // own role, one resolved check per act rather than one verdict inherited by a whole
@@ -351,6 +426,32 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
       }
    };
    if (contentLoc !== null) walkContent('', contentLoc);
+
+   // The stored index is copied as it stands, so one that lists a document in leji's
+   // private folder would publish what an earlier run read there. It is refused before
+   // anything is cleared; an index the export does not carry is not asked. Which carried file
+   // is the index is asked of the disk, by device and number, so any spelling the disk takes
+   // for the file is that file; on Windows the numbers are the volume's serial number and the
+   // file's index on it. A file whose numbers cannot be read counts as the index. When the
+   // declared path cannot be looked up, no carried file can be told from the index, so the
+   // export stops.
+   const indexRel = effectiveIndexPath(manifest);
+   const declared = placedOnDisk(rootAbs, path.join(rootAbs, indexRel));
+   if (contentLoc !== null && declared.outcome === 'unknown') {
+      throw new Error(`${indexRel} cannot be looked up; check the permissions on its path, then export again`);
+   }
+   if (contentLoc !== null && declared.outcome === 'stands') {
+      for (const item of carried) {
+         if (item.dir || !sameFile(declared.location, path.join(contentLoc, item.rel))) continue;
+         const listed = storedIndexListsPrivate(root, manifest, joinUnderRoot(rootDir, item.rel));
+         if (listed === null) continue;
+         throw new Error(
+            listed === 'private'
+               ? `${indexRel} lists documents in leji's private folder; run leji index, then export again`
+               : `${indexRel} lists documents that cannot be looked up; check the permissions on their paths, run leji index, then export again`,
+         );
+      }
+   }
 
    // A carried source is BOUND to its bytes at the moment it is used, not trusted from
    // the walk: between enumeration and use, the file (or any directory above it) can
@@ -445,8 +546,16 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
       return { out: outDisplay, findings, wrote: false };
    }
 
+   // The output is judged again, whole, directly before the clear: generation can create
+   // the context root, and what stands at either place can change while it runs. Both
+   // locations are found afresh, and the clear is handed the output judged here with what
+   // stood there, so it refuses where its own walk finds another. A refusal here clears
+   // nothing; the generated viewer, and an `overview.md` generation created, stay.
+   const judgedOut = judgeOutput();
+   outAbs = judgedOut.location;
+   outContent = path.join(outAbs, 'content');
    // Clean rebuild so a removed source file never lingers in the export.
-   const cleared = rmGuarded(rootAbs, outAbs, DIST_REL);
+   const cleared = rmGuarded(rootAbs, outAbs, DIST_REL, judgedOut);
    if (!cleared.ok) throw refusedDest(outAbs, cleared);
    mkdirDest(outContent);
    // The output role exists: ensure the tool's own ignore file, as every role
@@ -507,7 +616,7 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
             continue;
          }
          if (item.rel === OVERVIEW_REL) {
-            const rendered = renderOverview(held.bytes.toString('utf8'), manifest, gen.indexEntries);
+            const rendered = renderOverview(held.bytes.toString('utf8'), manifest, gen.indexEntries, gen.categoryNames);
             writeDest(dest, rendered.markersFound ? rendered.text : held.bytes);
             continue;
          }
@@ -598,12 +707,13 @@ export function buildViewer(root: string, manifest: Manifest, outRel?: string, o
    // served one, with the base that lets the tree host under a subpath: the
    // servable area never holds export-flavored bytes, and no emitted HTML is
    // rewritten after the fact. Its resolution warnings were reported by the
-   // generation run above, so this pass discards them.
-   const indexHtml = buildIndexHtml(root, manifest, '', []);
+   // generation run above, so this pass discards them; its category names are that
+   // run's too.
+   const indexHtml = buildIndexHtml(root, manifest, '', [], gen.categoryNames);
    writeDest(
       path.join(outAbs, 'index.html'),
       `<!--\n  Leji viewer (leji viewer build).\n  ${PROTECT_WARNING}\n-->\n${indexHtml}`,
    );
 
-   return { out: outDisplay, findings, wrote: true };
+   return { out: path.relative(rootAbs, outAbs), findings, wrote: true };
 }

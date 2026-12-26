@@ -33,6 +33,18 @@ export function isScalarString(s: string): boolean {
 }
 
 /**
+ * `s` without its trailing run of the characters in `chars`, and nothing else trimmed.
+ * A loop from the end, so the time grows with the run alone: an anchored pattern such as
+ * `/ +$/` retries from every position of a run that something follows, which takes
+ * quadratic time on a long one.
+ */
+export function trimTrailing(s: string, chars: string): string {
+   let end = s.length;
+   while (end > 0 && chars.includes(s[end - 1])) end--;
+   return s.slice(0, end);
+}
+
+/**
  * The one line-wrapper behind every terminal help surface, so the three SDKs emit
  * the same bytes: whitespace runs collapse to one space, the first line is indented
  * by `indentFirst` and every continuation by `indentRest`, and width is counted in

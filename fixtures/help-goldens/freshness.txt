@@ -1,5 +1,5 @@
-leji freshness: Report review horizons across category documents and agent
-   profiles.
+leji freshness: Report review horizons across category documents and the agent
+   profile set.
 
 Usage: leji freshness [--strict] [--root <dir>] [--json]
 

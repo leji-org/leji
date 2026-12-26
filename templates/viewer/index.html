@@ -66,6 +66,24 @@
             border-radius: 999px;
             padding: 3px 10px;
             user-select: none;
+            box-sizing: border-box;
+            max-width: calc(100% - 332px);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+         }
+         /* With the sidebar hidden, the chip has the whole width. */
+         body.close .lj-cat {
+            max-width: calc(100% - 32px);
+         }
+         @media (max-width: 768px) {
+            .lj-cat {
+               max-width: calc(100% - 32px);
+            }
+            /* The page moves down as the text is enlarged, clear of the chip. */
+            .markdown-section {
+               margin-top: max(0px, 1.25rem - 20px);
+            }
          }
 
          /* Light sidebar */

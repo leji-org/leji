@@ -53,7 +53,7 @@ from .fsx import (
     resolved_within_root,
     to_posix,
 )
-from .manifest import MANIFEST_FILENAME
+from .manifest import MANIFEST_FILENAME, linked_manifest_refusal
 from .preflight import MIN_SDK_FOR_SPEC_LINE, VERSION_RE
 
 # The one variable that turns the hand-off off, set to ANY value including empty.
@@ -129,6 +129,7 @@ def resolve_local_cli(
     the argv names a root at all                                 a malformed command line selects no repo
     the declaring manifest declares the CLI, verified            the repository committed the intent
     that same read names one manager                            the manager names the environment rule
+    ``leji.json`` is no link into leji's private folder          an older copy may publish it
     the layer's spec line reads back and has a minimum           the bar to meet
     the manager-owned environment resolves inside the root       never an environment kept elsewhere
     exactly one installed distribution normalizes to ``leji``    a directory spelling is not an identity
@@ -168,6 +169,10 @@ def _resolve(
     if manager is None:
         return None
 
+    # A manifest this CLI refuses for where its link leads is not handed to a copy that may
+    # read it: this CLI runs, and reports it.
+    if linked_manifest_refusal(root_abs) is not None:
+        return None
     spec_line = _read_spec_line(root_abs, root_real, os.path.join(root_abs, MANIFEST_FILENAME))
     if spec_line is None:
         return None

@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 from .findings import Finding
-from .fsx import guard_root, join_under_root, resolved_within_root
+from .fsx import (
+    _IO_REPARSE_TAG_MOUNT_POINT,
+    guard_root,
+    join_under_root,
+    private_place,
+    resolved_within_root,
+)
+from .layout import LEJI_DIR
 from .schemas import SUPPORTED_LINES, schema_errors
 
 CATEGORY_IDS = ["domain", "system", "practice", "governance", "decisions"]
@@ -25,6 +34,46 @@ class ManifestLoad:
     findings: list[Finding]
 
 
+def _look_up(path: str) -> os.stat_result | None:
+    """The entry at ``path``, a link not followed, or None where none stands. A lookup that
+    fails for another reason raises."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def linked_manifest_refusal(root: str) -> str | None:
+    """Why the ``leji.json`` of ``root`` may not be read, or None when it may: it is a
+    link, and the file it leads to, all links followed, is in leji's private folder, or its
+    place could not be checked. Every field of the manifest can reach a page leji publishes,
+    so nothing of such a file is taken. A ``leji.json`` that is no link is never asked where
+    it is. ``root`` is the root as the caller's own containment walk is handed it, so a link
+    that names the root by that spelling is followed here as it is there. A link that leaves
+    the root has no place here either: a caller with an answer of its own for it asks
+    first."""
+    unchecked = f"the place of {MANIFEST_FILENAME} could not be checked"
+    leji_dir = os.path.join(root, LEJI_DIR)
+    try:
+        entry = _look_up(os.path.join(root, MANIFEST_FILENAME))
+        if entry is None:
+            return None
+        # A junction is a link too, as the walk reads one.
+        tag = getattr(entry, "st_reparse_tag", 0)
+        if not stat.S_ISLNK(entry.st_mode) and tag != _IO_REPARSE_TAG_MOUNT_POINT:
+            return None
+        # The answer does not say that a lookup of `.leji` failed under it, so `.leji` is
+        # looked up before the question and after it, and must answer both times.
+        _look_up(leji_dir)
+        is_private = private_place(root)(MANIFEST_FILENAME)
+        _look_up(leji_dir)
+    except OSError:
+        return unchecked
+    if is_private is None:
+        return unchecked
+    return f"{MANIFEST_FILENAME} leads into leji's private folder" if is_private else None
+
+
 def load_manifest(root: str) -> ManifestLoad:
     """Existence, JSON parse, declared spec line, manifest schema.
 
@@ -36,7 +85,8 @@ def load_manifest(root: str) -> ManifestLoad:
     # Containment first, so a leji.json linked out of the tree is the escape even when
     # its target is missing. Only over a root that is a directory: containment fails
     # closed on a root it cannot resolve, and nothing stands in a root that is not one.
-    if root_abs.is_dir() and not resolved_within_root(str(root_abs), abs_path):
+    standing = root_abs.is_dir()
+    if standing and not resolved_within_root(str(root_abs), abs_path):
         return ManifestLoad(
             manifest=None,
             findings=[
@@ -47,6 +97,16 @@ def load_manifest(root: str) -> ManifestLoad:
                     MANIFEST_FILENAME,
                 )
             ],
+        )
+    # Before the file is asked for, so a link into the private folder reads the same
+    # whether or not its target stands. It is asked whatever the root was read as, and a
+    # refusal is dropped only where the root is twice no directory: one failed lookup of the
+    # root never lets such a link through.
+    refusal = linked_manifest_refusal(str(root_abs))
+    if refusal is not None and (standing or root_abs.is_dir()):
+        return ManifestLoad(
+            manifest=None,
+            findings=[Finding("manifest-parse", "error", refusal, MANIFEST_FILENAME)],
         )
     if not abs_path.is_file():
         return ManifestLoad(
@@ -75,14 +135,20 @@ def load_manifest(root: str) -> ManifestLoad:
                 )
             ],
         )
+    return load_manifest_text(abs_path.read_text(encoding="utf-8"))
+
+
+def load_manifest_text(text: str) -> ManifestLoad:
+    """The judgment :func:`load_manifest` makes over the text of leji.json once it is read:
+    JSON parse, declared spec line, manifest schema. For a caller that already holds the
+    text."""
     try:
-        data = json.loads(abs_path.read_text(encoding="utf-8"))
+        data = json.loads(text)
     except json.JSONDecodeError as e:
         return ManifestLoad(
             manifest=None,
             findings=[Finding("manifest-parse", "error", f"invalid JSON: {e}", MANIFEST_FILENAME)],
         )
-
     return validate_manifest_object(data)
 
 
@@ -115,8 +181,8 @@ def all_strings_scalar(v: object) -> bool:
 def validate_manifest_object(data: object) -> ManifestLoad:
     """Validate an already-parsed manifest object: supported spec line, then
     manifest schema. Filesystem-independent, so a caller that holds the object
-    directly can validate it without writing it to disk. ``load_manifest`` calls
-    this after read + parse."""
+    directly can validate it without writing it to disk. ``load_manifest_text`` calls
+    this after the parse."""
     findings: list[Finding] = []
     # Before anything reads a value: a manifest string that is not a well-formed
     # Unicode scalar sequence is refused whole, never carried into a hash, a sort,
@@ -233,63 +299,81 @@ def effective_decision_records_path(manifest: Manifest) -> str:
 # This is deliberate: it preserves the user's field order, formatting, and any
 # keys this SDK does not model, and it is the only way the three reference SDKs
 # can produce byte-identical output (a generic parse + re-serialize diverges,
-# e.g. Go alphabetizes map keys). The edits below assume the canonical two-space
-# layout every SDK emits, and `owners` (a required key) as a stable anchor for
-# inserting a new top-level key in schema position (right after `agents` would
-# sit, before `owners`).
-
-
-def _insert_after_marker_line(text: str, marker: str, line: str) -> str:
-    """Insert ``line`` (already indented) as the first member directly after the
-    line that opens ``marker`` (e.g. ``"agents": {`` or ``"vendorAdapters": [``).
-    Prepending sidesteps fixing up the previous last member's trailing comma."""
-    at = text.find(marker)
-    if at < 0:
-        raise RuntimeError(f"leji.json: cannot locate {marker!r} to anchor the edit")
-    nl = text.find("\n", at)
-    if nl < 0:
-        raise RuntimeError(f"leji.json: malformed {marker!r} block")
-    return text[: nl + 1] + line + "\n" + text[nl + 1 :]
-
-
-def _insert_before_owners(text: str, lines: list[str]) -> str:
-    """Insert a multi-line top-level block immediately before the ``owners`` key,
-    so a newly created ``agents`` key lands in schema position."""
-    anchor = '\n  "owners":'
-    at = text.find(anchor)
-    if at < 0:
-        raise RuntimeError('leji.json: cannot locate the "owners" key to anchor the edit')
-    return text[: at + 1] + "\n".join(lines) + "\n" + text[at + 1 :]
+# e.g. Go alphabetizes map keys). The manifest schema fixes no layout, so the edits
+# find their place with the member scanner below, never by matching lines. A new
+# `agents` key goes in schema position, before `owners` (required).
 
 
 def bind_agent_in_manifest_text(text: str, name: str, profile_rel: str) -> tuple[str, bool]:
     """Bind a named agent to its profile path in the manifest's ``agents`` map.
-    Creates the map (before ``owners``) when absent, otherwise prepends the
-    entry. Idempotent: an already-bound name leaves the text untouched."""
-    agents = json.loads(text).get("agents")
-    if isinstance(agents, dict) and name in agents:
-        return text, False
+    Creates the map (before ``owners``) when absent, fills an empty one, otherwise
+    prepends the entry. Idempotent: an already-bound name leaves the text untouched. A
+    manifest that repeats ``agents`` is refused: every parser keeps the last one, so an
+    entry in another binds nothing."""
+    # Parsed first: the scanner reads past a trailing comma, so a text that is not JSON
+    # could otherwise read as already bound.
+    json.loads(text)
+    root, _ = _json_members(text, 0)
+    agents = [m for m in root if m.key == "agents"]
+    if len(agents) > 1:
+        raise RuntimeError(
+            f'{MANIFEST_FILENAME}: "agents" appears more than once; '
+            "keep one and run leji agent again"
+        )
     entry = f"{_quoted(name)}: {_quoted(profile_rel)}"
+    new_map = f"{{\n    {entry}\n  }}"
     if not agents:
-        return _insert_before_owners(text, ['  "agents": {', f"    {entry}", "  },"]), True
-    return _insert_after_marker_line(text, '"agents": {', f"    {entry},"), True
+        owners = next((m for m in root if m.key == "owners"), None)
+        if owners is None:
+            raise PinScanError('expected "owners"')
+        at = owners.key_at
+        return f'{text[:at]}"agents": {new_map},\n  {text[at:]}', True
+    value_at = agents[0].value_at
+    members, end = _json_members(text, value_at)
+    if not members:
+        return text[:value_at] + new_map + text[end:], True
+    if any(m.key == name for m in members):
+        return text, False
+    # The whitespace before the first member is repeated after the new one, so the entry
+    # takes the map's own layout: a line of its own, or a place on the map's one line.
+    first = members[0].key_at
+    return f"{text[:first]}{entry},{text[value_at + 1 : first]}{text[first:]}", True
+
+
+def check_agent_binding(text: str, name: str, profile_rel: str) -> None:
+    """Refuse an edited manifest text unless it parses, passes the manifest schema, and
+    reads ``name`` in ``agents`` as ``profile_rel``. ``leji agent`` writes nothing
+    before this."""
+    data = None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        pass  # Left None, which the schema refuses.
+    if (
+        schema_errors("context-manifest", data)
+        or data is None
+        or data.get("agents", {}).get(name) != profile_rel
+    ):
+        raise RuntimeError(
+            f"{MANIFEST_FILENAME}: binding {_quoted(name)} to {_quoted(profile_rel)} "
+            "would leave an invalid manifest; nothing was written"
+        )
 
 
 # --- The mount pin span -------------------------------------------------------
 #
-# `leji mounts update-pin` moves one declared pin. The agent edits above anchor on
-# the canonical two-space layout, which the manifest schema does not require, so a
-# pin move gets a lexical scanner instead: it walks the document as JSON tokens,
-# finds ``federation.mounts[i]`` whose ``name`` equals the addressed mount, and
-# returns the byte span of THAT object's ``pin`` string value. Only that span is
-# replaced. Nothing is reserialized or normalized, so field order, indentation,
+# `leji mounts update-pin` moves one declared pin. The manifest schema requires no
+# layout, so a lexical scanner walks the document as JSON tokens, finds
+# ``federation.mounts[i]`` whose ``name`` equals the addressed mount, and returns the
+# byte span of THAT object's ``pin`` string value. Only that span is replaced.
+# Nothing is reserialized or normalized, so field order, indentation,
 # line endings, escapes, unmodeled keys, and every other byte of the file survive
 # untouched.
 
 
 class PinScanError(Exception):
-    """A lexical failure: the document is not shaped the way a manifest is. Callers
-    turn it into the same "cannot locate" refusal as a missing mount, because both
+    """A lexical failure: the document is not shaped the way a manifest is. A pin move
+    turns it into the same "cannot locate" refusal as a missing mount, because both
     mean the same thing operationally -- this text has no such pin to move."""
 
 
@@ -305,9 +389,10 @@ class PinAmbiguityError(Exception):
 
 @dataclass
 class _Member:
-    """One object member: its decoded key, and the index its value begins at."""
+    """One object member: its decoded key, and the indexes its key and its value begin at."""
 
     key: str
+    key_at: int
     value_at: int
 
 
@@ -434,8 +519,8 @@ def _skip_json_value(text: str, i: int) -> int:
 
 
 def _json_members(text: str, i: int) -> tuple[list[_Member], int]:
-    """Each member of the object beginning at ``i``, as (decoded key, index of its
-    value); plus the index just past the object."""
+    """Each member of the object beginning at ``i``, as (decoded key, index of its key,
+    index of its value); plus the index just past the object."""
     i = _skip_json_ws(text, i)
     if i >= len(text) or text[i] != "{":
         raise PinScanError("expected an object")
@@ -450,12 +535,13 @@ def _json_members(text: str, i: int) -> tuple[list[_Member], int]:
         if text[j] == ",":
             j += 1
             continue
-        key = _scan_json_string(text, j)
+        key_at = j
+        key = _scan_json_string(text, key_at)
         j = _skip_json_ws(text, key.end)
         if j >= len(text) or text[j] != ":":
             raise PinScanError('expected ":"')
         value_at = _skip_json_ws(text, j + 1)
-        members.append(_Member(key=key.value, value_at=value_at))
+        members.append(_Member(key=key.value, key_at=key_at, value_at=value_at))
         j = _skip_json_value(text, value_at)
 
 

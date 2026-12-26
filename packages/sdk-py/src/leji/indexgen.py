@@ -7,12 +7,22 @@ import hashlib
 import json
 import posixpath
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
 from .diskname import shown_name
 from .findings import Finding
-from .fsx import guard_root, resolved_within_root, rooted, verified_target_read, write_file_guarded
+from .fsx import (
+    StoredPlace,
+    guard_root,
+    private_paths,
+    resolved_within_root,
+    rooted,
+    stored_places,
+    verified_target_read,
+    write_file_guarded,
+)
 from .gitutil import git_last_modified, git_toplevel
 from .horizon import read_review_after
 from .layer import duplicate_id_findings, scan_categories
@@ -141,6 +151,14 @@ def _str_array(v: Any) -> list[str] | None:
     return out or None
 
 
+def _stored_index_bytes(root: str, rel: str) -> bytes | None:
+    """The stored index at ``rel`` as :func:`load_stored_index` reads it, or None when there
+    is none this run can act on."""
+    root_real = guard_root(root)
+    read = verified_target_read(root_real, str(rooted(root_real, rel)), None)
+    return read.data if read.status == "regular" else None
+
+
 def load_stored_index(root: str, manifest: Manifest) -> dict | None:
     """The stored index, or None when there is none this run can act on. Read through
     the verified read, not by pathname: generation carries ids out of these bytes into
@@ -148,16 +166,64 @@ def load_stored_index(root: str, manifest: Manifest) -> dict | None:
     the file that is read. Absent, unparsable, or a standing entry that cannot be
     verified all mean "no stored index": nothing is carried, and the write chokepoint
     judges the destination again on its own."""
-    rel = effective_index_path(manifest)
-    root_real = guard_root(root)
-    read = verified_target_read(root_real, str(rooted(root_real, rel)), None)
-    if read.status != "regular":
+    stored = _stored_index_bytes(root, effective_index_path(manifest))
+    if stored is None:
         return None
     try:
-        data = json.loads(read.text())
+        data = json.loads(stored.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _no_constant(name: str) -> NoReturn:
+    raise ValueError(f"{name} is not JSON")
+
+
+def index_bytes_list_private(
+    root: str, data: bytes, load: Callable[[], Manifest | None]
+) -> StoredPlace | None:
+    """Whether a stored index, given as its bytes, has an entry whose path leads into leji's
+    private folder and is not one the layer indexes today, which no layer does when ``load``
+    gives no manifest: None when it has none. ``unknown`` when it has one whose path could not
+    be looked up, so what stands there has to be opened first, whatever its other entries are.
+    ``entries`` that is not a list holds no entry, and an element
+    that is not an object is passed over: the index is asked for its paths here, and is not
+    judged otherwise. So it is read as the Node SDK reads it: a byte that is no UTF-8 is
+    replaced, a number of any size is one, and ``NaN`` and ``Infinity`` are not JSON. An
+    index nested deeper than this runtime reads cannot be asked, and counts as one that has
+    such an entry."""
+    try:
+        text = data.decode("utf-8", errors="replace")
+        stored = json.loads(text, parse_int=float, parse_constant=_no_constant)
+    except ValueError:
+        return None
+    except RecursionError:
+        return "private"
+    entries = stored.get("entries") if isinstance(stored, dict) else None
+    if not isinstance(entries, list):
+        return None
+    placed = stored_places(root)
+    paths = [e.get("path") for e in entries if isinstance(e, dict)]
+    listed = {p: place for p in paths if isinstance(p, str) and (place := placed(p)) is not None}
+    if not listed:
+        return None
+    manifest = load()
+    docs = [] if manifest is None else scan_categories(root, manifest).docs
+    indexed = {shown_name(doc.rel_path) for doc in docs}
+    left = {place for p, place in listed.items() if p not in indexed}
+    if not left:
+        return None
+    return "unknown" if "unknown" in left else "private"
+
+
+def stored_index_lists_private(
+    root: str, manifest: Manifest, rel: str | None = None
+) -> StoredPlace | None:
+    """The question of :func:`index_bytes_list_private`, of the index ``leji export`` would
+    carry: the declared one, or the file at ``rel``, which the caller found to be that one."""
+    data = _stored_index_bytes(root, effective_index_path(manifest) if rel is None else rel)
+    return None if data is None else index_bytes_list_private(root, data, lambda: manifest)
 
 
 def generate_index(root: str, manifest: Manifest) -> IndexResult:
@@ -180,11 +246,21 @@ def generate_index(root: str, manifest: Manifest) -> IndexResult:
     # A document at a new path may take the id of a stored entry whose path is gone,
     # when it holds that entry's content: a pure move. An entry whose path is still in
     # the context layer keeps its id there, so it is never a candidate, and a copy gets
-    # an id of its own.
+    # an id of its own. An entry whose path is private is passed over, since an earlier
+    # release may have read it there: no document in the scan is at its path, it is no
+    # candidate for one that holds its content, and no finding names it.
+    vanished: list[dict] = []
     vanished_by_hash: dict[str, list[dict]] = {}
+    is_private = private_paths(root, stored=True)
     for stored_entry in (stored or {}).get("entries", []):
-        stored_by_path[stored_entry.get("path", "")] = stored_entry
-        if stored_entry.get("contentHash") and stored_entry.get("path", "") not in current_paths:
+        stored_path = stored_entry.get("path", "")
+        stored_by_path[stored_path] = stored_entry
+        if stored_path in current_paths or (
+            isinstance(stored_path, str) and is_private(stored_path)
+        ):
+            continue
+        vanished.append(stored_entry)
+        if stored_entry.get("contentHash"):
             vanished_by_hash.setdefault(stored_entry["contentHash"], []).append(stored_entry)
     # A document matches a gone entry by its hash, or by the hash of its bytes as read,
     # the hash earlier releases stored for a document that had CRLF. Neither match wins:
@@ -300,10 +376,10 @@ def generate_index(root: str, manifest: Manifest) -> IndexResult:
     # old id now dangle; warn so it is caught, not silent. A frontmatter id makes ids
     # move-proof.
     new_ids = {e["id"] for e in entries}
-    for stored_entry in (stored or {}).get("entries", []):
+    for stored_entry in vanished:
         p = stored_entry.get("path", "")
         sid = stored_entry.get("id", "")
-        if p not in current_paths and sid not in new_ids:
+        if sid not in new_ids:
             findings.append(
                 Finding(
                     "id-vanished",

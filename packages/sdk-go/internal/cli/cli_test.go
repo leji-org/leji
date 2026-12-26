@@ -269,7 +269,7 @@ func TestCLIInitModeValidationAndSoloPlan(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("solo dry-run exit %d", code)
 	}
-	for _, rel := range []string{"docs/domain/identity.md", "docs/practice/writing-style.md"} {
+	for _, rel := range []string{"docs/business/identity.md", "docs/work/writing-style.md"} {
 		planned := false
 		for _, line := range strings.Split(out, "\n") {
 			if strings.Contains(line, rel) && strings.HasPrefix(strings.TrimSpace(line), "create") {
@@ -535,6 +535,9 @@ func TestCLIStartNoManifestExits1(t *testing.T) {
 }
 
 func TestCLIStartFallsBackOnCoreLayerNonTTY(t *testing.T) {
+	// The one host is a stub that answers at once, never one this machine has.
+	t.Setenv("PATH", startStubs(t, map[string]string{"claude": "exit 1"}))
+	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	if code, _, errs := captureRun(t, []string{"init", "--dir", dir, "--yes", "--name", "demo"}); code != 0 {
 		t.Fatalf("init failed: %d %s", code, errs)

@@ -13,7 +13,10 @@ Details:
      job `leji ci` writes. The index is a requirement of `indexed`, not of
      `core`; a hand-authored core context layer without one still conforms.
    - `--wire-adapters` converts those entrypoints to one-line redirects, after
-     migrating their content.
+     migrating their content. Where an entrypoint leads through a link to a file
+     that is not an agent entrypoint, leji does not convert it. One line says
+     so, except with `--json`, for a file that is outside the repository or that
+     leji does not read, and for one that is already the redirect.
    - When no `AGENTS.md` exists, writes a pointer-only one (the portable
      entrypoint many agent hosts read) redirecting to the boot profile;
      `--no-agents` skips it, and an existing file is never touched unless
@@ -38,7 +41,8 @@ Details:
      an agent entrypoint.
 
 Options:
-   --dir <path>        Target directory (default: the current directory).
+   --dir <path>        Target directory (default: the current directory); the
+                       owner's name and email come from git there.
    --yes, -y           Accept all defaults; run non-interactively.
    --mode <mode>       Working mode: solo (team of one; seeds identity +
                        writing-style starters) or team (default).

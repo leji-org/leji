@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import stat
 import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,12 +20,15 @@ from .fsx import (
     guard_root,
     join_under_root,
     open_verified_source,
+    placed_under_root,
     read_all,
     resolved_under_root,
     rooted,
+    same_file,
     strip_slash,
 )
-from .indexgen import generate_index, serialize_index
+from .indexgen import generate_index, index_bytes_list_private, serialize_index
+from .layer import resolve_category_assignments
 from .layout import VIEWER_REL, role_abs, servable_path, writable_target
 from .manifest import Manifest, effective_index_path, load_manifest
 
@@ -119,6 +123,16 @@ def _url_path_to_rel(url_path: str) -> str:
     return posixpath.normpath("/" + url_path.replace("\\", "/")).lstrip("/")
 
 
+def _opens(loc: str) -> bool:
+    """True when the file at ``loc`` opens for reading now. Asked by opening it, the one
+    question that answers alike for a mode, an access list and Windows; nothing is read."""
+    try:
+        os.close(os.open(loc, os.O_RDONLY))
+    except OSError:
+        return False
+    return True
+
+
 class _SafeViewerHandler(BaseHTTPRequestHandler):
     """Virtual-mount handler, no symlinks: the generated viewer chrome
     (`.leji/viewer/`) is served at `/`, and the layer's markdown (rootPath/) under
@@ -145,7 +159,10 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
     # The layer map is process state, not a file: the last index that generated
     # cleanly, so a tree caught mid-edit still shows the map it last had rather than a
     # page with a hole in it. Guarded by the same lock.
-    _last_good: tuple[Manifest, list[dict]] | None = None
+    # The names are the ones that generation's sidebar gives the categories.
+    _last_good: tuple[Manifest, list[dict], dict[str, str]] | None = None
+    # The declared index as last known: see _declared_index.
+    _index: tuple[str, str | None] = ("context-index.json", "content/context-index.json")
 
     def log_message(self, *args):  # type: ignore[override]
         pass
@@ -270,6 +287,11 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self._write_body(b"not found")
             return
+        if self._withheld_index(real, body):
+            self.send_response(404)
+            self.end_headers()
+            self._write_body(b"not found")
+            return
         page = _served_profile_page(root_abs, self._load, real, body, repo_rel)
         if page is not None:
             self._serve_text("text/markdown; charset=utf-8", page)
@@ -291,20 +313,29 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
 
     @classmethod
     def _tree_fingerprint(cls) -> str:
-        """One stat pass over leji.json, every markdown file the live route list walks
-        under the content root, and every ``agents``-bound profile path, each keyed by
-        its location and by what stands there (paths, mtimes, sizes, no content reads). That
-        covers every input of the route list, whose walk is wider than the sidebar's,
-        and of the sidebar with it. The walk skips dot entries, so the viewer's own
-        artifacts never invalidate the cache."""
+        """One pass over leji.json, every markdown file the live route list walks under the
+        content root, the stored index, every category index file and document the index is
+        made from wherever it stands, and every ``agents``-bound profile path, each keyed by
+        its location and by what stands there (paths, mtimes, sizes, and whether the file
+        opens). For that it reads leji.json and every category index file, on each request,
+        and no document. These are the inputs of the live index, of the route list, whose walk
+        is wider than the sidebar's, and of the sidebar with it, and a change of permissions
+        that takes a file away from this process or gives it back is seen too. The key does
+        not see an edit that keeps a file's size and mtime, a commit that dates a document
+        again, or any change behind a path the walk cannot place, such as a link that leaves
+        the root or one through a folder that cannot be listed: that path is keyed as gone,
+        whatever stands there. The route walk skips dot entries, so the viewer's own artifacts
+        never invalidate the cache."""
         parts: list[str] = []
         root_abs = cls.root_abs
 
-        # The metadata of a location the route walk gave, read without following anything.
+        # The metadata of a location the route walk gave, read without following anything, and
+        # whether the file there opens: closing one changes neither its mtime nor its size.
         def meta(loc: str) -> str:
             try:
                 st = os.lstat(loc)
-                return f"{st.st_mtime_ns}\x00{st.st_size}"
+                readable = stat.S_ISREG(st.st_mode) and _opens(loc)
+                return f"{st.st_mtime_ns}\x00{st.st_size}\x00{readable}"
             except OSError:
                 return "gone"
 
@@ -339,6 +370,15 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
                 parts.append("\x00".join(part))
             if capped:
                 parts.append("capped")
+            # What the index is made from and the route walk does not list: the stored index,
+            # whose ids and summaries are carried, and an index file or a document outside the
+            # content root, or behind a link the server refuses.
+            listed = {join_under_root(manifest["rootPath"], e.rel) for e in entries}
+            indexes = [rel for m in manifest["categories"].values() for rel in m["indexes"]]
+            assigned = resolve_category_assignments(root_abs, manifest)[0]
+            for rel in [effective_index_path(manifest), *indexes, *sorted(assigned)]:
+                if rel not in listed:
+                    add(rel)
             for bound in (manifest.get("agents") or {}).values():
                 add(bound)
         return "\n".join(parts)
@@ -347,8 +387,9 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
     def _refresh_cache(cls, key: str) -> dict | None:
         """Rebuild the live cache for key; None when the manifest is missing or
         the tree will not index cleanly (callers then fall back to the generated
-        artifact). The manifest and entries ride along, so the overview map is a
-        projection of this same generation rather than a second one."""
+        artifact). The manifest, the entries and the sidebar's category names ride along,
+        so the overview map is a projection of this same generation rather than a second
+        one."""
         load = load_manifest(cls.root_abs)
         if load.manifest is None:
             return None
@@ -356,7 +397,7 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
         if any(f.severity == "error" for f in idx.findings):
             return None
         entries = (idx.index or {}).get("entries", [])
-        body = _assemble_sidebar(cls.root_abs, load.manifest, entries, [])
+        body, names = _assemble_sidebar(cls.root_abs, load.manifest, entries, [])
         routes = enumerate_live_routes(cls.root_abs, load.manifest)
         cache = {
             "key": key,
@@ -366,6 +407,7 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
             "routes_json": build_routes_json(routes) if routes is not None else None,
             "manifest": load.manifest,
             "entries": entries,
+            "names": names,
         }
         cls._cache = cache
         return cache
@@ -386,6 +428,47 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
                 return cache
         except Exception:  # noqa: BLE001 - a tree that cannot be walked is a fallback
             return None
+
+    @classmethod
+    def _declared_index(cls) -> tuple[str, str | None]:
+        """The declared index, as the manifest names it: its repository path, and its own
+        route, None when it is outside the content root. Both are cleaned, as a request's
+        path is. A manifest that cannot be read right now leaves what was last known, and
+        before the first one was read, the default."""
+        try:
+            manifest = load_manifest(cls.root_abs).manifest
+            if manifest is not None:
+                rel = posixpath.normpath(effective_index_path(manifest))
+                below = _relative_to_root(rel, posixpath.normpath(manifest["rootPath"]))
+                cls._index = (rel, None if below is None else f"content/{below}")
+        except Exception:  # noqa: BLE001, S110 - what was last known
+            pass
+        return cls._index
+
+    def _withheld_index(self, real: str, body: bytes) -> bool:
+        """True when ``body``, read at the location ``real``, is the stored index and it lists
+        a document in leji's private folder: what an earlier release read there is not sent,
+        and the request is answered as one for a file that is not there. The file decides
+        it, by its place or its device and number, whatever spelling the request and the
+        manifest use. A declared path at which nothing stands, a link loop included, is no
+        other file; one that cannot be looked up for another reason cannot be told apart, and
+        counts as this file. When the manifest or a document it indexes cannot be opened, no
+        path counts as indexed today, so the listed one is private."""
+        root_abs = self.root_abs
+        try:
+            if (
+                index_bytes_list_private(root_abs, body, lambda: load_manifest(root_abs).manifest)
+                is None
+            ):
+                return False
+        except Exception:  # noqa: BLE001, S110 - what the layer indexes cannot be told
+            pass
+        rel, _ = self._declared_index()
+        declared = placed_under_root(root_abs, str(rooted(root_abs, rel)))
+        if declared.outcome == "unplaceable" or declared.absent:
+            return False
+        at = declared.location
+        return at is None or at == real or same_file(at, real)
 
     @classmethod
     def _within_content(cls, resolved: str) -> bool:
@@ -440,6 +523,11 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self._write_body(b"forbidden" if outside else b"not found")
             return
+        if self._withheld_index(str(landed), source):
+            self.send_response(404)
+            self.end_headers()
+            self._write_body(b"not found")
+            return
         # A start page that declares `inherits` is never sent as authored unless it is no
         # profile of the layer: the verified bytes are judged by `_served_profile_page`
         # after every check and refusal here, before the map is rendered.
@@ -456,16 +544,14 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
         cls = type(self)
         with cls._cache_lock:
             if cache is not None:
-                cls._last_good = (cache["manifest"], cache["entries"])
+                cls._last_good = (cache["manifest"], cache["entries"], cache["names"])
             layer_map = cls._last_good
         body = source
         if layer_map is not None:
             # `errors="replace"` because Node's Buffer.toString('utf8') substitutes
             # rather than throwing: an overview.md that is not valid UTF-8 renders the
             # same way in all three SDKs instead of failing the request here.
-            rendered = render_overview(
-                source.decode("utf-8", errors="replace"), layer_map[0], layer_map[1]
-            )
+            rendered = render_overview(source.decode("utf-8", errors="replace"), *layer_map)
             if rendered.markers_found:
                 body = text_bytes(rendered.text)
         self.send_response(200)
@@ -579,28 +665,13 @@ class _SafeViewerHandler(BaseHTTPRequestHandler):
             self._serve_text("application/json; charset=utf-8", routes_json)
             return
         # The stored context index is served live (same fingerprint cache as the
-        # sidebar), so per-page classification badges never disagree with the tree.
-        if rel.startswith("content/"):
-            try:
-                load = load_manifest(self.root_abs)
-                idx_rel = (
-                    _relative_to_root(
-                        effective_index_path(load.manifest), load.manifest["rootPath"]
-                    )
-                    if load.manifest is not None
-                    else None
-                )
-                if (
-                    load.manifest is not None
-                    and idx_rel is not None
-                    and rel == f"content/{idx_rel}"
-                ):
-                    cache = self._live_index()
-                    if cache is not None and cache["index_json"] is not None:
-                        self._serve_text("application/json; charset=utf-8", cache["index_json"])
-                        return
-            except Exception:  # noqa: BLE001, S110 - fall through to the stored artifact
-                pass
+        # sidebar), so per-page classification badges never disagree with the tree. When
+        # there is no live one, the stored artifact is sent below as any file is.
+        if rel.startswith("content/") and rel == self._declared_index()[1]:
+            cache = self._live_index()
+            if cache is not None and cache["index_json"] is not None:
+                self._serve_text("application/json; charset=utf-8", cache["index_json"])
+                return
         # The generated Manifest, Decisions, and not-found pages live in the viewer dir
         # (gitignored chrome) but are fetched under the content root, like _sidebar.md.
         # Reserved underscore names; served from the last generation, so a layer that
@@ -640,6 +711,7 @@ def serve_viewer(
     root_rel: str = "",
     log: Callable[[str], None] | None = None,
     entries: list[dict] | None = None,
+    names: dict[str, str] | None = None,
 ) -> ThreadingHTTPServer:
     """Serve the viewer at the web root, bound to 127.0.0.1 (local preview, never
     hosting). Two virtual mounts and nothing else (the servable roots): chrome
@@ -651,7 +723,8 @@ def serve_viewer(
 
     `entries` is an index snapshot for the initial layer map: a caller that has just
     generated the viewer hands over what it projected, and a caller that passes none
-    gets one live generation at startup instead."""
+    gets one live generation at startup instead. `names` are the category names of that
+    same generation; entries without names give the initial map the fixed ones."""
     root_abs = guard_root(root)
     base = strip_slash(root_rel)
     content_abs = str(rooted(root_abs, base)) if base and base != "." else root_abs
@@ -677,18 +750,23 @@ def serve_viewer(
             "_cache": None,
             "_cache_lock": threading.Lock(),
             "_last_good": None,
+            "_index": (
+                join_under_root(base, "context-index.json"),
+                "content/context-index.json",
+            ),
         },
     )
+    handler_cls._declared_index()
     # The initial layer map, by the same generation the sidebar route makes per fetch,
     # unless the caller handed over the snapshot its own generation just produced.
     if entries is None:
         cache = handler_cls._live_index()
         if cache is not None:
-            handler_cls._last_good = (cache["manifest"], cache["entries"])
+            handler_cls._last_good = (cache["manifest"], cache["entries"], cache["names"])
     else:
         load = load_manifest(root_abs)
         if load.manifest is not None:
-            handler_cls._last_good = (load.manifest, entries)
+            handler_cls._last_good = (load.manifest, entries, names or {})
     return ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
 
 

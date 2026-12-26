@@ -747,6 +747,18 @@ func adoptedForDisplay(result initcmd.AdoptResult) initcmd.AdoptResult {
 	return shown
 }
 
+// printNotices prints the lines a scaffold has about the standing folders and files whose
+// names it did not take, after a blank line, or nothing when there are none.
+func printNotices(notices []string) {
+	if len(notices) == 0 {
+		return
+	}
+	fmt.Println()
+	for _, line := range notices {
+		fmt.Println(escapeControls(line))
+	}
+}
+
 func printFindings(fs []findings.Finding) {
 	for _, f := range fs {
 		where := ""
@@ -1922,7 +1934,7 @@ func Run(argv []string) int {
 		// The generation above just projected the index: the first layer map is that
 		// snapshot rather than a second generation of the same tree.
 		ln, srv, err := serve.Serve(f.root, port, load.Manifest.RootPath, logf,
-			serve.Options{Entries: result.IndexEntries})
+			serve.Options{Entries: result.IndexEntries, Names: result.CategoryNames})
 		if err != nil {
 			errorLine(err.Error())
 			return 2
@@ -2004,6 +2016,7 @@ func Run(argv []string) int {
 				fmt.Println(escapeControls(fmt.Sprintf("Adopting the existing repository (context root: %s).", result.DetectedRoot)))
 			}
 			fmt.Println("\n" + writeplan.Render(shown.Plan))
+			printNotices(result.Notices)
 			fmt.Println("\nNo files written (--dry-run). Re-run without --dry-run to apply.")
 			fmt.Println("\n" + ecosystem.RenderBlock(adoptEco))
 			return 0
@@ -2016,6 +2029,7 @@ func Run(argv []string) int {
 		for _, rel := range result.Written {
 			fmt.Println(escapeControls("   " + rel))
 		}
+		printNotices(result.Notices)
 		indexFailed := reportScaffoldIndex(result.Findings)
 		hio := initcmd.DefaultHandoffIO(os.Stdin, os.Stdout)
 		// Under --json this run returned above, so the offers below never run in it:
@@ -2030,11 +2044,11 @@ func Run(argv []string) int {
 			dependencyFailed = initcmd.DependencyAddFailed(offer)
 		}
 		mcp := initcmd.OfferMcpInstall(initcmd.McpOfferOptions{Root: result.Root, Detected: result.Detected, Interactive: interactive, Agent: f.agent}, hio, os.Stdout)
-		if gerr := initcmd.OfferApprovalGuard(initcmd.GuardOfferOptions{Root: result.Root, RootPath: result.Manifest.RootPath, Detected: result.Detected, Interactive: interactive, Agent: f.agent, IgnoreContext: ignoreContext}, hio, os.Stdout); gerr != nil {
+		if gerr := initcmd.OfferApprovalGuard(initcmd.GuardOfferOptions{Root: result.Root, RootPath: result.Manifest.RootPath, Detected: result.Detected, Interactive: interactive, Agent: f.agent, IgnoreContext: ignoreContext, BriefPath: result.BriefPath}, hio, os.Stdout); gerr != nil {
 			errorLine(gerr.Error())
 			return 2
 		}
-		launched, herr := initcmd.HandoffOffer(result.Manifest, result.Detected, interactive, hio, os.Stdout, f.agent, result.Root, mcp)
+		launched, herr := initcmd.HandoffOffer(result.Manifest, result.Detected, interactive, hio, os.Stdout, f.agent, result.Root, mcp, result.BriefPath)
 		if herr != nil {
 			errorLine(herr.Error())
 			return 2
@@ -2070,6 +2084,7 @@ func Run(argv []string) int {
 				return emitScaffold("init", result.Findings, nil, initEco, true)
 			}
 			fmt.Println("\n" + writeplan.Render(result.Plan))
+			printNotices(result.Notices)
 			fmt.Println("\nNo files written (--dry-run). Re-run without --dry-run to create them.")
 			fmt.Println("\n" + ecosystem.RenderBlock(initEco))
 			return 0
@@ -2081,6 +2096,7 @@ func Run(argv []string) int {
 		for _, rel := range result.Written {
 			fmt.Printf("   %s\n", rel)
 		}
+		printNotices(result.Notices)
 		indexFailed := reportScaffoldIndex(result.Findings)
 		hio := initcmd.DefaultHandoffIO(os.Stdin, os.Stdout)
 		interactive := !f.yes && !f.json && stdinIsTTY()
@@ -2088,17 +2104,17 @@ func Run(argv []string) int {
 			Root: result.Root, Report: initEco, Interactive: interactive,
 		}, os.Stdout)
 		mcp := initcmd.OfferMcpInstall(initcmd.McpOfferOptions{Root: result.Root, Detected: result.Detected, Interactive: interactive, Agent: f.agent}, hio, os.Stdout)
-		if gerr := initcmd.OfferApprovalGuard(initcmd.GuardOfferOptions{Root: result.Root, RootPath: result.Manifest.RootPath, Detected: result.Detected, Interactive: interactive, Agent: f.agent, IgnoreContext: ignoreContext}, hio, os.Stdout); gerr != nil {
+		if gerr := initcmd.OfferApprovalGuard(initcmd.GuardOfferOptions{Root: result.Root, RootPath: result.Manifest.RootPath, Detected: result.Detected, Interactive: interactive, Agent: f.agent, IgnoreContext: ignoreContext, BriefPath: result.BriefPath}, hio, os.Stdout); gerr != nil {
 			errorLine(gerr.Error())
 			return 2
 		}
-		launched, herr := initcmd.HandoffOffer(result.Manifest, result.Detected, interactive, hio, os.Stdout, f.agent, result.Root, mcp)
+		launched, herr := initcmd.HandoffOffer(result.Manifest, result.Detected, interactive, hio, os.Stdout, f.agent, result.Root, mcp, result.BriefPath)
 		if herr != nil {
 			errorLine(herr.Error())
 			return 2
 		}
 		if !launched {
-			fmt.Println(initcmd.EnteringTheLayer(result.Manifest, result.Mode))
+			fmt.Println(initcmd.EnteringTheLayer(result.Manifest, result.Mode, result.BriefPath))
 		}
 		if indexFailed != 0 || initcmd.DependencyAddFailed(offer) {
 			return 1
@@ -2207,6 +2223,9 @@ func Run(argv []string) int {
 						o.set("interpreter", h.Interpreter)
 					}
 					o.set("snippet", h.Snippet)
+				} else if h.Reason == "runs-checks" {
+					o.set("managed", h.Managed)
+					o.set("reason", h.Reason)
 				}
 				o.set("ecosystem", ecosystemJSON(ecoReport))
 				var buf bytes.Buffer
@@ -2226,6 +2245,8 @@ func Run(argv []string) int {
 					lead = fmt.Sprintf("%s was not modified (it is a binary file, not a shell script); have the hook run these two checks itself:", h.Path)
 				}
 				fmt.Printf("%s\n\n%s\n", escapeControls(lead), h.Snippet)
+			} else if h.Reason == "runs-checks" {
+				fmt.Println(escapeControls(fmt.Sprintf("%s already runs `leji validate` and `leji index --check`; no leji block added.", h.Path)))
 			} else if h.Managed == "block" {
 				var lead string
 				switch h.Action {
@@ -2326,6 +2347,10 @@ func Run(argv []string) int {
 		if f.name == "" {
 			fmt.Fprint(os.Stderr, "leji: agent requires --name\n\n")
 			fmt.Fprintln(os.Stderr, usage)
+			return 2
+		}
+		if err := initcmd.AssertManifestUTF8(f.root); err != nil {
+			errorLine(err.Error())
 			return 2
 		}
 		load := manifest.LoadManifest(f.root)

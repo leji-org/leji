@@ -7,7 +7,7 @@ import { effectiveRoot } from '../index.js';
 import { DEP_NAME, detectEcosystem } from './ecosystem.js';
 import { escapeControls } from './escape.js';
 import { guardRoot, openVerifiedSource, resolvedUnderRoot, toPosix } from './fsx.js';
-import { MANIFEST_FILENAME } from './manifest.js';
+import { MANIFEST_FILENAME, linkedManifestRefusal } from './manifest.js';
 
 /**
  * The hand-off the INSTALLED EXECUTABLE performs before it parses anything: inside a
@@ -93,6 +93,7 @@ const NONE: LocalCliNone = { kind: 'none' };
  * | the argv names a root at all | a malformed command line selects no repository |
  * | the root has a node record whose status is accepted | it is a Node repository |
  * | that record declares the CLI directly | the repository committed the intent |
+ * | `leji.json` is no link into leji's private folder | an older copy may publish what it holds |
  * | the layer's spec line reads back and has a minimum | the bar to meet |
  * | the installed package identifies itself as this package | a directory spelling is not an identity |
  * | its version parses and its major meets the minimum | an older copy cannot serve this layer |
@@ -134,6 +135,9 @@ function resolve(
    const node = detectEcosystem(rootAbs).all.find((r) => r.ecosystem === 'node');
    if (node === undefined || !NODE_ACCEPTED_STATUSES.has(node.status) || !node.directDeclared) return NONE;
 
+   // A manifest this CLI refuses for where its link leads is not handed to a copy that may
+   // read it: this CLI runs, and reports it.
+   if (linkedManifestRefusal(rootAbs) !== null) return NONE;
    const specLine = readSpecLine(rootAbs, rootReal, path.join(rootAbs, MANIFEST_FILENAME));
    if (specLine === null) return NONE;
    const minimum = MIN_SDK_FOR_SPEC_LINE[specLine];

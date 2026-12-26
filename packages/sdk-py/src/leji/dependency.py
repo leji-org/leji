@@ -10,6 +10,7 @@ accepted. Transcribed from the TypeScript reference (offerDependency in
 
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 from collections.abc import Callable
@@ -29,6 +30,7 @@ from .ecosystem import (
     consent_signaled,
     render_ecosystem_block,
 )
+from .indexgen import _js_trim
 
 
 @dataclass
@@ -64,7 +66,10 @@ def read_answer(question: str) -> str:
     act on a question nobody saw. So a write that fails raises its error, which ends the
     command as any other error does. A stream that drops what a reader that has gone no
     longer takes (the installed console script's, in ``leji.cli``) records that in
-    ``gone``, and that is raised the same way."""
+    ``gone``, and that is raised the same way.
+
+    A line ends at LF, and every other character belongs to the answer, as in the Node and
+    Go SDKs. The CR of a CRLF is white space at the answer's end, which each caller trims."""
     if sys.stdin is None or sys.stdout is None or sys.stderr is None:
         # input refuses to read when the process was started without one of its
         # three standard streams, and checks all three before it writes anything,
@@ -81,6 +86,12 @@ def read_answer(question: str) -> str:
     gone = getattr(stream, "gone", None)
     if isinstance(gone, OSError):
         raise gone
+    # On Windows the interpreter's own standard input ends a line at a lone CR too.
+    if isinstance(sys.stdin, io.TextIOWrapper):
+        try:
+            sys.stdin.reconfigure(newline="\n")
+        except io.UnsupportedOperation:
+            pass  # Already read from: the first question set it.
     return input("")
 
 
@@ -89,7 +100,7 @@ def default_dependency_io() -> DependencyIO:
 
     def read_line(question: str, fallback: str) -> str:
         try:
-            return read_answer(f"{question} [{fallback}]: ").strip()
+            return _js_trim(read_answer(f"{question} [{fallback}]: "))
         except EOFError:
             return ""
 

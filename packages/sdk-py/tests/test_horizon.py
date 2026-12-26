@@ -331,10 +331,10 @@ def test_the_profile_set_test_reads_the_identity_of_the_members_and_of_the_query
     member_calls: list[str] = []
     query_calls: list[str] = []
 
-    # Only the calls the horizon module makes: the profile scan it reads through stats
-    # the same files for reasons of its own.
+    # Only the calls the file set makes: the file reads of the scan stat the same files
+    # for reasons of their own.
     def watching_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-        if sys._getframe(1).f_code.co_filename.endswith(os.path.join("leji", "horizon.py")):
+        if sys._getframe(1).f_code.co_filename.endswith(os.path.join("leji", "layer.py")):
             name = os.path.basename(os.fspath(path))
             (query_calls if name == "year.md" else member_calls).append(name)
         return original(path, *args, **kwargs)

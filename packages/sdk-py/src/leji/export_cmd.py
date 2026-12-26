@@ -21,21 +21,29 @@ from pathlib import Path
 from .diskname import name_key, text_bytes
 from .findings import Finding, sort_findings
 from .fsx import (
+    JudgedTarget,
     _located_within_root,
+    _reserved_before_normalizing,
     guard_root,
     guarded_write,
+    join_under_root,
     mkdirp_guarded,
     open_verified_source,
     open_write_guarded,
+    placed_on_disk,
+    placed_under_root,
     read_all,
     resolved_under_root,
     resolved_within_root,
     rm_guarded,
     rooted,
+    same_file,
+    standing_entry,
     strip_slash,
     verified_target_read,
     write_file_guarded,
 )
+from .indexgen import stored_index_lists_private
 from .layout import (
     DIST_REL,
     LEJI_DIR,
@@ -52,7 +60,7 @@ from .leji_ignore import (
     ensure_leji_ignore_file,
     new_leji_ignore_context,
 )
-from .manifest import Manifest
+from .manifest import Manifest, effective_index_path
 from .renderlint import RENDER_UNSUPPORTED_RULE, render_lint_findings
 from .viewer_cmd import (
     ACTIVE_EXTENSIONS,
@@ -99,28 +107,71 @@ STRICT_LINT_RULES = frozenset({RENDER_UNSUPPORTED_RULE})
 _COPY_CHUNK = 64 * 1024
 
 
-def _clearable_export(root_abs: Path, out_abs: Path) -> bool:
-    """True when the export may clear out_abs: it is absent, an empty directory, or a
-    previous export. Anything else (a file, a populated directory the exporter did not
-    write) is content the tool has no business deleting.
+def _clearable_export(root_abs: Path, out_abs: Path, entry: os.stat_result | None) -> bool:
+    """True when the export may clear out_abs, where ``entry`` stands: nothing, an empty
+    directory, or a previous export. Anything else (a file, a populated directory the
+    exporter did not write) is content the tool has no business deleting. The lookup that
+    gave ``entry`` is the only thing that shows absence: a listing that fails, for any
+    reason, shows nothing about what the folder holds, so it is not clearable.
 
     The marker decides a recursive delete, so it is read through the verified read: the
     bytes that authorize clearing the tree come from the descriptor the rule cleared,
     never from a pathname that a planted ``index.html`` link could point elsewhere. A
-    marker file that cannot be verified is simply not a previous export."""
-    if not out_abs.exists():
+    marker file that cannot be verified is simply not a previous export, and neither is a
+    link: the page it leads to marks the folder that page is in, not this one."""
+    if entry is None:
         return True
-    if not out_abs.is_dir():
+    if not stat.S_ISDIR(entry.st_mode):
         return False
-    if not any(out_abs.iterdir()):
-        return True
-    marker = verified_target_read(str(root_abs), str(out_abs / "index.html"), DIST_REL)
+    page = str(out_abs / "index.html")
+    try:
+        if not os.listdir(out_abs):
+            return True
+        page_entry = standing_entry(page)
+    except OSError:
+        return False
+    if page_entry is None or stat.S_ISLNK(page_entry.st_mode):
+        return False
+    marker = verified_target_read(str(root_abs), page, DIST_REL)
     if marker.status != "regular":
         return False
     try:
         return marker.text().startswith(EXPORT_MARKER)
     except UnicodeDecodeError:
         return False
+
+
+def _entry_at(abs_path: str) -> os.stat_result | None:
+    """What stands at ``abs_path``, its link not followed, or None when nothing does."""
+    try:
+        return os.lstat(abs_path)
+    except FileNotFoundError:
+        return None
+
+
+def _stands_in(root_abs: str, inner: str, folder: str) -> bool:
+    """True when ``folder`` is ``inner`` or stands above it, compared as entries: by device
+    and file number, ``folder`` with ``inner`` and with each folder above it up to the
+    repository root, the root itself aside. Both are locations the walk gave, so no link
+    stands in either, and none is followed. An absent folder is passed over; a lookup that
+    fails for another reason, or gives no file number, counts as true, since what it would
+    show cannot be ruled out."""
+    try:
+        held = _entry_at(folder)
+        if held is None:
+            return False
+        at = inner
+        while at not in (root_abs, os.path.dirname(at)):
+            st = _entry_at(at)
+            if st is not None and (
+                0 in (held.st_ino, st.st_ino)
+                or (st.st_dev, st.st_ino) == (held.st_dev, held.st_ino)
+            ):
+                return True
+            at = os.path.dirname(at)
+        return False
+    except OSError:
+        return True
 
 
 def _refused_dest(root_abs: Path, dest_abs: Path, verdict: TargetVerdict) -> RuntimeError:
@@ -206,12 +257,13 @@ def build_viewer(
     the local server serves (chrome at the web root, layer markdown under /content/),
     so any static host serves it as-is. The pipeline is fixed: judge the output path,
     regenerate the chrome (server flavor, always), run the pre-write checks, and only on
-    a clean result clear and write the target. Every refusal of the output path comes
-    before the chrome is regenerated, so a refused export writes nothing anywhere, and a
-    failing check leaves a pre-existing export byte-untouched. ``strict`` is the gate: a
-    lint finding fails the run before the target is cleared, mirroring ``status
-    --strict``. The exported index.html carries the protect-your-context warning as a
-    comment. ``ignore_context`` is the invocation's notice state for the self-managed
+    a clean result judge the output path again, then clear and write the target. An export
+    refused by the first judgment writes nothing anywhere. One refused by the second,
+    which reads what generation or anything else changed since, leaves the generated
+    viewer and an ``overview.md`` it created, and clears nothing. A failing check leaves a
+    pre-existing export byte-untouched. ``strict`` is the gate: a lint finding fails the
+    run before the target is cleared, mirroring ``status --strict``. The exported index.html
+    carries the protect-your-context warning as a comment. ``ignore_context`` is the invocation's notice state for the self-managed
     ``.leji/.gitignore``, passed through to the generation pass this run nests so one
     invocation notices once; a direct SDK call that omits it notices at most once for
     that call."""
@@ -250,110 +302,161 @@ def build_viewer(
     else:
         requested_out = Path(requested)
     refused = out_rel if out_rel is not None else DIST_REL
+    unresolved_refusal = (
+        f'refusing to build the viewer into "{refused}": '
+        "the output path cannot be resolved (permission or I/O error)"
+    )
+    # On Windows a name can open another entry than it spells, one ending in a dot or a space
+    # among them, and the cleaning above drops such a name where a `..` follows it. So the
+    # text is asked as it was given, as the walk asks any path it is handed.
+    if (
+        os.sep == "\\"
+        and out_rel is not None
+        and _reserved_before_normalizing(received, out_rel)
+        and _reserved_before_normalizing(str(root_abs), out_rel)
+    ):
+        raise RuntimeError(unresolved_refusal)
     outside_refusal = (
         f'refusing to build the viewer into "{refused}": it resolves outside the repository; '
         "every write stays inside the repository root, so copy the exported folder to your "
         "host instead"
     )
-    # Check-before-act: the output target is walked from the root BEFORE it is judged or
-    # written. A walk that leaves the root or cannot settle has no location, and the
-    # guarded write, handed the same root and the same path, says which of the two it
-    # was; its operation never runs, since the walk refused. An unresolvable path
-    # (permission/I/O error, a loop, not mere absence) fails the check rather than being
-    # rebuilt lexically and written to.
-    resolved_out = resolved_under_root(str(root_abs), str(requested_out))
-    if resolved_out is None:
-        verdict = guarded_write(str(root_abs), str(requested_out), DIST_REL, lambda _p: None)
-        raise RuntimeError(
-            outside_refusal
-            if verdict.outside_root
-            else f'refusing to build the viewer into "{refused}": '
-            "the output path cannot be resolved (permission or I/O error)"
+
+    # Every check of the output path, whole: the location it resolves to now with what stands
+    # there, or the refusal it raises. It runs before anything is generated and again before
+    # the clear.
+    def judge_output() -> JudgedTarget:
+        # Check-before-act: the output target is walked from the root BEFORE it is judged or
+        # written. A walk that leaves the root or cannot settle has no location, and the
+        # guarded write, handed the same root and the same path, says which of the two it
+        # was; its operation never runs, since the walk refused. An unresolvable path
+        # (permission/I/O error, a loop, not mere absence) fails the check rather than being
+        # rebuilt lexically and written to.
+        resolved_out = resolved_under_root(str(root_abs), str(requested_out))
+        if resolved_out is None:
+            verdict = guarded_write(str(root_abs), str(requested_out), DIST_REL, lambda _p: None)
+            raise RuntimeError(outside_refusal if verdict.outside_root else unresolved_refusal)
+        # What stands at that location, read once and before every check below, so the entry
+        # they allow is the entry the clear is handed. A lookup that fails for another reason
+        # than absence says nothing about it, and refuses.
+        try:
+            standing = standing_entry(resolved_out)
+            requested_entry = standing_entry(str(requested_out))
+        except OSError:
+            raise RuntimeError(unresolved_refusal) from None
+        # Placed only now, after the output's entry is read: documents moved to the output
+        # before that are found there by this, and ones moved there later are another entry to
+        # the clear.
+        #
+        # Every folder of the repository is inside a context root that is the repository, and
+        # none can be compared with one that cannot be placed. There no `--out` is left to
+        # pass, so a refusal advises one only elsewhere; with the repository as the context
+        # root, what is left is the default output, with no link in its place.
+        content = placed_under_root(str(root_abs), str(content_abs))
+        inside = content.location is not None
+        content_at = content.location or str(content_abs)
+        placed = inside or content.outcome == "escapes"
+        default_only = out_rel is not None and content_at == str(root_abs)
+
+        def advice(undo: str, other: str) -> str:
+            if default_only:
+                at_default = str(requested_out) == str(dist_abs)
+                return f"{undo} and leave out --out" if at_default else "leave out --out"
+            return f"{undo} or {other}" if placed and content_at != str(root_abs) else undo
+
+        # The ORIGINAL entry is judged as well as its location, because a dangling symlink is
+        # a standing entry and never an absence: judged by its location alone,
+        # `.leji/dist -> missing` hands every check below the link's MISSING destination,
+        # which reads as an unoccupied target the export then clears and creates: a write
+        # through the link.
+        if (
+            standing is None
+            and requested_entry is not None
+            and stat.S_ISLNK(requested_entry.st_mode)
+        ):
+            raise RuntimeError(
+                f'refusing to build the viewer into "{refused}": it is a dangling symlink; '
+                f"{advice('remove the symlink', 'pass --out')}"
+            )
+        out_abs = Path(resolved_out)
+
+        # Check-before-act: the output target is validated against the write rule
+        # BEFORE any clean or write, UNCONDITIONALLY: the default `.leji/dist` and a
+        # caller `--out` alike, with no out_rel-is-None fast path around it. It must resolve
+        # INSIDE the repository (a `.leji/dist` symlinked out of the tree is refused, not
+        # followed: the export folder is yours to copy wherever your host reads it from),
+        # and either to its own role (`.leji/dist/`) or clear of `.leji/` altogether; a
+        # DIFFERENT private role (`mounts`, `work`, `viewer`, a future one) is refused.
+        # Resolved-vs-resolved, so neither a redirecting symlink nor a `.LEJI/` spelling
+        # reaches a private role by looking like something else.
+        out_verdict = writable_target(str(root_abs), str(out_abs), DIST_REL)
+        if not out_verdict.ok:
+            if out_verdict.outside_root:
+                raise RuntimeError(outside_refusal)
+            raise RuntimeError(
+                f'refusing to build the viewer into "{refused}": it resolves into '
+                f"{LEJI_DIR}/{out_verdict.role} (private), reserved for the tool's own "
+                f"roles; {advice('remove the symlink', 'pass --out')}"
+            )
+        # The role reservation is EXACT for a caller-supplied `--out`: `.leji/dist` is the
+        # one reserved name it may resolve to, never a path underneath it. (The check-before-act check
+        # above allows a target anywhere inside its own role, which is what a generation
+        # target needs; an export target is the single directory the role names.)
+        if out_rel is not None and str(out_abs).startswith(str(dist_abs) + os.sep):
+            raise RuntimeError(
+                f'refusing to build the viewer into "{out_rel}": {DIST_REL} is the '
+                "reserved export target itself, never a path inside it"
+            )
+        # The output must stay clear of the context root in BOTH directions, so an export
+        # never deletes governed content or the layer that contains it, and it says so as a
+        # usage error before work starts. The default `.leji/dist` is held to it as a `--out`
+        # is, since a link can put it anywhere in the repository; where it stands at its own
+        # place, it may stand inside the context root, as it does in a layer whose root is the
+        # repository. A location is compared with a location: the content root's, or its
+        # spelling when its walk left the repository. A context root that cannot be placed
+        # refuses, since nothing can be compared with it; and two locations spelled apart are
+        # compared as entries, since the disk can take one for the other.
+        out_at = str(out_abs)
+        own_place = out_rel is None and out_at == str(dist_abs)
+        collides = (
+            out_at == str(root_abs)
+            or out_at == content_at
+            or not resolved_within_root(str(root_abs), out_abs)
+            or (not own_place and out_at.startswith(content_at + os.sep))
+            or content_at.startswith(out_at + os.sep)
         )
-    # The ORIGINAL entry is judged as well as its location, because a dangling symlink is
-    # a standing entry and never an absence: judged by its location alone,
-    # `.leji/dist -> missing` hands every check below the link's MISSING destination,
-    # which reads as an unoccupied target the export then clears and creates: a write
-    # through the link. The walk above judged this path inside the root, so nothing these
-    # two calls follow leaves it.
-    dangling_out = False
-    try:
-        entry = os.lstat(str(requested_out))
-        if stat.S_ISLNK(entry.st_mode):
-            try:
-                os.stat(str(requested_out))
-            except FileNotFoundError:
-                dangling_out = True
-    except OSError:
-        dangling_out = False
-    if dangling_out:
-        raise RuntimeError(
-            f'refusing to build the viewer into "{out_rel if out_rel is not None else DIST_REL}": '
-            "it is a dangling symlink; remove the symlink or pass --out"
-        )
-    out_abs = Path(resolved_out)
+        if not collides and inside:
+            collides = _stands_in(str(root_abs), content_at, out_at) or (
+                not own_place and _stands_in(str(root_abs), out_at, content_at)
+            )
+        if collides or not placed:
+            rule = (
+                "must be a path inside the repository, and must not be the repository root, the "
+                "context root, inside the context root, or a directory containing the context root"
+            )
+            raise RuntimeError(
+                f'refusing to build the viewer into "{DIST_REL}": it {rule}; '
+                f"{advice('remove the symlink', 'pass --out')}"
+                if out_rel is None
+                else f'refusing to build the viewer into "{out_rel}": --out {rule}'
+                f"{'; leave out --out' if default_only else ''}"
+            )
+        # Never remove a directory this command did not write: the export clears a
+        # previous export, and refuses anything else that is already occupied.
+        if not _clearable_export(root_abs, out_abs, standing):
+            shown = out_rel if out_rel is not None else os.path.relpath(out_abs, root_abs)
+            raise RuntimeError(
+                f'refusing to build the viewer into "{shown}": the target exists and is '
+                "neither empty nor a previous viewer export; "
+                f"{advice('remove it', 'pick another --out')}"
+            )
+        return JudgedTarget(resolved_out, standing)
+
+    out_abs = Path(judge_output().location)
     out_display = os.path.relpath(out_abs, root_abs)
 
-    # Check-before-act: the output target is validated against the write rule
-    # BEFORE any clean or write, UNCONDITIONALLY: the default `.leji/dist` and a
-    # caller `--out` alike, with no out_rel-is-None fast path around it. It must resolve
-    # INSIDE the repository (a `.leji/dist` symlinked out of the tree is refused, not
-    # followed: the export folder is yours to copy wherever your host reads it from),
-    # and either to its own role (`.leji/dist/`) or clear of `.leji/` altogether; a
-    # DIFFERENT private role (`mounts`, `work`, `viewer`, a future one) is refused.
-    # Resolved-vs-resolved, so neither a redirecting symlink nor a `.LEJI/` spelling
-    # reaches a private role by looking like something else.
-    ref = out_rel if out_rel is not None else out_display
-    out_verdict = writable_target(str(root_abs), str(out_abs), DIST_REL)
-    if not out_verdict.ok:
-        if out_verdict.outside_root:
-            raise RuntimeError(outside_refusal)
-        raise RuntimeError(
-            f'refusing to build the viewer into "{refused}": it resolves into '
-            f"{LEJI_DIR}/{out_verdict.role} (private), reserved for the tool's own "
-            "roles; remove the symlink or pass --out"
-        )
-    # The role reservation is EXACT for a caller-supplied `--out`: `.leji/dist` is the
-    # one reserved name it may resolve to, never a path underneath it. (The check-before-act check
-    # above allows a target anywhere inside its own role, which is what a generation
-    # target needs; an export target is the single directory the role names.)
-    if out_rel is not None and str(out_abs).startswith(str(dist_abs) + os.sep):
-        raise RuntimeError(
-            f'refusing to build the viewer into "{out_rel}": {DIST_REL} is the '
-            "reserved export target itself, never a path inside it"
-        )
-    # These collision checks measure a caller-supplied `--out` only: the default
-    # `.leji/dist` is answered by the role reservation above, and repository containment
-    # is answered for both by the write rule. A `--out` must additionally stay clear of
-    # the context root in BOTH directions, so an export never deletes governed content
-    # or the layer that contains it, and it says so as a usage error before work starts.
-    # A location is compared with a location: the content root's, or its spelling when its
-    # walk was refused.
-    content_at = content_loc if content_loc is not None else str(content_abs)
-    collides = str(out_abs).startswith(content_at + os.sep) or content_at.startswith(
-        str(out_abs) + os.sep
-    )
-    if out_rel is not None and (
-        out_abs == root_abs
-        or str(out_abs) == content_at
-        or not resolved_within_root(str(root_abs), out_abs)
-        or collides
-    ):
-        raise RuntimeError(
-            f'refusing to build the viewer into "{out_rel}": --out must be a path inside '
-            "the repository, and must not be the repository root, the context root, "
-            "inside the context root, or a directory containing the context root"
-        )
-    # Never remove a directory this command did not write: the export clears a
-    # previous export, and refuses anything else that is already occupied.
-    if not _clearable_export(root_abs, out_abs):
-        raise RuntimeError(
-            f'refusing to build the viewer into "{ref}": the target exists and is '
-            "neither empty nor a previous viewer export; remove it or pick another --out"
-        )
-
-    # The output path has passed every check, so the chrome is regenerated only now: a
-    # refused export has written nothing, the viewer included.
+    # The output path has passed every check, so the chrome is regenerated only now: an
+    # export refused above has written nothing, the viewer included.
     gen = generate_viewer(root, manifest, ignore_context)
     # Never run the destructive export when generation failed (e.g. a symlinked rootPath
     # escaping the layer): the viewer was not written, so there is nothing to export.
@@ -448,6 +551,11 @@ def build_viewer(
                 child_loc = resolved_under_root(str(root_abs), str(child_abs))
                 if child_loc is None:
                     continue
+                # On Windows a junction reads as a directory here, so the place it leads to
+                # is asked before it is listed: the skip names the folder, and no name in it.
+                if not servable_path(str(root_abs), child_loc):
+                    boundary_skip(child_rel, child_loc)
+                    continue
                 carried.append(_Carried(rel=child_rel, is_dir=True))
                 walk_content(child_rel, child_loc)
             elif entry.is_file(follow_symlinks=False):
@@ -459,6 +567,36 @@ def build_viewer(
 
     if content_loc is not None:
         walk_content("", content_loc)
+
+    # The stored index is copied as it stands, so one that lists a document in leji's
+    # private folder would publish what an earlier run read there. It is refused before
+    # anything is cleared; an index the export does not carry is not asked. Which carried file
+    # is the index is asked of the disk, by device and number, so any spelling the disk takes
+    # for the file is that file; on Windows the numbers are the volume's serial number and the
+    # file's index on it. A file whose numbers cannot be read counts as the index. When the
+    # declared path cannot be looked up, no carried file can be told from the index, so the
+    # export stops.
+    index_rel = effective_index_path(manifest)
+    declared = placed_on_disk(str(root_abs), str(rooted(root_abs, index_rel)))
+    if content_loc is not None and declared.outcome == "unknown":
+        raise RuntimeError(
+            f"{index_rel} cannot be looked up; check the permissions on its path, then export again"
+        )
+    if content_loc is not None and declared.location is not None:
+        for item in carried:
+            if item.is_dir or not same_file(declared.location, str(rooted(content_loc, item.rel))):
+                continue
+            listed = stored_index_lists_private(root, manifest, join_under_root(root_dir, item.rel))
+            if listed == "private":
+                raise RuntimeError(
+                    f"{index_rel} lists documents in leji's private folder; "
+                    "run leji index, then export again"
+                )
+            if listed == "unknown":
+                raise RuntimeError(
+                    f"{index_rel} lists documents that cannot be looked up; check the "
+                    "permissions on their paths, run leji index, then export again"
+                )
 
     # A carried source is BOUND to its bytes at the moment it is used, not trusted from
     # the walk: between enumeration and use, the file (or any directory above it) can
@@ -536,8 +674,16 @@ def build_viewer(
     if strict and any(f.rule in STRICT_LINT_RULES for f in findings):
         return BuildResult(out=out_display, findings=findings, wrote=False)
 
+    # The output is judged again, whole, directly before the clear: generation can create
+    # the context root, and what stands at either place can change while it runs. Both
+    # locations are found afresh, and the clear is handed the output judged here with what
+    # stood there, so it refuses where its own walk finds another. A refusal here clears
+    # nothing; the generated viewer, and an `overview.md` generation created, stay.
+    judged_out = judge_output()
+    out_abs = Path(judged_out.location)
+    out_content = out_abs / "content"
     # Clean rebuild so a removed source file never lingers in the export.
-    cleared = rm_guarded(str(root_abs), str(out_abs), DIST_REL)
+    cleared = rm_guarded(str(root_abs), str(out_abs), DIST_REL, judged_out)
     if not cleared.ok:
         raise _refused_dest(root_abs, out_abs, cleared)
     mkdir_dest(out_content)
@@ -612,7 +758,10 @@ def build_viewer(
                     # `errors="replace"` mirrors Node's Buffer.toString('utf8'), which
                     # substitutes rather than throwing on invalid bytes.
                     rendered = render_overview(
-                        snapshot.decode("utf-8", errors="replace"), manifest, gen.index_entries
+                        snapshot.decode("utf-8", errors="replace"),
+                        manifest,
+                        gen.index_entries,
+                        gen.category_names,
                     )
                     if rendered.markers_found:
                         snapshot = text_bytes(rendered.text)
@@ -712,11 +861,11 @@ def build_viewer(
     # with the base that lets the tree host under a subpath: the servable area never
     # holds export-flavored bytes, and no emitted HTML is rewritten after the fact. Its
     # resolution warnings were reported by the generation run above, so this pass
-    # discards them.
-    index_html = _build_index_html(root, manifest, EXPORT_BASE, [])
+    # discards them; its category names are that run's too.
+    index_html = _build_index_html(root, manifest, EXPORT_BASE, [], gen.category_names)
     write_dest(
         out_abs / "index.html",
         f"<!--\n  Leji viewer (leji viewer build).\n  {PROTECT_WARNING}\n-->\n{index_html}",
     )
 
-    return BuildResult(out=out_display, findings=findings, wrote=True)
+    return BuildResult(out=os.path.relpath(out_abs, root_abs), findings=findings, wrote=True)

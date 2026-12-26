@@ -320,17 +320,17 @@ test('the profile-set test compares file identities by their bigint values', () 
    const require = createRequire(import.meta.url);
    const cjsFs = require('node:fs') as typeof fs;
    const original = cjsFs.statSync;
-   // Only the calls the horizon module makes: the profile scan it reads through stats
-   // the same files for reasons of its own.
+   // Only the calls the file set makes: the file reads of the scan stat the same files
+   // for reasons of their own.
    const query = path.join(dir, 'docs/domain/year.md');
    const memberOptions: unknown[] = [];
    const queryOptions: unknown[] = [];
    cjsFs.statSync = ((...args: Parameters<typeof fs.statSync>) => {
       // The nearest frame above this function outside the module every file system call
-      // goes through: the horizon module's own call, not one of a module it calls.
+      // goes through: the layer module's own call, not one of a module it calls.
       const frames = new Error().stack?.split('\n').slice(2) ?? [];
       const caller = frames.find((frame) => !frame.includes('/dist/lib/diskfs.js')) ?? '';
-      if (caller.includes('/dist/lib/horizon.js')) {
+      if (caller.includes('/dist/lib/layer.js')) {
          (String(args[0]) === query ? queryOptions : memberOptions).push(args[1]);
       }
       return original(...args);

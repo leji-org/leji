@@ -1,0 +1,6 @@
+{
+  "note": "an empty map with a space between its braces",
+  "name": "reviewer",
+  "profile": "docs/agents/reviewer.md",
+  "outcome": "bound"
+}

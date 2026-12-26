@@ -13,6 +13,7 @@ the byte-identical export tree carries its result transitively).
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import http.client
 import json
@@ -22,13 +23,17 @@ import shutil
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
+import pytest
 from helpers.copytree import copy_tree
 
-from leji import generate_viewer, load_manifest, render_overview, serve_viewer
+from leji import export_cmd, generate_viewer, load_manifest, render_overview, serve_viewer
 from leji.cli import main
-from leji.export_cmd import STRICT_LINT_RULES
+from leji.export_cmd import STRICT_LINT_RULES, build_viewer
 from leji.schemas import load_cli_spec
 from leji.viewer_cmd import build_layer_map
 
@@ -524,11 +529,12 @@ def test_exported_overview_carries_the_rendered_map_and_the_lint_judges_the_sour
         encoding="utf-8"
     )
     manifest = load_manifest(str(directory)).manifest
-    entries = generate_viewer(str(directory), manifest).index_entries
-    assert exported == render_overview(source, manifest, entries).text, (
+    generated = generate_viewer(str(directory), manifest)
+    entries, names = generated.index_entries, generated.category_names
+    assert exported == render_overview(source, manifest, entries, names).text, (
         "the exported copy is the source with the marked span substituted"
     )
-    assert ("```mermaid\n" + build_layer_map(manifest, entries) + "\n```") in exported
+    assert ("```mermaid\n" + build_layer_map(manifest, entries, names) + "\n```") in exported
     assert "# The layer" in exported, "the prose around the markers rides along"
     assert "Closing prose." in exported, "including what follows them"
     assert "<span>" not in exported, "and the stale hand-edit between them is gone"
@@ -564,8 +570,13 @@ def test_exported_overview_decodes_invalid_utf8_like_the_reference(tmp_path: Pat
     assert overview.read_bytes() == source, "the source is untouched, invalid bytes included"
     exported = (directory / ".leji" / "dist" / "content" / "overview.md").read_bytes()
     manifest = load_manifest(str(directory)).manifest
-    entries = generate_viewer(str(directory), manifest).index_entries
-    want = render_overview(source.decode("utf-8", errors="replace"), manifest, entries)
+    generated = generate_viewer(str(directory), manifest)
+    want = render_overview(
+        source.decode("utf-8", errors="replace"),
+        manifest,
+        generated.index_entries,
+        generated.category_names,
+    )
     assert want.markers_found
     assert exported == want.text.encode("utf-8"), "the exported copy is the reference rendering"
     text = exported.decode("utf-8")
@@ -1094,3 +1105,518 @@ def test_an_export_prints_nothing_more_for_a_file_whose_frontmatter_draws_a_warn
     page = (exported / "library" / "reviewer.md").read_bytes()
     assert INHERITED.encode("utf-8") in page, "the file behind the bound link is a page"
     assert page == (exported / "roles" / "reviewer.md").read_bytes(), "and its member's page"
+
+
+# --- the output path and the context root -------------------------------------------------
+#
+# The export clears its output folder, so the folder may never be the context root, hold it,
+# or stand inside it. The two are compared as spelled and as entries, for `--out` and for
+# the default, before anything is generated and again directly before the clear.
+
+_OUT_RULE = (
+    "must be a path inside the repository, and must not be the repository root, the context "
+    "root, inside the context root, or a directory containing the context root"
+)
+_NO_OTHER_OUT = (
+    f'refusing to build the viewer into ".leji/dist": it {_OUT_RULE}; remove the symlink'
+)
+_DEFAULT_REFUSAL = f"{_NO_OTHER_OUT} or pass --out"
+_UNRESOLVED = "the output path cannot be resolved (permission or I/O error)"
+_NOT_CLEARABLE = "the target exists and is neither empty nor a previous viewer export"
+
+#: What an export writes first into its index.html, so a folder carrying it is a previous
+#: export the next one may clear.
+_PREVIOUS_EXPORT = "<!--\n  Leji viewer (leji viewer build).\n"
+
+
+def _out_refusal(out: str) -> str:
+    return f'refusing to build the viewer into "{out}": --out {_OUT_RULE}'
+
+
+def _small_layer(directory: Path, root_path: str, exported: tuple[str, ...] = ()) -> Path:
+    """A layer whose context root is ``root_path``, with one page, and a previous export's
+    index.html in each of ``exported``."""
+    directory.mkdir()
+    directory = Path(os.path.realpath(directory))
+    under = "" if root_path == "." else f"{root_path}/"
+    manifest = {
+        "leji": "1.0",
+        "name": "demo",
+        "rootPath": root_path if root_path == "." else f"{root_path}/",
+        "bootProfilePath": f"{under}boot-profile.md",
+        "categories": {"domain": {"indexes": [f"{under}map.md"]}},
+        "owners": {"primary": {"name": "Team"}},
+    }
+    files = {
+        f"{under}boot-profile.md": "# Boot\n",
+        f"{under}map.md": f"# Map\n\n```leji-index\n- path: {under}boot-profile.md\n```\n",
+        "leji.json": json.dumps(manifest),
+        **{f"{folder}/index.html": _PREVIOUS_EXPORT for folder in exported},
+    }
+    for rel, body in files.items():
+        (directory / rel).parent.mkdir(parents=True, exist_ok=True)
+        (directory / rel).write_text(body, encoding="utf-8")
+    return directory
+
+
+def _link_default(layer: Path, target: str) -> None:
+    """The default output of ``layer`` as a link to ``target``, named from the root."""
+    at = layer / ".leji" / "dist"
+    if at.is_symlink():
+        at.unlink()
+    at.parent.mkdir(exist_ok=True)
+    os.symlink(os.path.join("..", target), at, target_is_directory=True)
+
+
+def _exported(layer: Path, out: str | None = None) -> str:
+    """The export's refusal, or the output it wrote, once its page is found there. A run
+    that neither refuses nor says it wrote fails the test."""
+    manifest = load_manifest(str(layer)).manifest
+    assert manifest is not None
+    try:
+        result = build_viewer(str(layer), manifest, out)
+    except RuntimeError as e:
+        return str(e)
+    assert result.wrote is True, f"the export says it wrote: {result.findings}"
+    page = layer / result.out / "content" / "boot-profile.md"
+    assert page.read_text(encoding="utf-8") == "# Boot\n", "the exported page"
+    index = (layer / result.out / "index.html").read_text(encoding="utf-8")
+    assert index.startswith(_PREVIOUS_EXPORT) and index != _PREVIOUS_EXPORT
+    return f"wrote {result.out}"
+
+
+def _refused_untouched(layer: Path, out: str | None, message: str, what: str) -> None:
+    before = _snapshot(layer)
+    assert _exported(layer, out) == message, what
+    assert _snapshot(layer) == before, f"{what}: nothing is written or cleared"
+
+
+def test_output_a_spelling_the_disk_takes_for_the_context_root_is_refused(tmp_path: Path) -> None:
+    composed, decomposed = "d\u00f3cs", "do\u0301cs"
+    plain = _small_layer(tmp_path / "plain", "docs", ("docs",))
+    _refused_untouched(plain, "docs", _out_refusal("docs"), "the plain spelling")
+    probe = _small_layer(tmp_path / "probe", composed, (composed,))
+    one_form = (probe / decomposed).exists()
+    one_fold = (plain / "doc\u017f").exists()
+    if one_fold:
+        _refused_untouched(plain, "doc\u017f", _out_refusal("doc\u017f"), "another letter case")
+    if one_form:
+        refusal = _out_refusal(decomposed)
+        _refused_untouched(probe, decomposed, refusal, "another Unicode form of the root")
+        above = _small_layer(tmp_path / "above", f"{composed}/in", (composed,))
+        _refused_untouched(above, decomposed, refusal, "the folder above")
+        below = _small_layer(tmp_path / "below", composed, (f"{composed}/site",))
+        inside = f"{decomposed}/site"
+        _refused_untouched(below, inside, _out_refusal(inside), "a folder inside")
+    if not one_fold and not one_form:
+        pytest.skip("this disk takes no two of these spellings for one entry")
+
+
+def test_output_the_entries_decide_above_and_below(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layers = iter(range(100))
+
+    def layer() -> Path:
+        return _small_layer(tmp_path / f"l{next(layers)}", "docs/in", ("site/a",))
+
+    def judged(
+        at: Path, out: str | None, same: list[str], numbers: tuple[tuple[int, int], ...] = ()
+    ) -> str:
+        """The refusal or the output, with ``same`` one entry, or numbered as given, and
+        every other path one of its own."""
+        given = dict(zip((str(at / rel) for rel in same), numbers or ((1, 7),) * 2, strict=True))
+        others = iter(range(100, 10_000))
+
+        def entry(path: str) -> SimpleNamespace:
+            dev, ino = given.get(path) or (1, next(others))
+            return SimpleNamespace(st_dev=dev, st_ino=ino)
+
+        with monkeypatch.context() as planted:
+            planted.setattr(export_cmd, "_entry_at", entry)
+            return _exported(at, out)
+
+    wrote = f"wrote {os.path.join('site', 'a')}"
+    refusal = _out_refusal("site/a")
+    assert judged(layer(), "site/a", ["site/a", "docs/in"]) == refusal, "the context root"
+    assert judged(layer(), "site/a", ["site/a", "docs"]) == refusal, "a folder above it"
+    assert judged(layer(), "site/a", ["site", "docs/in"]) == refusal, "a folder inside it"
+    assert judged(layer(), "site/a", ["site", "docs"]) == wrote, "two parents alone"
+    for other in [(2, 7), (1, 8)]:
+        got = judged(layer(), "site/a", ["site/a", "docs/in"], ((1, 7), other))
+        assert got == wrote, f"device and number {other}"
+    # An entry Windows cannot open has no file number, so nothing rules it out.
+    for unread in [((1, 0), (1, 7)), ((1, 7), (1, 0))]:
+        assert judged(layer(), "site/a", ["site/a", "docs/in"], unread) == refusal, str(unread)
+        # At its own place the default is compared one way alone, so each side counts.
+        own_place = judged(layer(), None, [".leji/dist", "docs/in"], unread)
+        assert own_place == _DEFAULT_REFUSAL, f"the default, {unread}"
+    # The default output is held to the same comparison, but where it stands at its own
+    # place inside the context root.
+    linked = layer()
+    _link_default(linked, "site/a")
+    assert judged(linked, None, ["site", "docs/in"]) == _DEFAULT_REFUSAL, "the default, linked"
+    own = f"wrote {os.path.join('.leji', 'dist')}"
+    assert judged(layer(), None, [".leji", "docs/in"]) == own, "its own place"
+    assert judged(layer(), None, [".leji/dist", "docs"]) == _DEFAULT_REFUSAL, "holding it"
+
+
+def test_output_an_absent_folder_is_passed_over_and_a_failed_lookup_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = os.lstat
+
+    def exported(layer: Path, answers: dict[str, OSError], out: str) -> str:
+        """The export with the comparison's lookups of the named folders failing."""
+
+        def lstat(path: str) -> os.stat_result:
+            error = answers.get(os.path.basename(path))
+            if error is not None:
+                raise error
+            return real(path)
+
+        real_entry = export_cmd._entry_at
+
+        def entry(path: str) -> os.stat_result | None:
+            with monkeypatch.context() as planted:
+                planted.setattr(os, "lstat", lstat)
+                return real_entry(path)
+
+        with monkeypatch.context() as outer:
+            outer.setattr(export_cmd, "_entry_at", entry)
+            return _exported(layer, out)
+
+    for name in ["site", "in", "b"]:
+        layer = _small_layer(tmp_path / f"fails-{name}", "docs/in", ("a/b/site",))
+        before = _snapshot(layer)
+        failing: dict[str, OSError] = {name: OSError(5, "planted")}
+        assert exported(layer, failing, "a/b/site") == _out_refusal("a/b/site"), name
+        assert _snapshot(layer) == before, name
+    layer = _small_layer(tmp_path / "absent", "docs/in", ("a/b/site",))
+    assert _exported(layer, "new/site") == f"wrote {os.path.join('new', 'site')}", "a new folder"
+    gone: dict[str, OSError] = {n: FileNotFoundError(2, "planted") for n in ("a", "b", "docs")}
+    wrote = f"wrote {os.path.join('a', 'b', 'site')}"
+    assert exported(layer, gone, "a/b/site") == wrote, "folders gone since the walk"
+
+
+def test_output_a_context_root_that_cannot_be_settled_is_refused(tmp_path: Path) -> None:
+    loop = _small_layer(tmp_path / "loop", "docs")
+    (loop / "docs").rename(loop / "kept")
+    os.symlink("docs", loop / "docs")
+    assert _exported(loop, "site") == _out_refusal("site")
+    assert _exported(loop) == _NO_OTHER_OUT, "no --out could be placed clear of it either"
+    assert not (loop / ".leji" / "viewer").exists(), "nothing is generated"
+    # One outside the repository is compared as spelled.
+    away = _small_layer(tmp_path / "away", "box/docs")
+    elsewhere = _small_layer(tmp_path / "elsewhere", "docs")
+    shutil.rmtree(away / "box" / "docs")
+    os.symlink(elsewhere / "docs", away / "box" / "docs", target_is_directory=True)
+    assert _exported(away, "box") == _out_refusal("box"), "the folder that holds its spelling"
+    # A folder beside it passes the output checks. The export then ends at the finding for
+    # the content it cannot reach, and writes nothing there.
+    manifest = load_manifest(str(away)).manifest
+    assert manifest is not None
+    beside = build_viewer(str(away), manifest, "site")
+    assert (beside.wrote, [f.rule for f in beside.findings]) == (False, ["index-file-missing"])
+    assert not (away / "site").exists()
+
+
+def test_output_a_default_linked_to_the_context_root_above_it_or_inside_it_is_refused(
+    tmp_path: Path,
+) -> None:
+    layer = _small_layer(
+        tmp_path / "layer", "docs/in", ("docs", "docs/in", "docs/in/site", "public")
+    )
+    for target in ["docs/in", "docs", "docs/in/site"]:
+        _link_default(layer, target)
+        _refused_untouched(layer, None, _DEFAULT_REFUSAL, target)
+    _link_default(layer, "public")
+    assert _exported(layer) == "wrote public", "a folder clear of the context root"
+
+    whole = _small_layer(tmp_path / "whole", ".", ("notes",))
+    _link_default(whole, "notes")
+    _refused_untouched(whole, None, _NO_OTHER_OUT, "a folder of a layer that is the repository")
+    (whole / ".leji" / "dist").unlink()
+    assert _exported(whole) == f"wrote {os.path.join('.leji', 'dist')}", "with the link removed"
+    own = _small_layer(tmp_path / "own", ".")
+    wrote = f"wrote {os.path.join('.leji', 'dist')}"
+    assert _exported(own) == wrote, "its own place in such a layer"
+    assert _exported(own) == wrote, "and again over that export"
+
+
+def test_output_is_judged_again_before_the_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def during_generation(layer: Path, out: str | None, act: Callable[[], None]) -> str:
+        """The export with ``act`` run once the viewer has been generated."""
+
+        def generated(*args: Any) -> Any:
+            result = generate_viewer(*args)
+            act()
+            return result
+
+        with monkeypatch.context() as planted:
+            planted.setattr(export_cmd, "generate_viewer", generated)
+            return _exported(layer, out)
+
+    def index(layer: Path, folder: str) -> str:
+        return (layer / folder / "index.html").read_text(encoding="utf-8")
+
+    # The default output, moved onto the documents while the viewer is generated.
+    moved = _small_layer(tmp_path / "moved", "docs", ("docs", "public", "other"))
+    _link_default(moved, "public")
+    before = _snapshot(moved / "docs")
+    assert during_generation(moved, None, lambda: _link_default(moved, "docs")) == _DEFAULT_REFUSAL
+    assert set(before) <= set(_snapshot(moved / "docs")), "the documents stand"
+    assert index(moved, "public") == _PREVIOUS_EXPORT, "the first folder is not cleared"
+    assert (moved / ".leji" / "viewer" / "index.html").exists(), "the generated viewer stays"
+    # Moved to another folder it may take: that one is written, and the first is left.
+    _link_default(moved, "public")
+    act = partial(_link_default, moved, "other")
+    assert during_generation(moved, None, act) == "wrote other"
+    assert index(moved, "public") == _PREVIOUS_EXPORT, "the first folder is left as it stood"
+    assert index(moved, "other") != _PREVIOUS_EXPORT
+    assert (moved / "other" / "content" / "boot-profile.md").exists(), "every file in one folder"
+    # Occupied by the time it would be cleared: the whole judgment runs again.
+    filled = _small_layer(tmp_path / "filled", "docs")
+
+    def fill() -> None:
+        (filled / "site").mkdir()
+        (filled / "site" / "mine.txt").write_text("mine\n", encoding="utf-8")
+
+    assert _NOT_CLEARABLE in during_generation(filled, "site", fill)
+    assert (filled / "site" / "mine.txt").read_text(encoding="utf-8") == "mine\n"
+
+
+@contextmanager
+def _answering(name: str, at: Path, answer: Callable[[Callable[[], Any]], Any]) -> Iterator[None]:
+    """The call ``os.<name>`` answered by ``answer`` for the path ``at``: it is handed the
+    disk's own answer, to give or to replace."""
+    real = getattr(os, name)
+
+    def call(asked: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(asked, (str, os.PathLike)) and os.fspath(asked) == str(at):
+            return answer(lambda: real(asked, *args, **kwargs))
+        return real(asked, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as planted:
+        planted.setattr(os, name, call)
+        yield
+
+
+@pytest.mark.parametrize("out", ["site", None])
+def test_output_a_folder_whose_index_html_is_a_link_to_a_previous_export_is_not_one(
+    tmp_path: Path, out: str | None
+) -> None:
+    layer = _small_layer(tmp_path / "layer", "docs", ("old",))
+    folder = layer / (out or ".leji/dist")
+    folder.mkdir(parents=True)
+    (folder / "mine.txt").write_text("mine\n", encoding="utf-8")
+    os.symlink(layer / "old" / "index.html", folder / "index.html")
+    before = _snapshot(layer)
+    assert _NOT_CLEARABLE in _exported(layer, out)
+    assert _snapshot(layer) == before, "nothing is written or cleared"
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_output_that_is_a_link_to_the_documents_or_is_them_after_it_was_judged_is_not_cleared(
+    tmp_path: Path, moved: bool
+) -> None:
+    layer = _small_layer(tmp_path / "layer", "docs", ("docs",))
+    docs, site = layer / "docs", layer / "site"
+    site.mkdir()
+    documents = _snapshot(docs)
+    link, target = (docs, "site") if moved else (site, "docs")
+    # An empty output's listing is the last thing the judgment asks, so what is done after
+    # the second one is done between the judgment and the clear.
+    listed = 0
+
+    def swapped(own: Callable[[], Any]) -> Any:
+        nonlocal listed
+        listing = own()
+        listed += 1
+        if listed == 2:
+            site.rmdir()
+            if moved:
+                docs.rename(site)
+            os.symlink(target, link, target_is_directory=True)
+        return listing
+
+    with _answering("listdir", site, swapped):
+        got = _exported(layer, "site")
+    assert got == (
+        'refusing to write "site": it cannot be resolved (permission or I/O error); '
+        "the export is incomplete"
+    )
+    assert os.readlink(link) == target, "the folder was swapped after its second judgment"
+    assert set(documents) <= set(_snapshot(site.resolve())), "the documents stand"
+
+
+def test_output_the_documents_moved_to_it_while_it_is_judged_again_are_not_cleared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layer = _small_layer(tmp_path / "layer", "docs", ("docs",))
+    docs, site = layer / "docs", layer / "site"
+    site.mkdir()
+    documents = _snapshot(docs)
+    # The second judgment is the first one made with the viewer generated. Its lookup of the
+    # output finds the documents, which carry the page of an earlier export.
+    real = export_cmd.standing_entry
+
+    def swapped(path: str) -> Any:
+        generated = (layer / ".leji" / "viewer" / "index.html").exists()
+        if path == str(site) and generated and not docs.is_symlink():
+            site.rmdir()
+            docs.rename(site)
+            os.symlink("site", docs, target_is_directory=True)
+        return real(path)
+
+    monkeypatch.setattr(export_cmd, "standing_entry", swapped)
+    assert _exported(layer, "site") == _out_refusal("site")
+    assert docs.is_symlink(), "moved at its second judgment"
+    assert set(documents) <= set(_snapshot(site)), "the documents stand"
+
+
+def test_output_only_a_lookup_that_finds_no_such_file_is_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @contextmanager
+    def looking_up(at: Path, answer: Callable[[Callable[[], Any]], Any]) -> Iterator[None]:
+        """The judgment's own lookup of ``at`` answered by ``answer``; the walk's are the
+        disk's."""
+        real = export_cmd.standing_entry
+
+        def lookup(path: str) -> Any:
+            if path != str(at):
+                return real(path)
+            with _answering("lstat", at, answer):
+                return real(path)
+
+        with monkeypatch.context() as planted:
+            planted.setattr(export_cmd, "standing_entry", lookup)
+            yield
+
+    def failing(error: OSError) -> Callable[[Callable[[], Any]], Any]:
+        def fail(_own: Callable[[], Any]) -> Any:
+            raise error
+
+        return fail
+
+    errors = [
+        OSError(errno.EIO, "planted"),
+        PermissionError(errno.EACCES, "planted"),
+        NotADirectoryError(errno.ENOTDIR, "planted"),
+    ]
+    for call in ["lstat", "listdir"]:
+        # The listing's own "no such file" is a failure like the others: the lookup found the
+        # folder.
+        gone_too = [FileNotFoundError(errno.ENOENT, "planted")] if call == "listdir" else []
+        for i, error in enumerate([*errors, *gone_too]):
+            layer = _small_layer(tmp_path / f"{call}-{i}", "docs", ("site",))
+            (layer / "site" / "mine.txt").write_text("mine\n", encoding="utf-8")
+            before = _snapshot(layer)
+            at, answer = layer / "site", failing(error)
+            with looking_up(at, answer) if call == "lstat" else _answering(call, at, answer):
+                got = _exported(layer, "site")
+            assert (_UNRESOLVED if call == "lstat" else _NOT_CLEARABLE) in got, f"{call} {error}"
+            assert _snapshot(layer) == before, f"{call} {error}: nothing is written or cleared"
+    # A folder gone by the lookup is absent, and the export creates it.
+    layer = _small_layer(tmp_path / "gone", "docs")
+    site = layer / "site"
+    site.mkdir()
+    folders = [site]
+
+    def gone(own: Callable[[], Any]) -> Any:
+        if folders:
+            folders.pop().rmdir()
+        return own()
+
+    with looking_up(site, gone):
+        assert _exported(layer, "site") == "wrote site", "a folder gone since the walk"
+    # A link whose own lookup, or whose target's, fails is not taken for one that leads
+    # somewhere.
+    for i, rel in enumerate([".leji/dist", "missing"]):
+        linked = _small_layer(tmp_path / f"linked-{i}", "docs")
+        _link_default(linked, "missing")
+        with looking_up(linked / rel, failing(errors[0])):
+            assert _UNRESOLVED in _exported(linked), rel
+        assert not (linked / "missing").exists(), f"{rel}: nothing is written through the link"
+
+
+@pytest.mark.parametrize(
+    ("root_path", "remove", "other", "explicit"),
+    [
+        ("docs", "remove the symlink or pass --out", "remove it or pick another --out", None),
+        (".", "remove the symlink", "remove it", "leave out --out"),
+    ],
+)
+def test_output_a_refusal_advises_out_only_where_a_folder_could_be_passed(
+    tmp_path: Path, root_path: str, remove: str, other: str, explicit: str | None
+) -> None:
+    private = "it resolves into .leji/work (private), reserved for the tool's own roles"
+    dangling = "it is a dangling symlink"
+
+    def refused(out: str, why: str) -> str:
+        return f'refusing to build the viewer into "{out}": {why}'
+
+    layer = _small_layer(tmp_path / "layer", root_path)
+    _link_default(layer, "missing")
+    os.symlink("missing", layer / "link", target_is_directory=True)
+    (layer / ".leji" / "work").mkdir()
+    default = ".leji/dist"
+    _refused_untouched(layer, None, refused(default, f"{dangling}; {remove}"), "dangling")
+    with_out = explicit or remove
+    both = remove if explicit is None else f"{remove} and {explicit}"
+    message = refused(default, f"{dangling}; {both}")
+    _refused_untouched(layer, default, message, "--out the default, dangling")
+    _refused_untouched(layer, "link", refused("link", f"{dangling}; {with_out}"), "--out dangling")
+    message = refused(".leji/work", f"{private}; {with_out}")
+    _refused_untouched(layer, ".leji/work", message, "--out private")
+    if explicit is not None:
+        _refused_untouched(layer, "site", f"{_out_refusal('site')}; {explicit}", "--out inside")
+    _link_default(layer, ".leji/work")
+    _refused_untouched(layer, None, refused(default, f"{private}; {remove}"), "private")
+    dist = layer / ".leji" / "dist"
+    dist.unlink()
+    dist.mkdir()
+    (dist / "mine.txt").write_text("mine\n", encoding="utf-8")
+    at = os.path.join(".leji", "dist")
+    _refused_untouched(layer, None, refused(at, f"{_NOT_CLEARABLE}; {other}"), "occupied")
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows only")
+def test_output_windows_leaves_out_a_page_whose_path_has_a_name_ending_in_a_dot(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    layer = _small_layer(tmp_path / "layer", "docs")
+    docs = layer / "docs"
+
+    def verbatim(*rel: str) -> str:
+        """A path opened as written; no other spelling opens these two."""
+        return "\\\\?\\" + "\\".join([str(docs), *rel])
+
+    (docs / "annex").mkdir()
+    (docs / "annex" / "page.md").write_bytes(b"# Plain\n")
+    os.mkdir(verbatim("annex."))
+    try:
+        for name in [("annex.", "page.md"), ("annex.md.",)]:
+            with open(verbatim(*name), "wb") as f:
+                f.write(b"# Dotted\n")
+        # The tree is what the test needs: each name is an entry of its own.
+        entries = ["annex", "annex.", "annex.md.", "boot-profile.md", "map.md"]
+        assert sorted(os.listdir(docs)) == entries
+        assert (docs / "annex" / "page.md").read_bytes() == b"# Plain\n"
+
+        assert main(["export", "--root", str(layer), "--json"]) == 0, capsys.readouterr().out
+        content = layer / ".leji" / "dist" / "content"
+        assert (content / "boot-profile.md").read_text(encoding="utf-8") == "# Boot\n"
+        assert (content / "annex" / "page.md").read_bytes() == b"# Plain\n"
+        for folder, dirs, files in os.walk(content):
+            assert not [n for n in (*dirs, *files) if n.endswith(".")], "no such name is exported"
+            for name in files:
+                text = Path(folder, name).read_bytes()
+                assert not re.search(rb"Dotted|annex\.(/|md)", text), f"{name}: holds or names it"
+    finally:
+        shutil.rmtree(verbatim("annex."))
+        if os.path.exists(verbatim("annex.md.")):
+            os.unlink(verbatim("annex.md."))

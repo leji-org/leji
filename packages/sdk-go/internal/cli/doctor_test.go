@@ -542,6 +542,249 @@ func TestCIHooksLeavesAPythonPreCommitAndDoctorPrintsTheBlock(t *testing.T) {
 	}
 }
 
+// hookDetect is one hook of fixtures/hook-detect.
+func hookDetect(t *testing.T, name string) string {
+	t.Helper()
+	return readBack(t, filepath.Join(repoRoot(t), "fixtures", "hook-detect", name))
+}
+
+func plantPreCommit(t *testing.T, hook, body string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hook, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hook, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// huskyDispatcher is the pre-commit husky writes in .husky/_, which git runs and which runs
+// the user's own.
+const huskyDispatcher = "#!/usr/bin/env sh\n. \"$(dirname \"$0\")/h\""
+
+// skipWithoutModes skips where there are no execute bits.
+func skipWithoutModes(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX modes")
+	}
+}
+
+// hookRowJSON is the hook row's bytes in `<command> --json`.
+func hookRowJSON(t *testing.T, command, dir string) string {
+	t.Helper()
+	_, out, _ := captureRun(t, []string{command, "--root", dir, "--json"})
+	var doc struct {
+		Checks []json.RawMessage `json:"checks"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("%s: %v\n%s", command, err, out)
+	}
+	for _, c := range doc.Checks {
+		if strings.Contains(string(c), `"id": "hook"`) {
+			return string(c)
+		}
+	}
+	t.Fatalf("%s has no hook row:\n%s", command, out)
+	return ""
+}
+
+// hookRowOf is that row, decoded.
+func hookRowOf(t *testing.T, dir string) (status, detail string, fix []string) {
+	t.Helper()
+	var row struct {
+		Status string   `json:"status"`
+		Detail string   `json:"detail"`
+		Fix    []string `json:"fix"`
+	}
+	if err := json.Unmarshal([]byte(hookRowJSON(t, "doctor", dir)), &row); err != nil {
+		t.Fatal(err)
+	}
+	return row.Status, row.Detail, row.Fix
+}
+
+type hookDoc struct {
+	Hook    string `json:"hook"`
+	Action  string `json:"action"`
+	Managed string `json:"managed"`
+	Reason  string `json:"reason"`
+	Snippet string `json:"snippet"`
+}
+
+func ciHooksJSON(t *testing.T, dir string) (hookDoc, string) {
+	t.Helper()
+	code, out, errs := captureRun(t, []string{"ci", "--hooks", "--root", dir, "--json"})
+	var doc hookDoc
+	if err := json.Unmarshal([]byte(out), &doc); err != nil || code != 0 {
+		t.Fatalf("exit %d, %v: %s\n%s", code, err, errs, out)
+	}
+	return doc, out
+}
+
+func TestCIHooksLeavesAPreCommitThatAlreadyRunsBothChecks(t *testing.T) {
+	for _, c := range []struct {
+		rel, hooksPath string
+		mode           os.FileMode
+	}{
+		{".git/hooks/pre-commit", "", 0o755},
+		{".githooks/pre-commit", ".githooks", 0o755},
+		{".husky/pre-commit", ".husky", 0o755},
+		// Husky's dispatcher runs this one through `sh`, so it needs no execute bit.
+		{".husky/pre-commit", ".husky/_", 0o644},
+	} {
+		dir := startFixture(t, "node-undeclared", map[string]string{"leji": versionStub})
+		if c.hooksPath != "" {
+			gitConfig(t, dir, "core.hooksPath", c.hooksPath)
+		}
+		if c.hooksPath == ".husky/_" {
+			plantPreCommit(t, filepath.Join(dir, c.hooksPath, "pre-commit"), huskyDispatcher, 0o755)
+		}
+		hook := filepath.Join(dir, c.rel)
+		for _, name := range []string{"or-exit.sh", "joined.sh", "quoted-runner.sh"} {
+			own := hookDetect(t, name)
+			plantPreCommit(t, hook, own, c.mode)
+			for range 2 {
+				code, out, errs := captureRun(t, []string{"ci", "--hooks", "--root", dir})
+				want := c.rel + " already runs `leji validate` and `leji index --check`; no leji block added.\n"
+				if code != 0 || !strings.HasPrefix(out, want) {
+					t.Fatalf("%s %s: exit %d: %s\n%s", c.hooksPath, name, code, errs, out)
+				}
+			}
+			doc, out := ciHooksJSON(t, dir)
+			var keys []string
+			for _, k := range regexp.MustCompile(`(?m)^  "([a-z]+)":`).FindAllStringSubmatch(out, -1) {
+				keys = append(keys, k[1])
+			}
+			if !slices.Equal(keys, []string{"command", "ok", "hook", "action", "managed", "reason", "ecosystem"}) {
+				t.Fatalf("keys %v in:\n%s", keys, out)
+			}
+			if doc != (hookDoc{Hook: c.rel, Action: "unchanged", Managed: "none", Reason: "runs-checks"}) {
+				t.Fatalf("doc %+v", doc)
+			}
+			info, err := os.Stat(hook)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if readBack(t, hook) != own || runtime.GOOS != "windows" && info.Mode().Perm() != c.mode {
+				t.Fatalf("%s %s: the hook was written", c.hooksPath, name)
+			}
+			for _, command := range []string{"doctor", "start"} {
+				row := hookRowJSON(t, command, dir)
+				for _, want := range []string{`"status": "ok"`, `"detail": "runs leji checks from its own lines: ` + c.rel + `"`, `"fix": null`} {
+					if !strings.Contains(row, want) {
+						t.Fatalf("%s %s: %s lacks %s:\n%s", c.hooksPath, name, command, want, row)
+					}
+				}
+			}
+		}
+	}
+}
+
+// The execute bits come with the block where there were none at all.
+func TestCIHooksAPreCommitWithBothChecksItsOwnerCannotExecuteGetsTheBlock(t *testing.T) {
+	skipWithoutModes(t)
+	own := hookDetect(t, "or-exit.sh")
+	dir := startFixture(t, "node-undeclared", map[string]string{"leji": versionStub})
+	hook := filepath.Join(dir, ".git", "hooks", "pre-commit")
+	for _, c := range []struct{ before, after os.FileMode }{{0o644, 0o755}, {0o655, 0o655}} {
+		plantPreCommit(t, hook, own, c.before)
+		status, detail, fix := hookRowOf(t, dir)
+		if status != "missing" || detail != "not leji-managed; add the block to .git/hooks/pre-commit" || !slices.Equal(fix, []string{"leji ci --hooks"}) {
+			t.Fatalf("%o: row %q %q %v", c.before, status, detail, fix)
+		}
+		if doc, _ := ciHooksJSON(t, dir); doc.Action != "updated" {
+			t.Fatalf("%o: doc %+v", c.before, doc)
+		}
+		if got := readBack(t, hook); got != "#!/bin/sh\n"+ciGolden(t, "husky-fallback.sh")+"\n"+strings.TrimPrefix(own, "#!/bin/sh\n") {
+			t.Fatalf("%o: bytes:\n%s", c.before, got)
+		}
+		info, err := os.Stat(hook)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != c.after {
+			t.Fatalf("%o: mode after %o", c.before, info.Mode().Perm())
+		}
+	}
+}
+
+func TestCIHooksAHuskyPreCommitWithBothChecksAndNoDispatcherGitCanRunGetsTheBlock(t *testing.T) {
+	skipWithoutModes(t)
+	own := hookDetect(t, "or-exit.sh")
+	for _, dispatcher := range []os.FileMode{0, 0o644} { // 0 is a missing dispatcher.
+		dir := startFixture(t, "node-undeclared", map[string]string{"leji": versionStub})
+		gitConfig(t, dir, "core.hooksPath", ".husky/_")
+		if dispatcher != 0 {
+			plantPreCommit(t, filepath.Join(dir, ".husky", "_", "pre-commit"), huskyDispatcher, dispatcher)
+		}
+		hook := filepath.Join(dir, ".husky", "pre-commit")
+		plantPreCommit(t, hook, own, 0o755)
+		status, detail, fix := hookRowOf(t, dir)
+		if status != "shared-gap" || detail != "no leji block in .husky/pre-commit" || !slices.Equal(fix, []string{"leji ci --hooks"}) {
+			t.Fatalf("%o: row %q %q %v", dispatcher, status, detail, fix)
+		}
+		if doc, _ := ciHooksJSON(t, dir); doc.Action != "updated" {
+			t.Fatalf("%o: doc %+v", dispatcher, doc)
+		}
+		if got := readBack(t, hook); got != own+"\n"+ciGolden(t, "husky-fallback.sh") {
+			t.Fatalf("%o: bytes:\n%s", dispatcher, got)
+		}
+	}
+}
+
+func TestCIHooksAPreCommitWithBothChecksOutsideTheRepositoryStaysManual(t *testing.T) {
+	own, block := hookDetect(t, "or-exit.sh"), ciGolden(t, "husky-fallback.sh")
+	for _, where := range []string{"worktree", "external"} {
+		dir := startFixture(t, "node-undeclared", map[string]string{"leji": versionStub})
+		var hook, wantDetail string
+		if where == "worktree" {
+			hook, wantDetail = filepath.Join(dir, ".git", "hooks", "pre-commit"), "hooks dir is outside this worktree: "
+			wt := filepath.Join(t.TempDir(), "wt")
+			cmd := exec.Command(gitBin(t), "worktree", "add", "-q", wt)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git worktree: %v (%s)", err, out)
+			}
+			dir = wt
+		} else {
+			hook, wantDetail = filepath.Join(t.TempDir(), "pre-commit"), "add it yourself; hooks run from "
+			gitConfig(t, dir, "core.hooksPath", filepath.Dir(hook))
+		}
+		plantPreCommit(t, hook, own, 0o755)
+		if doc, _ := ciHooksJSON(t, dir); doc.Action != "manual" || doc.Reason != "outside-root" || doc.Snippet != block {
+			t.Fatalf("%s: doc %+v", where, doc)
+		}
+		if readBack(t, hook) != own {
+			t.Fatalf("%s: the hook was written", where)
+		}
+		status, detail, fix := hookRowOf(t, dir)
+		if status != "missing" || !strings.HasPrefix(detail, wantDetail) || !slices.Equal(fix, strings.Split(block, "\n")) {
+			t.Fatalf("%s: row %q %q %v", where, status, detail, fix)
+		}
+	}
+}
+
+func TestCIHooksADirectHuskyPythonHookHoldingBothChecksInAStringGetsTheBlock(t *testing.T) {
+	own := "#!/usr/bin/env python3\nprint(\"\"\"\n" + strings.TrimPrefix(hookDetect(t, "or-exit.sh"), "#!/bin/sh\n") + "\"\"\")\n"
+	dir := startFixture(t, "node-undeclared", map[string]string{"leji": versionStub})
+	gitConfig(t, dir, "core.hooksPath", ".husky")
+	hook := filepath.Join(dir, ".husky", "pre-commit")
+	plantPreCommit(t, hook, own, 0o755)
+	status, detail, fix := hookRowOf(t, dir)
+	if status != "shared-gap" || detail != "no leji block in .husky/pre-commit" || !slices.Equal(fix, []string{"leji ci --hooks"}) {
+		t.Fatalf("row %q %q %v", status, detail, fix)
+	}
+	if doc, _ := ciHooksJSON(t, dir); doc.Action != "updated" {
+		t.Fatalf("doc %+v", doc)
+	}
+	if got := readBack(t, hook); got != own+"\n"+ciGolden(t, "husky-fallback.sh") {
+		t.Fatalf("bytes:\n%s", got)
+	}
+}
+
 // --- text from the repository, and the printed commands --------------------------------
 // The boot profile's name and git's report of the hooks path reach the terminal with
 // every control character written as an escape, and each printed command passes each

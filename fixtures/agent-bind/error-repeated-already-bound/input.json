@@ -1,0 +1,17 @@
+{
+  "leji": "1.0",
+  "name": "demo",
+  "rootPath": "docs/",
+  "bootProfilePath": "docs/boot-profile.md",
+  "categories": {
+    "domain": { "indexes": ["docs/context/domain.md"] },
+    "decisions": { "indexes": ["docs/context/decisions.md"] }
+  },
+  "agents": {},
+  "\u0061gents": {
+    "reviewer": "docs/agents/reviewer.md"
+  },
+  "owners": {
+    "primary": { "name": "Ada" }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "note": "a name already bound, to a file of its own, is left as it is",
+  "name": "reviewer",
+  "profile": "docs/agents/reviewer.md",
+  "stands": "docs/roles/reviewer.md",
+  "outcome": "unchanged"
+}

@@ -4,14 +4,11 @@ leave a profile's horizon to the profile schema check, mirroring the Node SDK.""
 
 from __future__ import annotations
 
-import os
-import posixpath
 import re
 from collections.abc import Callable
 from typing import Any
 
-from .fsx import rooted
-from .layer import scan_profile_set
+from .layer import FileSet, scan_profile_set
 from .manifest import Manifest
 
 #: The ``freshness.reviewAfter`` pattern of the agent-profile and context-index
@@ -37,35 +34,10 @@ def read_review_after(frontmatter: dict[str, Any] | None) -> tuple[bool, str | N
     return True, None
 
 
-def _identity(root: str, rel_path: str) -> tuple[int, int] | None:
-    """The file's device and file number, following links, or None when it cannot be
-    read."""
-    try:
-        st = os.stat(rooted(root, rel_path))
-    except OSError:
-        return None
-    return st.st_dev, st.st_ino
-
-
 def profile_file_matcher(root: str, manifest: Manifest) -> Callable[[str], bool]:
     """Whether a path in the context layer names a file of the profile set, the files the
-    profile checks read: equal to a member's path after ``_normalize_entry_path``'s fold,
-    or one file with it by identity, the ``(st_dev, st_ino)`` pair
-    ``os.path.samestat`` compares. One file can reach the category scan under a spelling
-    the fold does not reach (another letter case or Unicode normalization, a link), and
-    the file system that opened both paths is what says they are one file."""
-    paths: set[str] = set()
-    identities: set[tuple[int, int]] = set()
+    profile checks read."""
+    files = FileSet(root)
     for p in scan_profile_set(root, manifest):
-        paths.add(posixpath.normpath(p.rel_path))
-        ident = _identity(root, p.rel_path)
-        if ident is not None:
-            identities.add(ident)
-
-    def matches(rel_path: str) -> bool:
-        if posixpath.normpath(rel_path) in paths:
-            return True
-        ident = _identity(root, rel_path)
-        return ident is not None and ident in identities
-
-    return matches
+        files.add(p.rel_path)
+    return files.__contains__

@@ -9,13 +9,13 @@ Adopting Leji takes a repository from scaffold to a useful context layer. You wi
 `leji adopt` reuses `docs/`, `doc/`, or `documentation/` without moving your work. It writes:
 
 - A `leji.json` with `name` from the directory, `rootPath` set, and `owners` from an available git identity.
-- A boot profile, category indexes, onboarding brief, and complete first decision with `status: accepted`.
+- A boot profile, topic pages, onboarding brief, and complete first decision with `status: accepted`.
 - An `AGENTS.md` pointer when none exists.
 
 ```bash
 leji adopt --dry-run       # the write plan for the scaffold; nothing is written
 leji adopt                 # existing repo: scaffold around what you already have
-leji init                  # new repo: scaffold leji.json, a boot profile, category seeds, a first decision
+leji init                  # new repo: scaffold leji.json, a boot profile, topic pages, a first decision
 leji adopt --wire-adapters # finish an adoption over a vendor entrypoint (CLAUDE.md, AGENTS.md)
 ```
 
@@ -29,19 +29,27 @@ Map lived paths instead of renaming them. `docs/engineering/START-HERE.md` confo
 
 ## <span class="step-num">02</span>Make it yours
 
-First, classify what you have already written. Each seeded index file selects its whole category directory, so anything already sitting in one is governed the moment the scaffold lands; what you wrote anywhere else stays outside the context layer until someone lists it. Hand the onboarding brief to your agent and approve the mapping it proposes, or edit the index files yourself.
+First, classify what you have already written. Categories classify and topic pages organize: a category says what a document is for, and a topic page is an index file that lists the documents of one topic. A new context layer starts with one topic page for each category it has: Product (Business in solo mode) for `domain`, Engineering for `system`, Work for `practice`, Guardrails for `governance`, and Decisions for `decisions`. At the questions of `leji init` you can leave some categories out.
+
+Add pages as topics appear, and list each one under its category's `indexes` in `leji.json`. A topic that spans categories takes one page per category: for example, `engineering.md` for `system` beside `engineering-practice.md` for `practice`. A topic page is not a mount's `topics`, which route a task to a sibling context layer.
+
+What you wrote before stays out of the context layer's index until someone lists it, even in a folder that has a topic's name. `leji export` still publishes its pages. If `docs/engineering/` already exists and the context layer has the `system` category, the scaffold uses `docs/leji-engineering/`, or the next free name, and prints how to include yours.
+
+`docs/governance/` is the exception, because `leji adopt` puts imported entrypoints there. If it already exists as a plain folder, its documents join the context layer when `leji adopt` imports an entrypoint, or when you press Enter or answer yes at the governance question of `leji init`. Otherwise it stays out of the index, and no Guardrails page is written. If a link, a file or a folder in another letter case, such as `docs/Governance/`, stands there instead and there is an entrypoint to import, the `leji adopt` that would create the context layer stops before it writes.
+
+Hand the onboarding brief to your agent and approve the mapping it proposes, or edit the topic pages yourself.
 
 Nothing needs to move. A category maps to curated index files, and an entry there selects either a single file or a whole directory, so an existing `docs/` tree can stay exactly where it is ([content categories](../spec/content-categories.md)).
 
-Bring your decision history along. An existing ADR directory fits once its records carry the frontmatter the [decision-record schema](../schemas/decision-record.schema.json) requires; the scaffold has already written `<rootPath>/decisions/0001-adopt-leji.md` as the first one.
+Bring your decision history along. An existing ADR directory fits once its records carry the frontmatter the [decision-record schema](../schemas/decision-record.schema.json) requires; the scaffold has already written `0001-adopt-leji.md` as the first one, in `<rootPath>/decisions/` or in the folder that `machine.decisionRecordsPath` names in `leji.json`. If one of your records already has the number 1, give one of the two another number: `leji validate` accepts each number once.
 
 Next, wire discovery. Adopting over an existing `CLAUDE.md`, `GEMINI.md`, `.cursor/rules`, or `AGENTS.md` leaves that file untouched by design, which means the adoption is still a draft: the old entrypoint does not redirect yet, `leji validate` reports `vendor-adapter-redirect`, and `leji conformance` verifies `none` against the `core` you claimed.
 
-`leji adopt --wire-adapters` migrates that content into the context layer and replaces the entrypoint with: `Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.` Validation can then pass at `core`.
+`leji adopt --wire-adapters` migrates that content into the context layer and replaces the entrypoint with: `Read ./<bootProfilePath> first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.` Validation can then pass at `core`. Leji does not convert an entrypoint it knows where it leads through a link to a file that is not an agent entrypoint; a run that finishes says how to wire it, unless that file is already Leji's own redirect. If a known entrypoint is not UTF-8 text, the Python CLI stops with an error and changes nothing.
 
 `AGENTS.md` is the portable adapter, read natively by many hosts. `init` and `adopt` create a pointer-only file when absent; `--no-agents` skips it. Single-vendor entrypoints are never created.
 
-For manual adoption, copy [`templates/leji.json`](https://github.com/leji-org/leji/blob/main/templates/leji.json) and [`templates/boot-profile.md`](https://github.com/leji-org/leji/blob/main/templates/boot-profile.md), create indexes, and use [`templates/decision-record.md`](https://github.com/leji-org/leji/blob/main/templates/decision-record.md). Remove every placeholder named by `leji validate` before claiming `core`; drop unneeded `agents` entries or categories.
+For manual adoption, copy [`templates/leji.json`](https://github.com/leji-org/leji/blob/main/templates/leji.json) and [`templates/boot-profile.md`](https://github.com/leji-org/leji/blob/main/templates/boot-profile.md), create indexes, and use [`templates/decision-record.md`](https://github.com/leji-org/leji/blob/main/templates/decision-record.md). Remove every placeholder named by `leji validate --content` before claiming `core`; drop unneeded `agents` entries or categories.
 
 <span id="put-it-to-work"></span>
 

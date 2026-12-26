@@ -705,6 +705,18 @@ func checkProfilesAndDecisions(root string, m *manifest.Manifest, fs *[]findings
 	// the profile). Resolved against the whole roster, bound out-of-directory
 	// profiles included.
 	profileSet := layer.ScanProfileSet(root, m)
+	// The agents-map check reports the profiles bound outside the directory; a bound path
+	// under it that the directory scan did not collect is in the set alone.
+	profilesDir := manifest.EffectiveAgentProfilesPath(m)
+	scanned := map[string]bool{}
+	for _, p := range profiles {
+		scanned[p.RelPath] = true
+	}
+	for _, p := range profileSet {
+		if fsx.UnderPath(p.RelPath, profilesDir) && !scanned[p.RelPath] {
+			*fs = append(*fs, p.Findings...)
+		}
+	}
 	*fs = append(*fs, layer.ProfileInheritanceFindings(profileSet)...)
 	checkProfileReads(root, profileSet, fs)
 
@@ -1381,7 +1393,7 @@ func ValidateLayer(root string, content bool) (Result, error) {
 	}
 
 	if manifest.LevelAtLeast(level, "governed") {
-		profiles := layer.ScanAgentProfiles(root, m)
+		profiles := layer.ScanProfileSet(root, m)
 		valid := 0
 		for _, p := range profiles {
 			if len(p.Findings) == 0 {

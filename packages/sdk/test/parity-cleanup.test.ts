@@ -36,7 +36,7 @@ after(() => {
  * shell or build tool is found but the stubs a case writes, so nothing but the harness
  * and those stubs can write to `tmp`. */
 function scratch(): { base: string; tmp: string; bin: string; env: NodeJS.ProcessEnv } {
-   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'leji-test-parity-'));
+   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'leji-test-parity-')));
    temps.push(base);
    const tmp = path.join(base, 'tmp');
    const bin = path.join(base, 'bin');

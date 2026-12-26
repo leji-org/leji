@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .ecosystem import EcosystemReport, detect_ecosystem, render_ecosystem_line
+from .indexgen import _js_trim
 
 
 @dataclass(frozen=True)
@@ -329,12 +330,13 @@ def short_adapter_content(boot_profile_path: str) -> str:
 
 def is_leji_redirect(content: str, boot_profile_path: str) -> bool:
     """Whether a vendor file's content is Leji's own redirect to ``boot_profile_path``,
-    in either form. Stripped content is compared, so this establishes the content and
-    not who wrote it: a file that holds exactly that line carries the same pointer."""
-    t = content.strip()
+    in either form. Content trimmed as JavaScript trims it is compared, so a leading byte
+    order mark does not count, and this establishes the content and not who wrote it: a
+    file that holds exactly that line carries the same pointer."""
+    t = _js_trim(content)
     return t in (
-        adapter_content(boot_profile_path).strip(),
-        short_adapter_content(boot_profile_path).strip(),
+        _js_trim(adapter_content(boot_profile_path)),
+        _js_trim(short_adapter_content(boot_profile_path)),
     )
 
 

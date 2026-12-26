@@ -14,6 +14,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -538,5 +540,94 @@ func TestExportStrictRefusalSaysTheExportIsNotWritten(t *testing.T) {
 	strictCode, strict, _ := captureRun(t, []string{"export", "--root", broken, "--strict"})
 	if strictCode != 1 || !strings.HasSuffix(strict, "\nfailed (1 error, 0 warnings; strict, the export is not written)\n") {
 		t.Fatalf("the closing line: exit %d: %s", strictCode, strict)
+	}
+}
+
+// Windows leaves out a page whose path has a name ending in a dot, and exports the others.
+func TestExportWindowsLeavesOutAPageWhosePathHasANameEndingInADot(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows only")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs := filepath.Join(dir, "docs")
+	// A path spelled so is opened as written, and no other spelling opens these two.
+	verbatim := func(rel string) string { return `\\?\` + docs + `\` + rel }
+	write := func(at, body string) {
+		t.Helper()
+		if err := os.WriteFile(at, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(at string) string {
+		t.Helper()
+		body, err := os.ReadFile(at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	if err := os.MkdirAll(filepath.Join(docs, "annex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(dir, "leji.json"), `{"leji":"1.0","name":"demo","rootPath":"docs/","bootProfilePath":"docs/boot-profile.md",`+
+		`"categories":{"domain":{"indexes":["docs/map.md"]}},"owners":{"primary":{"name":"Team"}}}`)
+	write(filepath.Join(docs, "boot-profile.md"), "# Boot\n")
+	write(filepath.Join(docs, "map.md"), "# Map\n\n```leji-index\n- path: docs/boot-profile.md\n```\n")
+	write(filepath.Join(docs, "annex", "page.md"), "# Plain\n")
+	if err := os.Mkdir(verbatim("annex."), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, rel := range []string{`annex.\page.md`, "annex.", "annex.md."} {
+			_ = os.Remove(verbatim(rel))
+		}
+	})
+	write(verbatim(`annex.\page.md`), "# Dotted\n")
+	write(verbatim("annex.md."), "# Dotted\n")
+	// The tree is what the test needs: each name is an entry of its own.
+	entries, err := os.ReadDir(docs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	if want := []string{"annex", "annex.", "annex.md.", "boot-profile.md", "map.md"}; !slices.Equal(names, want) {
+		t.Fatalf("the entries stand apart: %q", names)
+	}
+	if got := read(filepath.Join(docs, "annex", "page.md")); got != "# Plain\n" {
+		t.Fatalf("the plain page: %q", got)
+	}
+
+	if code, stdout, stderr := captureRun(t, []string{"export", "--root", dir, "--json"}); code != 0 {
+		t.Fatalf("exit %d: %s%s", code, stdout, stderr)
+	}
+	content := filepath.Join(dir, ".leji", "dist", "content")
+	if got := read(filepath.Join(content, "boot-profile.md")); got != "# Boot\n" {
+		t.Errorf("the boot profile: %q", got)
+	}
+	if got := read(filepath.Join(content, "annex", "page.md")); got != "# Plain\n" {
+		t.Errorf("the plain page: %q", got)
+	}
+	named := regexp.MustCompile(`Dotted|annex\.(/|md)`)
+	err = filepath.WalkDir(content, func(at string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.HasSuffix(d.Name(), ".") {
+			t.Errorf("%s: no such name is exported", at)
+		}
+		if d.Type().IsRegular() && named.MatchString(read(at)) {
+			t.Errorf("%s: no page holds or names it", at)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

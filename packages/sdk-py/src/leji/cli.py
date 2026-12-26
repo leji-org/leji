@@ -45,6 +45,7 @@ from .init_cmd import (
     _default_handoff_io,
     add_agent,
     adopt_layer,
+    assert_manifest_utf8,
     boot_profile_ready,
     ci_provider_from_remote,
     ensure_ci_workflow,
@@ -424,6 +425,13 @@ def _adopted_for_display(result: AdoptResult) -> AdoptResult:
         ),
         archives_outside_layer=[_escape_controls(p) for p in result.archives_outside_layer],
     )
+
+
+def _print_notices(notices: list[str]) -> None:
+    """The lines a scaffold prints about the standing folders and files whose names it did
+    not take, after a blank line, or nothing when there are none."""
+    if notices:
+        _write_lines(["", *(_escape_controls(line) for line in notices)])
 
 
 def _print_findings(findings: list[Finding]) -> None:
@@ -2426,6 +2434,7 @@ def main(argv: list[str] | None = None) -> int:
                 # The generation above just projected the index: the first layer map is
                 # that snapshot rather than a second generation of the same tree.
                 entries=viewer_result.index_entries,
+                names=viewer_result.category_names,
             )
             port = server.server_address[1]
             # Display localhost (nicer, still a secure context); server stays bound
@@ -2494,6 +2503,7 @@ def main(argv: list[str] | None = None) -> int:
                     lead = f"Adopting the existing repository (context root: {adopt_result.detected_root})."
                 _write_lines(["", _escape_controls(lead)])
                 _write_lines(("\n" + render_write_plan(adopt_shown.plan)).split("\n"))
+                _print_notices(adopt_result.notices)
                 print("\nNo files written (--dry-run). Re-run without --dry-run to apply.")
                 print("\n" + render_ecosystem_block(adopt_eco))
                 return 0
@@ -2506,6 +2516,7 @@ def main(argv: list[str] | None = None) -> int:
                 ["", _escape_controls(wrote)]
                 + [_escape_controls(f"   {rel}") for rel in adopt_result.written]
             )
+            _print_notices(adopt_result.notices)
             index_failed = _report_scaffold_index(adopt_result.findings)
             # Under --json this run returned above, so the offers below never run in it:
             # none prompts, and no package manager runs.
@@ -2527,12 +2538,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             offer_approval_guard(
                 GuardOfferOptions(
-                    root=adopt_result.root,
+                    root=target,
                     root_path=adopt_result.manifest["rootPath"],
                     detected=adopt_result.detected,
                     interactive=interactive,
                     agent=args.agent,
                     ignore_context=ignore_context,
+                    brief_path=adopt_result.brief_path,
                 )
             )
             if not handoff_offer(
@@ -2542,6 +2554,7 @@ def main(argv: list[str] | None = None) -> int:
                 agent=args.agent,
                 cwd=adopt_result.root,
                 mcp=mcp,
+                brief_path=adopt_result.brief_path,
             ):
                 _write_lines(entering_adopted(adopt_shown).split("\n"))
             # The layer is written either way; a consented add that failed means the
@@ -2567,6 +2580,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.json:
                     return _emit_scaffold("init", init_result.findings, [], init_eco, True)
                 print("\n" + render_write_plan(init_result.plan))
+                _print_notices(init_result.notices)
                 print("\nNo files written (--dry-run). Re-run without --dry-run to create them.")
                 print("\n" + render_ecosystem_block(init_eco))
                 return 0
@@ -2577,6 +2591,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nWrote {len(init_result.written)} files:")
             for rel in init_result.written:
                 print(f"   {rel}")
+            _print_notices(init_result.notices)
             index_failed = _report_scaffold_index(init_result.findings)
             interactive = not args.yes and not args.json and _stdin_is_tty()
             offer = offer_dependency(init_result.root, init_eco, interactive)
@@ -2592,12 +2607,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             offer_approval_guard(
                 GuardOfferOptions(
-                    root=init_result.root,
+                    root=target,
                     root_path=init_result.manifest["rootPath"],
                     detected=init_result.detected,
                     interactive=interactive,
                     agent=args.agent,
                     ignore_context=ignore_context,
+                    brief_path=init_result.brief_path,
                 )
             )
             if not handoff_offer(
@@ -2607,8 +2623,13 @@ def main(argv: list[str] | None = None) -> int:
                 agent=args.agent,
                 cwd=init_result.root,
                 mcp=mcp,
+                brief_path=init_result.brief_path,
             ):
-                print(entering_the_layer(init_result.manifest, init_result.mode))
+                print(
+                    entering_the_layer(
+                        init_result.manifest, init_result.mode, init_result.brief_path
+                    )
+                )
             return 1 if (index_failed or dependency_add_failed(offer)) else 0
 
         if args.command == "start":
@@ -2724,6 +2745,9 @@ def main(argv: list[str] | None = None) -> int:
                         if hook.reason == "non-shell-hook":
                             hook_out["interpreter"] = hook.interpreter
                         hook_out["snippet"] = hook.snippet
+                    elif hook.reason == "runs-checks":
+                        hook_out["managed"] = hook.managed
+                        hook_out["reason"] = hook.reason
                     hook_out["ecosystem"] = ci_eco.to_json()
                     _write_lines(_json_document_lines(hook_out))
                 elif hook.action == "manual":
@@ -2748,6 +2772,12 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     _write_lines([_escape_controls(lead)])
                     print(f"\n{hook.snippet}")
+                elif hook.reason == "runs-checks":
+                    hook_line = (
+                        f"{hook.path} already runs `leji validate` and "
+                        "`leji index --check`; no leji block added."
+                    )
+                    _write_lines([_escape_controls(hook_line)])
                 elif hook.managed == "block":
                     if hook.action == "unchanged":
                         lead = f"Hook block already current in {hook.path}"
@@ -2843,6 +2873,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("leji: agent requires --name\n", file=sys.stderr)
                 print(USAGE, file=sys.stderr)
                 return 2
+            assert_manifest_utf8(args.root)
             load = load_manifest(args.root)
             if load.manifest is None:
                 return _emit("agent", load.findings, args.json)

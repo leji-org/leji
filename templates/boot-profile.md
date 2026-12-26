@@ -15,7 +15,7 @@ For a person preparing a fresh clone before opening an agent: install the reposi
 
 Read before any task (keep this set small; it is paid on every task):
 
-- `docs/system/invariants.md`: the constraints every change lives with
+- `docs/engineering/invariants.md`: the constraints every change lives with
 
 Load by task type (only the slice the task needs):
 

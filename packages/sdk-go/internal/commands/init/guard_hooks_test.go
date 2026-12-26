@@ -9,6 +9,7 @@ package initcmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/leji-org/leji/packages/sdk-go/internal/ecosystem"
 	"os"
@@ -60,7 +61,7 @@ func TestEnsureLocalHookCreatedIdempotentNeverClobbers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode()&0o111 == 0 {
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
 		t.Fatal("hook is not executable")
 	}
 	if got := readFile(t, hookPath); got != golden(t, "hook-fallback.sh") {
@@ -190,7 +191,7 @@ func TestEnsureLocalHookHuskyCreatesFileWhenAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode()&0o111 == 0 {
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
 		t.Fatal("husky hook is not executable")
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".git", "hooks", "pre-commit")); err == nil {
@@ -201,6 +202,7 @@ func TestEnsureLocalHookHuskyCreatesFileWhenAbsent(t *testing.T) {
 // Mirrors units.test.ts "ci --hooks: direct .husky (v8) hook is executable and
 // mode-corrected on rerun".
 func TestEnsureLocalHookDirectHuskyV8ModeCorrection(t *testing.T) {
+	skipWithoutPosixModes(t)
 	dir := gitInitRepo(t)
 	setHooksPath(t, dir, ".husky")
 	first, err := EnsureLocalHook(dir, nil)
@@ -312,6 +314,7 @@ func TestNodeDeclarationThroughTheDetector(t *testing.T) {
 // Mirrors units.test.ts "ci --hooks: a byte-current .git/hooks/pre-commit that lost
 // its exec bit is mode-corrected".
 func TestEnsureLocalHookStandaloneModeCorrection(t *testing.T) {
+	skipWithoutPosixModes(t)
 	dir := gitInitRepo(t)
 	first, err := EnsureLocalHook(dir, nil)
 	if err != nil {
@@ -383,7 +386,7 @@ func TestEnsureLocalHookCustomDirWritesManagedFile(t *testing.T) {
 		t.Fatal("managed hook marker missing")
 	}
 	info, _ := os.Stat(custom)
-	if info.Mode()&0o111 == 0 {
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
 		t.Fatal("custom hook is not executable")
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".git", "hooks", "pre-commit")); err == nil {
@@ -769,17 +772,103 @@ func TestEnsureLocalHookCommittedDirOwnPreCommitGetsTheBlockAfterItsShebang(t *t
 	}
 }
 
-func TestEnsureLocalHookGatesWithoutTheBlockStillGetTheBlock(t *testing.T) {
-	own := "'leji' validate || exit 1\n'leji' index --check || exit 1\n"
-	dir, hook := committedHook(t, "#!/bin/sh\n"+own, 0o755)
-	if s := HookStatus(dir, []string{"leji"}); s.State != "foreign" {
-		t.Fatalf("the gates without the block are still the gap: %q", s.State)
+// ownChecks is the result for a hook that runs both checks from its own lines.
+var ownChecks = HookResult{Path: "githooks/pre-commit", Action: "unchanged", Managed: "none", Reason: "runs-checks"}
+
+func TestEnsureLocalHookHookDetectCorpusReadsAsItsTableSays(t *testing.T) {
+	corpus := filepath.Join(goldensDir(t), "..", "hook-detect")
+	var cases map[string]bool
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(corpus, "cases.json"))), &cases); err != nil {
+		t.Fatal(err)
+	}
+	hooks, err := filepath.Glob(filepath.Join(corpus, "*.sh"))
+	if err != nil || len(hooks) != len(cases) {
+		t.Fatalf("the table names %d hooks of %d (%v)", len(cases), len(hooks), err)
+	}
+	dir, hook := committedHook(t, "", 0o755)
+	block := golden(t, "husky-fallback.sh")
+	for _, abs := range hooks {
+		name := filepath.Base(abs)
+		runsChecks, ok := cases[name]
+		if !ok {
+			t.Fatalf("%s is not in the table", name)
+		}
+		own := readFile(t, abs)
+		writeFile(t, hook, own)
+		s := HookStatus(dir, []string{"leji"})
+		if runsChecks {
+			if s.State != "current" || s.Managed != "none" {
+				t.Fatalf("%s: status %+v", name, s)
+			}
+			for range 2 {
+				if r := hookRun(t, dir); r != ownChecks {
+					t.Fatalf("%s: result %+v", name, r)
+				}
+				if readFile(t, hook) != own {
+					t.Fatalf("%s: the hook was written", name)
+				}
+			}
+			continue
+		}
+		if s.State != "foreign" || s.Managed != "block" {
+			t.Fatalf("%s: status %+v", name, s)
+		}
+		if a := hookAction(t, dir); a != "updated" {
+			t.Fatalf("%s: action %q", name, a)
+		}
+		first, rest, _ := strings.Cut(own, "\n")
+		if got := readFile(t, hook); got != first+"\n"+block+"\n"+rest {
+			t.Fatalf("%s: bytes:\n%s", name, got)
+		}
+	}
+}
+
+func TestEnsureLocalHookCheckLinesOfEveryGeneratedHookAreReadAsRunningTheChecks(t *testing.T) {
+	dir, hook := committedHook(t, "", 0o755)
+	goldens, err := filepath.Glob(filepath.Join(goldensDir(t), "hook-*.sh"))
+	if err != nil || len(goldens) == 0 {
+		t.Fatalf("no generated hooks: %v", err)
+	}
+	for _, abs := range goldens {
+		// Without its marker line the hook is no longer leji's own file, so its lines are
+		// asked.
+		writeFile(t, hook, strings.Replace(readFile(t, abs), "# leji pre-commit (managed)\n", "", 1))
+		if r := hookRun(t, dir); r != ownChecks {
+			t.Fatalf("%s: result %+v", filepath.Base(abs), r)
+		}
+	}
+}
+
+func TestEnsureLocalHookLooseCopiesBesideTheBlockLeaveTheBlockManaged(t *testing.T) {
+	own := "leji validate || exit 1\nleji index --check || exit 1\n"
+	dir, hook := committedHook(t, "#!/bin/sh\n"+golden(t, "husky-pnpm.sh")+"\n"+own, 0o755)
+	if s := HookStatus(dir, []string{"leji"}); s.State != "current" || s.Managed != "block" {
+		t.Fatalf("status %+v", s)
 	}
 	if a := hookAction(t, dir); a != "updated" {
-		t.Fatalf("action %q", a)
+		t.Fatalf("a stale block is refreshed in place: %q", a)
 	}
 	if got := readFile(t, hook); got != "#!/bin/sh\n"+golden(t, "husky-fallback.sh")+"\n"+own {
 		t.Fatalf("bytes:\n%s", got)
+	}
+	if r := hookRun(t, dir); r.Action != "unchanged" || r.Managed != "block" || r.Reason != "" {
+		t.Fatalf("second run %+v", r)
+	}
+}
+
+func TestEnsureLocalHookLinkedIntoTheLejiTreeIsManual(t *testing.T) {
+	skipWithoutPosixModes(t)
+	dir, hook := committedHook(t, "", 0o755)
+	target := filepath.Join(dir, ".leji", "work", "pre-commit")
+	writeFile(t, target, "#!/bin/sh\nleji validate\nleji index --check\n")
+	if err := errors.Join(os.Chmod(target, 0o755), os.Remove(hook), os.Symlink("../.leji/work/pre-commit", hook)); err != nil {
+		t.Fatal(err)
+	}
+	if s := HookStatus(dir, []string{"leji"}); s.State != "foreign" {
+		t.Fatalf("status %+v", s)
+	}
+	if a := hookAction(t, dir); a != "manual" {
+		t.Fatalf("action %q", a)
 	}
 }
 

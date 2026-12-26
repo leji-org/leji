@@ -317,8 +317,8 @@ func TestAdoptWithEveryDirectoryNameTakenSpellsTheNumberedDirectoryName2(t *test
 	if m.Machine == nil || m.Machine.AgentProfilesPath != "docs/agents-2/" {
 		t.Fatalf("machine = %+v, want agentProfilesPath %q", m.Machine, "docs/agents-2/")
 	}
-	if got := m.Categories["domain"].Indexes; len(got) == 0 || got[0] != "docs/context-2/domain.md" {
-		t.Fatalf("the domain indexes = %q, want %q first", got, "docs/context-2/domain.md")
+	if got := m.Categories["domain"].Indexes; len(got) == 0 || got[0] != "docs/context-2/product.md" {
+		t.Fatalf("the domain indexes = %q, want %q first", got, "docs/context-2/product.md")
 	}
 }
 
@@ -337,8 +337,8 @@ func TestAdoptTakesAFreeDefaultNameAndAFreeAlternateUnnumbered(t *testing.T) {
 	if atDefaults.Machine != nil {
 		t.Fatalf("machine = %+v, want none", *atDefaults.Machine)
 	}
-	if got := atDefaults.Categories["domain"].Indexes; len(got) == 0 || got[0] != "docs/context/domain.md" {
-		t.Fatalf("the domain indexes = %q, want %q first", got, "docs/context/domain.md")
+	if got := atDefaults.Categories["domain"].Indexes; len(got) == 0 || got[0] != "docs/context/product.md" {
+		t.Fatalf("the domain indexes = %q, want %q first", got, "docs/context/product.md")
 	}
 
 	// Every default name taken and every first alternate free.
@@ -364,8 +364,8 @@ func TestAdoptTakesAFreeDefaultNameAndAFreeAlternateUnnumbered(t *testing.T) {
 	if atAlternates.Machine == nil || *atAlternates.Machine != wantMachine {
 		t.Fatalf("machine = %+v, want %+v", atAlternates.Machine, wantMachine)
 	}
-	if got := atAlternates.Categories["domain"].Indexes; len(got) == 0 || got[0] != "docs/leji-context/domain.md" {
-		t.Fatalf("the domain indexes = %q, want %q first", got, "docs/leji-context/domain.md")
+	if got := atAlternates.Categories["domain"].Indexes; len(got) == 0 || got[0] != "docs/leji-context/product.md" {
+		t.Fatalf("the domain indexes = %q, want %q first", got, "docs/leji-context/product.md")
 	}
 }
 

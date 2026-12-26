@@ -1,4 +1,5 @@
 import fs from './diskfs.js';
+import { isUtf8 } from 'node:buffer';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -250,11 +251,22 @@ export function shortAdapterContent(bootProfilePath: string): string {
 }
 
 /**
+ * Whether a vendor file holds `redirect` and nothing else, white space at either end
+ * aside. Its bytes are asked, not text decoded from them: a byte that is not UTF-8 reads
+ * as U+FFFD, so a damaged line would pass for one that holds that character.
+ */
+export function holdsRedirect(content: Buffer, redirect: string): boolean {
+   return isUtf8(content) && content.toString('utf8').trim() === redirect.trim();
+}
+
+/**
  * Whether a vendor file's content is Leji's own redirect to `bootProfilePath`, in
  * either form. Trimmed content is compared, so this establishes the content and not
  * who wrote it: a file that holds exactly that line carries the same pointer.
  */
-export function isLejiRedirect(content: string, bootProfilePath: string): boolean {
-   const t = content.trim();
-   return t === adapterContent(bootProfilePath).trim() || t === shortAdapterContent(bootProfilePath).trim();
+export function isLejiRedirect(content: Buffer, bootProfilePath: string): boolean {
+   return (
+      holdsRedirect(content, adapterContent(bootProfilePath)) ||
+      holdsRedirect(content, shortAdapterContent(bootProfilePath))
+   );
 }

@@ -457,7 +457,7 @@ def _check_agents_map(root: str, manifest: Manifest, findings: list[Finding]) ->
     for role, rel in (manifest.get("agents") or {}).items():
         if not _check_declared_file(root, rel, f"agents.{role} profile", findings):
             continue
-        # Targets under agentProfilesPath are validated by the directory scan;
+        # Targets under agentProfilesPath are validated by the profile scans;
         # targets outside it still owe a valid agent-profile frontmatter.
         if under_path(rel, profiles_dir):
             continue
@@ -841,6 +841,13 @@ def _check_profiles_and_decisions(root: str, manifest: Manifest, findings: list[
     # the profile). Resolved against the whole roster, bound out-of-directory
     # profiles included.
     profile_set = scan_profile_set(root, manifest)
+    # The agents-map check reports the profiles bound outside the directory; a bound path
+    # under it that the directory scan did not collect is in the set alone.
+    profiles_dir = effective_agent_profiles_path(manifest)
+    scanned = {p.rel_path for p in profiles}
+    for p in profile_set:
+        if under_path(p.rel_path, profiles_dir) and p.rel_path not in scanned:
+            findings.extend(p.findings)
     findings.extend(profile_inheritance_findings(profile_set))
     _check_profile_reads(root, profile_set, findings)
 
@@ -1482,7 +1489,7 @@ def validate_layer(root: str, content: bool = False) -> ValidateResult:
         findings.extend(check_changelog_append_only(root, changelog_rel).findings)
 
     if level_at_least(level, "governed"):
-        profiles = scan_agent_profiles(root, manifest)
+        profiles = scan_profile_set(root, manifest)
         if not [p for p in profiles if not p.findings]:
             findings.append(
                 Finding(

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/leji-org/leji/packages/sdk-go/internal/commands/indexgen"
 	"github.com/leji-org/leji/packages/sdk-go/internal/commands/viewer"
 	"github.com/leji-org/leji/packages/sdk-go/internal/findings"
 	"github.com/leji-org/leji/packages/sdk-go/internal/fsx"
@@ -44,33 +45,48 @@ const exportMarker = "<!--\n  Leji viewer (leji viewer build).\n"
 // is the class the flag exists for; a later lint rule joins it here.
 var StrictLintRules = map[string]bool{renderlint.RenderUnsupportedRule: true}
 
-// clearableExport reports whether the export may clear dir: it is absent, an empty
-// directory, or a previous export. Anything else (a file, a populated directory the
-// exporter did not write) is content the tool must not delete.
+// standingOut and listOut are the lookup of the output that its judgment makes and the
+// listing that clearableExport makes. A test plants their answers; nothing else rebinds
+// them.
+var (
+	standingOut = fsx.StandingEntry
+	listOut     = os.ReadDir
+)
+
+// clearableExport reports whether the export may clear dir, where entry stands: nothing, an
+// empty directory, or a previous export. Anything else (a file, a populated directory the
+// exporter did not write) is content the tool must not delete. The lookup that gave entry is
+// the only thing that shows absence: a listing that fails, for any reason, shows nothing
+// about what the folder holds, so it is not clearable, and what it did list is not used.
 //
 // The marker decides a recursive delete, so it is read through the verified read: the
 // bytes that authorize clearing the tree come from the descriptor the rule cleared,
 // never from a pathname that a planted index.html link could point elsewhere. A
-// marker file that cannot be verified is simply not a previous export, while an
+// marker file that cannot be verified is simply not a previous export, and neither is a
+// link: the page it leads to marks the folder that page is in, not this one. An
 // operational read failure on an allowed path is the filesystem failing rather than
 // the boundary refusing: it travels out as an error, exactly as the reference lets it
 // throw, rather than authorizing or denying a recursive delete on a guess.
-func clearableExport(rootAbs, dir string) (bool, error) {
-	info, err := os.Stat(dir)
-	if err != nil {
-		return true, nil // absent
+func clearableExport(rootAbs, dir string, entry os.FileInfo) (bool, error) {
+	if entry == nil {
+		return true, nil
 	}
-	if !info.IsDir() {
+	if !entry.IsDir() {
 		return false, nil
 	}
-	entries, err := os.ReadDir(dir)
+	entries, err := listOut(dir)
 	if err != nil {
 		return false, nil
 	}
 	if len(entries) == 0 {
 		return true, nil
 	}
-	marker, err := fsx.VerifiedTargetRead(rootAbs, filepath.Join(dir, "index.html"), layout.DistRel)
+	page := filepath.Join(dir, "index.html")
+	pageEntry, err := fsx.StandingEntry(page)
+	if err != nil || pageEntry == nil || pageEntry.Mode()&os.ModeSymlink != 0 {
+		return false, nil
+	}
+	marker, err := fsx.VerifiedTargetRead(rootAbs, page, layout.DistRel)
 	if err != nil {
 		return false, err
 	}
@@ -78,6 +94,34 @@ func clearableExport(rootAbs, dir string) (bool, error) {
 		return false, nil
 	}
 	return strings.HasPrefix(string(marker.Bytes), exportMarker), nil
+}
+
+// entryAt is the lookup of an entry, its link not followed, that standsIn makes. A test
+// plants its answers; nothing else rebinds it.
+var entryAt = os.Lstat
+
+// standsIn reports whether folder is inner or stands above it, compared as entries: by
+// device and file number, folder with inner and with each folder above it up to the
+// repository root, the root itself aside. Both are locations the walk gave, so no link
+// stands in either, and none is followed. An absent folder is passed over; a lookup that
+// fails for another reason counts as true, since what it would show cannot be ruled out,
+// and so do numbers that cannot be read: os.SameFile reads them on Windows when it
+// compares, and answers false when it cannot.
+func standsIn(rootAbs, inner, folder string) bool {
+	held, err := entryAt(folder)
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	for at := inner; at != rootAbs && at != filepath.Dir(at); at = filepath.Dir(at) {
+		st, err := entryAt(at)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || os.SameFile(st, held) || !os.SameFile(st, st) || !os.SameFile(held, held) {
+			return true
+		}
+	}
+	return false
 }
 
 // BuildResult is the result of BuildViewer: the relative output dir, the findings
@@ -122,10 +166,11 @@ var testHookAfterEnumerate func()
 // contract the local server serves (chrome at the web root, layer markdown under
 // /content/), so any static host serves it as-is. The pipeline is fixed: judge the
 // output path, regenerate the chrome (server flavor, always), run the pre-write
-// checks, and only on a clean result clear and write the target. Every refusal of the
-// output path comes before the chrome is regenerated, so a refused export writes
-// nothing anywhere, and a failing check leaves a pre-existing export byte-untouched.
-// The exported index.html carries the protect-your-context warning as a comment.
+// checks, and only on a clean result judge the output path again, then clear and write
+// the target. An export refused by the first judgment writes nothing anywhere. One
+// refused by the second, which reads what generation or anything else changed since,
+// leaves the generated viewer and an `overview.md` it created, and clears nothing. A
+// failing check leaves a pre-existing export byte-untouched. The exported index.html carries the protect-your-context warning as a comment.
 func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options) (BuildResult, error) {
 	// One context for the whole run, whether the caller supplied it or not: this
 	// command establishes two roles (the chrome it regenerates and its own output),
@@ -179,97 +224,172 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	if ref == "" {
 		ref = layout.DistRel
 	}
+	unresolvedRefusal := errors.New(`refusing to build the viewer into "` + ref +
+		`": the output path cannot be resolved (permission or I/O error)`)
+	// On Windows a name can open another entry than it spells, one ending in a dot or a space
+	// among them, and the cleaning above drops such a name where a `..` follows it. So the
+	// text is asked as it was given, as the walk asks any path it is handed.
+	if filepath.Separator == '\\' && outRel != "" &&
+		fsx.ReservedBeforeNormalizing(received, outRel) && fsx.ReservedBeforeNormalizing(rootAbs, outRel) {
+		return BuildResult{}, unresolvedRefusal
+	}
 	outsideRefusal := errors.New(`refusing to build the viewer into "` + ref +
 		`": it resolves outside the repository; every write stays inside the repository root, ` +
 		`so copy the exported folder to your host instead`)
-	// Check-before-act: the output target is walked from the root BEFORE it is judged or
-	// written. A walk that leaves the root or cannot settle has no location, and the
-	// guarded write, handed the same root and the same path, says which of the two it
-	// was; its operation never runs, since the walk refused. An unresolvable path
-	// (permission/I/O error, a loop, not mere absence) fails the check rather than being
-	// rebuilt lexically and written to.
-	outAbs, located := fsx.ResolvedUnderRoot(rootAbs, requestedOut)
-	if !located {
-		verdict, _ := fsx.GuardedWrite(rootAbs, requestedOut, layout.DistRel, func(string) error { return nil })
-		if verdict.OutsideRoot {
-			return BuildResult{}, outsideRefusal
+	// displayed is a location in the output as a run reports it, from the root.
+	displayed := func(abs string) string {
+		rel, err := filepath.Rel(rootAbs, abs)
+		if err != nil {
+			return abs
 		}
-		return BuildResult{}, errors.New(`refusing to build the viewer into "` + ref +
-			`": the output path cannot be resolved (permission or I/O error)`)
+		return rel
 	}
-	// The ORIGINAL entry is judged as well as its location, because a dangling symlink is
-	// a standing entry and never an absence: judged by its location alone,
-	// `.leji/dist -> missing` hands every check below the link's MISSING destination,
-	// which reads as an unoccupied target the export then clears and creates: a write
-	// through the link. The walk above judged this path inside the root, so nothing these
-	// two calls follow leaves it.
-	if st, lerr := os.Lstat(requestedOut); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
-		if _, serr := os.Stat(requestedOut); serr != nil && os.IsNotExist(serr) {
-			return BuildResult{}, errors.New(`refusing to build the viewer into "` + ref +
-				`": it is a dangling symlink; remove the symlink or pass --out`)
+	// judgeOutput is every check of the output path, whole: the location it resolves to
+	// now with what stands there, or the refusal. It runs before anything is generated and
+	// again before the clear.
+	judgeOutput := func() (fsx.JudgedTarget, error) {
+		refuse := func(message string) (fsx.JudgedTarget, error) {
+			return fsx.JudgedTarget{}, errors.New(message)
 		}
+		// Check-before-act: the output target is walked from the root BEFORE it is judged or
+		// written. A walk that leaves the root or cannot settle has no location, and the
+		// guarded write, handed the same root and the same path, says which of the two it
+		// was; its operation never runs, since the walk refused. An unresolvable path
+		// (permission/I/O error, a loop, not mere absence) fails the check rather than being
+		// rebuilt lexically and written to.
+		outAbs, located := fsx.ResolvedUnderRoot(rootAbs, requestedOut)
+		if !located {
+			verdict, _ := fsx.GuardedWrite(rootAbs, requestedOut, layout.DistRel, func(string) error { return nil })
+			if verdict.OutsideRoot {
+				return fsx.JudgedTarget{}, outsideRefusal
+			}
+			return fsx.JudgedTarget{}, unresolvedRefusal
+		}
+		// What stands at that location, read once and before every check below, so the entry
+		// they allow is the entry the clear is handed. A lookup that fails for another reason
+		// than absence says nothing about it, and refuses.
+		entry, err := standingOut(outAbs)
+		if err != nil {
+			return fsx.JudgedTarget{}, unresolvedRefusal
+		}
+		requestedEntry, err := standingOut(requestedOut)
+		if err != nil {
+			return fsx.JudgedTarget{}, unresolvedRefusal
+		}
+		// Placed only now, after the output's entry is read: documents moved to the output
+		// before that are found there by this, and ones moved there later are another entry to
+		// the clear.
+		//
+		// Every folder of the repository is inside a context root that is the repository, and
+		// none can be compared with one that cannot be placed. There no `--out` is left to
+		// pass, so a refusal advises one only elsewhere; with the repository as the context
+		// root, what is left is the default output, with no link in its place.
+		content := fsx.PlacedUnderRoot(rootAbs, contentAbs)
+		inside := content.Outcome == fsx.PlacedInside
+		contentAt := contentAbs
+		if inside {
+			contentAt = content.Location
+		}
+		placed := inside || content.Outcome == fsx.PlacedEscapes
+		defaultOnly := outRel != "" && contentAt == rootAbs
+		advice := func(undo, other string) string {
+			switch {
+			case defaultOnly && requestedOut == distAbs:
+				return undo + " and leave out --out"
+			case defaultOnly:
+				return "leave out --out"
+			case placed && contentAt != rootAbs:
+				return undo + " or " + other
+			}
+			return undo
+		}
+		// The ORIGINAL entry is judged as well as its location, because a dangling symlink is
+		// a standing entry and never an absence: judged by its location alone,
+		// `.leji/dist -> missing` hands every check below the link's MISSING destination,
+		// which reads as an unoccupied target the export then clears and creates: a write
+		// through the link.
+		if entry == nil && requestedEntry != nil && requestedEntry.Mode()&os.ModeSymlink != 0 {
+			return refuse(`refusing to build the viewer into "` + ref +
+				`": it is a dangling symlink; ` + advice("remove the symlink", "pass --out"))
+		}
+
+		// Check-before-act: the output target is validated against the write rule
+		// BEFORE any clean or write, UNCONDITIONALLY: the default `.leji/dist` and a
+		// caller `--out` alike, with no empty-outRel fast path around it. It must resolve
+		// INSIDE the repository (a `.leji/dist` symlinked out of the tree is refused, not
+		// followed: the export folder is yours to copy wherever your host reads it from),
+		// and either to its own role (`.leji/dist/`) or clear of `.leji/` altogether; a
+		// DIFFERENT private role (`mounts`, `work`, `viewer`, a future one) is refused.
+		// Resolved-vs-resolved, so neither a redirecting symlink nor a `.LEJI/` spelling
+		// reaches a private role by looking like something else.
+		if outVerdict := layout.WritableTarget(rootAbs, outAbs, layout.DistRel); !outVerdict.OK {
+			if outVerdict.OutsideRoot {
+				return fsx.JudgedTarget{}, outsideRefusal
+			}
+			return refuse(`refusing to build the viewer into "` + ref + `": it resolves into ` +
+				layout.LejiDir + "/" + outVerdict.Role +
+				` (private), reserved for the tool's own roles; ` + advice("remove the symlink", "pass --out"))
+		}
+		// The role reservation is EXACT for a caller-supplied `--out`: `.leji/dist` is the
+		// one reserved name it may resolve to, never a path underneath it. (The check-before-act check
+		// above allows a target anywhere inside its own role, which is what a generation
+		// target needs; an export target is the single directory the role names.)
+		if outRel != "" && strings.HasPrefix(outAbs, distAbs+sep) {
+			return refuse(`refusing to build the viewer into "` + outRel + `": ` +
+				layout.DistRel + ` is the reserved export target itself, never a path inside it`)
+		}
+		// The output must stay clear of the context root in BOTH directions, so an export
+		// never deletes governed content or the layer that contains it, and it says so as a
+		// usage error before work starts. The default `.leji/dist` is held to it as a `--out`
+		// is, since a link can put it anywhere in the repository; where it stands at its own
+		// place, it may stand inside the context root, as it does in a layer whose root is the
+		// repository. A location is compared with a location: the content root's, or its
+		// spelling when its walk left the repository. A context root that cannot be placed
+		// refuses, since nothing can be compared with it; and two locations spelled apart are
+		// compared as entries, since the disk can take one for the other.
+		ownPlace := outRel == "" && outAbs == distAbs
+		collides := outAbs == rootAbs || outAbs == contentAt || !fsx.ResolvedWithinRoot(rootAbs, outAbs) ||
+			!ownPlace && strings.HasPrefix(outAbs, contentAt+sep) || strings.HasPrefix(contentAt, outAbs+sep)
+		if !collides && inside {
+			collides = standsIn(rootAbs, contentAt, outAbs) || !ownPlace && standsIn(rootAbs, outAbs, contentAt)
+		}
+		if collides || !placed {
+			const rule = `must be a path inside the repository, and must not be the repository root, the context root, inside the context root, or a directory containing the context root`
+			if outRel == "" {
+				return refuse(`refusing to build the viewer into "` + layout.DistRel + `": it ` + rule + `; ` +
+					advice("remove the symlink", "pass --out"))
+			}
+			message := `refusing to build the viewer into "` + outRel + `": --out ` + rule
+			if defaultOnly {
+				message += "; leave out --out"
+			}
+			return refuse(message)
+		}
+		// Never remove a directory this command did not write: the export clears a previous
+		// export, and refuses anything else that is already occupied.
+		clearable, cerr := clearableExport(rootAbs, outAbs, entry)
+		if cerr != nil {
+			return fsx.JudgedTarget{}, cerr
+		}
+		if !clearable {
+			displayRef := outRel
+			if outRel == "" {
+				displayRef = displayed(outAbs)
+			}
+			return refuse(`refusing to build the viewer into "` + displayRef + `": the target exists and is neither empty nor a previous viewer export; ` +
+				advice("remove it", "pick another --out"))
+		}
+		return fsx.JudgedTarget{Location: outAbs, Entry: entry}, nil
 	}
-	outDisplay, err := filepath.Rel(rootAbs, outAbs)
+	judgedOut, err := judgeOutput()
 	if err != nil {
 		return BuildResult{}, err
 	}
-	displayRef := ref
-	if outRel == "" {
-		displayRef = outDisplay
-	}
+	outAbs := judgedOut.Location
+	outDisplay := displayed(outAbs)
 
-	// Check-before-act: the output target is validated against the write rule
-	// BEFORE any clean or write, UNCONDITIONALLY: the default `.leji/dist` and a
-	// caller `--out` alike, with no empty-outRel fast path around it. It must resolve
-	// INSIDE the repository (a `.leji/dist` symlinked out of the tree is refused, not
-	// followed: the export folder is yours to copy wherever your host reads it from),
-	// and either to its own role (`.leji/dist/`) or clear of `.leji/` altogether; a
-	// DIFFERENT private role (`mounts`, `work`, `viewer`, a future one) is refused.
-	// Resolved-vs-resolved, so neither a redirecting symlink nor a `.LEJI/` spelling
-	// reaches a private role by looking like something else.
-	if outVerdict := layout.WritableTarget(rootAbs, outAbs, layout.DistRel); !outVerdict.OK {
-		if outVerdict.OutsideRoot {
-			return BuildResult{}, outsideRefusal
-		}
-		return BuildResult{}, errors.New(`refusing to build the viewer into "` + ref + `": it resolves into ` +
-			layout.LejiDir + "/" + outVerdict.Role +
-			` (private), reserved for the tool's own roles; remove the symlink or pass --out`)
-	}
-	// The role reservation is EXACT for a caller-supplied `--out`: `.leji/dist` is the
-	// one reserved name it may resolve to, never a path underneath it. (The check-before-act check
-	// above allows a target anywhere inside its own role, which is what a generation
-	// target needs; an export target is the single directory the role names.)
-	if outRel != "" && strings.HasPrefix(outAbs, distAbs+sep) {
-		return BuildResult{}, errors.New(`refusing to build the viewer into "` + outRel + `": ` +
-			layout.DistRel + ` is the reserved export target itself, never a path inside it`)
-	}
-	// These collision checks measure a caller-supplied `--out` only: the default
-	// `.leji/dist` is answered by the role reservation above, and repository containment
-	// is answered for both by the write rule. A `--out` must additionally stay clear of
-	// the context root in BOTH directions, so an export never deletes governed content
-	// or the layer that contains it, and it says so as a usage error before work starts.
-	// A location is compared with a location: the content root's, or its spelling when
-	// its walk was refused.
-	contentAt := contentAbs
-	if contentFound {
-		contentAt = contentLoc
-	}
-	collides := strings.HasPrefix(outAbs, contentAt+sep) || strings.HasPrefix(contentAt, outAbs+sep)
-	if outRel != "" && (outAbs == rootAbs || outAbs == contentAt || !fsx.ResolvedWithinRoot(rootAbs, outAbs) || collides) {
-		return BuildResult{}, errors.New(`refusing to build the viewer into "` + outRel + `": --out must be a path inside the repository, and must not be the repository root, the context root, inside the context root, or a directory containing the context root`)
-	}
-	// Never remove a directory this command did not write: the export clears a previous
-	// export, and refuses anything else that is already occupied.
-	clearable, cerr := clearableExport(rootAbs, outAbs)
-	if cerr != nil {
-		return BuildResult{}, cerr
-	}
-	if !clearable {
-		return BuildResult{}, errors.New(`refusing to build the viewer into "` + displayRef + `": the target exists and is neither empty nor a previous viewer export; remove it or pick another --out`)
-	}
-
-	// The output path has passed every check, so the chrome is regenerated only now: a
-	// refused export has written nothing, the viewer included.
+	// The output path has passed every check, so the chrome is regenerated only now: an
+	// export refused above has written nothing, the viewer included.
 	gen, err := viewer.GenerateViewer(root, m, ignoreContext)
 	if err != nil {
 		return BuildResult{}, err
@@ -429,6 +549,37 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 			return BuildResult{}, err
 		}
 	}
+
+	// The stored index is copied as it stands, so one that lists a document in leji's
+	// private folder would publish what an earlier run read there. It is refused before
+	// anything is cleared; an index the export does not carry is not asked. Which carried file
+	// is the index is asked of the disk, by device and number, so any spelling the disk takes
+	// for the file is that file; on Windows the numbers are the volume's serial number and the
+	// file's index on it. A file whose numbers cannot be read counts as the index. When the
+	// declared path cannot be looked up, no carried file can be told from the index, so the
+	// export stops.
+	indexRel := manifest.EffectiveIndexPath(m)
+	declared := fsx.PlacedOnDisk(rootAbs, filepath.Join(rootAbs, indexRel))
+	if contentFound && !declared.Known {
+		return BuildResult{}, errors.New(indexRel + " cannot be looked up; check the permissions on its path, then export again")
+	}
+	if contentFound && declared.Location != "" {
+		for _, item := range carried {
+			if item.dir || !fsx.SameFile(declared.Location, filepath.Join(contentLoc, item.rel)) {
+				continue
+			}
+			listed, err := indexgen.StoredIndexListsPrivate(root, fsx.JoinUnderRoot(rootDir, item.rel), m)
+			switch {
+			case err != nil:
+				return BuildResult{}, err
+			case listed == fsx.StoredPrivate:
+				return BuildResult{}, errors.New(indexRel + " lists documents in leji's private folder; run leji index, then export again")
+			case listed == fsx.StoredUnknown:
+				return BuildResult{}, errors.New(indexRel + " lists documents that cannot be looked up; check the permissions on their paths, run leji index, then export again")
+			}
+		}
+	}
+
 	if testHookAfterEnumerate != nil {
 		testHookAfterEnumerate()
 	}
@@ -516,8 +667,18 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 		}
 	}
 
+	// The output is judged again, whole, directly before the clear: generation can create
+	// the context root, and what stands at either place can change while it runs. Both
+	// locations are found afresh, and the clear is handed the output judged here with what
+	// stood there, so it refuses where its own walk finds another. A refusal here clears
+	// nothing; the generated viewer, and an `overview.md` generation created, stay.
+	if judgedOut, err = judgeOutput(); err != nil {
+		return BuildResult{}, err
+	}
+	outAbs = judgedOut.Location
+	outContent = filepath.Join(outAbs, "content")
 	// Clean rebuild so a removed source file never lingers in the export.
-	cleared, err := fsx.RmGuarded(rootAbs, outAbs, layout.DistRel)
+	cleared, err := fsx.RmGuarded(rootAbs, outAbs, layout.DistRel, judgedOut)
 	if err != nil {
 		return BuildResult{}, err
 	}
@@ -611,7 +772,7 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 					// Decoded the way Node's Buffer.toString('utf8') decodes, so a source
 					// that is not valid UTF-8 exports as the same bytes in all three SDKs.
 					// Only the rendered branch decodes; a markerless page keeps its own.
-					if text, markersFound := viewer.RenderOverview(viewer.DecodeUTF8(bytes), m, gen.IndexEntries); markersFound {
+					if text, markersFound := viewer.RenderOverview(viewer.DecodeUTF8(bytes), m, gen.IndexEntries, gen.CategoryNames); markersFound {
 						bytes = []byte(text)
 					}
 				}
@@ -760,9 +921,9 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 	// with the base that lets the tree host under a subpath: the servable area never
 	// holds export-flavored bytes, and no emitted HTML is rewritten after the fact. Its
 	// resolution warnings were reported by the generation run above, so this pass
-	// discards them.
+	// discards them; its category names are that run's too.
 	var discard []findings.Finding
-	indexHTML, err := viewer.BuildIndexHTML(root, m, viewer.ExportBase, &discard)
+	indexHTML, err := viewer.BuildIndexHTML(root, m, viewer.ExportBase, gen.CategoryNames, &discard)
 	if err != nil {
 		return BuildResult{}, err
 	}
@@ -771,7 +932,7 @@ func BuildViewer(root string, m *manifest.Manifest, outRel string, opts Options)
 		return BuildResult{}, err
 	}
 
-	return BuildResult{Out: outDisplay, Findings: all, Wrote: true}, nil
+	return BuildResult{Out: displayed(outAbs), Findings: all, Wrote: true}, nil
 }
 
 // rootedOut is a typed --out that has a root, read the way the platform reads it. An

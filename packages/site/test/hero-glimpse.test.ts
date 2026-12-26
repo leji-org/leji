@@ -25,9 +25,10 @@ const SIDEBAR = {
    pins: ['🤖 Boot profile', '📄 Manifest'],
    groups: [
       { label: '🤖 Agents', entries: ['Agent Core'] },
-      { label: '📖 Domain', entries: ['Glossary'] },
-      { label: '⚙️ System', entries: ['Invariants'] },
-      { label: '🛡️ Governance', entries: ['Imported Agents', 'Operating Rules'] },
+      { label: '📦 Product', entries: ['Glossary'] },
+      { label: '🔧 Engineering', entries: ['Invariants'] },
+      { label: '🗂️ Work', entries: ['Conventions'] },
+      { label: '🛡️ Guardrails', entries: ['Imported Agents', 'Operating Rules'] },
       {
          label: '🧭 Decisions',
          entries: [
@@ -60,7 +61,7 @@ test('a sidebar missing one entry no longer matches the structure', () => {
    const decisions = parsed.groups.find((group) => group.label === '🧭 Decisions');
    assert.deepEqual(
       decisions?.entries,
-      SIDEBAR.groups[4].entries.filter((entry) => entry !== 'Decisions index'),
+      SIDEBAR.groups[5].entries.filter((entry) => entry !== 'Decisions index'),
       'the mismatch is not exactly the missing decisions index',
    );
 });
@@ -81,9 +82,10 @@ test('the pinned overview parses to its heading, its prose and its map', () => {
    assert.deepEqual(overview.map, {
       root: { label: '🤖 Boot profile', count: '' },
       categories: [
-         { label: '📖 Domain', count: '1 doc' },
-         { label: '⚙️ System', count: '1 doc' },
-         { label: '🛡️ Governance', count: '2 docs' },
+         { label: '📦 Product', count: '1 doc' },
+         { label: '🔧 Engineering', count: '1 doc' },
+         { label: '🗂️ Work', count: '1 doc' },
+         { label: '🛡️ Guardrails', count: '2 docs' },
          { label: '🧭 Decisions', count: '2 docs' },
       ],
    });
@@ -162,7 +164,7 @@ test('a sidebar line carrying two links is refused, pinned or indented', () => {
 
 test('a group line carrying two bold spans is refused', () => {
    const twoLabels = mutatedSidebar((lines) =>
-      lines.map((line) => (line === '- **📖 Domain**' ? '- **A** **B**' : line)),
+      lines.map((line) => (line === '- **📦 Product**' ? '- **A** **B**' : line)),
    );
    assert.throws(() => parseSidebar(twoLabels), /neither a group nor an entry: - \*\*A\*\* \*\*B\*\*/);
 });
@@ -170,11 +172,11 @@ test('a group line carrying two bold spans is refused', () => {
 test('a chained node declaration is refused, not absorbed into a label', () => {
    const chained = mutatedMap((map) =>
       map.map((line) =>
-         line.includes('cat_domain["') ? '  cat_domain["📖 Domain · 1 doc"] --> extra["📦 Extra · 1 doc"]' : line,
+         line.includes('cat_domain["') ? '  cat_domain["📦 Product · 1 doc"] --> extra["📦 Extra · 1 doc"]' : line,
       ),
    );
    assert.throws(
       () => parseOverview(chained),
-      /statement this parser does not read: cat_domain\["📖 Domain · 1 doc"\] --> extra\["📦 Extra · 1 doc"\]/,
+      /statement this parser does not read: cat_domain\["📦 Product · 1 doc"\] --> extra\["📦 Extra · 1 doc"\]/,
    );
 });

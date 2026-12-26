@@ -334,6 +334,142 @@ test('ci --hooks leaves a Python pre-commit as it is and prints the block, and d
    assert.ok(!doctor.stdout.includes('$ leji ci --hooks'), 'never the command that declines this hook');
 });
 
+/** Three hooks of fixtures/hook-detect that run both checks from their own lines. */
+const OWN_CHECK_HOOKS = ['or-exit.sh', 'joined.sh', 'quoted-runner.sh'].map((name) =>
+   fs.readFileSync(path.resolve(pkgRoot, '..', '..', 'fixtures', 'hook-detect', name), 'utf8'),
+);
+
+/** The hook row doctor and start both report. */
+async function hookRow(command: string, dir: string, env: Record<string, string>): Promise<Record<string, unknown>> {
+   const r = await runLeji([command, '--json'], dir, env);
+   const doc = JSON.parse(r.stdout) as { checks: Record<string, unknown>[] };
+   return doc.checks.find((c) => c.id === 'hook')!;
+}
+
+/** The `pre-commit` husky writes in `.husky/_`, which git runs and which runs the user's own. */
+const HUSKY_DISPATCHER = '#!/usr/bin/env sh\n. "$(dirname "$0")/h"';
+
+function plant(hook: string, body: string, mode: number): void {
+   fs.mkdirSync(path.dirname(hook), { recursive: true });
+   fs.writeFileSync(hook, body);
+   fs.chmodSync(hook, mode);
+}
+
+test('ci --hooks leaves a pre-commit that already runs both checks, and doctor and start read it ok', async () => {
+   for (const [rel, hooksPath, mode] of [
+      ['.git/hooks/pre-commit', undefined, 0o755],
+      ['.githooks/pre-commit', '.githooks', 0o755],
+      ['.husky/pre-commit', '.husky', 0o755],
+      // Husky's dispatcher runs this one through `sh`, so it needs no execute bit.
+      ['.husky/pre-commit', '.husky/_', 0o644],
+   ] as const) {
+      const { dir, env } = layer();
+      if (hooksPath !== undefined) execFileSync('git', ['config', 'core.hooksPath', hooksPath], { cwd: dir });
+      if (hooksPath === '.husky/_') plant(path.join(dir, hooksPath, 'pre-commit'), HUSKY_DISPATCHER, 0o755);
+      const hook = path.join(dir, rel);
+      for (const own of OWN_CHECK_HOOKS) {
+         const label = `${hooksPath}: ${own}`;
+         plant(hook, own, mode);
+         for (let turn = 0; turn < 2; turn++) {
+            const human = await runLeji(['ci', '--hooks'], dir, env);
+            assert.equal(human.code, 0, human.stderr);
+            const line = `${rel} already runs \`leji validate\` and \`leji index --check\`; no leji block added.\n`;
+            assert.ok(human.stdout.startsWith(line), `${label}\n${human.stdout}`);
+         }
+         const json = await runLeji(['ci', '--hooks', '--json'], dir, env);
+         const doc = JSON.parse(json.stdout) as Record<string, unknown>;
+         assert.deepEqual(Object.keys(doc), ['command', 'ok', 'hook', 'action', 'managed', 'reason', 'ecosystem']);
+         assert.deepEqual([doc.hook, doc.action, doc.managed, doc.reason], [rel, 'unchanged', 'none', 'runs-checks']);
+         assert.equal(fs.readFileSync(hook, 'utf8'), own, label);
+         if (process.platform !== 'win32') assert.equal(fs.statSync(hook).mode & 0o777, mode, label);
+         const row = { id: 'hook', status: 'ok', detail: `runs leji checks from its own lines: ${rel}`, fix: null };
+         assert.deepEqual(await hookRow('doctor', dir, env), row, label);
+         assert.deepEqual(await hookRow('start', dir, env), row, label);
+      }
+   }
+});
+
+test(
+   'a pre-commit with both checks that git cannot run, or leji may not write, or that is no shell script is handled as before',
+   { skip: process.platform === 'win32' },
+   async () => {
+      const own = OWN_CHECK_HOOKS[0];
+      const own1 = own.slice('#!/bin/sh\n'.length);
+      const ci = async (dir: string, env: Record<string, string>): Promise<Record<string, unknown>> =>
+         JSON.parse((await runLeji(['ci', '--hooks', '--json'], dir, env)).stdout) as Record<string, unknown>;
+
+      // In .git/hooks with no execute bit, or none for its owner: the block, and the
+      // execute bits where there were none at all.
+      const plain = layer();
+      const hook = path.join(plain.dir, '.git', 'hooks', 'pre-commit');
+      for (const [before, after] of [
+         [0o644, 0o755],
+         [0o655, 0o655],
+      ]) {
+         plant(hook, own, before);
+         const row = await hookRow('doctor', plain.dir, plain.env);
+         assert.equal(row.detail, 'not leji-managed; add the block to .git/hooks/pre-commit');
+         assert.deepEqual([row.status, row.fix], ['missing', ['leji ci --hooks']]);
+         assert.equal((await ci(plain.dir, plain.env)).action, 'updated');
+         assert.equal(fs.readFileSync(hook, 'utf8'), `#!/bin/sh\n${BLOCK}\n${own1}`);
+         assert.equal(fs.statSync(hook).mode & 0o777, after);
+      }
+
+      // Husky's hook with its dispatcher missing, or one git cannot run: git runs nothing.
+      for (const dispatcher of [undefined, 0o644]) {
+         const v9 = layer();
+         execFileSync('git', ['config', 'core.hooksPath', '.husky/_'], { cwd: v9.dir });
+         if (dispatcher !== undefined) {
+            plant(path.join(v9.dir, '.husky', '_', 'pre-commit'), HUSKY_DISPATCHER, dispatcher);
+         }
+         const userHook = path.join(v9.dir, '.husky', 'pre-commit');
+         plant(userHook, own, 0o755);
+         const gap = await hookRow('doctor', v9.dir, v9.env);
+         assert.equal(gap.detail, 'no leji block in .husky/pre-commit');
+         assert.deepEqual([gap.status, gap.fix], ['shared-gap', ['leji ci --hooks']]);
+         assert.equal((await ci(v9.dir, v9.env)).action, 'updated');
+         assert.equal(fs.readFileSync(userHook, 'utf8'), `${own}\n${BLOCK}`);
+      }
+
+      // A linked worktree, whose hook is in the common git directory, and a hooks
+      // directory outside the repository: the block to add by hand, the hook as it was.
+      const main = layer();
+      const identity = ['-c', 'user.email=t@e.com', '-c', 'user.name=T'];
+      execFileSync('git', ['add', '-A'], { cwd: main.dir });
+      execFileSync('git', [...identity, 'commit', '-qm', 'seed'], { cwd: main.dir });
+      const worktree = path.join(tmpdir('leji-doctor-wt-'), 'wt');
+      execFileSync('git', ['worktree', 'add', '-q', worktree], { cwd: main.dir, stdio: 'ignore' });
+      const common = path.join(main.dir, '.git', 'hooks', 'pre-commit');
+      const external = layer();
+      const outside = path.join(tmpdir('leji-doctor-external-'), 'pre-commit');
+      execFileSync('git', ['config', 'core.hooksPath', path.dirname(outside)], { cwd: external.dir });
+      for (const [dir, env, target, detail] of [
+         [worktree, main.env, common, 'hooks dir is outside this worktree: '],
+         [external.dir, external.env, outside, 'add it yourself; hooks run from '],
+      ] as const) {
+         plant(target, own, 0o755);
+         const doc = await ci(dir, env);
+         assert.deepEqual([doc.action, doc.reason, doc.snippet], ['manual', 'outside-root', BLOCK], detail);
+         assert.equal(fs.readFileSync(target, 'utf8'), own, detail);
+         const manual = await hookRow('doctor', dir, env);
+         assert.ok((manual.detail as string).startsWith(detail), manual.detail as string);
+         assert.deepEqual([manual.status, manual.fix], ['missing', BLOCK.split('\n')]);
+      }
+
+      // A Python hook git runs itself, in husky's direct layout, with both lines in a string.
+      const husky = layer();
+      execFileSync('git', ['config', 'core.hooksPath', '.husky'], { cwd: husky.dir });
+      const python = `#!/usr/bin/env python3\nprint("""\n${own1}""")\n`;
+      const direct = path.join(husky.dir, '.husky', 'pre-commit');
+      plant(direct, python, 0o755);
+      const gap = await hookRow('doctor', husky.dir, husky.env);
+      assert.equal(gap.detail, 'no leji block in .husky/pre-commit');
+      assert.deepEqual([gap.status, gap.fix], ['shared-gap', ['leji ci --hooks']]);
+      assert.equal((await ci(husky.dir, husky.env)).action, 'updated');
+      assert.equal(fs.readFileSync(direct, 'utf8'), `${python}\n${BLOCK}`);
+   },
+);
+
 test('doctor --agent bogus is a usage error in both modes, before any output', async () => {
    const { dir, env } = layer({ declared: true });
    for (const args of [

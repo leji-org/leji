@@ -7,6 +7,7 @@ import {
    isFile,
    openVerifiedSource,
    placedUnderRoot,
+   privatePaths,
    readText,
    reservedBeforeNormalizing,
    resolvedUnderRoot,
@@ -29,7 +30,13 @@ import {
    scanProfileSetWith,
 } from '../lib/layer.js';
 import { mountStatus, type StatusResult } from '../lib/mounts.js';
-import { type Manifest, CATEGORY_IDS, effectiveAgentProfilesPath, effectiveIndexPath } from '../lib/manifest.js';
+import {
+   type CategoryId,
+   type Manifest,
+   CATEGORY_IDS,
+   effectiveAgentProfilesPath,
+   effectiveIndexPath,
+} from '../lib/manifest.js';
 import { templatesDir } from '../lib/schemas.js';
 import { byteCompare } from '../lib/text.js';
 import { jsonText, shownName } from '../lib/diskname.js';
@@ -57,7 +64,14 @@ export interface ViewerResult {
     * generation (the export's overview map) reads one snapshot rather than making a
     * second one. Empty when the run refused to project anything. */
    indexEntries: IndexEntryLite[];
+   /** The names this run's sidebar gives the categories, for the same callers. Empty when
+    * the run refused to project anything. */
+   categoryNames: CategoryNames;
 }
+
+/** The name of each category the sidebar gives one; a category without an entry keeps its
+ * fixed name ({@link fixedCategoryName}). */
+export type CategoryNames = Partial<Record<CategoryId, string>>;
 
 const CATEGORY_LABELS: Record<string, string> = {
    domain: 'Domain',
@@ -79,6 +93,12 @@ const CATEGORY_EMOJI: Record<string, string> = {
    governance: '🛡️',
    decisions: '🧭',
 };
+
+/** A category's name where the sidebar gives none: its emoji, the configured one where it is
+ * set, and its label. */
+function fixedCategoryName(manifest: Manifest, category: CategoryId): string {
+   return `${manifest.viewer?.categoryEmojis?.[category] ?? CATEGORY_EMOJI[category]} ${CATEGORY_LABELS[category]}`;
+}
 
 /** Vendored assets loaded only when mermaid is enabled; skipped otherwise. */
 const MERMAID_ASSETS = new Set(['mermaid.min.js', 'docsify-mermaid.js']);
@@ -586,9 +606,10 @@ export function buildSidebar(
 }
 
 /** An index file's group label: its first H1 (frontmatter title wins), else a
- * prettified filename. The author's H1 carries any emoji or phrasing. */
+ * prettified filename. The author's H1 carries any emoji or phrasing. An index file in
+ * leji's private folder is labelled as one with neither. */
 function groupLabel(root: string, indexRel: string): string {
-   return docTitle(root, indexRel);
+   return privatePaths(root)(indexRel) ? stemTitle(indexRel) : docTitle(root, indexRel);
 }
 
 /**
@@ -666,6 +687,34 @@ function buildGroupTree(entries: SidebarEntry[], label = ''): string[] {
    return lines;
 }
 
+/** What one index file put in the sidebar's groups: the category that declares it, its
+ * label, and the rootPath-relative paths of the documents its selectors won. */
+interface IndexPage {
+   category: CategoryId;
+   label: string;
+   rels: string[];
+}
+
+/**
+ * The names the printed sidebar gives the categories. An index file counts when at least
+ * one of its own documents is still listed in a group, so one whose documents are all
+ * pinned gives nothing, also where another file keeps a group of the same label in print.
+ * A category takes the one label its counting index files share; with several labels, or
+ * with an emoji set for it in `viewer.categoryEmojis`, an empty one included, it takes none.
+ */
+function sidebarNames(manifest: Manifest, pages: IndexPage[], pinned: Set<string>): CategoryNames {
+   const names: CategoryNames = {};
+   for (const category of CATEGORY_IDS) {
+      if (manifest.viewer?.categoryEmojis?.[category] !== undefined) continue;
+      const labels = new Set<string>();
+      for (const page of pages) {
+         if (page.category === category && page.rels.some((rel) => !pinned.has(rel))) labels.add(page.label);
+      }
+      if (labels.size === 1) names[category] = [...labels][0];
+   }
+   return names;
+}
+
 /**
  * Compute the spine groups: one per curated index file, in manifest order
  * (categories in canonical order, index files in their declared array order),
@@ -682,10 +731,21 @@ export function buildSidebarGroups(
    manifest: Manifest,
    entries: { path: string; title: string; kind?: string; date?: string }[],
 ): SidebarGroup[] {
+   return groupsAndPages(root, manifest, entries).groups;
+}
+
+/** {@link buildSidebarGroups}, and what each index file put in the groups before those of
+ * one label were merged. */
+function groupsAndPages(
+   root: string,
+   manifest: Manifest,
+   entries: { path: string; title: string; kind?: string; date?: string }[],
+): { groups: SidebarGroup[]; pages: IndexPage[] } {
    const { assignments } = resolveCategoryAssignments(root, manifest);
    const byPath = new Map(entries.map((e) => [e.path, e]));
    const profiles = new Map(servableProfileSet(root, manifest).map((p) => [p.relPath, p.frontmatter]));
    const groups: SidebarGroup[] = [];
+   const pages: IndexPage[] = [];
    const seen = new Set<string>();
    for (const category of CATEGORY_IDS) {
       for (const indexRel of manifest.categories[category]?.indexes ?? []) {
@@ -717,6 +777,7 @@ export function buildSidebarGroups(
          const group: SidebarGroup = { label: groupLabel(root, indexRel), entries: members };
          if (category === 'decisions') group.decisions = true;
          groups.push(group);
+         pages.push({ category, label: group.label, rels: members.map((e) => e.rel) });
       }
    }
    // Agent profiles are artifacts outside category content, so the sidebar
@@ -763,7 +824,7 @@ export function buildSidebarGroups(
       };
       merged.sort((a, b) => rank(a) - rank(b));
    }
-   return merged;
+   return { groups: merged, pages };
 }
 
 /** Display title for a reference doc: frontmatter title, else first body heading,
@@ -775,6 +836,11 @@ function docTitle(root: string, relPath: string): string {
    if (typeof title === 'string' && title.trim() !== '') return title.trim();
    const heading = firstHeading(fm.body);
    if (heading !== null) return heading;
+   return stemTitle(relPath);
+}
+
+/** The display title of a document that gives none: its prettified filename. */
+function stemTitle(relPath: string): string {
    const base = path.posix.basename(relPath);
    const stem = base.replace(/\.md$/, '') || base;
    return stem.replace(/[-_]+/g, ' ').trim() || stem;
@@ -864,7 +930,8 @@ export function hasDecisionsPage(manifest: Manifest): boolean {
  * The browse zone: every markdown file under rootPath that is NOT governed (in the
  * index) and NOT viewer/layer chrome (boot profile, agent profiles, category index
  * files, overview.md, generated _sidebar.md). Generated artifacts live in the root
- * `.leji/`, which the walk skips as a dot-dir even when rootPath is `.`. Returns
+ * `.leji/`, which the walk skips as a dot-dir even when rootPath is `.`; a path that
+ * leads into leji's private folder is left out. Returns
  * rootPath-relative nodes for the sidebar tree.
  */
 function referenceTree(root: string, manifest: Manifest, governedPaths: Set<string>): TreeNode[] {
@@ -877,7 +944,7 @@ function referenceTree(root: string, manifest: Manifest, governedPaths: Set<stri
    const manifestPageRel = rootDirRel === '.' ? '_manifest.md' : `${rootDirRel}/_manifest.md`;
    const decisionsPageRel = rootDirRel === '.' ? DECISIONS_REL : `${rootDirRel}/${DECISIONS_REL}`;
    const nodes: TreeNode[] = [];
-   for (const rel of walkTree(root, rootDirRel)) {
+   for (const rel of walkTree(root, rootDirRel, privatePaths(root))) {
       if (governedPaths.has(rel)) continue;
       if (rel === manifest.bootProfilePath) continue;
       if (underPath(rel, profilesDir)) continue;
@@ -904,26 +971,30 @@ const MAP_PLACEHOLDER = '<!-- the layer map is rendered here by the viewer and b
 /** A deterministic mermaid map of the layer: boot profile -> populated categories
  * with document counts. Deliberately category-altitude: per-document nodes turn
  * unreadable past a handful of docs, so the map never lists documents (the
- * sidebar already does that legibly). */
+ * sidebar already does that legibly). A category is named as `names` has it, made safe
+ * for a node label; one it does not name, or whose name has nothing left there, keeps
+ * its fixed name. */
 export function buildLayerMap(
    manifest: Manifest,
    entries: { id: string; path: string; title: string; category: string }[],
+   names: CategoryNames = {},
 ): string {
    const lines = ['flowchart LR', `  boot["${BOOT_EMOJI} Boot profile"]`];
    for (const category of CATEGORY_IDS) {
       const count = entries.filter((e) => e.category === category).length;
       if (count === 0) continue;
-      const emoji = manifest.viewer?.categoryEmojis?.[category] ?? CATEGORY_EMOJI[category];
+      const given = mermaidName(names[category] ?? '');
+      const name = given === NO_MERMAID_LABEL ? fixedCategoryName(manifest, category) : given;
       const catId = 'cat_' + category;
       const docs = count === 1 ? '1 doc' : `${count} docs`;
-      lines.push(`  ${catId}["${emoji} ${CATEGORY_LABELS[category]} · ${docs}"]`);
+      lines.push(`  ${catId}["${name} · ${docs}"]`);
       lines.push(`  boot --> ${catId}`);
    }
    return lines.join('\n');
 }
 
-function mapBlock(manifest: Manifest, entries: IndexEntryLite[]): string {
-   return `${MAP_START}\n\`\`\`mermaid\n${buildLayerMap(manifest, entries)}\n\`\`\`\n${MAP_END}`;
+function mapBlock(manifest: Manifest, entries: IndexEntryLite[], names?: CategoryNames): string {
+   return `${MAP_START}\n\`\`\`mermaid\n${buildLayerMap(manifest, entries, names)}\n\`\`\`\n${MAP_END}`;
 }
 
 /**
@@ -941,12 +1012,13 @@ export function renderOverview(
    source: string,
    manifest: Manifest,
    entries: IndexEntryLite[],
+   names?: CategoryNames,
 ): { text: string; markersFound: boolean } {
    const start = source.indexOf(MAP_START);
    const end = source.indexOf(MAP_END);
    if (start < 0 || end <= start) return { text: source, markersFound: false };
    return {
-      text: source.slice(0, start) + mapBlock(manifest, entries) + source.slice(end + MAP_END.length),
+      text: source.slice(0, start) + mapBlock(manifest, entries, names) + source.slice(end + MAP_END.length),
       markersFound: true,
    };
 }
@@ -1005,6 +1077,9 @@ function pinDriftLabel(r: StatusResult['pinReport']): string {
    }
 }
 
+/** What {@link mermaidLabel} answers for a string with nothing left to show. */
+const NO_MERMAID_LABEL = '?';
+
 /** Escape a string for a quoted mermaid node label `["..."]`: collapse
  * control/whitespace, map `"` to the mermaid entity, and replace the structural
  * characters that break mermaid parsing. Deterministic and identical across SDKs. */
@@ -1017,7 +1092,62 @@ function mermaidLabel(s: string): string {
       .replace(/[[\]{}()<>|`]/g, ' ')
       .replace(/ +/g, ' ')
       .trim();
-   return t === '' ? '?' : t;
+   return t === '' ? NO_MERMAID_LABEL : t;
+}
+
+/** What goes between the two parts of a notation: U+2060, which shows nothing and allows
+ * no line break. */
+const SPLIT = '$1\u2060$2';
+
+/** The HTML entities a browser reads without their semicolon too. */
+const BARE_ENTITIES =
+   'AElig|AMP|COPY|ETH|GT|LT|QUOT|REG|THORN|[AEIOUYaeiouy]acute|[AEIOUaeiou]circ|[AEIOUaeiou]grave|' +
+   '[ANOano]tilde|[AEIOUaeiouy]uml|[Aa]ring|[Cc]cedil|[Oo]slash|acute|aelig|amp|brvbar|cedil|cent|copy|' +
+   'curren|deg|divide|eth|frac12|frac14|frac34|gt|iexcl|iquest|laquo|lt|macr|micro|middot|nbsp|not|ordf|' +
+   'ordm|para|plusmn|pound|quot|raquo|reg|sect|shy|sup[123]|szlig|thorn|times|uml|yen';
+
+/** The space characters `\s` matches in a name with no control character, as a set. */
+const SPACES = ' \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff';
+
+/** What mermaid reads in a node label or, for the last three, anywhere in the source of
+ * a diagram, each in the two parts it stops being read as when they are split: an icon, a
+ * line break, an HTML entity, the two marks mermaid writes for an entity of its own, a
+ * comment after a line separator, a direction line, and the name of another kind of
+ * diagram. */
+const NOTATIONS = [
+   /(fa[bklrs]?:)(fa-)/g,
+   /(\\)(n)/g,
+   new RegExp(`(&)(#[0-9]|#[Xx][0-9A-Fa-f]|[A-Za-z][A-Za-z0-9]*;|${BARE_ENTITIES})`, 'g'),
+   /(\ufb02)(\u00b0)/g,
+   /(\u00b6)(\u00df)/g,
+   new RegExp(`([\\u2028\\u2029][${SPACES}]*%)(%)`, 'g'),
+   new RegExp(`(d)(irection[${SPACES}]+(?:TB|BT|RL|LR|TD))`, 'g'),
+   /(C4)(Container|Component|Dynamic|Deployment)/g,
+];
+
+/** What docsify turns into a backtick and into a colon before mermaid has the diagram, each
+ * with where it is split. It writes the second for a name's own colons too, so a name can
+ * hold the start of one and a colon. Two of them can share characters, so a name with one is
+ * split at every start. */
+const PLACEHOLDERS: [RegExp, RegExp][] = [
+   [/@DOCSIFY_QM@/, /(@)(DOCSIFY_QM)/g],
+   [/__colon(?:__|_?:)/, /(__)(colon)/g],
+];
+
+/** What mermaid takes for a style line, and drops the last semicolon of. */
+const STYLE_LINE = new RegExp(`(?:style|classDef)[^\\u2028\\u2029]*:[^${SPACES}]*#[^\\u2028\\u2029]*;`, 'g');
+
+/** A category's name as a node label: {@link mermaidLabel}, with every notation docsify or
+ * mermaid would read in it split, so the map shows the characters the title holds. A name with no
+ * notation is {@link mermaidLabel}'s. Deterministic and identical across SDKs. */
+function mermaidName(s: string): string {
+   // Mermaid's own entities go first: the label writes one for a quote.
+   let t = mermaidLabel(s.replace(/(#)([A-Za-z0-9_]+;)/g, SPLIT));
+   for (const [placeholder, start] of PLACEHOLDERS) if (placeholder.test(t)) t = t.replace(start, SPLIT);
+   for (const notation of NOTATIONS) t = t.replace(notation, SPLIT);
+   // A formula stands between two pairs of dollar signs.
+   if (t.split('$$').length > 2) t = t.replace(/\$/g, '$&\u2060');
+   return t.replace(STYLE_LINE, (line) => line.replace(/(sty|class)(le|Def)/g, SPLIT));
 }
 
 /** The generated "Manifest" page: a human-friendly view of `leji.json` plus the
@@ -1897,13 +2027,14 @@ ${MAP_END}
 /** Assemble the current sidebar for a layer entirely in memory: pins (with
  * boot-pin replacement), pin-filtered groups, and the homepage-excluded
  * reference tree. Used by generation and by the serve path, which rebuilds it
- * per fetch so a long-running viewer never shows a deleted or moved document. */
+ * per fetch so a long-running viewer never shows a deleted or moved document. With it,
+ * the names it gives the categories, so nothing reads a title a second time. */
 export function assembleSidebar(
    root: string,
    manifest: Manifest,
    entries: { id: string; path: string; title: string; category: string; kind?: string; date?: string }[],
    findings: Finding[],
-): string {
+): { text: string; names: CategoryNames } {
    const governedPaths = new Set(entries.map((e) => e.path));
 
    // Pinned pages: resolved to servable rels. A pin is a path string (label
@@ -1912,6 +2043,7 @@ export function assembleSidebar(
    // profile replaces its default line, so its label is the team's to curate.
    const pins: SidebarEntry[] = [];
    const pinnedRootRel = new Set<string>();
+   const isPrivate = privatePaths(root);
    let bootPinned = false;
    for (const pin of manifest.viewer?.pins ?? []) {
       const pinPath = typeof pin === 'string' ? pin : pin.path;
@@ -1951,7 +2083,9 @@ export function assembleSidebar(
       }
       if (repoRel === manifest.bootProfilePath) bootPinned = true;
       pinnedRootRel.add(rel);
-      pins.push({ rel, title: pinLabel ?? sidebarLabel(root, repoRel, rel) });
+      // A pin into leji's private folder is labelled as a page with no title is.
+      const derived = (): string => (isPrivate(repoRel) ? filenameLabel(rel) : sidebarLabel(root, repoRel, rel));
+      pins.push({ rel, title: pinLabel ?? derived() });
    }
 
    // The generated Manifest page is always pinned as system chrome, ahead of the
@@ -1965,7 +2099,8 @@ export function assembleSidebar(
 
    // A pin replaces the doc's default sidebar position: pinned docs render in
    // the top zone only, dropped from their group listing like the tree below.
-   const groups = buildSidebarGroups(root, manifest, entries).map((g) => ({
+   const { groups: allGroups, pages } = groupsAndPages(root, manifest, entries);
+   const groups = allGroups.map((g) => ({
       ...g,
       entries: g.entries.filter((e) => !pinnedRootRel.has(e.rel)),
    }));
@@ -1975,7 +2110,10 @@ export function assembleSidebar(
    const tree = referenceTree(root, manifest, governedPaths).filter(
       (n) => !pinnedRootRel.has(n.rel) && n.rel !== homepageRel,
    );
-   return buildSidebar(manifest, groups, tree, pins, { bootPinned });
+   return {
+      text: buildSidebar(manifest, groups, tree, pins, { bootPinned }),
+      names: sidebarNames(manifest, pages, pinnedRootRel),
+   };
 }
 
 /**
@@ -1984,9 +2122,16 @@ export function assembleSidebar(
  * the export flavor (`''`) come from this one function, so the export never gets its
  * HTML rewritten after the fact. `findings` collects the two resolution warnings
  * (homepage, accent) in their established order; the export invocation discards
- * them, having already reported the generation run's.
+ * them, having already reported the generation run's. `names` are the ones the
+ * generation's sidebar gave the categories.
  */
-export function buildIndexHtml(root: string, manifest: Manifest, base: ChromeBase, findings: Finding[]): string {
+export function buildIndexHtml(
+   root: string,
+   manifest: Manifest,
+   base: ChromeBase,
+   findings: Finding[],
+   names: CategoryNames = {},
+): string {
    // Display title: viewer.title override, else the context layer name.
    const displayTitle = manifest.viewer?.title ?? manifest.name;
    // The sidebar header. A configured brand logo renders as a centered block (the
@@ -2102,12 +2247,7 @@ export function buildIndexHtml(root: string, manifest: Manifest, base: ChromeBas
          lejiBootPath: relativeToRoot(manifest.bootProfilePath, manifest.rootPath),
          lejiAgentsPrefix: relativeToRoot(effectiveAgentProfilesPath(manifest), manifest.rootPath),
          lejiAgentsLabel: manifest.viewer?.agentsLabel ?? '🤖 Agents',
-         lejiCategories: Object.fromEntries(
-            CATEGORY_IDS.map((c) => [
-               c,
-               `${manifest.viewer?.categoryEmojis?.[c] ?? CATEGORY_EMOJI[c]} ${CATEGORY_LABELS[c]}`,
-            ]),
-         ),
+         lejiCategories: Object.fromEntries(CATEGORY_IDS.map((c) => [c, names[c] ?? fixedCategoryName(manifest, c)])),
 
          // The homepage is rootPath-relative; teams whose layer has a real
          // landing page point at it instead of the seeded overview.
@@ -2145,14 +2285,18 @@ export function generateViewer(root: string, manifest: Manifest, ignoreContext?:
    // Don't project a viewer from a tree that can't be indexed cleanly: surface the
    // errors and write nothing, the same refusal writeIndex makes.
    if (result.findings.some((f) => f.severity === 'error')) {
-      return { written: [], findings: result.findings, entries: 0, indexEntries: [] };
+      return { written: [], findings: result.findings, entries: 0, indexEntries: [], categoryNames: {} };
    }
    const entries = result.index?.entries ?? [];
    const findingsEarly: Finding[] = [];
 
+   // The sidebar first, since the page takes its category names; the page's warnings are
+   // still reported ahead of the sidebar's.
+   const sidebarFindings: Finding[] = [];
+   const { text: sidebar, names: categoryNames } = assembleSidebar(root, manifest, entries, sidebarFindings);
    // The served flavor: the chrome under `.leji/viewer/` is never export-flavored.
-   const html = buildIndexHtml(root, manifest, '/', findingsEarly);
-   const sidebar = assembleSidebar(root, manifest, entries, findingsEarly);
+   const html = buildIndexHtml(root, manifest, '/', findingsEarly, categoryNames);
+   findingsEarly.push(...sidebarFindings);
 
    const rootDir = stripSlash(manifest.rootPath) || '.';
    const rootAbs = path.resolve(root);
@@ -2162,10 +2306,11 @@ export function generateViewer(root: string, manifest: Manifest, ignoreContext?:
    // Check-before-act: the generation target (the `.leji/viewer/` role) is
    // realpath-resolved and validated BEFORE a single byte is written. A `.leji/viewer`
    // that resolves into a DIFFERENT private role (`.leji/work/`, `.leji/mounts/`, a
-   // future role), or out of the repository altogether, is refused here, so a
-   // symlinked viewer can never be written through into the trust domain or out of the
-   // tree; only its own directory passes. Unresolvable (permission/I/O error, not mere
-   // absence) fails the check rather than being rebuilt lexically.
+   // future role), out of the repository altogether, or to any other place inside it, is
+   // refused here, so a symlinked viewer can never be written through into the trust
+   // domain, out of the tree, or over the repository's own files; only its own directory
+   // passes, by its own path. Unresolvable (permission/I/O error, not mere absence) fails
+   // the check rather than being rebuilt lexically.
    // The target is walked from the resolved root; a walk that leaves the root or
    // cannot settle has no location, and the guarded write, handed the same root and the
    // same path, says which of the two it was, its operation never running.
@@ -2176,28 +2321,33 @@ export function generateViewer(root: string, manifest: Manifest, ignoreContext?:
       viewerTarget === null
          ? guardedWrite(resolvedRoot, viewerCandidate, VIEWER_REL, () => {})
          : writableTarget(resolvedRoot, viewerTarget, VIEWER_REL);
-   if (viewerTarget === null || !verdict.ok) {
+   if (viewerTarget !== viewerCandidate || !verdict.ok) {
       findings.push(
          finding(
             'viewer-target-refused',
             'error',
             verdict.outsideRoot === true
                ? `refusing to generate the viewer: ${VIEWER_REL}/ resolves outside the repository; remove the symlink`
-               : viewerTarget === null || verdict.ok
+               : viewerTarget === null
                  ? `refusing to generate the viewer: ${VIEWER_REL}/ cannot be resolved (permission or I/O error); remove the symlink`
-                 : `refusing to generate the viewer: ${VIEWER_REL}/ resolves into ${LEJI_DIR}/${verdict.role} (private); remove the symlink`,
+                 : verdict.ok
+                   ? `refusing to generate the viewer: ${VIEWER_REL}/ resolves outside ${VIEWER_REL}/; remove the symlink`
+                   : `refusing to generate the viewer: ${VIEWER_REL}/ resolves into ${LEJI_DIR}/${verdict.role} (private); remove the symlink`,
             VIEWER_REL,
          ),
       );
-      return { written, findings, entries: 0, indexEntries: [] };
+      return { written, findings, entries: 0, indexEntries: [], categoryNames: {} };
    }
 
    // Every `.leji/viewer/` write goes back through the chokepoint with the viewer's
-   // own role, so each file is judged on its RESOLVED path immediately before it is
-   // written and lands there: the role was validated as a whole above, and this keeps
-   // a symlink planted inside the tree from redirecting a single file elsewhere.
+   // own role and directory, so each file is judged on its RESOLVED path immediately
+   // before it is written and lands there: the role was validated as a whole above, and
+   // this keeps a symlink planted inside the tree from redirecting a single file
+   // elsewhere, to the repository's own files included.
    const writeViewerFile = (rel: string, content: string | Buffer): void => {
-      const verdict = writeFileGuarded(resolvedRoot, path.join(resolvedRoot, rel), VIEWER_REL, content);
+      const verdict = writeFileGuarded(resolvedRoot, path.join(resolvedRoot, rel), VIEWER_REL, content, {
+         within: viewerCandidate,
+      });
       if (!verdict.ok) {
          findings.push(finding('artifact-parse', 'error', `viewer path ${rel} resolves outside ${VIEWER_REL}/`, rel));
          return;
@@ -2323,7 +2473,7 @@ export function generateViewer(root: string, manifest: Manifest, ignoreContext?:
    writeViewerFile(`${viewerDir}/${ROUTES_REL}`, buildRoutesJson(enumerateRoutes(root, manifest)));
    writeViewerFile(`${viewerDir}/${NOT_FOUND_REL}`, NOT_FOUND_PAGE);
 
-   return { written, findings, entries: entries.length, indexEntries: entries };
+   return { written, findings, entries: entries.length, indexEntries: entries, categoryNames };
 }
 
 /**

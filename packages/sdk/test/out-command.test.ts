@@ -27,6 +27,7 @@ const OCCUPIED = 'the target exists and is neither empty nor a previous viewer e
 const OUTSIDE =
    'it resolves outside the repository; every write stays inside the repository root, ' +
    'so copy the exported folder to your host instead';
+const UNRESOLVED = 'the output path cannot be resolved (permission or I/O error)';
 const ROOT =
    '--out must be a path inside the repository, and must not be the repository root, the context root, ' +
    'inside the context root, or a directory containing the context root';
@@ -139,6 +140,7 @@ test('out command: every spelling of a directory under the root reaches it', { s
       occupied('absolute, forward slashes', forward(`${f.Rv}\\occupied`)),
       occupied('a namespace prefix on the resolved root', `\\\\?\\${f.R}\\occupied`),
       occupied('relative, no drive', 'occupied'),
+      occupied('relative, with a dot and a step back', '.\\hop\\..\\occupied'),
       occupied('absolute, through the resolved root', `${f.R}\\occupied`),
       occupied("drive-relative, climbing out and back by the received root's name", `${f.X}..\\via\\occupied`),
    ]);
@@ -161,6 +163,35 @@ test('out command: every spelling outside the root is refused as outside', { ski
       { name: 'a namespace prefix on the received root', op: `\\\\?\\${f.Rv}\\occupied`, reason: OUTSIDE },
    ]);
 });
+
+test(
+   'out command: a name ending in a dot or a space is refused, also where a step back drops it',
+   { skip: WINDOWS_ONLY },
+   async (t) => {
+      const f = fixture();
+      t.diagnostic(`R: ${f.R}`);
+      // The folders stand, each an entry of its own that only a path taken as written opens.
+      const folders = ['hop.', 'hop '].map((name) => `\\\\?\\${f.R}\\${name}`);
+      for (const folder of folders) fs.mkdirSync(folder);
+      try {
+         const site = path.join(f.R, 'site');
+         const refused = (name: string, op: string): Case => ({ name, op, reason: UNRESOLVED, absent: site });
+         await check(f, [
+            refused('at the end, a dot', 'site.'),
+            refused('at the end, a space', 'site '),
+            refused('dropped by a step back, a dot', 'hop./../site'),
+            refused('dropped by a step back, a space', 'hop /../site'),
+            refused('backslashes', 'hop.\\..\\site'),
+            refused('absolute, through the received root', `${f.Rv}\\hop.\\..\\site`),
+            refused('absolute, through the resolved root', `${f.R}\\hop.\\..\\site`),
+            refused('rooted', `${rooted(f.Rv)}\\hop.\\..\\site`),
+            refused("drive-relative, the root's drive", `${f.X}hop.\\..\\site`),
+         ]);
+      } finally {
+         for (const folder of folders) fs.rmdirSync(folder);
+      }
+   },
+);
 
 test(
    'out command: a rooted spelling of the received root is the repository root',

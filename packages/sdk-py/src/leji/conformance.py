@@ -10,7 +10,7 @@ from .freshness import freshness_report
 from .fsx import resolved_within_root, rooted
 from .gitutil import GIT_NO_ANSWER, git_answer
 from .indexgen import check_index
-from .layer import scan_agent_profiles
+from .layer import scan_profile_set
 from .leji_ignore import LejiIgnoreContext
 from .manifest import (
     CONFORMANCE_LEVELS,
@@ -255,13 +255,22 @@ def conformance_report(
         "manual",
     )
 
-    valid_profiles = [p for p in scan_agent_profiles(root, manifest) if not p.findings]
+    valid_profiles = [p for p in scan_profile_set(root, manifest) if not p.findings]
+    # The checklist says "at least a core profile", so check the role rather than the
+    # count: a layer carrying only a reviewer or release profile does not have the
+    # shared posture the item exists to require.
+    has_core = any((p.frontmatter or {}).get("role") == "core" for p in valid_profiles)
+    profile_detail = None
+    if not valid_profiles:
+        profile_detail = "no valid agent profile found"
+    elif not has_core:
+        profile_detail = 'no valid profile declares role "core"'
     add(
         "agent-profiles",
         "governed",
         "agent profiles (at least a core profile) valid against the profile schema",
-        "pass" if valid_profiles else "fail",
-        None if valid_profiles else "no valid agent profile found",
+        "pass" if has_core else "fail",
+        profile_detail,
     )
 
     add(

@@ -585,13 +585,16 @@ test('overview: the exported copy carries the rendered map, and the lint judges 
    assert.equal(fs.readFileSync(overview, 'utf8'), source, 'the export never writes the page it renders from');
    const exported = fs.readFileSync(path.join(dir, '.leji', 'dist', 'content', 'overview.md'), 'utf8');
    const { manifest } = loadManifest(dir);
-   const entries = generateViewer(dir, manifest!).indexEntries;
+   const { indexEntries: entries, categoryNames: names } = generateViewer(dir, manifest!);
    assert.equal(
       exported,
-      renderOverview(source, manifest!, entries).text,
+      renderOverview(source, manifest!, entries, names).text,
       'the exported copy is the source with the marked span substituted',
    );
-   assert.ok(exported.includes('```mermaid\n' + buildLayerMap(manifest!, entries) + '\n```'), 'the map is the map');
+   assert.ok(
+      exported.includes('```mermaid\n' + buildLayerMap(manifest!, entries, names) + '\n```'),
+      'the map is the map',
+   );
    assert.match(exported, /^# The layer$/m, 'the prose around the markers rides along');
    assert.match(exported, /Closing prose\./, 'including what follows them');
    assert.ok(!exported.includes('<span>'), 'and the stale hand-edit between them is gone');
@@ -1097,3 +1100,488 @@ test('profiles: an export whose profiles folder cannot be listed stops before it
       fs.chmodSync(locked, 0o755);
    }
 });
+
+// --- the output path and the context root ------------------------------------------
+//
+// The export clears its output folder, so the folder may never be the context root, hold
+// it, or stand inside it. The two are compared as spelled and as entries, for `--out` and
+// for the default, before anything is generated and again directly before the clear.
+
+const OUT_RULE =
+   'must be a path inside the repository, and must not be the repository root, the context root, inside the context root, or a directory containing the context root';
+const outRefusal = (out: string): string => `refusing to build the viewer into "${out}": --out ${OUT_RULE}`;
+const unresolved = (out: string): string => `refusing to build the viewer into "${out}": ${UNRESOLVED}`;
+const NO_OTHER_OUT = `refusing to build the viewer into ".leji/dist": it ${OUT_RULE}; remove the symlink`;
+const DEFAULT_REFUSAL = `${NO_OTHER_OUT} or pass --out`;
+const UNRESOLVED = 'the output path cannot be resolved (permission or I/O error)';
+const NOT_CLEARABLE = /: the target exists and is neither empty nor a previous viewer export; /;
+
+/** What an export writes first into its index.html, so a folder carrying it is a previous
+ * export the next one may clear. */
+const PREVIOUS_EXPORT = '<!--\n  Leji viewer (leji viewer build).\n';
+
+/** A layer whose context root is `rootPath`, with one page, and a previous export's
+ * index.html in each of `exported`. */
+function smallLayer(rootPath: string, exported: string[] = []): string {
+   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'leji-output-')));
+   temps.push(dir);
+   const under = rootPath === '.' ? '' : `${rootPath}/`;
+   const files: [string, string][] = [
+      [`${under}boot-profile.md`, '# Boot\n'],
+      [`${under}map.md`, `# Map\n\n\`\`\`leji-index\n- path: ${under}boot-profile.md\n\`\`\`\n`],
+      ...exported.map((folder): [string, string] => [`${folder}/index.html`, PREVIOUS_EXPORT]),
+      [
+         'leji.json',
+         JSON.stringify({
+            leji: '1.0',
+            name: 'demo',
+            rootPath: rootPath === '.' ? '.' : `${rootPath}/`,
+            bootProfilePath: `${under}boot-profile.md`,
+            categories: { domain: { indexes: [`${under}map.md`] } },
+            owners: { primary: { name: 'Team' } },
+         }),
+      ],
+   ];
+   for (const [rel, body] of files) {
+      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(dir, rel), body);
+   }
+   return dir;
+}
+
+/** The default output of `dir` as a link to `target`, which is named from the root. */
+function linkDefault(dir: string, target: string): void {
+   fs.rmSync(path.join(dir, '.leji', 'dist'), { recursive: true, force: true });
+   fs.mkdirSync(path.join(dir, '.leji'), { recursive: true });
+   fs.symlinkSync(path.join('..', target), path.join(dir, '.leji', 'dist'), 'dir');
+}
+
+/** The export's refusal, or the output it wrote, once its page is found there. A run that
+ * neither refuses nor says it wrote fails the test. */
+function exported(dir: string, out?: string): string {
+   let result: ReturnType<typeof buildViewer>;
+   try {
+      result = buildViewer(dir, loadManifest(dir).manifest!, out);
+   } catch (e) {
+      return (e as Error).message;
+   }
+   assert.equal(result.wrote, true, `the export says it wrote: ${JSON.stringify(result.findings)}`);
+   const read = (...rel: string[]): string => fs.readFileSync(path.join(dir, result.out, ...rel), 'utf8');
+   assert.equal(read('content', 'boot-profile.md'), '# Boot\n', 'the exported page');
+   const index = read('index.html');
+   assert.ok(index.startsWith(PREVIOUS_EXPORT) && index !== PREVIOUS_EXPORT, 'the exported index.html');
+   return `wrote ${result.out}`;
+}
+
+/** The export is refused with `message`, and the tree is unchanged. */
+function refusedUntouched(dir: string, out: string | undefined, message: string, what: string): void {
+   const before = snapshot(dir);
+   assert.equal(exported(dir, out), message, what);
+   assert.deepEqual(snapshot(dir), before, `${what}: nothing is written or cleared`);
+}
+
+test('output: a spelling the disk takes for the context root, or for a folder above or below it, is refused', (t) => {
+   const composed = 'd\u00f3cs';
+   const decomposed = 'do\u0301cs';
+   const plain = smallLayer('docs', ['docs']);
+   refusedUntouched(plain, 'docs', outRefusal('docs'), 'the plain spelling');
+   const probe = smallLayer(composed, [composed]);
+   const oneForm = fs.existsSync(path.join(probe, decomposed));
+   const oneFold = fs.existsSync(path.join(plain, 'doc\u017f'));
+   if (oneFold) refusedUntouched(plain, 'doc\u017f', outRefusal('doc\u017f'), 'another letter case of the root');
+   if (oneForm) {
+      refusedUntouched(probe, decomposed, outRefusal(decomposed), 'another Unicode form of the root');
+      refusedUntouched(
+         smallLayer(`${composed}/in`, [composed]),
+         decomposed,
+         outRefusal(decomposed),
+         'the folder above',
+      );
+      const below = smallLayer(composed, [`${composed}/site`]);
+      refusedUntouched(below, `${decomposed}/site`, outRefusal(`${decomposed}/site`), 'a folder inside');
+   }
+   if (!oneFold && !oneForm) t.skip('this disk takes no two of these spellings for one entry');
+});
+
+/** Run `act` with every whole-number lookup of a path answered by `answer`: the numbers its
+ * entry has, undefined for the disk's own answer, or null for an absent entry. Only what
+ * compares entries asks for whole numbers, so the walk still reads the disk. */
+function comparing<T>(answer: (p: string) => { dev: bigint; ino: bigint } | null | undefined, act: () => T): T {
+   const real = fs.lstatSync as (...a: unknown[]) => object | undefined;
+   const builtin = (fs as unknown as { default: { lstatSync: unknown } }).default;
+   const none = { isDirectory: () => false, isSymbolicLink: () => false };
+   builtin.lstatSync = (p: string, options?: { bigint?: boolean; throwIfNoEntry?: boolean }) => {
+      const planted = options?.bigint === true ? answer(p) : undefined;
+      if (planted === undefined) return real(p, options);
+      if (planted !== null)
+         return Object.assign(real(p, { ...options, throwIfNoEntry: false }) ?? { ...none }, planted);
+      if (options?.throwIfNoEntry === false) return undefined;
+      throw Object.assign(new Error('ENOENT: planted'), { code: 'ENOENT' });
+   };
+   Module.syncBuiltinESMExports();
+   try {
+      return act();
+   } finally {
+      builtin.lstatSync = real;
+      Module.syncBuiltinESMExports();
+   }
+}
+
+test('output: the entries decide, by device and file number, above and below', () => {
+   const one = { dev: 1n, ino: 7n };
+   /** The refusal or the output, with `same` one entry and every other path the disk's own. */
+   const judged = (dir: string, out: string | undefined, same: string[], numbers = [one, one]): string => {
+      const at = same.map((rel) => path.join(dir, ...rel.split('/')));
+      return comparing(
+         (p) => numbers[at.indexOf(p)],
+         () => exported(dir, out),
+      );
+   };
+   const layer = (): string => smallLayer('docs/in', ['site/a']);
+   assert.equal(judged(layer(), 'site/a', ['site/a', 'docs/in']), outRefusal('site/a'), 'the context root');
+   assert.equal(judged(layer(), 'site/a', ['site/a', 'docs']), outRefusal('site/a'), 'a folder above it');
+   assert.equal(judged(layer(), 'site/a', ['site', 'docs/in']), outRefusal('site/a'), 'a folder inside it');
+   assert.equal(judged(layer(), 'site/a', ['site', 'docs']), `wrote ${path.join('site', 'a')}`, 'two parents alone');
+   for (const other of [
+      { dev: 2n, ino: 7n },
+      { dev: 1n, ino: 8n },
+   ]) {
+      const wrote = judged(layer(), 'site/a', ['site/a', 'docs/in'], [one, other]);
+      assert.equal(wrote, `wrote ${path.join('site', 'a')}`, `device ${other.dev}, number ${other.ino}`);
+   }
+   // The default output is held to the same comparison, but where it stands at its own
+   // place inside the context root.
+   const linked = layer();
+   linkDefault(linked, 'site/a');
+   assert.equal(judged(linked, undefined, ['site', 'docs/in']), DEFAULT_REFUSAL, 'the default, linked');
+   assert.equal(
+      judged(layer(), undefined, ['.leji', 'docs/in']),
+      'wrote ' + path.join('.leji', 'dist'),
+      'its own place',
+   );
+   assert.equal(judged(layer(), undefined, ['.leji/dist', 'docs']), DEFAULT_REFUSAL, 'holding the context root');
+});
+
+test('output: an absent folder is passed over, and a lookup that fails otherwise refuses', () => {
+   const failing = (name: string) => (p: string) => {
+      if (path.basename(p) !== name) return undefined;
+      throw Object.assign(new Error('EIO: planted'), { code: 'EIO' });
+   };
+   const out = 'a/b/site';
+   for (const [name, refusal] of [
+      ['site', unresolved(out)],
+      ['in', outRefusal(out)],
+      ['b', outRefusal(out)],
+   ] as [string, string][]) {
+      const dir = smallLayer('docs/in', [out]);
+      const before = snapshot(dir);
+      assert.equal(
+         comparing(failing(name), () => exported(dir, out)),
+         refusal,
+         name,
+      );
+      assert.deepEqual(snapshot(dir), before, name);
+   }
+   const dir = smallLayer('docs');
+   assert.equal(exported(dir, 'new/site'), `wrote ${path.join('new', 'site')}`, 'a new folder');
+   const absent = (p: string) => (['a', 'b', 'docs'].includes(path.basename(p)) ? null : undefined);
+   const wrote = comparing(absent, () => exported(dir, 'a/b/site'));
+   assert.equal(wrote, `wrote ${path.join('a', 'b', 'site')}`, 'folders gone since the walk');
+});
+
+test('output: a context root that cannot be settled is refused, and one outside is compared as spelled', () => {
+   const loop = smallLayer('docs');
+   fs.renameSync(path.join(loop, 'docs'), path.join(loop, 'kept'));
+   fs.symlinkSync('docs', path.join(loop, 'docs'));
+   assert.equal(exported(loop, 'site'), outRefusal('site'));
+   assert.equal(exported(loop), NO_OTHER_OUT, 'no --out could be placed clear of it either');
+   assert.equal(fs.existsSync(path.join(loop, '.leji', 'viewer')), false, 'nothing is generated');
+   const away = smallLayer('box/docs');
+   const elsewhere = smallLayer('docs');
+   fs.rmSync(path.join(away, 'box', 'docs'), { recursive: true });
+   fs.symlinkSync(path.join(elsewhere, 'docs'), path.join(away, 'box', 'docs'), 'dir');
+   assert.equal(exported(away, 'box'), outRefusal('box'), 'the folder that holds its spelling');
+   // A folder beside it passes the output checks. The export then ends at the finding for
+   // the content it cannot reach, and writes nothing there.
+   const beside = buildViewer(away, loadManifest(away).manifest!, 'site');
+   assert.deepEqual([beside.wrote, beside.findings.map((f) => f.rule)], [false, ['index-file-missing']]);
+   assert.equal(fs.existsSync(path.join(away, 'site')), false);
+});
+
+test('output: a default output linked to the context root, above it or inside it is refused', () => {
+   const layer = smallLayer('docs/in', ['docs', 'docs/in', 'docs/in/site', 'public']);
+   for (const target of ['docs/in', 'docs', 'docs/in/site']) {
+      linkDefault(layer, target);
+      refusedUntouched(layer, undefined, DEFAULT_REFUSAL, target);
+   }
+   linkDefault(layer, 'public');
+   assert.equal(exported(layer), 'wrote public', 'a folder clear of the context root');
+
+   const whole = smallLayer('.', ['notes']);
+   linkDefault(whole, 'notes');
+   refusedUntouched(whole, undefined, NO_OTHER_OUT, 'a folder of a layer that is the whole repository');
+   fs.unlinkSync(path.join(whole, '.leji', 'dist'));
+   assert.equal(exported(whole), `wrote ${path.join('.leji', 'dist')}`, 'and with the link removed it is written');
+   const own = smallLayer('.');
+   assert.equal(exported(own), `wrote ${path.join('.leji', 'dist')}`, 'its own place in such a layer');
+   assert.equal(exported(own), `wrote ${path.join('.leji', 'dist')}`, 'and again over that export');
+});
+
+/** Run the export with `act` run once, after the viewer has been generated. */
+function duringGeneration(dir: string, out: string | undefined, act: () => void): string {
+   const builtin = (fs as unknown as { default: { lstatSync: typeof fs.lstatSync } }).default;
+   const real = builtin.lstatSync;
+   const entry = path.join(dir, '.leji', 'viewer', 'index.html');
+   let done = false;
+   builtin.lstatSync = ((...args: Parameters<typeof fs.lstatSync>) => {
+      if (!done && fs.existsSync(entry)) {
+         done = true;
+         act();
+      }
+      return real(...args);
+   }) as typeof fs.lstatSync;
+   Module.syncBuiltinESMExports();
+   try {
+      return exported(dir, out);
+   } finally {
+      builtin.lstatSync = real;
+      Module.syncBuiltinESMExports();
+      assert.ok(done, 'the viewer was generated');
+   }
+}
+
+test('output: it is judged again before the clear, and the folder cleared is the one judged then', () => {
+   const held = (dir: string, rel: string): string => fs.readFileSync(path.join(dir, ...rel.split('/')), 'utf8');
+   // The default output, moved onto the documents while the viewer is generated.
+   const moved = smallLayer('docs', ['docs', 'public', 'other']);
+   linkDefault(moved, 'public');
+   const before = snapshot(path.join(moved, 'docs'));
+   assert.equal(
+      duringGeneration(moved, undefined, () => linkDefault(moved, 'docs')),
+      DEFAULT_REFUSAL,
+   );
+   for (const [rel, digest] of before) assert.equal(snapshot(path.join(moved, 'docs')).get(rel), digest, rel);
+   assert.equal(held(moved, 'public/index.html'), PREVIOUS_EXPORT, 'the first folder is not cleared');
+   assert.ok(fs.existsSync(path.join(moved, '.leji', 'viewer', 'index.html')), 'the generated viewer stays');
+   // Moved to another folder it may take: that one is written, and the first is left.
+   linkDefault(moved, 'public');
+   fs.rmSync(path.join(moved, '.leji', 'viewer'), { recursive: true });
+   assert.equal(
+      duringGeneration(moved, undefined, () => linkDefault(moved, 'other')),
+      'wrote other',
+   );
+   assert.equal(held(moved, 'public/index.html'), PREVIOUS_EXPORT, 'the first folder is left as it stood');
+   assert.notEqual(held(moved, 'other/index.html'), PREVIOUS_EXPORT);
+   assert.ok(fs.existsSync(path.join(moved, 'other', 'content', 'boot-profile.md')), 'every file lands in one folder');
+   // Occupied by the time it would be cleared: the whole judgment runs again.
+   const filled = smallLayer('docs');
+   const taken = duringGeneration(filled, 'site', () => {
+      fs.mkdirSync(path.join(filled, 'site'));
+      fs.writeFileSync(path.join(filled, 'site', 'mine.txt'), 'mine\n');
+   });
+   assert.match(taken, NOT_CLEARABLE);
+   assert.equal(held(filled, 'site/mine.txt'), 'mine\n');
+});
+
+test('output: a folder whose index.html is a link to a previous export is not one', () => {
+   for (const out of ['site', undefined]) {
+      const dir = smallLayer('docs', ['old']);
+      const folder = out ?? '.leji/dist';
+      fs.mkdirSync(path.join(dir, folder), { recursive: true });
+      fs.writeFileSync(path.join(dir, folder, 'mine.txt'), 'mine\n');
+      fs.symlinkSync(path.join(dir, 'old', 'index.html'), path.join(dir, folder, 'index.html'));
+      const before = snapshot(dir);
+      assert.match(exported(dir, out), NOT_CLEARABLE, folder);
+      assert.deepEqual(snapshot(dir), before, `${folder}: nothing is written or cleared`);
+   }
+});
+
+/** Run `act` with the synchronous call `name` answered by `answer` for the path `at`: it is
+ * handed the disk's own answer, to give or to replace. Of the lookups, only those that ask
+ * for whole numbers are answered so: the walk asks for none. */
+function answering<T>(
+   name: 'lstatSync' | 'readdirSync',
+   at: string,
+   answer: (own: () => unknown) => unknown,
+   act: () => T,
+): T {
+   const builtin = (fs as unknown as { default: Record<string, (...a: unknown[]) => unknown> }).default;
+   const real = builtin[name]!;
+   const asked = (args: unknown[]): boolean =>
+      args[0] === at && (name !== 'lstatSync' || (args[1] as { bigint?: boolean } | undefined)?.bigint === true);
+   builtin[name] = (...args: unknown[]) => (asked(args) ? answer(() => real(...args)) : real(...args));
+   Module.syncBuiltinESMExports();
+   try {
+      return act();
+   } finally {
+      builtin[name] = real;
+      Module.syncBuiltinESMExports();
+   }
+}
+
+test('output: a folder that is a link to the documents, or is them, after it was judged is not cleared', () => {
+   for (const moved of [false, true]) {
+      const dir = smallLayer('docs', ['docs']);
+      const [docs, site] = [path.join(dir, 'docs'), path.join(dir, 'site')];
+      fs.mkdirSync(site);
+      const documents = snapshot(docs);
+      // An empty output's listing is the last thing the judgment asks, so what is done after
+      // the second one is done between the judgment and the clear.
+      let listed = 0;
+      const swapped = (own: () => unknown): unknown => {
+         const listing = own();
+         if (++listed === 2) {
+            fs.rmdirSync(site);
+            if (moved) fs.renameSync(docs, site);
+            fs.symlinkSync(moved ? 'site' : 'docs', moved ? docs : site, 'dir');
+         }
+         return listing;
+      };
+      assert.equal(
+         answering('readdirSync', site, swapped, () => exported(dir, 'site')),
+         'refusing to write "site": it cannot be resolved (permission or I/O error); the export is incomplete',
+      );
+      assert.equal(fs.readlinkSync(moved ? docs : site), moved ? 'site' : 'docs', 'swapped after its second judgment');
+      const after = snapshot(fs.realpathSync(site));
+      for (const [rel, digest] of documents) assert.equal(after.get(rel), digest, `${rel}: the documents stand`);
+   }
+});
+
+test('output: the documents moved to the output while it is judged again are not cleared', () => {
+   const dir = smallLayer('docs', ['docs']);
+   const [docs, site] = [path.join(dir, 'docs'), path.join(dir, 'site')];
+   fs.mkdirSync(site);
+   const documents = snapshot(docs);
+   // The second judgment is the first one made with the viewer generated. Its lookup of the
+   // output finds the documents, which carry the page of an earlier export.
+   let moved = false;
+   const swapped = (own: () => unknown): unknown => {
+      if (!moved && fs.existsSync(path.join(dir, '.leji', 'viewer', 'index.html'))) {
+         moved = true;
+         fs.rmdirSync(site);
+         fs.renameSync(docs, site);
+         fs.symlinkSync('site', docs, 'dir');
+      }
+      return own();
+   };
+   assert.equal(
+      answering('lstatSync', site, swapped, () => exported(dir, 'site')),
+      outRefusal('site'),
+   );
+   assert.ok(moved, 'moved at its second judgment');
+   const after = snapshot(site);
+   for (const [rel, digest] of documents) assert.equal(after.get(rel), digest, `${rel}: the documents stand`);
+});
+
+test('output: only a lookup that finds "no such file" is absence, so any other failure clears nothing', () => {
+   const failing = (code: string) => () => {
+      throw Object.assign(new Error(`${code}: planted`), { code });
+   };
+   for (const call of ['lstatSync', 'readdirSync'] as const) {
+      // The listing's own "no such file" is a failure like the others: the lookup found the
+      // folder.
+      for (const code of ['EIO', 'EACCES', 'ENOTDIR', ...(call === 'readdirSync' ? ['ENOENT'] : [])]) {
+         const dir = smallLayer('docs', ['site']);
+         fs.writeFileSync(path.join(dir, 'site', 'mine.txt'), 'mine\n');
+         const before = snapshot(dir);
+         const got = answering(call, path.join(dir, 'site'), failing(code), () => exported(dir, 'site'));
+         if (call === 'readdirSync') assert.match(got, NOT_CLEARABLE, `${call} ${code}`);
+         else assert.equal(got, unresolved('site'), `${call} ${code}`);
+         assert.deepEqual(snapshot(dir), before, `${call} ${code}: nothing is written or cleared`);
+      }
+   }
+   // A folder gone by the lookup is absent, and the export creates it.
+   const dir = smallLayer('docs');
+   const site = path.join(dir, 'site');
+   fs.mkdirSync(site);
+   let removed = false;
+   const gone = (own: () => unknown): unknown => {
+      if (!removed) fs.rmdirSync(site);
+      removed = true;
+      return own();
+   };
+   assert.equal(
+      answering('lstatSync', site, gone, () => exported(dir, 'site')),
+      'wrote site',
+      'a folder gone since the walk',
+   );
+   // A link whose own lookup, or whose target's, fails is not taken for one that leads
+   // somewhere.
+   for (const at of ['.leji/dist', 'missing']) {
+      const linked = smallLayer('docs');
+      linkDefault(linked, 'missing');
+      const got = answering('lstatSync', path.join(linked, ...at.split('/')), failing('EIO'), () => exported(linked));
+      assert.equal(got, unresolved('.leji/dist'), at);
+      assert.equal(fs.existsSync(path.join(linked, 'missing')), false, `${at}: nothing is written through the link`);
+   }
+});
+
+test('output: a refusal advises --out only where a folder could be passed', () => {
+   const private_ = (role: string): string =>
+      `it resolves into .leji/${role} (private), reserved for the tool's own roles`;
+   const dangling = 'it is a dangling symlink';
+   const occupied = 'the target exists and is neither empty nor a previous viewer export';
+   const refused = (out: string, why: string): string => `refusing to build the viewer into "${out}": ${why}`;
+   for (const [rootPath, remove, other, explicit] of [
+      ['docs', 'remove the symlink or pass --out', 'remove it or pick another --out', undefined],
+      ['.', 'remove the symlink', 'remove it', 'leave out --out'],
+   ] as [string, string, string, string | undefined][]) {
+      const dir = smallLayer(rootPath);
+      const rows: [string, string | undefined, string][] = [];
+      linkDefault(dir, 'missing');
+      fs.symlinkSync('missing', path.join(dir, 'link'), 'dir');
+      fs.mkdirSync(path.join(dir, '.leji', 'work'));
+      refusedUntouched(dir, undefined, refused('.leji/dist', `${dangling}; ${remove}`), `${rootPath}: dangling`);
+      rows.push(['--out dangling', 'link', refused('link', `${dangling}; ${explicit ?? remove}`)]);
+      rows.push(['--out private', '.leji/work', refused('.leji/work', `${private_('work')}; ${explicit ?? remove}`)]);
+      if (explicit !== undefined) rows.push(['--out inside', 'site', `${outRefusal('site')}; ${explicit}`]);
+      const both = explicit === undefined ? remove : `${remove} and ${explicit}`;
+      rows.push(['--out the default, dangling', '.leji/dist', refused('.leji/dist', `${dangling}; ${both}`)]);
+      for (const [what, out, message] of rows) refusedUntouched(dir, out, message, `${rootPath}: ${what}`);
+      linkDefault(dir, '.leji/work');
+      refusedUntouched(dir, undefined, refused('.leji/dist', `${private_('work')}; ${remove}`), `${rootPath}: private`);
+      fs.unlinkSync(path.join(dir, '.leji', 'dist'));
+      fs.mkdirSync(path.join(dir, '.leji', 'dist'));
+      fs.writeFileSync(path.join(dir, '.leji', 'dist', 'mine.txt'), 'mine\n');
+      const at = path.join('.leji', 'dist');
+      refusedUntouched(dir, undefined, refused(at, `${occupied}; ${other}`), `${rootPath}: occupied`);
+   }
+});
+
+test(
+   'output: Windows leaves out a page whose path has a name ending in a dot, and exports the others',
+   { skip: path.sep === '\\' ? false : 'Windows only' },
+   async () => {
+      const dir = smallLayer('docs');
+      const docs = path.join(dir, 'docs');
+      // A path spelled so is opened as written, and no other spelling opens these two.
+      const verbatim = (...rel: string[]): string => `\\\\?\\${[docs, ...rel].join('\\')}`;
+      fs.mkdirSync(path.join(docs, 'annex'));
+      fs.writeFileSync(path.join(docs, 'annex', 'page.md'), '# Plain\n');
+      fs.mkdirSync(verbatim('annex.'));
+      try {
+         fs.writeFileSync(verbatim('annex.', 'page.md'), '# Dotted\n');
+         fs.writeFileSync(verbatim('annex.md.'), '# Dotted\n');
+         // The tree is what the test needs: each name is an entry of its own.
+         assert.deepEqual(fs.readdirSync(docs).sort(), ['annex', 'annex.', 'annex.md.', 'boot-profile.md', 'map.md']);
+         assert.equal(fs.readFileSync(path.join(docs, 'annex', 'page.md'), 'utf8'), '# Plain\n');
+
+         const { value, stdout } = await quiet(() => run(['export', '--root', dir, '--json']));
+         assert.equal(value, 0, stdout);
+         const content = path.join(dir, '.leji', 'dist', 'content');
+         assert.equal(fs.readFileSync(path.join(content, 'boot-profile.md'), 'utf8'), '# Boot\n');
+         assert.equal(fs.readFileSync(path.join(content, 'annex', 'page.md'), 'utf8'), '# Plain\n');
+         for (const rel of snapshot(content).keys()) {
+            assert.ok(!/\.(\/|$)/.test(rel), `${rel}: no such name is exported`);
+            if (rel.endsWith('/')) continue;
+            const text = fs.readFileSync(path.join(content, ...rel.split('/')), 'utf8');
+            assert.ok(!/Dotted|annex\.(\/|md)/.test(text), `${rel}: no page holds or names it`);
+         }
+      } finally {
+         for (const file of [verbatim('annex.', 'page.md'), verbatim('annex.md.')]) {
+            if (fs.existsSync(file)) fs.unlinkSync(file);
+         }
+         fs.rmdirSync(verbatim('annex.'));
+      }
+   },
+);

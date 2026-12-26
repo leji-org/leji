@@ -1,12 +1,16 @@
 package initcmd
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -297,11 +301,25 @@ func TestHookStatusHookCarryingTheBlockReadsCurrent(t *testing.T) {
 	}
 }
 
-func TestHookStatusGatesWithoutTheBlockReadForeign(t *testing.T) {
+func TestHookStatusGatesWithoutTheBlockReadCurrentPersonalAndShared(t *testing.T) {
 	gates := "#!/bin/sh\n'leji' validate || exit 1\n'leji' index --check || exit 1\n"
-	s := HookStatus(layerWithHook(t, "githooks/pre-commit", gates, "githooks"), []string{"leji"})
-	if s.State != "foreign" || s.NonShell {
-		t.Fatalf("status %+v", s)
+	for _, c := range []struct{ rel, hooksPath, ownership string }{
+		{"githooks/pre-commit", "githooks", "shared"},
+		{".git/hooks/pre-commit", "", "personal"},
+	} {
+		dir := layerWithHook(t, c.rel, gates, c.hooksPath)
+		if err := os.Chmod(filepath.Join(dir, c.rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		s := HookStatus(dir, []string{"leji"})
+		if s.Ownership != c.ownership || s.State != "current" || s.Managed != "none" || s.NonShell {
+			t.Fatalf("%s: status %+v", c.rel, s)
+		}
+		hio, _, _ := probeIO(okProbe())
+		row := rowByID(t, runFor(t, dir, nil, nil, hio).Checks, CheckHook)
+		if row.Status != "ok" || row.Detail != "runs leji checks from its own lines: "+c.rel || row.Fix != nil {
+			t.Fatalf("%s: row %+v", c.rel, row)
+		}
 	}
 }
 
@@ -808,6 +826,145 @@ func TestMcpAgentStillPinsTheHostTheRowsAnswerForAndAnUnknownOneIsAUsageError(t 
 	if _, err := ResolveStartHost(twoHosts, "nosuchhost", false, nil, io.Discard); err == nil ||
 		!strings.Contains(err.Error(), "--agent must be a launchable host") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// --- a host whose registration query does not answer --------------------------
+
+const (
+	claudeSilent = "claude mcp get leji did not answer within 10 s"
+	codexSilent  = "codex mcp get leji did not answer within 10 s"
+	bothSilent   = "claude mcp get leji, codex mcp get leji did not answer within 10 s"
+)
+
+var (
+	// queryNoAnswer is what the real run returns when the query's deadline ended it.
+	queryNoAnswer = LaunchResult{Started: true, Err: context.DeadlineExceeded, TimedOut: true}
+	queryNo       = LaunchResult{Started: true, Err: errors.New("exit status 1")}
+	queryYes      = LaunchResult{Started: true}
+)
+
+// answeringIO answers each host's query as given, and any other run as a version probe;
+// every query is recorded with its options.
+func answeringIO(claude, codex LaunchResult, reply string) (*HandoffIO, *[]recordedProbe, *[]string) {
+	queries := []recordedProbe{}
+	questions := []string{}
+	hio := &HandoffIO{
+		ReadLine: func(q, _ string) string {
+			questions = append(questions, q)
+			return reply
+		},
+		Launch: func(_, _, _ string, _ []string) LaunchResult { panic("nothing here launches") },
+		Run: func(bin string, args []string, cwd string, opts RunOptions) LaunchResult {
+			if strings.Join(args, " ") != "mcp get leji" {
+				return LaunchResult{Started: true, Stdout: "1.4.0\n"}
+			}
+			queries = append(queries, recordedProbe{bin: bin, args: args, cwd: cwd, opts: opts})
+			if bin == "claude" {
+				return claude
+			}
+			return codex
+		},
+	}
+	return hio, &queries, &questions
+}
+
+func TestARegistrationQueryIsBoundedCapturesNothingAndInheritsTheEnvironment(t *testing.T) {
+	// From the report and from the offer alike.
+	query := func(bin, cwd string) recordedProbe {
+		return recordedProbe{bin: bin, args: mcpCheck, cwd: cwd, opts: RunOptions{Quiet: true, TimeoutMs: 10000}}
+	}
+	dir := preflightGitLayer(t)
+	hio, queries, _ := answeringIO(queryNo, queryNo, "n")
+	runFor(t, dir, nil, twoHosts, hio)
+	runFor(t, dir, codexStartHost, twoHosts, hio)
+	if want := []recordedProbe{query("claude", dir), query("codex", dir), query("codex", dir)}; !reflect.DeepEqual(*queries, want) {
+		t.Fatalf("queries = %+v", *queries)
+	}
+	hio, queries, questions := answeringIO(queryNo, queryNo, "n")
+	OfferMcpInstall(McpOfferOptions{Root: "/repo", Detected: []detect.DetectedHost{claudeHost}, Interactive: true}, hio, &strings.Builder{})
+	if want := []recordedProbe{query("claude", "/repo")}; !reflect.DeepEqual(*queries, want) {
+		t.Fatalf("queries = %+v", *queries)
+	}
+	if len(*questions) != 1 {
+		t.Fatalf("a query that answered no is followed by the offer: %q", *questions)
+	}
+}
+
+func TestMcpAQueryThatDidNotAnswerIsUnresolvedWithNoFixUnlessSomethingRegisters(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		host           *StartHost
+		claude, codex  LaunchResult
+		file           bool
+		status, detail string
+	}{
+		{"claude alone", claudeStartHost, queryNoAnswer, queryNoAnswer, false, "unresolved", claudeSilent},
+		{"claude alone, the shared file naming the server", claudeStartHost, queryNoAnswer, queryNoAnswer, true,
+			"ok", "registered for Claude Code; " + claudeSilent},
+		{"codex pinned: the shared file is not its registration", codexStartHost, queryNoAnswer, queryNoAnswer, true,
+			"unresolved", codexSilent},
+		{"neither answered", nil, queryNoAnswer, queryNoAnswer, false, "unresolved", bothSilent},
+		{"claude silent, codex not registered", nil, queryNoAnswer, queryNo, false, "unresolved", claudeSilent},
+		{"claude not registered, codex silent", nil, queryNo, queryNoAnswer, false, "unresolved", codexSilent},
+		{"claude silent, codex registered", nil, queryNoAnswer, queryYes, false, "ok", "registered for Codex; " + claudeSilent},
+		{"claude registered, codex silent", nil, queryYes, queryNoAnswer, false, "ok", "registered for Claude Code; " + codexSilent},
+		{"neither answered, the shared file naming the server", nil, queryNoAnswer, queryNoAnswer, true,
+			"ok", "registered for Claude Code; " + bothSilent},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := preflightGitLayer(t)
+			if c.file {
+				writeAt(t, dir, ".mcp.json", lejiMcpJSON)
+			}
+			hio, _, _ := answeringIO(c.claude, c.codex, "n")
+			res := runFor(t, dir, c.host, twoHosts, hio)
+			if got := rowOf(t, res.Checks, CheckMCP); !reflect.DeepEqual(got, Check{Status: c.status, Detail: c.detail}) {
+				t.Fatalf("mcp = %+v", got)
+			}
+			if c.status != "unresolved" {
+				return
+			}
+			if res.Ready {
+				t.Fatal("ready = true")
+			}
+			// The row counts for the reader, so a run holding it never reads as complete.
+			block := RenderPreflight([]Check{rowByID(t, res.Checks, CheckMCP)}, false, false)
+			if !strings.HasSuffix(block, "\n  1 fix for you.") {
+				t.Fatalf("block:\n%s", block)
+			}
+		})
+	}
+}
+
+func TestMcpSharedAQueryThatDidNotAnswerLeavesTheTeamMcpRowAsItIs(t *testing.T) {
+	dir := preflightGitLayer(t)
+	row := func(claude LaunchResult) Check {
+		hio, _, _ := answeringIO(claude, queryNo, "n")
+		return rowByID(t, runFor(t, dir, claudeStartHost, []detect.DetectedHost{claudeHost}, hio).Checks, CheckMCPShared)
+	}
+	if got := row(queryNoAnswer); got.Status != "shared-gap" || !reflect.DeepEqual(got, row(queryNo)) {
+		t.Fatalf("mcp-shared = %+v", got)
+	}
+}
+
+func TestTheOffersAQueryThatDidNotAnswerSkipsTheRegistration(t *testing.T) {
+	hio, _, questions := answeringIO(queryNoAnswer, queryNoAnswer, "y")
+	out := &strings.Builder{}
+	outcome := OfferMcpInstall(McpOfferOptions{Root: "/repo", Detected: []detect.DetectedHost{claudeHost}, Interactive: true}, hio, out)
+	if out.String() != claudeSilent+"\n" || outcome.next != "default" || len(*questions) != 0 {
+		t.Fatalf("out = %q, outcome = %+v, questions = %q", out, outcome, *questions)
+	}
+	// The repair `start` offers is for a missing registration, which this is not.
+	dir := preflightGitLayer(t)
+	if _, err := EnsureLocalHook(dir, []string{"leji"}); err != nil {
+		t.Fatal(err)
+	}
+	hio, _, questions = answeringIO(queryNoAnswer, queryNoAnswer, "y")
+	res := runFor(t, dir, claudeStartHost, []detect.DetectedHost{claudeHost}, hio)
+	OfferPreflightFixes(PreflightOfferOptions{Root: dir, Host: claudeStartHost, Result: res, Runner: []string{"leji"}, Interactive: true}, hio, &strings.Builder{})
+	if len(*questions) != 0 {
+		t.Fatalf("questions = %q", *questions)
 	}
 }
 
@@ -1580,5 +1737,218 @@ func TestCLIRowForAShimThatLeavesAHolderIsItsOwnExit(t *testing.T) {
 		if row.Status != tc.status || row.Detail != tc.detail || (tc.exit == 0 && row.Fix != nil) {
 			t.Fatalf("exit %d: row = %+v", tc.exit, row)
 		}
+	}
+}
+
+// --- the quiet run's deadline, against a real child ---------------------------
+// A registration query is read for its exit alone, so nothing it prints is held, and
+// what ends it at the deadline is told apart from every other failure.
+
+// hangStub records its pid, ignores SIGTERM, and becomes a sleep that ends by itself.
+const hangStub = `echo $$ > "$0.pid"
+trap '' TERM
+exec /bin/sleep 60`
+
+// leftRunning reports whether the process a stub recorded in `<stub>.pid` is still there.
+func leftRunning(stub string) bool {
+	pid, err := os.ReadFile(stub + ".pid")
+	if err != nil {
+		return false
+	}
+	return exec.Command("/bin/kill", "-0", strings.TrimSpace(string(pid))).Run() == nil
+}
+
+func quietRun(bin, dir string, timeoutMs int) LaunchResult {
+	return DefaultHandoffIO(strings.NewReader(""), io.Discard).Run(bin, nil, dir, RunOptions{Quiet: true, TimeoutMs: timeoutMs})
+}
+
+func TestQuietRunReturnsTheExitOfAChildThatAnsweredAndTellsItsDeadlineFromEveryOtherFailure(t *testing.T) {
+	dir := t.TempDir()
+	if res := quietRun(captureStub(t, dir, "ok", "exit 0"), dir, overflowTimeoutMs); res != (LaunchResult{Started: true}) {
+		t.Fatalf("ok = %+v", res)
+	}
+	var exitErr *exec.ExitError
+	res := quietRun(captureStub(t, dir, "failing", "exit 3"), dir, overflowTimeoutMs)
+	if !res.Started || res.TimedOut || !errors.As(res.Err, &exitErr) || exitErr.ExitCode() != 3 {
+		t.Fatalf("failing = %+v", res)
+	}
+	if res := quietRun(filepath.Join(dir, "absent"), dir, overflowTimeoutMs); res.Started || res.TimedOut || res.Err == nil {
+		t.Fatalf("absent = %+v", res)
+	}
+	// Ended by the same signal the deadline uses, before the deadline.
+	res = quietRun(captureStub(t, dir, "killed", "kill -KILL $$"), dir, overflowTimeoutMs)
+	if !res.Started || res.TimedOut || !errors.As(res.Err, &exitErr) || exitErr.ExitCode() != -1 {
+		t.Fatalf("killed = %+v", res)
+	}
+
+	hung := captureStub(t, dir, "hung", hangStub)
+	started := time.Now()
+	res = quietRun(hung, dir, 1000)
+	elapsed := time.Since(started)
+	if !res.Started || !res.TimedOut || res.Err == nil {
+		t.Fatalf("hung = %+v", res)
+	}
+	if elapsed >= promptWithin {
+		t.Fatalf("the deadline did not hold: %s", elapsed)
+	}
+	if leftRunning(hung) {
+		t.Fatal("the child was left running")
+	}
+}
+
+func TestQuietRunHoldsNothingAChildPrintsAndGivesItTheWholeEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	flood := captureStub(t, dir, "flood", "i=0\nwhile [ $i -lt 1024 ]; do printf '%1024s' ''; i=$((i+1)); done\nexit 0")
+	if res := quietRun(flood, dir, overflowTimeoutMs); res != (LaunchResult{Started: true}) {
+		t.Fatalf("flood = %+v", res)
+	}
+	// A host finds its configuration through HOME.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	needsHome := captureStub(t, dir, "needs-home", `[ -f "$HOME/registered" ]`)
+	if res := quietRun(needsHome, dir, overflowTimeoutMs); !res.Started || res.Err == nil {
+		t.Fatalf("needs-home = %+v", res)
+	}
+	writeAt(t, home, "registered", "")
+	if res := quietRun(needsHome, dir, overflowTimeoutMs); res != (LaunchResult{Started: true}) {
+		t.Fatalf("needs-home = %+v", res)
+	}
+}
+
+// quietRunChild names how TestQuietRunChild ends: an exit code, or "outlive".
+const quietRunChild = "LEJI_QUIET_RUN_TEST_CHILD"
+
+// TestQuietRunChild is the child of the test below: this test binary, started again to
+// run it alone. Outside one it returns at once.
+func TestQuietRunChild(t *testing.T) {
+	how, ok := os.LookupEnv(quietRunChild)
+	if !ok {
+		return
+	}
+	if how == "outlive" {
+		time.Sleep(45 * time.Second)
+		os.Exit(0)
+	}
+	code, err := strconv.Atoi(how)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Exit(code)
+}
+
+func TestQuietRunOfANativeChildKeepsItsExitAndTheDeadlineEndsOneThatOutlivesIt(t *testing.T) {
+	// This binary is the child, so this runs on every platform.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := func(how string, timeoutMs int) LaunchResult {
+		t.Setenv(quietRunChild, how)
+		return DefaultHandoffIO(strings.NewReader(""), io.Discard).Run(self, []string{"-test.run=^TestQuietRunChild$"}, "", RunOptions{Quiet: true, TimeoutMs: timeoutMs})
+	}
+	if res := child("0", overflowTimeoutMs); res != (LaunchResult{Started: true}) {
+		t.Fatalf("exit 0 = %+v", res)
+	}
+	var exitErr *exec.ExitError
+	if res := child("3", overflowTimeoutMs); !res.Started || res.TimedOut || !errors.As(res.Err, &exitErr) || exitErr.ExitCode() != 3 {
+		t.Fatalf("exit 3 = %+v", res)
+	}
+	started := time.Now()
+	res := child("outlive", 1000)
+	elapsed := time.Since(started)
+	if !res.Started || !res.TimedOut || res.Err == nil {
+		t.Fatalf("outlive = %+v", res)
+	}
+	if elapsed >= promptWithin {
+		t.Fatalf("the deadline did not hold: %s", elapsed)
+	}
+}
+
+func TestAKillEndedAChildOnlyWhenItsSignalIsTheKills(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a child has no signal on Windows")
+	}
+	for body, want := range map[string]bool{
+		"kill -KILL $$": true,
+		"kill -TERM $$": false,
+		"exit 0":        false,
+		"exit 3":        false,
+	} {
+		cmd := exec.Command("/bin/sh", "-c", body)
+		_ = cmd.Run()
+		if got := endedByKill(cmd.ProcessState); got != want {
+			t.Errorf("%s: endedByKill = %v, want %v", body, got, want)
+		}
+	}
+}
+
+// shortDeadlineIO is the real IO with the registration query's deadline shortened, so a
+// test does not wait for the real one. A question is answered with the first choice.
+func shortDeadlineIO() *HandoffIO {
+	hio := DefaultHandoffIO(strings.NewReader(""), io.Discard)
+	hio.ReadLine = func(_, _ string) string { return "1" }
+	run := hio.Run
+	hio.Run = func(bin string, args []string, cwd string, opts RunOptions) LaunchResult {
+		if !opts.Capture {
+			opts.TimeoutMs = 500
+		}
+		return run(bin, args, cwd, opts)
+	}
+	return hio
+}
+
+func TestAHostThatNeverAnswersHoldsUpNeitherTheReportNorTheOffer(t *testing.T) {
+	dir := preflightGitLayer(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("git not available: %v", err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(git, filepath.Join(bin, "git")); err != nil {
+		t.Fatal(err)
+	}
+	claude, codex := captureStub(t, bin, "claude", hangStub), captureStub(t, bin, "codex", hangStub)
+	t.Setenv("PATH", bin)
+	t.Setenv("HOME", t.TempDir())
+	started := time.Now()
+	for _, c := range []struct {
+		detected []detect.DetectedHost
+		detail   string
+		asked    []string
+	}{
+		{[]detect.DetectedHost{claudeHost}, claudeSilent, []string{claude}},
+		{twoHosts, bothSilent, []string{claude, codex}},
+	} {
+		hio := shortDeadlineIO()
+		host, err := ResolveStartHost(c.detected, "", false, hio, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := runFor(t, dir, host, c.detected, hio)
+		if res.Ready {
+			t.Fatal("ready = true")
+		}
+		// The row, and right after it the next row: no fix line under it.
+		block := RenderPreflight(res.Checks, false, false)
+		if !regexp.MustCompile(`\n  you   MCP server  ` + c.detail + `\n  \S+ +Team MCP`).MatchString(block) {
+			t.Fatalf("block:\n%s", block)
+		}
+		for _, stub := range c.asked {
+			if leftRunning(stub) {
+				t.Fatalf("%s was left running", stub)
+			}
+		}
+		// The offer asks the one host picked.
+		out := &bytes.Buffer{}
+		OfferMcpInstall(McpOfferOptions{Root: dir, Detected: c.detected, Interactive: true}, hio, out)
+		if lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n"); lines[len(lines)-1] != claudeSilent {
+			t.Fatalf("out = %q", out)
+		}
+		if leftRunning(claude) {
+			t.Fatal("claude was left running")
+		}
+	}
+	if elapsed := time.Since(started); elapsed >= promptWithin {
+		t.Fatalf("the hosts held the run: %s", elapsed)
 	}
 }

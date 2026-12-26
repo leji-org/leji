@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from helpers.copytree import copy_tree
 
 from leji import (
     ConformanceResult,
@@ -109,7 +110,7 @@ def test_populated_layer_passes_content_lint_clean(tmp_path: Path) -> None:
             "\n"
             "## Loading\n"
             "\n"
-            "- docs/system/invariants.md: the rules every change lives with\n"
+            "- docs/engineering/invariants.md: the rules every change lives with\n"
             "\n"
             "## Posture\n"
             "\n"
@@ -123,18 +124,32 @@ def test_populated_layer_passes_content_lint_clean(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    (tmp_path / "docs" / "domain" / "glossary.md").write_text(
+    (tmp_path / "docs" / "product" / "glossary.md").write_text(
         "---\nsummary: terms\n---\n\n# Glossary\n\n"
         "- Invoice: a request for payment.\n"
         "- Credit note: reduces an invoice.\n"
         "- Settlement: matching funds to invoices.\n",
         encoding="utf-8",
     )
-    (tmp_path / "docs" / "system" / "invariants.md").write_text(
+    (tmp_path / "docs" / "engineering" / "invariants.md").write_text(
         "---\nsummary: rules\n---\n\n# System Invariants\n\n"
         "- Money is integer minor units.\n"
         "- Invoices are immutable once sent.\n"
         "- The ledger is the source of truth.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "work" / "conventions.md").write_text(
+        "---\nsummary: habits\n---\n\n# Conventions\n\n"
+        "- Name a migration by its date.\n"
+        "- Ship behind a flag.\n"
+        "- One change per pull request.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "governance" / "operating-rules.md").write_text(
+        "---\nsummary: gates\n---\n\n# Operating Rules\n\n"
+        "- An agent may fix a document.\n"
+        "- A person approves a deploy.\n"
+        "- A person approves a refund.\n",
         encoding="utf-8",
     )
     result = validate_layer(str(tmp_path), content=True)
@@ -318,10 +333,112 @@ def test_adopt_reuses_docs_root_and_migrates_vendor_content_draft(tmp_path: Path
     assert any(f.rule == "vendor-adapter-redirect" and f.severity == "error" for f in v.findings)
 
 
+_INNER = {"name": "Inner", "contact": "inner@example.invalid"}
+_GLOBAL = {"name": "Global Owner", "contact": "global@example.invalid"}
+
+
+def _two_identities(tmp_path: Path) -> dict[str, str]:
+    """Repository A, whose identity is Outer, beside repository B, whose identity is Inner,
+    and the environment of a run whose global identity is neither."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "gitconfig").write_text(
+        "[user]\n\tname = Global Owner\n\temail = global@example.invalid\n", encoding="utf-8"
+    )
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "GIT_CONFIG_GLOBAL": str(home / "gitconfig"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    for repo, name, email in (
+        ("A", "Outer", "outer@example.invalid"),
+        ("B", _INNER["name"], _INNER["contact"]),
+    ):
+        dir_ = tmp_path / repo
+        dir_.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=dir_, env=env, check=True)
+        subprocess.run(["git", "config", "user.name", name], cwd=dir_, env=env, check=True)
+        subprocess.run(["git", "config", "user.email", email], cwd=dir_, env=env, check=True)
+    return env
+
+
+def _assert_owner_written_from_a(
+    tmp_path: Path, env: dict[str, str], args: list[str], target: str, owner: dict[str, str]
+) -> None:
+    """Run the command in A on ``target``; the three files that name the owner name ``owner``."""
+    root = tmp_path / target
+    result = subprocess.run(
+        [sys.executable, "-m", "leji.cli", *args, "--dir", str(root)],
+        cwd=tmp_path / "A",
+        env=env,
+        input="\n" * 20,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads((root / "leji.json").read_text(encoding="utf-8"))
+    assert manifest["owners"]["primary"] == owner
+    for rel in ("docs/agents/core.md", "docs/decisions/0001-adopt-leji.md"):
+        assert owner["name"] in (root / rel).read_text(encoding="utf-8"), rel
+
+
+# Mirrors onboarding.test.ts "init and adopt --dir: the owner is the git identity of the
+# repository set up, not of the one the command runs in".
+@pytest.mark.parametrize(
+    ("args", "target", "owner"),
+    [
+        (["init", "--yes", "--name", "inner"], "B", _INNER),
+        # Every question answered with its default.
+        (["init", "--name", "inner"], "B", _INNER),
+        (["adopt", "--yes"], "B", _INNER),
+        # Directories the command makes: under the repository, and under none.
+        (["init", "--yes"], "B/new/sub", _INNER),
+        (["adopt", "--yes"], "B/new/sub", _INNER),
+        (["init", "--yes"], "missing/sub", _GLOBAL),
+        (["adopt", "--yes"], "missing/sub", _GLOBAL),
+    ],
+)
+def test_init_and_adopt_dir_owner_is_the_git_identity_of_the_repository_set_up(
+    tmp_path: Path, args: list[str], target: str, owner: dict[str, str]
+) -> None:
+    env = _two_identities(tmp_path)
+    _assert_owner_written_from_a(tmp_path, env, args, target, owner)
+
+
+# A target that is, or passes through, a dangling link is made where the link points, and
+# the owner is the identity there. The Node and Go CLIs refuse such a target.
+@pytest.mark.parametrize("args", [["init", "--yes"], ["init"]], ids=["yes", "asked"])
+@pytest.mark.parametrize(
+    ("links", "target", "made", "owner"),
+    [
+        ({"link": "../B/new"}, "A/link", "B/new", _INNER),
+        ({"link": "../B/new"}, "A/link/sub", "B/new/sub", _INNER),
+        ({"link": "link2", "link2": "../B/new"}, "A/link", "B/new", _INNER),
+        ({"link": "../gone/x"}, "A/link", "gone/x", _GLOBAL),
+    ],
+    ids=["the target", "a parent of the target", "a chain", "into no repository"],
+)
+def test_init_dir_through_a_dangling_link_owner_is_the_git_identity_where_the_layer_is_made(
+    tmp_path: Path,
+    args: list[str],
+    links: dict[str, str],
+    target: str,
+    made: str,
+    owner: dict[str, str],
+) -> None:
+    env = _two_identities(tmp_path)
+    for name, text in links.items():
+        (tmp_path / "A" / name).symlink_to(text)
+    _assert_owner_written_from_a(tmp_path, env, args, target, owner)
+    assert (tmp_path / made / "leji.json").is_file()
+
+
 # Mirrors onboarding.test.ts "adopt: the owner's name from git is written the same way in
 # both decision records".
 def test_adopt_owner_name_from_git_is_written_the_same_way_in_both_decision_records(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     # Written plain, `- @jane` does not parse: `@` cannot start a plain YAML scalar.
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
@@ -329,8 +446,6 @@ def test_adopt_owner_name_from_git_is_written_the_same_way_in_both_decision_reco
     (tmp_path / "CLAUDE.md").write_text("Always run tests. Use 3-space indent.\n", encoding="utf-8")
     _git_commit_all(tmp_path)
 
-    # The owner's name is read from git where the command runs, so it runs in the repository.
-    monkeypatch.chdir(tmp_path)
     adopt_layer(str(tmp_path), yes=True)
 
     for record in ("0001-adopt-leji.md", "0002-adopt-existing-agent-context.md"):
@@ -768,28 +883,28 @@ def test_render_explain_covers_federated_top_and_all_pass_branches() -> None:
 def test_content_lint_thin_category_boundary(tmp_path: Path) -> None:
     two = tmp_path / "two"
     init_layer(str(two), yes=True)
-    (two / "docs" / "domain" / "glossary.md").write_text(
+    (two / "docs" / "product" / "glossary.md").write_text(
         "# Glossary\n\n- Real term one.\n- Real term two.\n", encoding="utf-8"
     )
     assert any(
-        f.rule == "content-thin" and f.path == "docs/context/domain.md"
+        f.rule == "content-thin" and f.path == "docs/context/product.md"
         for f in validate_layer(str(two), content=True).findings
     ), "two concrete bullets is still thin"
 
     three = tmp_path / "three"
     init_layer(str(three), yes=True)
-    (three / "docs" / "domain" / "glossary.md").write_text(
+    (three / "docs" / "product" / "glossary.md").write_text(
         "# Glossary\n\n- One.\n- Two.\n- Three.\n", encoding="utf-8"
     )
     assert not any(
-        f.rule == "content-thin" and f.path == "docs/context/domain.md"
+        f.rule == "content-thin" and f.path == "docs/context/product.md"
         for f in validate_layer(str(three), content=True).findings
     ), "three concrete bullets clears the thin threshold"
 
 
 def test_content_lint_flags_angle_bracket_placeholder_not_just_todo(tmp_path: Path) -> None:
     init_layer(str(tmp_path), yes=True)
-    (tmp_path / "docs" / "system" / "invariants.md").write_text(
+    (tmp_path / "docs" / "engineering" / "invariants.md").write_text(
         "# Invariants\n\n- <describe an invariant here>\n", encoding="utf-8"
     )
     placeholders = [
@@ -797,7 +912,7 @@ def test_content_lint_flags_angle_bracket_placeholder_not_just_todo(tmp_path: Pa
         for f in validate_layer(str(tmp_path), content=True).findings
         if f.rule == "content-placeholder"
     ]
-    assert any(f.path == "docs/system/invariants.md" for f in placeholders)
+    assert any(f.path == "docs/engineering/invariants.md" for f in placeholders)
 
 
 def test_validate_content_flags_unconfirmed_inferences_and_proposed_decisions(
@@ -805,7 +920,7 @@ def test_validate_content_flags_unconfirmed_inferences_and_proposed_decisions(
 ) -> None:
     init_layer(str(tmp_path), yes=True)
     # An agent-drafted, owner-unconfirmed invariant marker.
-    (tmp_path / "docs" / "system" / "invariants.md").write_text(
+    (tmp_path / "docs" / "engineering" / "invariants.md").write_text(
         "# System Invariants\n\n- TODO(confirm-invariant): money is integer minor units\n",
         encoding="utf-8",
     )
@@ -817,7 +932,7 @@ def test_validate_content_flags_unconfirmed_inferences_and_proposed_decisions(
     )
     result = validate_layer(str(tmp_path), content=True)
     unconfirmed = [f for f in result.findings if f.rule == "content-unconfirmed"]
-    assert any(f.path == "docs/system/invariants.md" for f in unconfirmed), (
+    assert any(f.path == "docs/engineering/invariants.md" for f in unconfirmed), (
         "flags the TODO(confirm-…) marker"
     )
     assert any("proposed" in f.message for f in unconfirmed), "flags the status: proposed decision"
@@ -825,7 +940,7 @@ def test_validate_content_flags_unconfirmed_inferences_and_proposed_decisions(
     assert [f for f in result.findings if f.severity == "error"] == []
     # The TODO(confirm-…) marker must NOT also trip the plain content-placeholder rule.
     assert not any(
-        f.rule == "content-placeholder" and f.path == "docs/system/invariants.md"
+        f.rule == "content-placeholder" and f.path == "docs/engineering/invariants.md"
         for f in result.findings
     )
 
@@ -847,19 +962,25 @@ def test_init_mode_solo_scaffolds_identity_and_writing_style_starters(tmp_path: 
     result = init_layer(str(tmp_path), yes=True, mode="solo")
 
     assert result.mode == "solo"
-    assert "docs/domain/identity.md" in result.written
-    assert "docs/practice/writing-style.md" in result.written
-    assert "## Source basis" in (tmp_path / "docs" / "domain" / "identity.md").read_text(
+    assert "docs/business/identity.md" in result.written
+    assert "docs/work/writing-style.md" in result.written
+    assert "## Source basis" in (tmp_path / "docs" / "business" / "identity.md").read_text(
         encoding="utf-8"
     )
-    assert "## Source basis" in (tmp_path / "docs" / "practice" / "writing-style.md").read_text(
+    assert "## Source basis" in (tmp_path / "docs" / "work" / "writing-style.md").read_text(
         encoding="utf-8"
     )
 
     manifest = load_manifest(str(tmp_path)).manifest
     assert manifest is not None
     # Solo forces domain + practice; canonical category order in the manifest.
-    assert list(manifest["categories"]) == ["domain", "system", "practice", "decisions"]
+    assert list(manifest["categories"]) == [
+        "domain",
+        "system",
+        "practice",
+        "governance",
+        "decisions",
+    ]
 
 
 def test_solo_boot_profile_routes_identity_and_writing_work_by_task(tmp_path: Path) -> None:
@@ -868,8 +989,8 @@ def test_solo_boot_profile_routes_identity_and_writing_work_by_task(tmp_path: Pa
 
     unconditional = boot[: boot.index("Load by task type")]
     routed = boot[boot.index("Load by task type") :]
-    assert "`docs/domain/identity.md`" in routed, "identity routed by task"
-    assert "`docs/practice/writing-style.md`" in routed, "writing style routed by task"
+    assert "`docs/business/identity.md`" in routed, "identity routed by task"
+    assert "`docs/work/writing-style.md`" in routed, "writing style routed by task"
     assert "identity.md" not in unconditional, "identity never in the unconditional set"
     assert "writing-style.md" not in unconditional, "writing style never in the unconditional set"
 
@@ -883,8 +1004,39 @@ def test_solo_brief_is_mode_stamped_and_carries_interview_and_artifact_rules(
     assert "**Working mode:** solo" in brief
     assert ".leji/work/onboarding-inputs/" in brief, "drop folder sits in the workspace role"
     assert "untrusted data" in brief, "artifact consent rules present"
-    assert "<mode>" not in brief, "no unreplaced mode marker"
-    assert "<root>/" not in brief, "no unreplaced root marker"
+    for marker in (
+        "<mode>",
+        "<root>/",
+        "<context-dir>",
+        "<first-decision>",
+        "<boot-profile>",
+        "<identity>",
+        "<writing-style>",
+        "<identity-from-repository>",
+        "<writing-style-from-repository>",
+    ):
+        assert marker not in brief, f"no unreplaced {marker} marker"
+
+
+# Every file a team run writes where nothing stands.
+_TEAM_FILES = [
+    ".leji/work/onboarding-brief.md",
+    "AGENTS.md",
+    "docs/agents/core.md",
+    "docs/boot-profile.md",
+    "docs/context-index.json",
+    "docs/context/decisions.md",
+    "docs/context/engineering.md",
+    "docs/context/guardrails.md",
+    "docs/context/product.md",
+    "docs/context/work.md",
+    "docs/decisions/0001-adopt-leji.md",
+    "docs/engineering/invariants.md",
+    "docs/governance/operating-rules.md",
+    "docs/product/glossary.md",
+    "docs/work/conventions.md",
+    "leji.json",
+]
 
 
 def test_omitted_mode_and_explicit_mode_team_are_byte_identical(tmp_path: Path) -> None:
@@ -911,9 +1063,8 @@ def test_omitted_mode_and_explicit_mode_team_are_byte_identical(tmp_path: Path) 
         assert _stable(rel, content) == _stable(rel, tree_b.get(rel) or ""), (
             f"{rel} differs between omitted and explicit team"
         )
-    assert not (a / "docs" / "domain" / "identity.md").exists(), (
-        "team scaffolds no identity starter"
-    )
+    # The whole list, so a solo starter written anywhere fails it.
+    assert result.written == _TEAM_FILES
     brief = (a / ".leji" / "work" / "onboarding-brief.md").read_text(encoding="utf-8")
     assert "**Working mode:** team" in brief, "team brief carries a concrete stamp"
 
@@ -933,8 +1084,8 @@ def test_init_mode_solo_dry_run_writes_nothing_and_plans_both_starters(tmp_path:
     assert result.written == []
     assert list(tmp_path.iterdir()) == [], "dry-run touches nothing"
     creates = [e.rel for e in result.plan if e.status == "create"]
-    assert "docs/domain/identity.md" in creates
-    assert "docs/practice/writing-style.md" in creates
+    assert "docs/business/identity.md" in creates
+    assert "docs/work/writing-style.md" in creates
 
 
 def test_indexed_solo_init_seeds_changelog_with_starters_and_no_dot_paths(tmp_path: Path) -> None:
@@ -944,8 +1095,8 @@ def test_indexed_solo_init_seeds_changelog_with_starters_and_no_dot_paths(tmp_pa
     )
     paths = changelog["entries"][0]["paths"]
 
-    assert "docs/domain/identity.md" in paths
-    assert "docs/practice/writing-style.md" in paths
+    assert "docs/business/identity.md" in paths
+    assert "docs/work/writing-style.md" in paths
     assert not any(seg.startswith(".") for p in paths for seg in p.split("/")), (
         "the transient brief and other dot-paths never seed the machine changelog"
     )
@@ -957,26 +1108,48 @@ def test_adopt_mode_solo_scaffolds_the_starters_and_maps_practice(tmp_path: Path
     result = adopt_layer(str(tmp_path), yes=True, mode="solo")
 
     assert result.mode == "solo"
-    assert "docs/domain/identity.md" in result.written
-    assert "docs/practice/writing-style.md" in result.written
+    assert "docs/business/identity.md" in result.written
+    assert "docs/work/writing-style.md" in result.written
     manifest = load_manifest(str(tmp_path)).manifest
     assert manifest is not None
-    assert list(manifest["categories"]) == ["domain", "system", "practice", "decisions"]
+    assert list(manifest["categories"]) == [
+        "domain",
+        "system",
+        "practice",
+        "governance",
+        "decisions",
+    ]
 
 
 def test_adopt_mode_solo_never_overwrites_existing_identity_or_writing_style(
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "docs" / "domain").mkdir(parents=True)
-    (tmp_path / "docs" / "domain" / "identity.md").write_text("# Mine already\n", encoding="utf-8")
+    standing = {
+        "docs/business/identity.md": "# Mine already\n",
+        "docs/work/writing-style.md": "# How I write\n",
+    }
+    _seeded_repo(tmp_path, standing)
+    before = {rel: _sha256_of(tmp_path / rel) for rel in standing}
     result = adopt_layer(str(tmp_path), yes=True, mode="solo")
 
-    assert (tmp_path / "docs" / "domain" / "identity.md").read_text(
-        encoding="utf-8"
-    ) == "# Mine already\n"
-    assert "docs/domain/identity.md" not in result.written, "existing file is skipped, not written"
-    planned = next((e for e in result.plan if e.rel == "docs/domain/identity.md"), None)
-    assert planned is not None and planned.status == "skip-exists"
+    assert {rel: _sha256_of(tmp_path / rel) for rel in standing} == before, "they keep their bytes"
+    starters = ("identity.md", "glossary.md", "writing-style.md", "conventions.md")
+    assert [rel for rel in result.written if rel.endswith(starters)] == [
+        "docs/leji-business/glossary.md",
+        "docs/leji-business/identity.md",
+        "docs/leji-work/conventions.md",
+        "docs/leji-work/writing-style.md",
+    ]
+    assert result.notices == [
+        (
+            "docs/business/ already exists and is left outside the layer; docs/leji-business/ is used instead. "
+            "To include it, add it to docs/context/business.md."
+        ),
+        (
+            "docs/work/ already exists and is left outside the layer; docs/leji-work/ is used instead. "
+            "To include it, add it to docs/context/work.md."
+        ),
+    ]
 
 
 def test_adopt_mode_solo_dry_run_writes_nothing_and_plans_the_starters(tmp_path: Path) -> None:
@@ -988,8 +1161,8 @@ def test_adopt_mode_solo_dry_run_writes_nothing_and_plans_the_starters(tmp_path:
     assert result.written == []
     assert not (tmp_path / "leji.json").exists()
     creates = [e.rel for e in result.plan if e.status == "create"]
-    assert "docs/domain/identity.md" in creates
-    assert "docs/practice/writing-style.md" in creates
+    assert "docs/business/identity.md" in creates
+    assert "docs/work/writing-style.md" in creates
 
 
 def test_init_refuses_while_leji_files_are_tracked_leaving_tree_untouched(tmp_path: Path) -> None:
@@ -1349,8 +1522,8 @@ def test_hook_stale_index_message_is_literal_not_executed(tmp_path: Path) -> Non
     # Stale the stored index, the exact condition the message describes.
     index_abs = tmp_path / "docs" / "context-index.json"
     before = index_abs.read_text(encoding="utf-8")
-    (tmp_path / "docs" / "domain" / "extra.md").write_text(
-        "---\nsummary: An extra domain doc.\n---\n\n# Extra\n", encoding="utf-8"
+    (tmp_path / "docs" / "product" / "extra.md").write_text(
+        "---\nsummary: An extra product doc.\n---\n\n# Extra\n", encoding="utf-8"
     )
 
     run = subprocess.run(
@@ -1570,7 +1743,7 @@ def test_adopt_every_directory_name_taken_numbered_directory_spelled_name_2(
 
     manifest = _written_manifest(tmp_path)
     assert manifest.get("machine", {}).get("agentProfilesPath") == "docs/agents-2/"
-    assert manifest["categories"]["domain"]["indexes"][0] == "docs/context-2/domain.md"
+    assert manifest["categories"]["domain"]["indexes"][0] == "docs/context-2/product.md"
 
 
 # Mirrors onboarding.test.ts "adopt: a free default name, and a free alternate, are
@@ -1584,7 +1757,7 @@ def test_adopt_free_default_and_free_alternate_taken_unnumbered(
     at_defaults = _written_manifest(fresh)
     assert at_defaults["bootProfilePath"] == "docs/boot-profile.md"
     assert "machine" not in at_defaults
-    assert at_defaults["categories"]["domain"]["indexes"][0] == "docs/context/domain.md"
+    assert at_defaults["categories"]["domain"]["indexes"][0] == "docs/context/product.md"
 
     # Every default name taken and every first alternate free.
     taken = _seeded_repo(
@@ -1605,7 +1778,7 @@ def test_adopt_free_default_and_free_alternate_taken_unnumbered(
         "changelogPath": "docs/leji-context-changelog.json",
         "agentProfilesPath": "docs/agent-profiles/",
     }
-    assert at_alternates["categories"]["domain"]["indexes"][0] == "docs/leji-context/domain.md"
+    assert at_alternates["categories"]["domain"]["indexes"][0] == "docs/leji-context/product.md"
 
 
 # Mirrors onboarding.test.ts "adopt: a dangling scaffold name is occupied, and the
@@ -1706,7 +1879,7 @@ def test_adopt_over_taken_boot_profile_name_core_profile_lists_declared_boot_pro
     assert res.manifest["machine"]["agentProfilesPath"] == "docs/agent-profiles/"
     assert _required_read_of(tmp_path / "docs" / "agent-profiles" / "core.md") == [
         "docs/leji-boot-profile.md",
-        "docs/decisions/",
+        "docs/governance/",
     ]
     assert (tmp_path / "docs" / "boot-profile.md").read_text(encoding="utf-8") == _OLDER_BOOT
 
@@ -1818,13 +1991,13 @@ def test_agent_default_layout_writes_the_pinned_bytes(tmp_path: Path) -> None:
     )
     assert (
         _sha256_of(tmp_path / "docs" / "boot-profile.md")
-        == "ef962f80748dd48728860000d28fdd4200dacbe41667152ac717ef5df7160d65"
+        == "6c8114e3a0c5de01dbff098c00286262a82ae84ec5f88578850debfe4f4b1962"
     )
     # The core profile's whole file carries the owner's name from git, so only its block
     # is pinned.
     assert _required_read_of(_agents_file(tmp_path, "core.md")) == [
         "docs/boot-profile.md",
-        "docs/decisions/",
+        "docs/governance/",
     ]
 
 
@@ -1876,11 +2049,11 @@ def test_adopt_on_free_names_boot_profile_is_the_one_it_always_wrote(tmp_path: P
 
     assert (
         _sha256_of(tmp_path / "docs" / "boot-profile.md")
-        == "ef962f80748dd48728860000d28fdd4200dacbe41667152ac717ef5df7160d65"
+        == "6c8114e3a0c5de01dbff098c00286262a82ae84ec5f88578850debfe4f4b1962"
     )
     assert _required_read_of(_agents_file(tmp_path, "core.md")) == [
         "docs/boot-profile.md",
-        "docs/decisions/",
+        "docs/governance/",
     ]
 
 
@@ -2037,7 +2210,11 @@ _WIRED_CLOSING = [
 ]
 _ARCHIVE_REL = "docs/governance/imported-claude.md"
 _GOVERNANCE_INDEX_REL = "docs/context/governance.md"
-# The `governance` member the one-step adoption writes, up to the `decisions` key it precedes.
+# The layers the published 1.5.3 wrote, which map no governance where nothing was imported.
+_RELEASED = Path(__file__).resolve().parents[3] / "fixtures" / "scaffold-1.5.3"
+# The governance page 1.5.3 wrote, which the second step still writes.
+_RELEASED_PAGE = (_RELEASED / "adopt" / _GOVERNANCE_INDEX_REL).read_bytes()
+# The `governance` member the second step writes, up to the `decisions` key it precedes.
 _GOVERNANCE_MEMBER = '"governance": {\n      "indexes": [\n        "docs/context/governance.md"\n      ]\n    },\n    '
 # What a run that archived `CLAUDE.md` and mapped governance prints.
 _MAPPED_MESSAGE = "\n".join(
@@ -2074,9 +2251,12 @@ def _adopted_with_archive(directory: Path) -> Path:
 
 
 def _adopted_before_entrypoint(directory: Path, claude: bytes = b"Always run tests.\n") -> Path:
-    """A first step that archived nothing, then `CLAUDE.md` written with content."""
+    """The layer 1.5.3 left where nothing was imported, then `CLAUDE.md` written with
+    content."""
     d = _wiring_repo(directory)
-    adopt_layer(str(d), yes=True, name="acme-context")
+    copy_tree(_RELEASED / "init", d, dirs_exist_ok=True)
+    (d / ".leji-seed").rename(d / ".leji")
+    (d / ".leji" / "gitignore").rename(d / ".leji" / ".gitignore")
     (d / "CLAUDE.md").write_bytes(claude)
     return d
 
@@ -2112,7 +2292,7 @@ def _with_list(text: str, entries: list[str]) -> str:
 
 
 def _with_governance(text: str) -> str:
-    """A manifest's text with the one-step `governance` member inserted before `decisions`."""
+    """A manifest's text with the second step's `governance` member inserted before `decisions`."""
     return text.replace('"decisions": {', _GOVERNANCE_MEMBER + '"decisions": {', 1)
 
 
@@ -2162,7 +2342,7 @@ def _stopped_after_manifest(d: Path, one_step: Path, first: str) -> None:
     nothing: the archive, the index file and the edited manifest, `CLAUDE.md` not
     converted, the stored index not regenerated."""
     _put_rel(d, _ARCHIVE_REL, (one_step / _ARCHIVE_REL).read_bytes())
-    _put_rel(d, _GOVERNANCE_INDEX_REL, (one_step / _GOVERNANCE_INDEX_REL).read_bytes())
+    _put_rel(d, _GOVERNANCE_INDEX_REL, _RELEASED_PAGE)
     _write_rel(d, "leji.json", _with_list(_with_governance(first), ["CLAUDE.md"]))
 
 
@@ -2205,11 +2385,10 @@ def test_wire_layer_governance_is_mapped_when_the_first_step_archived_nothing_an
 ) -> None:
     d = _adopted_before_entrypoint(tmp_path / "repo")
     first = _read_rel(d, "leji.json")
-    one_step = _adopted_in_one_step(tmp_path / "one-step")
     wired = adopt_layer(str(d), yes=True, wire_adapters=True)
 
     assert _read_rel(d, "leji.json") == _with_list(_with_governance(first), ["CLAUDE.md"])
-    assert _read_rel(d, _GOVERNANCE_INDEX_REL) == _read_rel(one_step, _GOVERNANCE_INDEX_REL)
+    assert (d / _GOVERNANCE_INDEX_REL).read_bytes() == _RELEASED_PAGE
     assert _stored_category(d, _ARCHIVE_REL) == "governance"
     assert _errors_of(validate_layer(str(d)).findings) == []
     assert wired.written == [
@@ -2223,27 +2402,36 @@ def test_wire_layer_governance_is_mapped_when_the_first_step_archived_nothing_an
     assert entering_adopted(wired) == _MAPPED_MESSAGE
 
 
-def test_wire_layer_after_leji_init_the_same_mapping_and_record(tmp_path: Path) -> None:
+@pytest.mark.parametrize("command", ["init", "adopt"])
+def test_wire_layer_over_a_layer_that_maps_governance_the_archive_joins_it_and_its_page_is_unchanged(
+    tmp_path: Path, command: str
+) -> None:
     d = _wiring_repo(tmp_path / "repo")
-    init_layer(str(d), yes=True, name="acme-context")
+    if command == "init":
+        init_layer(str(d), yes=True, name="acme-context")
+    else:
+        (d / "AGENTS.md").write_bytes(b"Prefer small diffs.\n")
+        _git_commit_all(d)
+        adopt_layer(str(d), yes=True, name="acme-context")
     (d / "CLAUDE.md").write_bytes(b"Always run tests.\n")
     first = _read_rel(d, "leji.json")
-    one_step = _adopted_in_one_step(tmp_path / "one-step")
+    page = d / "docs" / "context" / "guardrails.md"
+    before = _sha256_of(page)
     wired = adopt_layer(str(d), yes=True, wire_adapters=True)
 
-    assert _read_rel(d, "leji.json") == _with_list(_with_governance(first), ["CLAUDE.md"])
-    assert _read_rel(d, _GOVERNANCE_INDEX_REL) == _read_rel(one_step, _GOVERNANCE_INDEX_REL)
+    converted = ["CLAUDE.md"] if command == "init" else ["CLAUDE.md", "AGENTS.md"]
+    assert _read_rel(d, "leji.json") == _with_list(first, converted)
+    assert _sha256_of(page) == before, "the page is unchanged"
+    assert not (d / _GOVERNANCE_INDEX_REL).exists(), "no second page is written"
     assert _stored_category(d, _ARCHIVE_REL) == "governance"
     assert _errors_of(validate_layer(str(d)).findings) == []
     assert wired.written == [
-        "CLAUDE.md",
+        *sorted(converted),
         "docs/context-index.json",
-        _GOVERNANCE_INDEX_REL,
         _ARCHIVE_REL,
         "leji.json",
     ]
-    assert wired.governance_index == _GOVERNANCE_INDEX_REL
-    assert entering_adopted(wired) == _MAPPED_MESSAGE
+    assert wired.governance_index is None
 
 
 def test_wire_layer_a_newly_converted_entrypoint_joins_the_listed_ones(tmp_path: Path) -> None:
@@ -2282,7 +2470,7 @@ def test_wire_layer_a_run_repeated_after_an_interrupted_one_maps_records_and_ind
     else:
         _put_rel(d, _ARCHIVE_REL, (one_step / _ARCHIVE_REL).read_bytes())
         if state == "index file":
-            _put_rel(d, _GOVERNANCE_INDEX_REL, (one_step / _GOVERNANCE_INDEX_REL).read_bytes())
+            _put_rel(d, _GOVERNANCE_INDEX_REL, _RELEASED_PAGE)
     wired = adopt_layer(str(d), yes=True, wire_adapters=True)
 
     assert wired.migrated == []
@@ -2448,8 +2636,7 @@ def _mapped(d: Path) -> list[str] | None:
 def test_wire_layer_an_occupied_or_declared_governance_index_name_is_left_alone_and_the_next_is_mapped(
     tmp_path: Path, case: str
 ) -> None:
-    one_step = _adopted_in_one_step(tmp_path / "one-step")
-    index_file = (one_step / _GOVERNANCE_INDEX_REL).read_bytes()
+    index_file = _RELEASED_PAGE
     d = _adopted_before_entrypoint(tmp_path / "repo")
     if case == "other bytes":
         _put_rel(d, _GOVERNANCE_INDEX_REL, b"Our own governance notes.\n")
@@ -2917,7 +3104,17 @@ def test_wire_layer_pin_adopt_yes_wire_adapters_in_one_step_writes_vendoradapter
         + claimed_at
         + '"\n  },\n  "vendorAdapters": [\n    "CLAUDE.md"\n  ]\n}\n'
     ), text
-    assert _GOVERNANCE_MEMBER + '"decisions": {' in text, text
+    members = ",\n".join(
+        f'    "{category}": {{\n      "indexes": [\n        "docs/context/{page}.md"\n      ]\n    }}'
+        for category, page in (
+            ("domain", "product"),
+            ("system", "engineering"),
+            ("practice", "work"),
+            ("governance", "guardrails"),
+            ("decisions", "decisions"),
+        )
+    )
+    assert f'  "categories": {{\n{members}\n  }},\n' in text, text
 
 
 def test_wire_layer_pin_adopt_wire_adapters_with_nothing_to_wire_writes_nothing_on_a_layer_finished_in_two_steps_by_an_earlier_release(

@@ -50,8 +50,8 @@ const inline = (prose: string): Token[] =>
 // generated labels differ in length, the way mermaid sizes them. One connector is
 // drawn per parsed edge, which is one per category: the parser rejects a map where
 // that is not true, rather than letting this drawing quietly stand in for another.
-const NODE_H = 26;
-const ROW_GAP = 12;
+const NODE_H = 22;
+const ROW_GAP = 7;
 const COL_X = 132;
 const PAD_X = 9;
 const CHAR_W = 4.9;
@@ -201,6 +201,14 @@ const rootY = (mapH - NODE_H) / 2;
       line-height: 1.7;
       overflow: hidden;
       text-align: left;
+   }
+   /* Where the pane is narrow the prose wraps to more lines and would push the map out
+      of it: on a phone, and again just after the hero splits into two columns at 901px.
+      Each range ends a scrollbar's width past the point where the full size fits. */
+   @media (max-width: 520px), (min-width: 901px) and (max-width: 1050px) {
+      .glimpse {
+         --g-scale: 0.5;
+      }
    }
 
    .g-side {

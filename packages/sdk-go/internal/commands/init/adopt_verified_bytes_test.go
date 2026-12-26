@@ -40,10 +40,11 @@ func TestAdoptWireAdaptersDecidesFromTheBytesItsVerifiedReadReturned(t *testing.
 	}
 	redirect := detect.AdapterContent("docs/boot-profile.md")
 	const notes = "Never deploy on Fridays.\n"
-	// The stand-in acts on the owner-name lookup alone, as STUB_MODE says, and exits 1
-	// on every call, which adopt reads as no configured value.
+	// The stand-in acts on the owner-name lookup alone (`git -C <dir> config --get
+	// user.name`), as STUB_MODE says, and exits 1 on every call, which adopt reads as no
+	// configured value.
 	stub := "#!/bin/sh\n" +
-		"if [ \"$1 $2 $3\" = \"config --get user.name\" ]; then\n" +
+		"if [ \"$3 $4 $5\" = \"config --get user.name\" ]; then\n" +
 		"  if [ \"$STUB_MODE\" = replace ]; then cp \"$STUB_REPLACEMENT\" \"$STUB_VENDOR_FILE\"; fi\n" +
 		"  if [ \"$STUB_MODE\" = remove ]; then rm \"$STUB_VENDOR_FILE\"; fi\n" +
 		"fi\n" +

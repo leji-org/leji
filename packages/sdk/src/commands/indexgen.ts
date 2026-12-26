@@ -2,7 +2,16 @@ import * as crypto from 'node:crypto';
 import fs from '../lib/diskfs.js';
 import * as path from 'node:path';
 import { type Finding, finding } from '../lib/findings.js';
-import { guardRoot, isFile, resolvedWithinRoot, verifiedTargetRead, writeFileGuarded } from '../lib/fsx.js';
+import {
+   guardRoot,
+   type StoredPlace,
+   isFile,
+   privatePaths,
+   resolvedWithinRoot,
+   storedPlaces,
+   verifiedTargetRead,
+   writeFileGuarded,
+} from '../lib/fsx.js';
 import { gitLastModified, gitToplevel } from '../lib/git.js';
 import { readReviewAfter } from '../lib/horizon.js';
 import { duplicateIdFindings, scanCategories } from '../lib/layer.js';
@@ -124,18 +133,66 @@ function strArray(v: unknown): string[] | undefined {
  * all mean "no stored index": nothing is carried, and the write chokepoint judges the
  * destination again on its own. */
 export function loadStoredIndex(root: string, manifest: Manifest): ContextIndex | null {
-   const rel = effectiveIndexPath(manifest);
+   return storedIndexAt(root, effectiveIndexPath(manifest));
+}
+
+function storedIndexAt(root: string, rel: string): ContextIndex | null {
    const rootReal = guardRoot(root);
    const read = verifiedTargetRead(rootReal, path.join(rootReal, rel), null);
-   if (read.status !== 'regular') return null;
+   return read.status === 'regular' ? parseStoredIndex(read.bytes) : null;
+}
+
+function parseStoredIndex(bytes: Buffer): ContextIndex | null {
    let data: unknown;
    try {
-      data = JSON.parse(read.bytes.toString('utf8'));
+      data = JSON.parse(bytes.toString('utf8'));
    } catch {
       return null;
    }
    if (!data || typeof data !== 'object') return null;
    return data as ContextIndex;
+}
+
+/** Whether a stored index has an entry whose path leads into leji's private folder and is
+ * not one the layer indexes today, which no layer does when `load` gives no manifest: null
+ * when it has none. `unknown` when it has one whose path could not be looked up, so what
+ * stands there has to be opened first, whatever its other entries are.
+ * `entries` that is not a list holds no entry, and an element that is not an object is
+ * passed over: the index is asked for its paths here, and is not judged otherwise. */
+function listsPrivate(
+   root: string,
+   stored: { entries?: unknown } | null,
+   load: () => Manifest | null,
+): StoredPlace | null {
+   if (!Array.isArray(stored?.entries)) return null;
+   const placed = storedPlaces(root);
+   const listed = new Map<string, StoredPlace>();
+   for (const entry of stored.entries) {
+      const place = typeof entry?.path === 'string' ? placed(entry.path) : null;
+      if (place !== null) listed.set(entry.path, place);
+   }
+   if (listed.size === 0) return null;
+   const manifest = load();
+   const indexed = new Set(
+      manifest === null ? [] : scanCategories(root, manifest).docs.map((d) => shownName(d.relPath)),
+   );
+   const left = [...listed].filter(([p]) => !indexed.has(p)).map(([, place]) => place);
+   return left.includes('unknown') ? 'unknown' : (left[0] ?? null);
+}
+
+/** The question of {@link listsPrivate}, of the index `leji export` would carry: the
+ * declared one, or the file at `rel`, which the caller found to be that one. */
+export function storedIndexListsPrivate(
+   root: string,
+   manifest: Manifest,
+   rel: string = effectiveIndexPath(manifest),
+): StoredPlace | null {
+   return listsPrivate(root, storedIndexAt(root, rel), () => manifest);
+}
+
+/** The question of {@link listsPrivate}, of the bytes the local server is about to send. */
+export function indexBytesListPrivate(root: string, bytes: Buffer, load: () => Manifest | null): boolean {
+   return listsPrivate(root, parseStoredIndex(bytes), load) !== null;
 }
 
 /**
@@ -157,11 +214,17 @@ export function generateIndex(root: string, manifest: Manifest): IndexResult {
    // A document at a new path may take the id of a stored entry whose path is gone, when
    // it holds that entry's content: a pure move. An entry whose path is still in the
    // context layer keeps its id there, so it is never a candidate, and a copy gets an id
-   // of its own.
+   // of its own. An entry whose path is private is passed over, since an earlier release may
+   // have read it there: no document in the scan is at its path, it is no candidate for one
+   // that holds its content, and no finding names it.
+   const vanished: IndexEntry[] = [];
    const vanishedByHash = new Map<string, IndexEntry[]>();
+   const isPrivate = privatePaths(root, true);
    for (const entry of stored?.entries ?? []) {
       storedByPath.set(entry.path, entry);
-      if (entry.contentHash && !currentPaths.has(entry.path)) {
+      if (currentPaths.has(entry.path) || (typeof entry.path === 'string' && isPrivate(entry.path))) continue;
+      vanished.push(entry);
+      if (entry.contentHash) {
          const arr = vanishedByHash.get(entry.contentHash) ?? [];
          arr.push(entry);
          vanishedByHash.set(entry.contentHash, arr);
@@ -268,8 +331,8 @@ export function generateIndex(root: string, manifest: Manifest): IndexResult {
    // one, or another moved document matched that entry alone. Inbound references now
    // dangle; warn. A frontmatter `id` makes ids move-proof.
    const newIds = new Set(entries.map((e) => e.id));
-   for (const entry of stored?.entries ?? []) {
-      if (!currentPaths.has(entry.path) && !newIds.has(entry.id)) {
+   for (const entry of vanished) {
+      if (!newIds.has(entry.id)) {
          findings.push(
             finding(
                'id-vanished',

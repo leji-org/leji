@@ -28,7 +28,7 @@ const (
 	wlRedirect = "Read ./docs/boot-profile.md first. It is the canonical context entrypoint for this repository. If this conversation begins with a summary of earlier work, read that file's 'Resuming from a summary' section before any other step.\n"
 	wlArchive  = "docs/governance/imported-claude.md"
 	wlIndex    = "docs/context/governance.md"
-	// wlGovernanceMember is the `governance` member the one-step adoption writes, up to
+	// wlGovernanceMember is the `governance` member the second step writes, up to
 	// the `decisions` key it precedes.
 	wlGovernanceMember = "\"governance\": {\n      \"indexes\": [\n        \"docs/context/governance.md\"\n      ]\n    },\n    "
 )
@@ -85,12 +85,26 @@ func wlAdoptedWithArchive(t *testing.T) string {
 	return dir
 }
 
-// wlAdoptedBeforeEntrypoint is a first step that archived nothing, then CLAUDE.md
-// written with content.
+// wlReleased holds the layers the published 1.5.3 wrote, which map no governance where
+// nothing was imported.
+var wlReleased = filepath.Join("..", "..", "..", "..", "..", "fixtures", "scaffold-1.5.3")
+
+// wlReleasedPage is the governance page 1.5.3 wrote, which the second step still writes.
+func wlReleasedPage(t *testing.T) string {
+	t.Helper()
+	return wlRead(t, filepath.Join(wlReleased, "adopt"), wlIndex)
+}
+
+// wlAdoptedBeforeEntrypoint is the layer 1.5.3 left where nothing was imported, then
+// CLAUDE.md written with content.
 func wlAdoptedBeforeEntrypoint(t *testing.T, claude string) string {
 	t.Helper()
 	dir := wlRepo(t)
-	wlAdopt(t, AdoptOptions{Dir: dir, Yes: true, Name: "acme-context"})
+	if err := os.CopyFS(dir, os.DirFS(filepath.Join(wlReleased, "init"))); err != nil {
+		t.Fatal(err)
+	}
+	mustRename(t, filepath.Join(dir, ".leji-seed"), filepath.Join(dir, ".leji"))
+	mustRename(t, filepath.Join(dir, ".leji", "gitignore"), filepath.Join(dir, ".leji", ".gitignore"))
 	wlPut(t, dir, "CLAUDE.md", claude)
 	return dir
 }
@@ -286,7 +300,7 @@ func wlCheckPasses(t *testing.T, dir string) {
 func wlStoppedAfterManifest(t *testing.T, dir, oneStep, first string) {
 	t.Helper()
 	wlPut(t, dir, wlArchive, wlRead(t, oneStep, wlArchive))
-	wlPut(t, dir, wlIndex, wlRead(t, oneStep, wlIndex))
+	wlPut(t, dir, wlIndex, wlReleasedPage(t))
 	wlPut(t, dir, "leji.json", wlWithList(wlWithGovernance(first), "CLAUDE.md"))
 }
 
@@ -339,11 +353,10 @@ func TestWireLayerTheManifestListsTheConvertedEntrypointAsTheOneStepAdoptionWrit
 func TestWireLayerGovernanceIsMappedWhenTheFirstStepArchivedNothingAndTheArchiveIsIndexed(t *testing.T) {
 	dir := wlAdoptedBeforeEntrypoint(t, "Always run tests.\n")
 	first := wlRead(t, dir, "leji.json")
-	oneStep := wlAdoptedInOneStep(t)
 	wired := wlWire(t, dir)
 
 	wlEqual(t, wlRead(t, dir, "leji.json"), wlWithList(wlWithGovernance(first), "CLAUDE.md"), "the manifest")
-	wlEqual(t, wlRead(t, dir, wlIndex), wlRead(t, oneStep, wlIndex), "the index file")
+	wlEqual(t, wlRead(t, dir, wlIndex), wlReleasedPage(t), "the index file")
 	wlEqual(t, wlStoredCategory(t, dir, wlArchive, "docs/context-index.json"), "governance", "the archive's category")
 	res, err := validate.ValidateLayer(dir, false)
 	if err != nil {
@@ -355,27 +368,39 @@ func TestWireLayerGovernanceIsMappedWhenTheFirstStepArchivedNothingAndTheArchive
 	wlEqual(t, EnteringAdopted(wired), wlMappedMessage, "the message")
 }
 
-func TestWireLayerAfterLejiInitTheSameMappingAndRecord(t *testing.T) {
-	dir := wlRepo(t)
-	if _, err := InitLayer(Options{Dir: dir, Yes: true, Name: "acme-context"}); err != nil {
-		t.Fatal(err)
-	}
-	wlPut(t, dir, "CLAUDE.md", "Always run tests.\n")
-	first := wlRead(t, dir, "leji.json")
-	oneStep := wlAdoptedInOneStep(t)
-	wired := wlWire(t, dir)
+func TestWireLayerOverALayerThatMapsGovernanceTheArchiveJoinsItAndItsPageIsUnchanged(t *testing.T) {
+	const page = "docs/context/guardrails.md"
+	for _, command := range []string{"init", "adopt"} {
+		t.Run(command, func(t *testing.T) {
+			dir := wlRepo(t)
+			converted, written := []string{"CLAUDE.md"}, []string{"CLAUDE.md"}
+			if command == "init" {
+				if _, err := InitLayer(Options{Dir: dir, Yes: true, Name: "acme-context"}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				converted, written = []string{"CLAUDE.md", "AGENTS.md"}, []string{"AGENTS.md", "CLAUDE.md"}
+				wlPut(t, dir, "AGENTS.md", "Prefer small diffs.\n")
+				gitCommitAll(t, dir)
+				wlAdopt(t, AdoptOptions{Dir: dir, Yes: true, Name: "acme-context"})
+			}
+			wlPut(t, dir, "CLAUDE.md", "Always run tests.\n")
+			first, before := wlRead(t, dir, "leji.json"), wlRead(t, dir, page)
+			wired := wlWire(t, dir)
 
-	wlEqual(t, wlRead(t, dir, "leji.json"), wlWithList(wlWithGovernance(first), "CLAUDE.md"), "the manifest")
-	wlEqual(t, wlRead(t, dir, wlIndex), wlRead(t, oneStep, wlIndex), "the index file")
-	wlEqual(t, wlStoredCategory(t, dir, wlArchive, "docs/context-index.json"), "governance", "the archive's category")
-	res, err := validate.ValidateLayer(dir, false)
-	if err != nil {
-		t.Fatal(err)
+			wlEqual(t, wlRead(t, dir, "leji.json"), wlWithList(first, converted...), "the manifest")
+			wlEqual(t, wlRead(t, dir, page), before, "the page")
+			wlEqual(t, wlExists(dir, wlIndex), false, "a second page")
+			wlEqual(t, wlStoredCategory(t, dir, wlArchive, "docs/context-index.json"), "governance", "the archive's category")
+			res, err := validate.ValidateLayer(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wlEqual(t, len(wlErrors(res.Findings)), 0, "validate errors")
+			wlEqual(t, wired.Written, append(written, "docs/context-index.json", wlArchive, "leji.json"), "written")
+			wlEqual(t, wired.GovernanceIndex, "", "the governance index")
+		})
 	}
-	wlEqual(t, len(wlErrors(res.Findings)), 0, "validate errors")
-	wlEqual(t, wired.Written, []string{"CLAUDE.md", "docs/context-index.json", wlIndex, wlArchive, "leji.json"}, "written")
-	wlEqual(t, wired.GovernanceIndex, wlIndex, "the governance index")
-	wlEqual(t, EnteringAdopted(wired), wlMappedMessage, "the message")
 }
 
 func TestWireLayerANewlyConvertedEntrypointJoinsTheListedOnes(t *testing.T) {
@@ -408,7 +433,7 @@ func TestWireLayerARunRepeatedAfterAnInterruptedOneMapsRecordsAndIndexesWithoutA
 				wlPut(t, dir, wlArchive, wlRead(t, oneStep, wlArchive))
 			case "the archive and the index file":
 				wlPut(t, dir, wlArchive, wlRead(t, oneStep, wlArchive))
-				wlPut(t, dir, wlIndex, wlRead(t, oneStep, wlIndex))
+				wlPut(t, dir, wlIndex, wlReleasedPage(t))
 			default:
 				wlStoppedAfterManifest(t, dir, oneStep, first)
 			}
@@ -546,8 +571,7 @@ func wlMapped(t *testing.T, dir string) []string {
 }
 
 func TestWireLayerAnOccupiedOrDeclaredGovernanceIndexNameIsLeftAloneAndTheNextIsMapped(t *testing.T) {
-	oneStep := wlAdoptedInOneStep(t)
-	indexFile := wlRead(t, oneStep, wlIndex)
+	indexFile := wlReleasedPage(t)
 
 	t.Run("a standing file with other bytes", func(t *testing.T) {
 		dir := wlAdoptedBeforeEntrypoint(t, "Always run tests.\n")
@@ -977,8 +1001,14 @@ func TestWireLayerPinAdoptYesWireAdaptersInOneStepWritesVendorAdaptersLastInTheP
 	if !strings.HasSuffix(text, "  \"conformance\": {\n    \"claimedLevel\": \"core\",\n    \"claimedAt\": \""+claimedAt+"\"\n  },\n  \"vendorAdapters\": [\n    \"CLAUDE.md\"\n  ]\n}\n") {
 		t.Fatalf("the tail: %s", text)
 	}
-	if !strings.Contains(text, wlGovernanceMember+"\"decisions\": {") {
-		t.Fatalf("governance before decisions: %s", text)
+	var members []string
+	for _, m := range [][2]string{
+		{"domain", "product"}, {"system", "engineering"}, {"practice", "work"}, {"governance", "guardrails"}, {"decisions", "decisions"},
+	} {
+		members = append(members, "    \""+m[0]+"\": {\n      \"indexes\": [\n        \"docs/context/"+m[1]+".md\"\n      ]\n    }")
+	}
+	if !strings.Contains(text, "  \"categories\": {\n"+strings.Join(members, ",\n")+"\n  },\n") {
+		t.Fatalf("the categories: %s", text)
 	}
 }
 

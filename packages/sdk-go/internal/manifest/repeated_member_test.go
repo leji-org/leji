@@ -293,21 +293,20 @@ func TestRepeatedMemberScalarCheckReadsTheKeptMembers(t *testing.T) {
 	}
 }
 
-func TestRepeatedMemberAgentBindingReadsTheLastAgents(t *testing.T) {
+func TestRepeatedMemberAgentBindingRefusesARepeatedAgents(t *testing.T) {
 	fixture := minimalCoreManifest(t)
 	reviewer := `"reviewer": "docs/agents/reviewer.md"`
 	core := `"core": "docs/agents/core.md"`
 	agentsTwice := func(first, last string) string {
 		return beforeOwners(t, fixture, "  \"agents\": {\n    "+first+"\n  },\n  \"agents\": {\n    "+last+"\n  },\n")
 	}
-	// Bound in the earlier member alone: the manifest a parser reads binds no reviewer.
-	if _, changed, err := BindAgentInManifestText(agentsTwice(reviewer, core), "reviewer", "docs/agents/reviewer.md"); err != nil || !changed {
-		t.Errorf("bound only in the earlier member: changed %v, err %v; want a change", changed, err)
-	}
-	// Bound in the last member: already bound, and the text comes back as given.
-	later := agentsTwice(core, reviewer)
-	if out, changed, err := BindAgentInManifestText(later, "reviewer", "docs/agents/reviewer.md"); err != nil || changed || out != later {
-		t.Errorf("bound in the last member: changed %v, err %v, text unchanged %v; want no change", changed, err, out == later)
+	// Refused wherever the name is bound: in the earlier member, which no parser reads, or
+	// in the last.
+	want := `leji.json: "agents" appears more than once; keep one and run leji agent again`
+	for _, text := range []string{agentsTwice(reviewer, core), agentsTwice(core, reviewer)} {
+		if _, changed, err := BindAgentInManifestText(text, "reviewer", "docs/agents/reviewer.md"); err == nil || changed || err.Error() != want {
+			t.Errorf("changed %v, err %v; want the refusal %q", changed, err, want)
+		}
 	}
 }
 

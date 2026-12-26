@@ -25,8 +25,8 @@ Every day:
                        level.
    badge               Write the self-attested conformance badge for this
                        repository.
-   freshness           Report review horizons across category documents and
-                       agent profiles.
+   freshness           Report review horizons across category documents and the
+                       agent profile set.
    route               Show the governed context a task's scope routes to.
    changelog check     Verify the machine changelog: schema and append-only
                        discipline.

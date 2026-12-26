@@ -2648,7 +2648,7 @@ test('viewer: init --yes then viewer yields a browsable scaffold', async () => {
    await init({ dir, yes: true, name: 'demo-context' });
    const { manifest } = loadManifest(dir);
    const result = generateViewer(dir, manifest!);
-   assert.equal(result.entries, 3);
+   assert.equal(result.entries, 5);
    assert.ok(fs.existsSync(path.join(dir, '.leji', 'viewer', 'index.html')));
 });
 
@@ -4818,7 +4818,7 @@ test('ci --hooks: managed pre-commit hook is created, idempotent, and never clob
    const second = ensureLocalHook(dir);
    assert.equal(second.action, 'unchanged');
    const hookPath = path.join(dir, '.git', 'hooks', 'pre-commit');
-   assert.ok((fs.statSync(hookPath).mode & 0o111) !== 0, 'hook is executable');
+   if (process.platform !== 'win32') assert.ok((fs.statSync(hookPath).mode & 0o111) !== 0, 'hook is executable');
    assert.equal(fs.readFileSync(hookPath, 'utf8'), hookGolden('hook-fallback.sh'), 'the plain `leji` on PATH');
    // A hook somebody else wrote keeps every line of its own: the gates go in as one
    // marked block after its #! line, and nothing else is rewritten.
@@ -4859,26 +4859,30 @@ test('ci --hooks: husky repo without .husky/pre-commit creates an executable she
    const body = fs.readFileSync(huskyPre, 'utf8');
    assert.ok(body.startsWith('#!/bin/sh\n'), 'shebang first');
    assert.match(body, /# <<< leji hooks \(managed\) <<</);
-   assert.ok((fs.statSync(huskyPre).mode & 0o111) !== 0, 'husky hook is executable');
+   if (process.platform !== 'win32') assert.ok((fs.statSync(huskyPre).mode & 0o111) !== 0, 'husky hook is executable');
    assert.ok(!fs.existsSync(path.join(dir, '.git', 'hooks', 'pre-commit')));
 });
 
-test('ci --hooks: direct .husky (v8) hook is executable and mode-corrected on rerun', () => {
-   const dir = gitSeedExample('leji-hook-v8-');
-   execFileSync('git', ['config', 'core.hooksPath', '.husky'], { cwd: dir });
-   const first = ensureLocalHook(dir);
-   assert.equal(first.action, 'created');
-   assert.equal(first.path, '.husky/pre-commit');
-   assert.equal(first.managed, 'block');
-   const huskyPre = path.join(dir, '.husky', 'pre-commit');
-   assert.ok((fs.statSync(huskyPre).mode & 0o111) !== 0, 'created executable');
-   assert.equal(ensureLocalHook(dir).action, 'unchanged', 'byte-current second run');
-   // A byte-current but non-executable direct .husky hook is a mode-only correction.
-   fs.chmodSync(huskyPre, 0o644);
-   const corrected = ensureLocalHook(dir);
-   assert.equal(corrected.action, 'updated', 'mode-only correction is updated');
-   assert.ok((fs.statSync(huskyPre).mode & 0o111) !== 0, 're-made executable');
-});
+test(
+   'ci --hooks: direct .husky (v8) hook is executable and mode-corrected on rerun',
+   { skip: process.platform === 'win32' },
+   () => {
+      const dir = gitSeedExample('leji-hook-v8-');
+      execFileSync('git', ['config', 'core.hooksPath', '.husky'], { cwd: dir });
+      const first = ensureLocalHook(dir);
+      assert.equal(first.action, 'created');
+      assert.equal(first.path, '.husky/pre-commit');
+      assert.equal(first.managed, 'block');
+      const huskyPre = path.join(dir, '.husky', 'pre-commit');
+      assert.ok((fs.statSync(huskyPre).mode & 0o111) !== 0, 'created executable');
+      assert.equal(ensureLocalHook(dir).action, 'unchanged', 'byte-current second run');
+      // A byte-current but non-executable direct .husky hook is a mode-only correction.
+      fs.chmodSync(huskyPre, 0o644);
+      const corrected = ensureLocalHook(dir);
+      assert.equal(corrected.action, 'updated', 'mode-only correction is updated');
+      assert.ok((fs.statSync(huskyPre).mode & 0o111) !== 0, 're-made executable');
+   },
+);
 
 test('ci --hooks: a custom core.hooksPath dir gets a managed hook file', () => {
    const dir = gitSeedExample('leji-hook-custom-');
@@ -4888,7 +4892,7 @@ test('ci --hooks: a custom core.hooksPath dir gets a managed hook file', () => {
    assert.equal(r.action, 'created');
    assert.equal(r.managed, 'file');
    const custom = path.join(dir, 'githooks', 'pre-commit');
-   assert.ok((fs.statSync(custom).mode & 0o111) !== 0, 'custom hook is executable');
+   if (process.platform !== 'win32') assert.ok((fs.statSync(custom).mode & 0o111) !== 0, 'custom hook is executable');
    assert.match(fs.readFileSync(custom, 'utf8'), /# leji pre-commit \(managed\)/);
    assert.match(fs.readFileSync(custom, 'utf8'), /^'leji' validate \|\| exit 1$/m, 'runs the repository runner');
    assert.ok(!fs.existsSync(path.join(dir, '.git', 'hooks', 'pre-commit')));
@@ -4911,17 +4915,21 @@ test('ci --hooks: a core.hooksPath outside the repo is never written, reported m
    assert.ok(!fs.existsSync(path.join(dir, '.git', 'hooks', 'pre-commit')));
 });
 
-test('ci --hooks: a byte-current .git/hooks/pre-commit that lost its exec bit is mode-corrected', () => {
-   const dir = gitSeedExample('leji-hook-modefix-');
-   assert.equal(ensureLocalHook(dir).action, 'created');
-   const hookPath = path.join(dir, '.git', 'hooks', 'pre-commit');
-   assert.ok((fs.statSync(hookPath).mode & 0o111) !== 0, 'created executable');
-   assert.equal(ensureLocalHook(dir).action, 'unchanged', 'byte-current second run');
-   fs.chmodSync(hookPath, 0o644);
-   const corrected = ensureLocalHook(dir);
-   assert.equal(corrected.action, 'updated', 'mode-only correction is updated');
-   assert.ok((fs.statSync(hookPath).mode & 0o111) !== 0, 're-made executable');
-});
+test(
+   'ci --hooks: a byte-current .git/hooks/pre-commit that lost its exec bit is mode-corrected',
+   { skip: process.platform === 'win32' },
+   () => {
+      const dir = gitSeedExample('leji-hook-modefix-');
+      assert.equal(ensureLocalHook(dir).action, 'created');
+      const hookPath = path.join(dir, '.git', 'hooks', 'pre-commit');
+      assert.ok((fs.statSync(hookPath).mode & 0o111) !== 0, 'created executable');
+      assert.equal(ensureLocalHook(dir).action, 'unchanged', 'byte-current second run');
+      fs.chmodSync(hookPath, 0o644);
+      const corrected = ensureLocalHook(dir);
+      assert.equal(corrected.action, 'updated', 'mode-only correction is updated');
+      assert.ok((fs.statSync(hookPath).mode & 0o111) !== 0, 're-made executable');
+   },
+);
 
 test('ci --hooks: a relative out-of-root core.hooksPath reports a normalized target', () => {
    const dir = gitSeedExample('leji-hook-relesc-');
@@ -4970,13 +4978,71 @@ test("ci --hooks: a committed hooks directory's own pre-commit gets the block af
    assert.equal(ensureLocalHook(dir, ['leji']).action, 'unchanged');
 });
 
-test('ci --hooks: a hook that runs the gates without the block still gets the block', () => {
-   const own = "'leji' validate || exit 1\n'leji' index --check || exit 1\n";
-   const { dir, hook } = committedHook('leji-hook-gates-', `#!/bin/sh\n${own}`);
-   assert.equal(hookStatus(dir, ['leji']).state, 'foreign', 'the gates without the block are still the gap');
-   assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated');
-   assert.equal(fs.readFileSync(hook, 'utf8'), `#!/bin/sh\n${BLOCK}\n${own}`);
+/** The result for a hook that runs both checks from its own lines. */
+const OWN_CHECKS = { path: 'githooks/pre-commit', action: 'unchanged', managed: 'none', reason: 'runs-checks' };
+
+test('ci --hooks: each hook of fixtures/hook-detect is left alone or gets the block, as its table says', () => {
+   const corpus = path.join(repoRoot, 'fixtures', 'hook-detect');
+   const cases: Record<string, boolean> = JSON.parse(fs.readFileSync(path.join(corpus, 'cases.json'), 'utf8'));
+   const hooks = fs.readdirSync(corpus).filter((name) => name.endsWith('.sh'));
+   assert.deepEqual(Object.keys(cases).sort(), hooks.sort(), 'the table names every hook, and no other');
+   const { dir, hook } = committedHook('leji-hook-detect-', '');
+   for (const [name, runsChecks] of Object.entries(cases)) {
+      const own = fs.readFileSync(path.join(corpus, name));
+      fs.writeFileSync(hook, own);
+      const status = hookStatus(dir, ['leji']);
+      if (runsChecks) {
+         assert.deepEqual([status.state, status.managed], ['current', 'none'], name);
+         for (const turn of ['first', 'second']) {
+            assert.deepEqual(ensureLocalHook(dir, ['leji']), OWN_CHECKS, `${name}: ${turn} run`);
+            assert.deepEqual(fs.readFileSync(hook), own, `${name}: ${turn} run`);
+         }
+      } else {
+         assert.deepEqual([status.state, status.managed], ['foreign', 'block'], name);
+         assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated', name);
+         const first = own.indexOf('\n') + 1;
+         const merged = Buffer.concat([own.subarray(0, first), Buffer.from(`${BLOCK}\n`), own.subarray(first)]);
+         assert.deepEqual(fs.readFileSync(hook), merged, name);
+      }
+   }
 });
+
+test('ci --hooks: the check lines of every generated hook are read as running the checks', () => {
+   const { dir, hook } = committedHook('leji-hook-detect-golden-', '');
+   const goldens = fs.readdirSync(path.join(repoRoot, 'fixtures', 'ci-goldens')).filter((n) => /^hook-.*\.sh$/.test(n));
+   assert.ok(goldens.length > 0);
+   for (const name of goldens) {
+      // Without its marker line the hook is no longer leji's own file, so its lines are asked.
+      fs.writeFileSync(hook, hookGolden(name).replace('# leji pre-commit (managed)\n', ''));
+      assert.deepEqual(ensureLocalHook(dir, ['leji']), OWN_CHECKS, name);
+   }
+});
+
+test('ci --hooks: loose copies of the checks beside the block leave the block managed', () => {
+   const own = 'leji validate || exit 1\nleji index --check || exit 1\n';
+   const { dir, hook } = committedHook('leji-hook-loose-', `#!/bin/sh\n${hookGolden('husky-pnpm.sh')}\n${own}`);
+   const status = hookStatus(dir, ['leji']);
+   assert.deepEqual([status.state, status.managed], ['current', 'block']);
+   assert.equal(ensureLocalHook(dir, ['leji']).action, 'updated', 'a stale block is refreshed in place');
+   assert.equal(fs.readFileSync(hook, 'utf8'), `#!/bin/sh\n${BLOCK}\n${own}`);
+   const second = ensureLocalHook(dir, ['leji']);
+   assert.deepEqual([second.action, second.managed, second.reason], ['unchanged', 'block', undefined]);
+});
+
+test(
+   'ci --hooks: a hook linked into the .leji tree is manual, and never reads as running the checks',
+   { skip: POSIX_ONLY },
+   () => {
+      const { dir, hook } = committedHook('leji-hook-role-', '');
+      const target = path.join(dir, '.leji', 'work', 'pre-commit');
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, '#!/bin/sh\nleji validate\nleji index --check\n', { mode: 0o755 });
+      fs.rmSync(hook);
+      fs.symlinkSync('../.leji/work/pre-commit', hook);
+      assert.equal(hookStatus(dir, ['leji']).state, 'foreign');
+      assert.equal(ensureLocalHook(dir, ['leji']).action, 'manual');
+   },
+);
 
 test('ci --hooks: a stale block is replaced where it stands, the lines around it kept', () => {
    const stale = `#!/bin/sh\necho before\n${hookGolden('husky-pnpm.sh')}echo after\n`;

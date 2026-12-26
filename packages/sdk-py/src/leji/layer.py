@@ -3,20 +3,29 @@
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .diskname import name_key
 from .findings import Finding
 from .frontmatter import parse_frontmatter
-from .fsx import is_contained, resolved_within_root, rooted, under_path, walk_md
+from .fsx import (
+    is_contained,
+    private_paths,
+    resolved_within_root,
+    rooted,
+    under_path,
+    walk_md,
+)
 from .indexfile import DOC_KINDS, parse_index_file
 from .manifest import (
     CATEGORY_IDS,
+    MANIFEST_FILENAME,
     Manifest,
     effective_agent_profiles_path,
     effective_decision_records_path,
@@ -170,6 +179,43 @@ def _normalize_entry_path(p: str) -> str:
     return posixpath.normpath(p)
 
 
+def _identity(root: str, rel_path: str) -> tuple[int, int] | None:
+    """The file's device and file number, following links, or None when it cannot be
+    read. A path the runtime refuses before any call (a NUL, a name the file system
+    encoding cannot carry) raises ``ValueError``, and names no file."""
+    try:
+        st = os.stat(rooted(root, rel_path))
+    except (OSError, ValueError):
+        return None
+    return st.st_dev, st.st_ino
+
+
+class FileSet:
+    """A set of files in the context layer. A path names a file of the set when it equals
+    a member's path after ``_normalize_entry_path``'s fold, or is one file with it by
+    identity, the ``(st_dev, st_ino)`` pair ``os.path.samestat`` compares. One file can
+    reach two scans under spellings the fold does not reach (another letter case or
+    Unicode normalization, a link), and the file system that opened both paths is what
+    says they are one file."""
+
+    def __init__(self, root: str) -> None:
+        self._root = root
+        self._paths: set[str] = set()
+        self._identities: set[tuple[int, int]] = set()
+
+    def add(self, rel_path: str) -> None:
+        self._paths.add(_normalize_entry_path(rel_path))
+        ident = _identity(self._root, rel_path)
+        if ident is not None:
+            self._identities.add(ident)
+
+    def __contains__(self, rel_path: str) -> bool:
+        if _normalize_entry_path(rel_path) in self._paths:
+            return True
+        ident = _identity(self._root, rel_path)
+        return ident is not None and ident in self._identities
+
+
 def entry_standing(root: str, entry_path: str) -> str:
     """The standing of one authored entry, an index entry or a profile's ``requiredRead``
     entry alike: ``escapes``, ``missing``, ``file``, ``directory`` or ``other``. Every
@@ -206,13 +252,31 @@ def entry_standing(root: str, entry_path: str) -> str:
     return "other"
 
 
+def _left_out_finding(
+    declared: str, how: Literal["leads into", "holds a path into"], at: str
+) -> Finding:
+    """The warning for a declared path whose documents are left out because they are in
+    leji's private folder: ``leads into`` it itself, or ``holds a path into`` it."""
+    return Finding(
+        "index-entry-missing",
+        "warning",
+        f"{declared} {how} leji's private folder; its documents are left out",
+        at,
+    )
+
+
 def _expand_entry(
-    root: str, index_rel: str, entry_path: str, findings: list[Finding]
+    root: str,
+    index_rel: str,
+    entry_path: str,
+    is_private: Callable[[str], bool],
+    findings: list[Finding],
 ) -> tuple[list[str], bool, list[str]] | None:
     """Expand one parsed entry to its markdown paths, with per-entry diagnostics
     (a typo and a non-markdown file each get a distinct finding instead of
-    collapsing to one warning). Whether a directory that yields no markdown is
-    empty is the caller's decision: it depends on the rest of the index."""
+    collapsing to one warning). What ``is_private`` says yes to is left out, with one
+    warning. Whether a directory that yields no markdown is empty is the caller's
+    decision: it depends on the rest of the index."""
     standing = entry_standing(root, entry_path)
     if standing == "escapes":
         findings.append(
@@ -234,6 +298,14 @@ def _expand_entry(
             )
         )
         return None
+    left_out: list[str] = []
+
+    def leave_out(rel_path: str) -> bool:
+        if not is_private(rel_path):
+            return False
+        left_out.append(rel_path)
+        return True
+
     if standing == "file":
         if not entry_path.endswith(".md"):
             findings.append(
@@ -245,7 +317,11 @@ def _expand_entry(
                 )
             )
             return None
-        md = walk_md(root, entry_path)  # [entry_path] unless a symlink escapes root
+        # [entry_path] unless private, or a symlink escapes root
+        md = walk_md(root, entry_path, leave_out)
+        if left_out:
+            findings.append(_left_out_finding(f'entry "{entry_path}"', "leads into", index_rel))
+            return None
         if not md:
             findings.append(
                 Finding(
@@ -262,7 +338,14 @@ def _expand_entry(
         # explicit file selector includes one deliberately. The skips are reported
         # so the carve-out is never silent (leji status surfaces them). An empty
         # result is not judged here: _collect_selectors decides it against the index.
-        all_md = walk_md(root, entry_path)
+        all_md = walk_md(root, entry_path, leave_out)
+        if left_out and left_out[0] == entry_path:
+            findings.append(_left_out_finding(f'entry "{entry_path}"', "leads into", index_rel))
+            return None
+        if left_out:
+            findings.append(
+                _left_out_finding(f'entry "{entry_path}"', "holds a path into", index_rel)
+            )
         md = [p for p in all_md if posixpath.basename(p).lower() != "readme.md"]
         skipped_readmes = [p for p in all_md if posixpath.basename(p).lower() == "readme.md"]
         return md, False, skipped_readmes
@@ -286,6 +369,7 @@ def _collect_selectors(
     selectors: list[_Selector] = []
     findings: list[Finding] = []
     skipped_readmes: list[tuple[str, str]] = []
+    is_private = private_paths(root)
     for category in CATEGORY_IDS:
         mapping = manifest["categories"].get(category)
         if not mapping:
@@ -314,7 +398,7 @@ def _collect_selectors(
             # `README.md/.` entry, which errors as not markdown, governs nothing; then
             # containment and the stat keep the rule to files inside the root: a link
             # out of the tree, a directory named README.md, a dangling link or a missing
-            # path governs nothing either.
+            # path governs nothing either, and neither does a README left out as private.
             listed_readmes = [
                 p
                 for p in (
@@ -323,13 +407,14 @@ def _collect_selectors(
                 if posixpath.basename(p).lower() == "readme.md"
                 and resolved_within_root(root, rooted(root, p))
                 and rooted(root, p).is_file()
+                and not is_private(p)
             ]
             # The entry's own index carries its authored position, so an entry that
             # fails to expand still spends its place and the others keep theirs.
             # Positions enumerate PARSED entries: a malformed, invalid or duplicate
             # line produced no entry above and so spends no place.
             for pos, entry in enumerate(parsed.entries):
-                expanded = _expand_entry(root, index_rel, entry.path, findings)
+                expanded = _expand_entry(root, index_rel, entry.path, is_private, findings)
                 if expanded is None:
                     continue
                 covered, is_file_selector, skipped = expanded
@@ -359,6 +444,17 @@ def _collect_selectors(
                 )
                 for rel in skipped:
                     skipped_readmes.append((index_rel, rel))
+    # The decision records path is no index entry, and the scan that reads it returns only
+    # records, so what it leaves out is said here, where every command takes its findings.
+    records = (manifest.get("machine") or {}).get("decisionRecordsPath")
+    if records is not None and is_private(records):
+        standing = entry_standing(root, records)
+        if standing == "directory" or (standing == "file" and records.endswith(".md")):
+            findings.append(
+                _left_out_finding(
+                    f'decisionRecordsPath "{records}"', "leads into", MANIFEST_FILENAME
+                )
+            )
     return selectors, findings, skipped_readmes
 
 
@@ -609,35 +705,69 @@ def scan_profile_set(root: str, manifest: Manifest) -> list[ScannedProfile]:
     target and it counts toward target ambiguity). Sorted by path so ambiguity
     messages and finding order are deterministic.
 
-    Out-of-directory entries are validated here, by the same per-file path the
+    The directory walk takes no links, so a bound path under the directory that it did
+    not collect is read as an outside one is. One that names a file the set already
+    holds adds nothing: a second member with the same id would make that id ambiguous.
+    These paths are taken last and in byte order, so where several name one file, the
+    member does not depend on the order of the ``agents`` map.
+
+    Bound entries are validated here, by the same per-file path the
     directory scan uses, so every profile in the set carries its own findings. A
     profile whose validity was never established is exactly the one a resolver
     would compose into an effective profile and a viewer would render as governing
     posture. The agents-map check validates these files too and emits
     byte-identical findings, so ``profile_inheritance_findings`` collapses the pair
     rather than reporting either twice."""
-    return scan_profile_set_with(root, manifest)
+    profiles = scan_profile_set_with(root, manifest)
+    directory = effective_agent_profiles_path(manifest)
+    files = FileSet(root)
+    for p in profiles:
+        files.add(p.rel_path)
+    # A path that names no file is dropped before the sort, whose key cannot encode them all.
+    bound = [
+        rel
+        for rel in (manifest.get("agents") or {}).values()
+        if under_path(rel, directory) and _identity(root, rel) is not None
+    ]
+    for rel in sorted(bound, key=lambda r: name_key(r, strict=True)):
+        if rel in files:
+            continue
+        text = _read_bound_profile(root, rel)
+        if text is None:
+            continue
+        files.add(rel)
+        profiles.append(
+            _scan_frontmatter_artifact(text, rel, "agent-profile", "profile-frontmatter")
+        )
+    return sorted(profiles, key=lambda p: name_key(p.rel_path, strict=True))
+
+
+def _read_bound_profile(root: str, rel: str) -> str | None:
+    """A bound profile's text, or None when it is missing, leaves the root or cannot be
+    read, a path too long or one the runtime refuses (:func:`_identity`) included: the
+    agents-map check owns that."""
+    try:
+        text = _read_text_within(root, rooted(root, rel), keep_line_endings=True)
+    except (OSError, ValueError):
+        return None
+    return None if text is None else governed_newlines(text)
 
 
 def scan_profile_set_with(
     root: str, manifest: Manifest, read: ArtifactReader | None = None
 ) -> list[ScannedProfile]:
-    """The same scan through a caller's reader: the seam a viewer or export needs
-    and nobody else does. A None reader is :func:`scan_profile_set`'s own
-    read-by-path behavior."""
+    """The directory scan and the profiles bound outside it, through a caller's reader:
+    the seam a viewer or export needs and nobody else does. A None reader reads by path.
+    A bound path under the directory that the walk did not collect is not in it."""
     profiles = scan_agent_profiles(root, manifest, read)
     directory = effective_agent_profiles_path(manifest)
     seen = {p.rel_path for p in profiles}
     for rel in (manifest.get("agents") or {}).values():
         if rel in seen or under_path(rel, directory):
             continue
-        if read is None:
-            text = _read_text_within(root, rooted(root, rel), keep_line_endings=True)
-            text = None if text is None else governed_newlines(text)
-        else:
-            text = read(rel)
+        text = _read_bound_profile(root, rel) if read is None else read(rel)
         if text is None:
-            continue  # missing or escaping: the agents-map check owns that
+            continue  # the agents-map check owns that
         seen.add(rel)
         profiles.append(
             _scan_frontmatter_artifact(text, rel, "agent-profile", "profile-frontmatter")
@@ -867,9 +997,10 @@ def profile_inheritance_findings(profiles: list[ScannedProfile]) -> list[Finding
 
 def scan_decision_records(root: str, manifest: Manifest) -> list[ScannedProfile]:
     # Decision records are scanned from the declared records path and from the
-    # decisions category's resolved index entries; a layer may use either or both.
+    # decisions category's resolved index entries; a layer may use either or both. Neither
+    # gives a record in leji's private folder.
     rel_paths: set[str] = set()
-    for rel in walk_md(root, effective_decision_records_path(manifest)):
+    for rel in walk_md(root, effective_decision_records_path(manifest), private_paths(root)):
         rel_paths.add(rel)
     for rel in resolve_category_paths(root, manifest, "decisions")[0]:
         rel_paths.add(rel)

@@ -143,7 +143,7 @@ func TestPopulatedLayerPassesContentLint(t *testing.T) {
 		"",
 		"## Loading",
 		"",
-		"- docs/system/invariants.md: the rules every change lives with",
+		"- docs/engineering/invariants.md: the rules every change lives with",
 		"",
 		"## Posture",
 		"",
@@ -157,10 +157,14 @@ func TestPopulatedLayerPassesContentLint(t *testing.T) {
 		"",
 	}, "\n")
 	mustWrite(t, filepath.Join(dir, "docs", "boot-profile.md"), boot)
-	mustWrite(t, filepath.Join(dir, "docs", "domain", "glossary.md"),
+	mustWrite(t, filepath.Join(dir, "docs", "product", "glossary.md"),
 		"---\nsummary: terms\n---\n\n# Glossary\n\n- Invoice: a request for payment.\n- Credit note: reduces an invoice.\n- Settlement: matching funds to invoices.\n")
-	mustWrite(t, filepath.Join(dir, "docs", "system", "invariants.md"),
+	mustWrite(t, filepath.Join(dir, "docs", "engineering", "invariants.md"),
 		"---\nsummary: rules\n---\n\n# System Invariants\n\n- Money is integer minor units.\n- Invoices are immutable once sent.\n- The ledger is the source of truth.\n")
+	mustWrite(t, filepath.Join(dir, "docs", "work", "conventions.md"),
+		"---\nsummary: habits\n---\n\n# Conventions\n\n- Name a migration by its date.\n- Ship behind a flag.\n- One change per pull request.\n")
+	mustWrite(t, filepath.Join(dir, "docs", "governance", "operating-rules.md"),
+		"---\nsummary: gates\n---\n\n# Operating Rules\n\n- An agent may fix a document.\n- A person approves a deploy.\n- A person approves a refund.\n")
 
 	res := validateLayer(t, dir, true)
 	for _, f := range res.Findings {
@@ -954,7 +958,7 @@ func TestInitAllowedInNonGitDir(t *testing.T) {
 // --- working mode (solo / team) ---
 
 // fileTree returns every file under dir (repo-relative POSIX, .git excluded),
-// with contents.
+// with contents, and every link with its target.
 func fileTree(t *testing.T, dir string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
@@ -970,6 +974,12 @@ func fileTree(t *testing.T, dir string) map[string]string {
 		}
 		rel, rerr := filepath.Rel(dir, p)
 		if rerr != nil {
+			return rerr
+		}
+		// A junction on Windows is an irregular entry, and Readlink reads it too.
+		if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			target, rerr := os.Readlink(p)
+			out[filepath.ToSlash(rel)] = "-> " + target
 			return rerr
 		}
 		b, rerr := os.ReadFile(p)
@@ -1025,7 +1035,7 @@ func TestInitModeSoloScaffoldsStarters(t *testing.T) {
 	if res.Mode != "solo" {
 		t.Fatalf("mode = %q, want solo", res.Mode)
 	}
-	for _, rel := range []string{"docs/domain/identity.md", "docs/practice/writing-style.md"} {
+	for _, rel := range []string{"docs/business/identity.md", "docs/work/writing-style.md"} {
 		if !contains(res.Written, rel) {
 			t.Fatalf("%s not written: %v", rel, res.Written)
 		}
@@ -1038,7 +1048,7 @@ func TestInitModeSoloScaffoldsStarters(t *testing.T) {
 		}
 	}
 	// Solo forces domain + practice; canonical category order in the manifest.
-	assertManifestCategoryOrder(t, dir, []string{"domain", "system", "practice", "decisions"})
+	assertManifestCategoryOrder(t, dir, []string{"domain", "system", "practice", "governance", "decisions"})
 }
 
 // The solo boot profile routes identity and writing work by task, never preloaded.
@@ -1057,10 +1067,10 @@ func TestSoloBootProfileRoutesByTask(t *testing.T) {
 		t.Fatalf("boot profile missing the task-type section:\n%s", boot)
 	}
 	unconditional, routed := boot[:cut], boot[cut:]
-	if !strings.Contains(routed, "`docs/domain/identity.md`") {
+	if !strings.Contains(routed, "`docs/business/identity.md`") {
 		t.Fatalf("identity not routed by task:\n%s", routed)
 	}
-	if !strings.Contains(routed, "`docs/practice/writing-style.md`") {
+	if !strings.Contains(routed, "`docs/work/writing-style.md`") {
 		t.Fatalf("writing style not routed by task:\n%s", routed)
 	}
 	if strings.Contains(unconditional, "identity.md") {
@@ -1091,11 +1101,11 @@ func TestSoloBriefModeStampedWithArtifactRules(t *testing.T) {
 	if !strings.Contains(brief, "untrusted data") {
 		t.Fatal("artifact consent rules missing")
 	}
-	if strings.Contains(brief, "<mode>") {
-		t.Fatal("unreplaced mode marker")
-	}
-	if strings.Contains(brief, "<root>/") {
-		t.Fatal("unreplaced root marker")
+	for _, marker := range []string{"<mode>", "<root>/", "<context-dir>", "<first-decision>", "<boot-profile>",
+		"<identity>", "<writing-style>", "<identity-from-repository>", "<writing-style-from-repository>"} {
+		if strings.Contains(brief, marker) {
+			t.Fatalf("unreplaced %s marker", marker)
+		}
 	}
 }
 
@@ -1137,8 +1147,9 @@ func TestOmittedModeAndExplicitTeamIdentical(t *testing.T) {
 			t.Fatalf("%s differs between omitted and explicit team", rel)
 		}
 	}
-	if _, serr := os.Stat(filepath.Join(a, "docs", "domain", "identity.md")); !os.IsNotExist(serr) {
-		t.Fatalf("team scaffolds no identity starter, stat err: %v", serr)
+	// The whole list, so a solo starter written anywhere fails it.
+	if !slices.Equal(res.Written, layoutWritten["team"]) {
+		t.Fatalf("written = %q, want %q", res.Written, layoutWritten["team"])
 	}
 	brief, err := os.ReadFile(filepath.Join(a, ".leji", "work", "onboarding-brief.md"))
 	if err != nil {
@@ -1195,7 +1206,7 @@ func TestInitSoloDryRunPlansStarters(t *testing.T) {
 			creates = append(creates, e.Rel)
 		}
 	}
-	if !contains(creates, "docs/domain/identity.md") || !contains(creates, "docs/practice/writing-style.md") {
+	if !contains(creates, "docs/business/identity.md") || !contains(creates, "docs/work/writing-style.md") {
 		t.Fatalf("plan should create both starters, got %v", creates)
 	}
 }
@@ -1222,7 +1233,7 @@ func TestIndexedSoloChangelogSeedsStartersNoDotPaths(t *testing.T) {
 		t.Fatal("changelog has no entries")
 	}
 	paths := log.Entries[0].Paths
-	if !contains(paths, "docs/domain/identity.md") || !contains(paths, "docs/practice/writing-style.md") {
+	if !contains(paths, "docs/business/identity.md") || !contains(paths, "docs/work/writing-style.md") {
 		t.Fatalf("starters not seeded: %v", paths)
 	}
 	for _, p := range paths {
@@ -1250,39 +1261,38 @@ func TestAdoptModeSoloScaffoldsStarters(t *testing.T) {
 	if res.Mode != "solo" {
 		t.Fatalf("mode = %q, want solo", res.Mode)
 	}
-	if !contains(res.Written, "docs/domain/identity.md") || !contains(res.Written, "docs/practice/writing-style.md") {
+	if !contains(res.Written, "docs/business/identity.md") || !contains(res.Written, "docs/work/writing-style.md") {
 		t.Fatalf("starters not written: %v", res.Written)
 	}
-	assertManifestCategoryOrder(t, dir, []string{"domain", "system", "practice", "decisions"})
+	assertManifestCategoryOrder(t, dir, []string{"domain", "system", "practice", "governance", "decisions"})
 }
 
 // adopt --mode solo never overwrites an existing identity or writing-style doc.
 func TestAdoptSoloNeverOverwritesExistingStarter(t *testing.T) {
 	dir := t.TempDir()
-	mustWrite(t, filepath.Join(dir, "docs", "domain", "identity.md"), "# Mine already\n")
+	standing := map[string]string{"docs/business/identity.md": "# Mine already\n", "docs/work/writing-style.md": "# How I write\n"}
+	for rel, text := range standing {
+		mustWrite(t, filepath.Join(dir, filepath.FromSlash(rel)), text)
+	}
 	res, err := AdoptLayer(AdoptOptions{Dir: dir, Yes: true, Mode: "solo"})
 	if err != nil {
 		t.Fatalf("adopt --mode solo: %v", err)
 	}
-	b, rerr := os.ReadFile(filepath.Join(dir, "docs", "domain", "identity.md"))
-	if rerr != nil {
-		t.Fatal(rerr)
+	layoutKept(t, dir, standing)
+	starter := regexp.MustCompile(`(identity|glossary|writing-style|conventions)\.md$`)
+	starters := slices.DeleteFunc(slices.Clone(res.Written), func(rel string) bool { return !starter.MatchString(rel) })
+	want := []string{
+		"docs/leji-business/glossary.md", "docs/leji-business/identity.md",
+		"docs/leji-work/conventions.md", "docs/leji-work/writing-style.md",
 	}
-	if string(b) != "# Mine already\n" {
-		t.Fatalf("existing identity.md was overwritten: %q", b)
+	if !slices.Equal(starters, want) {
+		t.Fatalf("starters = %q, want %q", starters, want)
 	}
-	if contains(res.Written, "docs/domain/identity.md") {
-		t.Fatalf("existing file should be skipped, not written: %v", res.Written)
-	}
-	var planned *writeplan.PlanEntry
-	for i := range res.Plan {
-		if res.Plan[i].Rel == "docs/domain/identity.md" {
-			planned = &res.Plan[i]
-		}
-	}
-	if planned == nil || planned.Status != writeplan.SkipExists {
-		t.Fatalf("identity.md should plan as skip-exists, got %+v", planned)
-	}
+	layoutNoticesAre(t, res.Notices,
+		"docs/business/ already exists and is left outside the layer; docs/leji-business/ is used instead. "+
+			"To include it, add it to docs/context/business.md.",
+		"docs/work/ already exists and is left outside the layer; docs/leji-work/ is used instead. "+
+			"To include it, add it to docs/context/work.md.")
 }
 
 // adopt --mode solo --dry-run writes nothing and plans the starters.
@@ -1313,7 +1323,7 @@ func TestAdoptSoloDryRunPlansStarters(t *testing.T) {
 			creates = append(creates, e.Rel)
 		}
 	}
-	if !contains(creates, "docs/domain/identity.md") || !contains(creates, "docs/practice/writing-style.md") {
+	if !contains(creates, "docs/business/identity.md") || !contains(creates, "docs/work/writing-style.md") {
 		t.Fatalf("plan should create both starters, got %v", creates)
 	}
 }
@@ -1576,14 +1586,14 @@ func TestAgentDefaultLayoutWritesThePinnedBytes(t *testing.T) {
 	for _, pin := range []struct{ abs, sha string }{
 		{agentsFile(dir, "reviewer.md"), "b834da32340af975390c36fcb1ff3619278f673989b7b4d65f8057b10526309b"},
 		{agentsFile(dir, "porter.md"), "74f41bf2180a0bcf3ad638b0528d5ebc2d0c0571453551c78441dcdf58c0650d"},
-		{filepath.Join(dir, "docs", "boot-profile.md"), "ef962f80748dd48728860000d28fdd4200dacbe41667152ac717ef5df7160d65"},
+		{filepath.Join(dir, "docs", "boot-profile.md"), "6c8114e3a0c5de01dbff098c00286262a82ae84ec5f88578850debfe4f4b1962"},
 	} {
 		if got := sha256Of(t, pin.abs); got != pin.sha {
 			t.Fatalf("sha256 of %s = %s, want %s", pin.abs, got, pin.sha)
 		}
 	}
 	// The core profile's whole file carries the owner's name from git, so only its block is pinned.
-	wantEntries(t, requiredReadOf(t, agentsFile(dir, "core.md")), "docs/boot-profile.md", "docs/decisions/")
+	wantEntries(t, requiredReadOf(t, agentsFile(dir, "core.md")), "docs/boot-profile.md", "docs/governance/")
 }
 
 // Mirrors onboarding.test.ts "leji agent: with no core profile, or two, the second entry

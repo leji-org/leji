@@ -1285,34 +1285,40 @@ func treeSnapshot(t *testing.T, dir, prefix string) []string {
 	return out
 }
 
-// verifyResidue lists staging directories left behind in the OS temp dir.
-// Compared as a delta, since the suite's other tests run against the same temp
-// dir.
-func verifyResidue(t *testing.T) map[string]bool {
+// verifyResidue lists staging directories left behind in dir.
+func verifyResidue(t *testing.T, dir string) []string {
 	t.Helper()
-	entries, err := os.ReadDir(os.TempDir())
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("read temp dir: %v", err)
+		t.Fatalf("read %s: %v", dir, err)
 	}
-	out := map[string]bool{}
+	var out []string
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), "leji-verify-") {
-			out[e.Name()] = true
+			out = append(out, e.Name())
 		}
 	}
 	return out
 }
 
-func newVerifyResidue(t *testing.T, before map[string]bool) []string {
+// ownTemp points the runtime at a temp directory of the test's own until the test
+// ends (TMPDIR on POSIX; TMP and TEMP on Windows) and returns it. Other processes
+// stage in the machine's temp dir at the same time, so a residue check there would
+// count their staging as this test's.
+func ownTemp(t *testing.T) string {
 	t.Helper()
-	var out []string
-	for name := range verifyResidue(t) {
-		if !before[name] {
-			out = append(out, name)
-		}
+	dir := t.TempDir()
+	vars := []string{"TMPDIR"}
+	if runtime.GOOS == "windows" {
+		vars = []string{"TMP", "TEMP"}
 	}
-	sort.Strings(out)
-	return out
+	for _, v := range vars {
+		t.Setenv(v, dir)
+	}
+	if got := os.TempDir(); got != dir {
+		t.Fatalf("the runtime's temp dir is %s, not the test's own %s", got, dir)
+	}
+	return dir
 }
 
 func TestMountsCheckIntegrityVerifiesAWriteDeniedHostTreeTwiceWithoutTouchingIt(t *testing.T) {
@@ -1324,6 +1330,7 @@ func TestMountsCheckIntegrityVerifiesAWriteDeniedHostTreeTwiceWithoutTouchingIt(
 	if _, err := mounts.HydrateMounts(host, m, mounts.HydrateOptions{}); err != nil {
 		t.Fatalf("hydrate: %v", err)
 	}
+	own := ownTemp(t)
 	restore := denyWrites(t, host)
 	defer restore()
 	if !writeDenied(filepath.Join(host, ".leji", "mounts")) {
@@ -1333,7 +1340,6 @@ func TestMountsCheckIntegrityVerifiesAWriteDeniedHostTreeTwiceWithoutTouchingIt(
 		t.Fatalf("the host root must really be write-denied")
 	}
 	before := treeSnapshot(t, host, "")
-	residueBefore := verifyResidue(t)
 	// Twice: once proves it runs, twice proves the second run is not consuming
 	// residue the first left behind.
 	for i := range 2 {
@@ -1363,8 +1369,8 @@ func TestMountsCheckIntegrityVerifiesAWriteDeniedHostTreeTwiceWithoutTouchingIt(
 	if !slices.Equal(treeSnapshot(t, host, ""), before) {
 		t.Fatalf("verification wrote into the host tree")
 	}
-	if extra := newVerifyResidue(t, residueBefore); len(extra) != 0 {
-		t.Fatalf("staging outlived the verification that allocated it: %v", extra)
+	if left := verifyResidue(t, own); len(left) != 0 {
+		t.Fatalf("staging outlived the verification that allocated it: %v", left)
 	}
 }
 
@@ -1398,7 +1404,7 @@ func TestMountsTwoVerificationsAtOnceInOneProcessDoNotCollide(t *testing.T) {
 		t.Fatalf("hydrate: %v", err)
 	}
 	mount := firstMount(t, m)
-	residueBefore := verifyResidue(t)
+	own := ownTemp(t)
 	const rounds = 8
 	meet := rendezvous()
 	results := make([][]string, 2)
@@ -1443,8 +1449,8 @@ func TestMountsTwoVerificationsAtOnceInOneProcessDoNotCollide(t *testing.T) {
 			t.Fatalf("goroutine %d = %v", i, got)
 		}
 	}
-	if extra := newVerifyResidue(t, residueBefore); len(extra) != 0 {
-		t.Fatalf("staging outlived the verifications that allocated it: %v", extra)
+	if left := verifyResidue(t, own); len(left) != 0 {
+		t.Fatalf("staging outlived the verifications that allocated it: %v", left)
 	}
 }
 

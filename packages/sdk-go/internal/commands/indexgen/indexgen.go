@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -190,7 +191,21 @@ func strArray(v any) []string {
 // entry that cannot be verified all mean "no stored index": nothing is carried, and
 // the write chokepoint judges the destination again on its own.
 func LoadStoredIndex(root string, m *manifest.Manifest) (map[string]any, error) {
-	rel := manifest.EffectiveIndexPath(m)
+	b, err := storedIndexBytes(root, manifest.EffectiveIndexPath(m))
+	if b == nil || err != nil {
+		return nil, err
+	}
+	var data any
+	if err := json.Unmarshal(b, &data); err != nil {
+		return nil, nil
+	}
+	obj, _ := data.(map[string]any)
+	return obj, nil
+}
+
+// storedIndexBytes is the stored index at rel as LoadStoredIndex reads it, or nil when there
+// is none this run can act on.
+func storedIndexBytes(root, rel string) ([]byte, error) {
 	abs := filepath.Join(fsx.GuardRoot(root), rel)
 	// An operational read failure on an allowed path is the filesystem failing rather
 	// than the boundary refusing, so it travels out as an error, exactly as the
@@ -203,15 +218,7 @@ func LoadStoredIndex(root string, m *manifest.Manifest) (map[string]any, error) 
 	if read.Status != fsx.ReadRegular {
 		return nil, nil
 	}
-	var data any
-	if err := json.Unmarshal(read.Bytes, &data); err != nil {
-		return nil, nil
-	}
-	obj, ok := data.(map[string]any)
-	if !ok {
-		return nil, nil
-	}
-	return obj, nil
+	return read.Bytes, nil
 }
 
 func storedEntries(stored map[string]any) []map[string]any {
@@ -231,6 +238,77 @@ func storedEntries(stored map[string]any) []map[string]any {
 	return out
 }
 
+// maxDepthError ends what encoding/json says of a text nested deeper than it reads: Go before
+// 1.27 names the character it stopped at first.
+const maxDepthError = "exceeded max depth"
+
+// IndexBytesListPrivate is whether a stored index, given as its bytes, has an entry whose path
+// leads into leji's private folder and is not one the layer indexes today, which no layer does
+// when load gives no manifest: fsx.StoredElsewhere when it has none. It is fsx.StoredUnknown
+// when it has one whose path could not be looked up, so what stands there has to be opened
+// first, whatever its other entries are. entries that is not a list holds no entry, and an
+// element that is not an object is passed over: the index is asked for its paths here, and is
+// not judged otherwise. So it is read as the Node SDK reads it: a number of any size is
+// one. An index nested deeper than this runtime reads cannot be asked, and counts as one that
+// has such an entry; so does one that lists such a path while a document the layer indexes
+// cannot be read.
+func IndexBytesListPrivate(root string, b []byte, load func() *manifest.Manifest) fsx.StoredPlace {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var data any
+	if err := dec.Decode(&data); err != nil {
+		if strings.HasSuffix(err.Error(), maxDepthError) {
+			return fsx.StoredPrivate
+		}
+		return fsx.StoredElsewhere
+	}
+	// A text after the value makes the whole no JSON.
+	if _, err := dec.Token(); err != io.EOF {
+		return fsx.StoredElsewhere
+	}
+	stored, _ := data.(map[string]any)
+	placed := fsx.StoredPlaces(root)
+	listed := map[string]fsx.StoredPlace{}
+	for _, entry := range storedEntries(stored) {
+		if p, ok := entry["path"].(string); ok {
+			if place := placed(p); place != fsx.StoredElsewhere {
+				listed[p] = place
+			}
+		}
+	}
+	if len(listed) == 0 {
+		return fsx.StoredElsewhere
+	}
+	indexed := map[string]bool{}
+	if m := load(); m != nil {
+		for _, d := range layer.ScanCategories(root, m).Docs {
+			if d.Unread {
+				return fsx.StoredPrivate
+			}
+			// As the index writes it: each byte that is no UTF-8 is one U+FFFD.
+			indexed[string([]rune(d.RelPath))] = true
+		}
+	}
+	left := fsx.StoredElsewhere
+	for p, place := range listed {
+		if !indexed[p] && left != fsx.StoredUnknown {
+			left = place
+		}
+	}
+	return left
+}
+
+// StoredIndexListsPrivate is the question of IndexBytesListPrivate, of the index
+// `leji export` would carry: the file at rel, which is the declared one or which the caller
+// found to be that one.
+func StoredIndexListsPrivate(root, rel string, m *manifest.Manifest) (fsx.StoredPlace, error) {
+	b, err := storedIndexBytes(root, rel)
+	if b == nil || err != nil {
+		return fsx.StoredElsewhere, err
+	}
+	return IndexBytesListPrivate(root, b, func() *manifest.Manifest { return m }), nil
+}
+
 func GenerateIndex(root string, m *manifest.Manifest) (Result, error) {
 	var fs []findings.Finding
 	scan := layer.ScanCategories(root, m)
@@ -248,16 +326,24 @@ func GenerateIndex(root string, m *manifest.Manifest) (Result, error) {
 	// A document at a new path may take the id of a stored entry whose path is gone,
 	// when it holds that entry's content: a pure move. An entry whose path is still in
 	// the context layer keeps its id there, so it is never a candidate, and a copy gets
-	// an id of its own. The map holds positions in se, since an entry map cannot be a map
-	// key.
+	// an id of its own. An entry whose path is private is passed over, since an earlier release
+	// may have read it there: no document in the scan is at its path, it is no candidate for
+	// one that holds its content, and no finding names it. The map holds positions in se,
+	// since an entry map cannot be a map key.
 	se := storedEntries(stored)
+	var vanished []map[string]any
 	vanishedByHash := map[string][]int{}
+	isPrivate := fsx.PrivateStoredPaths(root)
 	for k, entry := range se {
 		p, isPath := entry["path"].(string)
 		if isPath {
 			storedByPath[p] = entry
 		}
-		if h, ok := entry["contentHash"].(string); ok && h != "" && !currentPaths[p] {
+		if currentPaths[p] || (isPath && isPrivate(p)) {
+			continue
+		}
+		vanished = append(vanished, entry)
+		if h, ok := entry["contentHash"].(string); ok && h != "" {
 			vanishedByHash[h] = append(vanishedByHash[h], k)
 		}
 	}
@@ -433,10 +519,10 @@ func GenerateIndex(root string, m *manifest.Manifest) (Result, error) {
 	for _, e := range entries {
 		newIDs[e.ID] = true
 	}
-	for _, entry := range storedEntries(stored) {
+	for _, entry := range vanished {
 		p, _ := entry["path"].(string)
 		id, _ := entry["id"].(string)
-		if !currentPaths[p] && !newIDs[id] {
+		if !newIDs[id] {
 			fs = append(fs, findings.New("id-vanished", findings.Warning,
 				fmt.Sprintf("stored id %q (was %s) did not reappear; references to it now dangle. Declare a frontmatter id to keep ids stable across moves.", id, p), p))
 		}

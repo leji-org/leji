@@ -83,18 +83,18 @@ func TestWalkMdFileAndDir(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "docs", "c.txt"), []byte("c"), 0o644)
 	os.WriteFile(filepath.Join(dir, "leji.json"), []byte("{}"), 0o644)
 
-	got := WalkMd(dir, "docs/")
+	got := WalkMd(dir, "docs/", nil)
 	want := []string{"docs/a.md", "docs/sub/b.md"}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("walkMd dir got %v want %v", got, want)
 	}
-	if single := WalkMd(dir, "docs/a.md"); len(single) != 1 || single[0] != "docs/a.md" {
+	if single := WalkMd(dir, "docs/a.md", nil); len(single) != 1 || single[0] != "docs/a.md" {
 		t.Fatalf("walkMd file got %v", single)
 	}
-	if nonMd := WalkMd(dir, "leji.json"); len(nonMd) != 0 {
+	if nonMd := WalkMd(dir, "leji.json", nil); len(nonMd) != 0 {
 		t.Fatalf("walkMd on non-md file should be empty, got %v", nonMd)
 	}
-	if missing := WalkMd(dir, "docs/nonexistent/"); len(missing) != 0 {
+	if missing := WalkMd(dir, "docs/nonexistent/", nil); len(missing) != 0 {
 		t.Fatalf("walkMd missing dir should be empty, got %v", missing)
 	}
 }
@@ -166,6 +166,80 @@ func TestLocationFormAStepTheWalkCannotTakeIsUnsettled(t *testing.T) {
 	}
 }
 
+func TestLocationFormWhatStandsAtAPathsOwnNameALinkThereFollowed(t *testing.T) {
+	root, away := realTempDir(t), realTempDir(t)
+	docs := filepath.Join(root, "docs")
+	if err := os.Mkdir(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docs, "a.md"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for rel, target := range map[string]string{
+		"out":             away,
+		"to-file.md":      filepath.Join("docs", "a.md"),
+		"to-folder.md":    "docs",
+		"to-nothing.md":   filepath.Join("docs", "gone.md"),
+		"to-outside.md":   filepath.Join(away, "gone.md"),
+		"to-itself.md":    "to-itself.md",
+		"below-a-file.md": filepath.Join("docs", "a.md", "b.md"),
+	} {
+		if err := os.Symlink(target, filepath.Join(root, rel)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		rel      string
+		kind     EntryKind
+		location string
+	}{
+		{"docs/gone.md", EntryNone, ""},
+		{"gone/a.md", EntryNone, ""},
+		{"out/a.md", EntryNone, ""},
+		{"docs/a.md", EntryFile, filepath.Join(docs, "a.md")},
+		{"docs", EntryDir, docs},
+		{"to-file.md", EntryFile, filepath.Join(docs, "a.md")},
+		{"to-folder.md", EntryDir, docs},
+		{"to-nothing.md", EntryAbsent, filepath.Join(docs, "gone.md")},
+		{"to-outside.md", EntryEscapes, ""},
+		{"to-itself.md", EntryUnreachable, ""},
+		{"below-a-file.md", EntryUnreachable, ""},
+	} {
+		kind, location := EntryUnderRoot(root, filepath.Join(root, filepath.FromSlash(c.rel)))
+		if kind != c.kind || location != c.location {
+			t.Errorf("%s: %d at %q, want %d at %q", c.rel, kind, location, c.kind, c.location)
+		}
+	}
+	nowhere := filepath.Join(root, "nowhere")
+	if kind, _ := EntryUnderRoot(nowhere, filepath.Join(nowhere, "a.md")); kind != EntryNone {
+		t.Errorf("a root that does not stand: %d", kind)
+	}
+}
+
+func TestLocationFormALinkThatAFailedLookupStopsIsToldApartFromOneThatCanReachNothing(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX, and not as the superuser")
+	}
+	root := realTempDir(t)
+	shut := filepath.Join(root, "shut")
+	if err := os.Mkdir(shut, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("shut", "hop.md"), filepath.Join(root, "via.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shut, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(shut, 0o700) }()
+	if kind, _ := EntryUnderRoot(root, filepath.Join(root, "via.md")); kind != EntryUnsettled {
+		t.Errorf("the link: %d, want unsettled", kind)
+	}
+	if kind, _ := EntryUnderRoot(root, filepath.Join(shut, "hop.md")); kind != EntryNone {
+		t.Errorf("a name in the folder: %d, want none", kind)
+	}
+}
+
 func TestLocationFormALoopOrAChainPastTheHopBudgetIsUnplaceable(t *testing.T) {
 	root := realTempDir(t)
 	link := func(target, name string) {
@@ -199,5 +273,107 @@ func TestLocationFormALoopOrAChainPastTheHopBudgetIsUnplaceable(t *testing.T) {
 	want := Placement{Outcome: PlacedInside, Location: filepath.Join(root, "end.md")}
 	if got := PlacedUnderRoot(root, filepath.Join(root, hop(1))); got != want {
 		t.Fatalf("a chain of 255 links: %+v, want %+v", got, want)
+	}
+}
+
+// failingReads makes one read of the disk that this package makes fail: number failing, from 1,
+// of those made since made was 0.
+func failingReads(t *testing.T) (made, failing *int) {
+	t.Helper()
+	made, failing = new(int), new(int)
+	fails := func() error {
+		if *made++; *made == *failing {
+			return fmt.Errorf("planted")
+		}
+		return nil
+	}
+	realLstat, realStat, realReadlink, realReadDir, realOpen, realEval := lstat, stat, readlink, readDir, open, evalSymlinks
+	t.Cleanup(func() {
+		lstat, stat, readlink, readDir, open, evalSymlinks = realLstat, realStat, realReadlink, realReadDir, realOpen, realEval
+	})
+	lstat = planted(fails, realLstat)
+	stat = planted(fails, realStat)
+	readlink = planted(fails, realReadlink)
+	readDir = planted(fails, realReadDir)
+	open = planted(fails, realOpen)
+	evalSymlinks = planted(fails, realEval)
+	return made, failing
+}
+
+func planted[T any](fails func() error, read func(string) (T, error)) func(string) (T, error) {
+	return func(p string) (T, error) {
+		if err := fails(); err != nil {
+			var none T
+			return none, err
+		}
+		return read(p)
+	}
+}
+
+// A path with no place to judge is told apart from an ordinary one, and is private for no
+// reader that asks PrivatePaths.
+func TestPrivatePlaceAPathWithNoPlaceIsToldApartFromAnOrdinaryOne(t *testing.T) {
+	dir := t.TempDir()
+	at := filepath.Join(dir, "leji.json")
+	for _, c := range []struct {
+		target          string
+		private, placed bool
+	}{
+		{"config/leji.json", false, true},
+		{".leji/work/leji.json", true, true},
+		{"leji.json", false, false},
+		{filepath.Join(t.TempDir(), "leji.json"), false, false},
+	} {
+		_ = os.Remove(at)
+		if err := os.Symlink(filepath.FromSlash(c.target), at); err != nil {
+			t.Fatal(err)
+		}
+		if private, placed := PrivatePlace(dir, "leji.json"); private != c.private || placed != c.placed {
+			t.Errorf("%s: private %v, placed %v", c.target, private, placed)
+		}
+		if got := PrivatePaths(dir)("leji.json"); got != c.private {
+			t.Errorf("%s: PrivatePaths %v", c.target, got)
+		}
+	}
+}
+
+func TestPrivatePlaceNoOneReadThatFailsMakesAPrivatePlaceAnOrdinaryOne(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".leji", "work"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".leji", "work", "leji.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for at, target := range map[string]string{
+		"direct.json":   ".leji/work/leji.json",
+		"absolute.json": filepath.Join(dir, ".leji", "work", "leji.json"),
+		"shared":        ".leji/work",
+		"folder.json":   "shared/leji.json",
+		"chain.json":    "direct.json",
+	} {
+		if err := os.Symlink(filepath.FromSlash(target), filepath.Join(dir, at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	made, failing := failingReads(t)
+	for _, rel := range []string{"direct.json", "absolute.json", "folder.json", "chain.json"} {
+		*made, *failing = 0, 0
+		if private, placed := PrivatePlace(dir, rel); !private || !placed {
+			t.Fatalf("%s: private %v, placed %v", rel, private, placed)
+		}
+		reads := *made
+		if reads < 10 {
+			t.Fatalf("%s: %d reads", rel, reads)
+		}
+		for nth := 1; nth <= reads; nth++ {
+			*made, *failing = 0, nth
+			if private, placed := PrivatePlace(dir, rel); !private && placed {
+				t.Errorf("%s, read %d of %d fails: an ordinary place", rel, nth, reads)
+			}
+		}
 	}
 }

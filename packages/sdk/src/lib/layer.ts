@@ -1,17 +1,29 @@
 import * as path from 'node:path';
+import fs from './diskfs.js';
 import { type Finding, finding } from './findings.js';
-import { exists, isDir, isFile, readText, readTextWithin, resolvedWithinRoot, underPath, walkMd } from './fsx.js';
+import {
+   exists,
+   isDir,
+   isFile,
+   privatePaths,
+   readText,
+   readTextWithin,
+   resolvedWithinRoot,
+   underPath,
+   walkMd,
+} from './fsx.js';
 import { parseFrontmatter } from './frontmatter.js';
 import { type DocKind, parseIndexFile } from './indexfile.js';
 import {
    type CategoryId,
    type Manifest,
    CATEGORY_IDS,
+   MANIFEST_FILENAME,
    effectiveAgentProfilesPath,
    effectiveDecisionRecordsPath,
 } from './manifest.js';
 import { schemaErrors } from './schemas.js';
-import { byteCompare } from './text.js';
+import { byteCompare, trimTrailing } from './text.js';
 
 export type { DocKind } from './indexfile.js';
 
@@ -83,7 +95,42 @@ function rank(s: Selector): number {
  * two spellings of one path compare equal; case is left as authored. The parser
  * has already refused a leading `/`, a `..` segment and a backslash. */
 function normalizeEntryPath(p: string): string {
-   return path.posix.normalize(p).replace(/\/+$/, '');
+   return trimTrailing(path.posix.normalize(p), '/');
+}
+
+/** The file's device and file number, following links, or null when it cannot be read.
+ * Read as bigints, because a file number above 2^53 loses its low bits as a number. */
+function identity(root: string, relPath: string): string | null {
+   try {
+      const s = fs.statSync(path.join(root, relPath), { bigint: true, throwIfNoEntry: false });
+      return s === undefined ? null : `${s.dev}:${s.ino}`;
+   } catch {
+      return null;
+   }
+}
+
+/**
+ * A set of files in the context layer. A path names a file of the set when it equals a
+ * member's path after the fold, or is one file with it by identity. One file can reach
+ * two scans under spellings the fold does not reach (another letter case or Unicode
+ * normalization, a link), and the file system that opened both paths is what says they
+ * are one file.
+ */
+export function fileSet(root: string): { add(relPath: string): void; has(relPath: string): boolean } {
+   const paths = new Set<string>();
+   const identities = new Set<string>();
+   return {
+      add(relPath) {
+         paths.add(normalizeEntryPath(relPath));
+         const id = identity(root, relPath);
+         if (id !== null) identities.add(id);
+      },
+      has(relPath) {
+         if (paths.has(normalizeEntryPath(relPath))) return true;
+         const id = identity(root, relPath);
+         return id !== null && identities.has(id);
+      },
+   };
 }
 
 /** What stands at a path a layer authors relative to its root. */
@@ -105,14 +152,27 @@ export function entryStanding(root: string, entryPath: string): EntryStanding {
    return 'other';
 }
 
+/** The warning for a declared path whose documents are left out because they are in
+ * leji's private folder: `leads into` it itself, or `holds a path into` it. */
+function leftOutFinding(declared: string, how: 'leads into' | 'holds a path into', at: string): Finding {
+   return finding(
+      'index-entry-missing',
+      'warning',
+      `${declared} ${how} leji's private folder; its documents are left out`,
+      at,
+   );
+}
+
 /** Expand one parsed entry to its markdown paths, with per-entry diagnostics
  * (a typo and a non-markdown file each get a distinct finding instead of
- * collapsing to one warning). Whether a directory that yields no markdown is
- * empty is the caller's decision: it depends on the rest of the index. */
+ * collapsing to one warning). What `isPrivate` says yes to is left out, with one
+ * warning. Whether a directory that yields no markdown is empty is the caller's
+ * decision: it depends on the rest of the index. */
 function expandEntry(
    root: string,
    indexRel: string,
    entryPath: string,
+   isPrivate: (relPath: string) => boolean,
    findings: Finding[],
 ): { covered: string[]; isFileSelector: boolean; skippedReadmes: string[] } | null {
    const standing = entryStanding(root, entryPath);
@@ -124,6 +184,12 @@ function expandEntry(
       findings.push(finding('index-entry-missing', 'error', `entry "${entryPath}" does not exist`, indexRel));
       return null;
    }
+   const leftOut: string[] = [];
+   const leaveOut = (relPath: string): boolean => {
+      if (!isPrivate(relPath)) return false;
+      leftOut.push(relPath);
+      return true;
+   };
    if (standing === 'file') {
       if (!entryPath.endsWith('.md')) {
          findings.push(
@@ -131,7 +197,11 @@ function expandEntry(
          );
          return null;
       }
-      const md = walkMd(root, entryPath); // [entryPath] unless a symlink escapes root
+      const md = walkMd(root, entryPath, leaveOut); // [entryPath] unless private, or a symlink escapes root
+      if (leftOut.length > 0) {
+         findings.push(leftOutFinding(`entry "${entryPath}"`, 'leads into', indexRel));
+         return null;
+      }
       if (md.length === 0) {
          findings.push(
             finding('index-entry-missing', 'error', `entry "${entryPath}" escapes the layer root`, indexRel),
@@ -145,7 +215,14 @@ function expandEntry(
       // explicit file selector includes one deliberately. The skips are reported
       // so the carve-out is never silent (leji status surfaces them). An empty
       // result is not judged here: collectSelectors decides it against the index.
-      const all = walkMd(root, entryPath);
+      const all = walkMd(root, entryPath, leaveOut);
+      if (leftOut[0] === entryPath) {
+         findings.push(leftOutFinding(`entry "${entryPath}"`, 'leads into', indexRel));
+         return null;
+      }
+      if (leftOut.length > 0) {
+         findings.push(leftOutFinding(`entry "${entryPath}"`, 'holds a path into', indexRel));
+      }
       const md = all.filter((p) => path.posix.basename(p).toLowerCase() !== 'readme.md');
       const skippedReadmes = all.filter((p) => path.posix.basename(p).toLowerCase() === 'readme.md');
       return { covered: md, isFileSelector: false, skippedReadmes };
@@ -170,6 +247,7 @@ function collectSelectors(
    const selectors: Selector[] = [];
    const findings: Finding[] = [];
    const skippedReadmes: { indexRel: string; path: string }[] = [];
+   const isPrivate = privatePaths(root);
    for (const category of CATEGORY_IDS) {
       const mapping = manifest.categories[category];
       if (!mapping) continue;
@@ -199,19 +277,19 @@ function collectSelectors(
          // `README.md/.` entry, which errors as not markdown, governs nothing; then
          // containment and the stat keep the rule to files inside the root: a link
          // out of the tree, a directory named README.md, a dangling link or a missing
-         // path governs nothing either.
+         // path governs nothing either, and neither does a README left out as private.
          const listedReadmes = parsed.entries
             .filter((e) => e.path.endsWith('.md'))
             .map((e) => normalizeEntryPath(e.path))
             .filter((p) => {
                if (path.posix.basename(p).toLowerCase() !== 'readme.md') return false;
                const abs = path.join(root, p);
-               return resolvedWithinRoot(path.resolve(root), abs) && isFile(abs);
+               return resolvedWithinRoot(path.resolve(root), abs) && isFile(abs) && !isPrivate(p);
             });
          // The entry's own index carries its authored position, so an entry that
          // fails to expand still spends its place and the others keep theirs.
          for (const [pos, entry] of parsed.entries.entries()) {
-            const expanded = expandEntry(root, indexRel, entry.path, findings);
+            const expanded = expandEntry(root, indexRel, entry.path, isPrivate, findings);
             if (!expanded) continue;
             if (!expanded.isFileSelector && expanded.covered.length === 0) {
                const dir = normalizeEntryPath(entry.path);
@@ -239,6 +317,15 @@ function collectSelectors(
             });
             for (const rel of expanded.skippedReadmes) skippedReadmes.push({ indexRel, path: rel });
          }
+      }
+   }
+   // The decision records path is no index entry, and the scan that reads it returns only
+   // records, so what it leaves out is said here, where every command takes its findings.
+   const records = manifest.machine?.decisionRecordsPath;
+   if (records !== undefined && isPrivate(records)) {
+      const standing = entryStanding(root, records);
+      if (standing === 'directory' || (standing === 'file' && records.endsWith('.md'))) {
+         findings.push(leftOutFinding(`decisionRecordsPath "${records}"`, 'leads into', MANIFEST_FILENAME));
       }
    }
    return { selectors, findings, skippedReadmes };
@@ -464,7 +551,13 @@ export function scanAgentProfiles(root: string, manifest: Manifest, read?: Artif
  * and it counts toward target ambiguity). Sorted by path so ambiguity messages and
  * finding order are deterministic.
  *
- * Out-of-directory entries are validated here, by the same per-file path the
+ * The directory walk takes no links, so a bound path under the directory that it did
+ * not collect is read as an outside one is. One that names a file the set already
+ * holds adds nothing: a second member with the same id would make that id ambiguous.
+ * These paths are taken last and in byte order, so where several name one file, the
+ * member does not depend on the order of the `agents` map.
+ *
+ * Bound entries are validated here, by the same per-file path the
  * directory scan uses, so every profile in the set carries its own findings. A
  * profile whose validity was never established is exactly the one a resolver
  * would compose into an effective profile and a viewer would render as governing
@@ -473,13 +566,37 @@ export function scanAgentProfiles(root: string, manifest: Manifest, read?: Artif
  * reporting either twice.
  */
 export function scanProfileSet(root: string, manifest: Manifest): ScannedProfile[] {
-   return scanProfileSetWith(root, manifest);
+   const profiles = scanProfileSetWith(root, manifest);
+   const dir = effectiveAgentProfilesPath(manifest);
+   const files = fileSet(root);
+   for (const p of profiles) files.add(p.relPath);
+   const bound = Object.values(manifest.agents ?? {}).filter((rel) => underPath(rel, dir));
+   for (const rel of bound.sort(byteCompare)) {
+      if (files.has(rel)) continue;
+      const text = readBoundProfile(root, rel);
+      if (text === null) continue;
+      files.add(rel);
+      profiles.push(scanFrontmatterArtifact(text, rel, 'agent-profile', 'profile-frontmatter'));
+   }
+   return profiles.sort((a, b) => byteCompare(a.relPath, b.relPath));
+}
+
+/** A bound profile's text, or null when it is missing, leaves the root or cannot be
+ * read: the agents-map check owns that. */
+function readBoundProfile(root: string, rel: string): string | null {
+   try {
+      return readTextWithin(path.resolve(root), path.join(root, rel));
+   } catch {
+      return null;
+   }
 }
 
 /**
- * The same scan through a caller's reader: the seam a viewer or export needs and
- * nobody outside this package does, so it stays out of the barrel (`index.ts`)
- * while {@link scanProfileSet} keeps the surface others build against.
+ * The directory scan and the profiles bound outside it, through a caller's reader: the
+ * seam a viewer or export needs and nobody outside this package does, so it stays out
+ * of the barrel (`index.ts`) while {@link scanProfileSet} keeps the surface others
+ * build against. A bound path under the directory that the walk did not collect is not
+ * in it.
  */
 export function scanProfileSetWith(root: string, manifest: Manifest, read?: ArtifactReader): ScannedProfile[] {
    const profiles = scanAgentProfiles(root, manifest, read);
@@ -487,8 +604,8 @@ export function scanProfileSetWith(root: string, manifest: Manifest, read?: Arti
    const seen = new Set(profiles.map((p) => p.relPath));
    for (const rel of Object.values(manifest.agents ?? {})) {
       if (seen.has(rel) || underPath(rel, dir)) continue;
-      const text = read === undefined ? readTextWithin(path.resolve(root), path.join(root, rel)) : read(rel);
-      if (text === null) continue; // missing or escaping: the agents-map check owns that
+      const text = read === undefined ? readBoundProfile(root, rel) : read(rel);
+      if (text === null) continue; // the agents-map check owns that
       seen.add(rel);
       profiles.push(scanFrontmatterArtifact(text, rel, 'agent-profile', 'profile-frontmatter'));
    }
@@ -702,9 +819,10 @@ export function profileInheritanceFindings(profiles: ScannedProfile[]): Finding[
 
 export function scanDecisionRecords(root: string, manifest: Manifest): ScannedProfile[] {
    // Scanned from the declared records path and the decisions category's index
-   // entries; a layer may use either or both.
+   // entries; a layer may use either or both. Neither gives a record in leji's private
+   // folder.
    const relPaths = new Set<string>();
-   for (const rel of walkMd(root, effectiveDecisionRecordsPath(manifest))) relPaths.add(rel);
+   for (const rel of walkMd(root, effectiveDecisionRecordsPath(manifest), privatePaths(root))) relPaths.add(rel);
    for (const rel of resolveCategoryPaths(root, manifest, 'decisions').paths) relPaths.add(rel);
    const out: ScannedProfile[] = [];
    for (const relPath of [...relPaths].sort((a, b) => byteCompare(a, b))) {

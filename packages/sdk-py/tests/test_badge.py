@@ -20,6 +20,7 @@ import pytest
 from helpers.copytree import copy_tree
 from helpers.snapshot import snapshot_tree
 
+from leji import badge as badge_module
 from leji import badge_markdown, badge_run, render_badge
 from leji.cli import main
 
@@ -665,3 +666,24 @@ def test_fixture_badge_block(name: str, capsys) -> None:
                 )
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+
+
+def test_an_out_name_keeps_its_final_dot_until_the_containment_walk_judges_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``os.path.abspath`` drops a name's final dots and spaces on Windows, so the check
+    must not send the path through it: the walk would judge another name than the one
+    given. Here it drops them on every platform."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    asked: list[str] = []
+    monkeypatch.setattr(
+        badge_module.os.path,
+        "abspath",
+        lambda p: "/".join(part.rstrip(". ") for part in str(p).replace("\\", "/").split("/")),
+    )
+    monkeypatch.setattr(
+        badge_module, "resolved_under_root", lambda _root, path: asked.append(str(path)) or path
+    )
+    badge_module._check_out(str(root), "docs./badge.svg")
+    assert [Path(p).parts[-2:] for p in asked] == [("docs.", "badge.svg")]

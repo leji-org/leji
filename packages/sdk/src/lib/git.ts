@@ -146,7 +146,7 @@ const SEPARATOR = path.sep === '\\' ? /[\\/]/ : /\//;
 function resolvedCeiling(entry: string): string | null {
    let dir = path.parse(entry).root;
    const names = entry.slice(dir.length).split(SEPARATOR);
-   for (let links = 0; names.length > 0; ) {
+   for (let links = 0; names.length > 0;) {
       const name = names.shift()!;
       if (name === '' || name === '.') continue;
       if (name === '..') {
@@ -195,7 +195,7 @@ function ceilingDirectories(): Set<string> {
  */
 function repositoryEvidence(R: string): RepositoryEvidence {
    const ceilings = ceilingDirectories();
-   for (let dir = R; ; ) {
+   for (let dir = R; ;) {
       const dotGit = path.join(dir, '.git');
       const stat = lstatOrAbsent(dotGit);
       if (stat === null) return 'unreadable';

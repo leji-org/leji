@@ -69,7 +69,7 @@ func TestInitLayerInteractiveDefaults(t *testing.T) {
 	if got := manifest.ClaimedLevel(res.Manifest); got != "core" {
 		t.Fatalf("default level = %q, want core", got)
 	}
-	for _, c := range []string{"domain", "system", "decisions"} {
+	for _, c := range []string{"domain", "system", "practice", "governance", "decisions"} {
 		if _, ok := res.Manifest.Categories[c]; !ok {
 			t.Fatalf("default categories should include %q, got %v", c, res.Manifest.Categories)
 		}
@@ -131,10 +131,10 @@ func initLevel(t *testing.T, opts Options, last string) (string, string, string)
 	return opts.Dir, manifest.ClaimedLevel(res.Manifest), out.String()
 }
 
-// levelQuestions is the questions the run shows, in order, the level question ending
-// in marker. The owner's two defaults come from the machine's git configuration.
-func levelQuestions(tty bool, marker string) string {
-	d := defaultAnswers(".", Options{Name: "pin"})
+// levelQuestions is the questions the run shows in dir, in order, the level question
+// ending in marker. The owner's two defaults come from the git configuration there.
+func levelQuestions(dir string, tty bool, marker string) string {
+	d := defaultAnswers(dir, Options{Name: "pin"})
 	contact := "Primary owner (contact): "
 	if d.ownerContact != "" {
 		contact = "Primary owner (contact) (" + d.ownerContact + "): "
@@ -146,8 +146,8 @@ func levelQuestions(tty bool, marker string) string {
 	return "Layer name (pin): One-line description (Shared context layer for this repository.): " +
 		"Context root (docs/): Primary owner (name) (" + d.ownerName + "): " + contact + mode +
 		"Map domain (business language, product semantics)? [Y/n]: Map system (architecture, invariants)? [Y/n]: " +
-		"Map practice (conventions, proven patterns)? [y/N]: " +
-		"Map governance (agent guardrails, operating rules)? [y/N]: " +
+		"Map practice (conventions, proven patterns)? [Y/n]: " +
+		"Map governance (agent guardrails, operating rules)? [Y/n]: " +
 		"Claim the indexed level (adds the machine changelog)? [" + marker + "]: "
 }
 
@@ -171,7 +171,7 @@ func TestInitLevelSetsTheDefaultAnswerToTheLevelQuestion(t *testing.T) {
 			if (err == nil) != (c.claimed == "indexed") {
 				t.Fatalf("the machine changelog is written only at indexed: %v", err)
 			}
-			if want := levelQuestions(c.tty, c.marker); c.marker != "" && !strings.HasPrefix(out, want) {
+			if want := levelQuestions(dir, c.tty, c.marker); c.marker != "" && !strings.HasPrefix(out, want) {
 				t.Fatalf("the run showed\n%q\nwant it to begin\n%q", out, want)
 			}
 		})
@@ -207,13 +207,26 @@ func coreProfileReads(t *testing.T, dir, root string) string {
 	return block[1]
 }
 
-// assertPlainIndexLines checks that each category index names its directory plain: the
-// index grammar has no quoted form.
+// teamTopics is the page and the folder of each category in team mode.
+var teamTopics = map[string][2]string{
+	"domain":     {"product", "product"},
+	"system":     {"engineering", "engineering"},
+	"practice":   {"work", "work"},
+	"governance": {"guardrails", "governance"},
+	"decisions":  {"decisions", "decisions"},
+}
+
+// assertPlainIndexLines checks that each topic page names its directory plain: the index
+// grammar has no quoted form.
 func assertPlainIndexLines(t *testing.T, dir, root string) {
 	t.Helper()
 	for category, mapping := range manifest.LoadManifest(dir).Manifest.Categories {
+		page, folder := teamTopics[category][0], teamTopics[category][1]
+		if want := []string{root + "/context/" + page + ".md"}; !slices.Equal(mapping.Indexes, want) {
+			t.Fatalf("the %s indexes = %q, want %q", category, mapping.Indexes, want)
+		}
 		text := readText(t, filepath.Join(dir, filepath.FromSlash(mapping.Indexes[0])))
-		if line := "- path: " + root + "/" + category + "/"; !slices.Contains(strings.Split(text, "\n"), line) {
+		if line := "- path: " + root + "/" + folder + "/"; !slices.Contains(strings.Split(text, "\n"), line) {
 			t.Fatalf("no line %q in:\n%s", line, text)
 		}
 	}

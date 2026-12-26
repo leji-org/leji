@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -159,7 +160,8 @@ const (
 
 // Placement is where a path resolves under a root, as PlacedUnderRoot reads it: inside,
 // with the location ResolvedUnderRoot gives and whether nothing stands there; or, with
-// no location, why there is none: the walk escapes, is unplaceable or is unsettled.
+// no location, why there is none: the walk escapes, is unplaceable or is unsettled. A step
+// below a file is unsettled too, and absent: nothing can stand there.
 type Placement struct {
 	Outcome  PlaceOutcome
 	Location string
@@ -168,6 +170,16 @@ type Placement struct {
 
 // unplaceableStops are the walk's stops that prove it reaches no file.
 var unplaceableStops = map[string]bool{"a loop": true, "the hop budget": true}
+
+// stopBelowFile is the walk's stop at a name below a file.
+const stopBelowFile = "under a non-directory"
+
+// lookupFailed reports whether the walk stopped because it could not look something up, so
+// what stands at the path cannot be told: any stop but the ones that prove nothing can be
+// reached there.
+func (w walkResult) lookupFailed() bool {
+	return w.outcome == walkUnsettled && w.stop != stopBelowFile && !unplaceableStops[w.stop]
+}
 
 // PlacedUnderRoot is ResolvedUnderRoot's walk, with the reason it gives no location
 // when it gives none: the same location when it gives one. A walk that loops or runs
@@ -185,9 +197,106 @@ func PlacedUnderRoot(root, abs string) Placement {
 	case walk.outcome == walkUnsettled && unplaceableStops[walk.stop]:
 		return Placement{Outcome: PlacedUnplaceable}
 	case walk.outcome == walkUnsettled:
-		return Placement{Outcome: PlacedUnsettled}
+		return Placement{Outcome: PlacedUnsettled, Absent: walk.stop == stopBelowFile}
 	}
 	return Placement{Outcome: PlacedInside, Location: walk.location, Absent: walk.kind == kindAbsent}
+}
+
+// EntryKind is what stands at a path's own name, a link there read as what it leads to.
+type EntryKind int
+
+const (
+	// EntryNone is nothing at the name, or a name that cannot be looked at: its folder is
+	// absent, leaves the root or cannot be settled.
+	EntryNone EntryKind = iota
+	// EntryFile is a regular file.
+	EntryFile
+	// EntryDir is a folder.
+	EntryDir
+	// EntryOther is an entry of another kind.
+	EntryOther
+	// EntryAbsent is a link at whose end nothing stands.
+	EntryAbsent
+	// EntryEscapes is a link that leaves the root.
+	EntryEscapes
+	// EntryUnreachable is a link that can reach nothing whatever is written under the root:
+	// a loop, the hop budget, a name below a file, a target text the walk refuses.
+	EntryUnreachable
+	// EntryUnsettled is a link on whose way a lookup fails.
+	EntryUnsettled
+)
+
+// EntryUnderRoot is what stands at abs's own name, a link there followed by the walk a
+// guarded write resolves its target by, and its location, "" for a kind that has none.
+// Nothing is opened to be read.
+func EntryUnderRoot(root, abs string) (EntryKind, string) {
+	R, ok := standingRoot(root, true)
+	if !ok {
+		return EntryNone, ""
+	}
+	walk := walkWithinRoot(root, R, false, abs, false)
+	if walk.outcome != walkInside || walk.kind == kindAbsent {
+		return EntryNone, ""
+	}
+	if walk.kind == kindLink {
+		walk = locatedWithinRoot(root, R, false, abs)
+	}
+	switch {
+	case walk.outcome == walkEscapes:
+		return EntryEscapes, ""
+	case walk.outcome == walkUnsettled && walk.lookupFailed() && walk.stop != stopReread && walk.stop != stopDotdotAfterName:
+		return EntryUnsettled, ""
+	case walk.outcome == walkUnsettled:
+		return EntryUnreachable, ""
+	case walk.kind == kindAbsent:
+		return EntryAbsent, walk.location
+	case walk.kind == kindFile:
+		return EntryFile, walk.location
+	case walk.kind == kindDir:
+		return EntryDir, walk.location
+	}
+	return EntryOther, walk.location
+}
+
+// DiskPlace is where the disk takes a path: Known is false when a lookup on the way failed,
+// so it cannot be told, and Location is the file or folder that stands there, "" when
+// nothing does.
+type DiskPlace struct {
+	Known    bool
+	Location string
+}
+
+// PlacedOnDisk is PlacedUnderRoot, and where a link leads out of the root, where the disk
+// takes it (wayOnDisk). For a caller that asks which file a path is, and acts on no path it
+// is given back outside the root.
+func PlacedOnDisk(root, abs string) DiskPlace {
+	placed := PlacedUnderRoot(root, abs)
+	switch {
+	case placed.Absent || placed.Outcome == PlacedUnplaceable:
+		return DiskPlace{Known: true}
+	case placed.Outcome == PlacedInside:
+		return DiskPlace{Known: true, Location: placed.Location}
+	case placed.Outcome == PlacedUnsettled:
+		return DiskPlace{}
+	}
+	R, ok := standingRoot(root, true)
+	if !ok {
+		return DiskPlace{}
+	}
+	way := wayOnDisk(R, abs)
+	return DiskPlace{Known: !way.failed, Location: way.location}
+}
+
+// SameFile reports whether the two locations are one file, by its device and number. A file
+// that cannot be asked counts as the same: this decides what is withheld. The numbers are read
+// here first, since os.SameFile answers false for a file whose numbers it cannot read.
+func SameFile(a, b string) bool {
+	at, err := lstat(a)
+	if err != nil {
+		return true
+	}
+	other, err := lstat(b)
+	return err != nil || os.SameFile(at, other) || !os.SameFile(at, at) || !os.SameFile(other, other)
 }
 
 // windows is whether this build reads paths by Windows' rules (volumes, prefixes,
@@ -392,6 +501,14 @@ func reservedDeviceName(name string) bool {
 	return reservedDeviceNames[strings.ToUpper(strings.TrimRight(base, " "))]
 }
 
+// rereadByWin32 is whether Win32 would read name as something other than what is
+// written: a device (reservedDeviceName), or, when it ends in a dot or a space, the name
+// without that ending. `.` and `..` are read as written.
+func rereadByWin32(name string) bool {
+	ended := name != "." && name != ".." && (strings.HasSuffix(name, ".") || strings.HasSuffix(name, " "))
+	return ended || reservedDeviceName(name)
+}
+
 // splitRootWin is a Windows path text split into its drive, its root and the rest, by
 // text alone, as CPython's `ntpath.splitroot` splits it: a UNC or device drive up to
 // the separator that ends its second component, a drive letter with its colon, the
@@ -428,8 +545,8 @@ func splitRootWin(text string) (drive, root, rest string) {
 	return "", "", text
 }
 
-// reservedBeforeNormalizing is whether the candidate holds a name Win32 would read as
-// a device, tested before any call sees the candidate: what follows its drive or UNC
+// reservedBeforeNormalizing is whether the candidate holds a name Win32 would not read
+// as written, tested before any call sees the candidate: what follows its drive or UNC
 // root, except the leading names that spell the root argument itself, which are the
 // root's own and resolved with it.
 func reservedBeforeNormalizing(rootArg, candidate string) bool {
@@ -441,7 +558,7 @@ func reservedBeforeNormalizing(rootArg, candidate string) bool {
 			names = rest
 		}
 	}
-	return slices.ContainsFunc(names, reservedDeviceName)
+	return slices.ContainsFunc(names, rereadByWin32)
 }
 
 // ReservedBeforeNormalizing is reservedBeforeNormalizing for a caller outside this
@@ -473,6 +590,14 @@ func rewritePrefix(text string) (string, bool) {
 	}
 	return text, true
 }
+
+// The stop at a name Win32 would not read as written, at a target text with a `..` after a
+// name, and at a name that no single entry of its directory can be said to answer to.
+const (
+	stopReread          = "a name Win32 rereads"
+	stopDotdotAfterName = "a .. after a name in a target text"
+	stopNoSingleEntry   = "a name no single entry answers to"
+)
 
 // classified is how one name at the walk's location reads, without following it: its
 // kind, the name as the directory holds it, or, for kindStop, the kind of stop.
@@ -514,6 +639,64 @@ func classifyPosix(dir, name string) classified {
 	return classified{kind: kindOther, name: name}
 }
 
+// classifyWindows reads name at dir on Windows. Every name is first found in its
+// directory's listing, exactly, else ignoring letter case, so the name the walk carries is
+// the one the filesystem holds, and is then typed (typeWindows); a name the listing does
+// not hold is absent only when a non-following lstat says so, and otherwise an alias the
+// walk cannot judge, such as an 8.3 short name.
+//
+// A name the listing holds only in another letter case is judged by the one entry equal to
+// it, and two or more are unsettled. A directory can tell letter case apart, so once that
+// entry is typed the name itself is asked: absent when nothing stands there, that entry
+// when entryReached finds it is the one reached, and otherwise unsettled.
+func classifyWindows(dir, name string, listings map[string][]os.DirEntry) classified {
+	listing, listed := listings[dir]
+	if !listed {
+		entries, err := readDir(dir)
+		if err != nil {
+			return classified{kind: kindStop, stop: "permission"}
+		}
+		listing = entries
+		listings[dir] = listing
+	}
+	var equal []os.DirEntry
+	exact := false
+	for _, e := range listing {
+		if e.Name() == name {
+			equal, exact = []os.DirEntry{e}, true
+			break
+		}
+		if strings.EqualFold(e.Name(), name) {
+			equal = append(equal, e)
+		}
+	}
+	if len(equal) > 1 {
+		return classified{kind: kindStop, stop: stopNoSingleEntry}
+	}
+	if len(equal) == 0 {
+		if _, err := lstat(joinedUnder(dir, []string{name})); os.IsNotExist(err) {
+			return classified{kind: kindAbsent, name: name}
+		}
+		return classified{kind: kindStop, stop: "an alias the listing does not hold"}
+	}
+	held := equal[0].Name()
+	if rereadByWin32(held) {
+		return classified{kind: kindStop, stop: stopReread}
+	}
+	typed := typeWindows(dir, held)
+	if typed.kind == kindStop || exact {
+		return typed
+	}
+	_, err := entryReached(dir, name, equal, typed.kind == kindLink)
+	switch {
+	case err == nil:
+		return typed
+	case os.IsNotExist(err):
+		return classified{kind: kindAbsent, name: name}
+	}
+	return classified{kind: kindStop, stop: stopNoSingleEntry}
+}
+
 // dotdotAfterName is, on Windows, a `..` with a name of its own text before it: Win32
 // reads such a text lexically, cancelling the name unread, while the walk reads each
 // name, so the two can reach different places. Only the text's leading run of `.` and
@@ -537,9 +720,10 @@ func dotdotAfterName(names []string) bool {
 //   - Entry is by text: the candidate, made absolute by one rule, must begin with the
 //     root argument as spelled or with R. Anything else is the escape, with no call. No
 //     spelling remembered from another call is held. When R came from the root's own
-//     resolution without its case read back (mayCanonicalize), a candidate that
-//     matches a held spelling in letters but not in case asks for the canonical
-//     spelling once, and enters by it or not at all.
+//     resolution without its spelling read back (mayCanonicalize), the first candidate
+//     or absolute link target that matches no held spelling asks for the canonical
+//     spelling once, and enters by it or not at all. On Windows only one that matches a
+//     held spelling in letters but not in case asks.
 //   - Inside, each component is classified at the location without following it. A
 //     `..` with a missing name stacked drops that name, else climbs, and at R it is the
 //     escape. A name, `.` or `..` after a regular file is unsettled, as the kernel's
@@ -549,20 +733,29 @@ func dotdotAfterName(names []string) bool {
 //     relative text is read from the link's directory, an absolute one must enter the
 //     root by text again or it is the escape. At most 255 links are followed, and a
 //     state the walk has already entered is a loop: both unsettled.
-//   - On Windows, a name Win32 reads as a device is unsettled before any call names it,
-//     a target text with a `..` after one of its own names is unsettled when read, and
-//     a prefix form no root spelling can begin with is the escape.
+//   - On Windows, a name Win32 does not read as written (a device, or one ending in a
+//     dot or a space) is unsettled before any call names it, one past a missing folder or
+//     in a link's target text included; a target text with a `..` after one of its own
+//     names is unsettled when read; and a prefix form no root spelling can begin with is
+//     the escape.
 //
 // followFinal false stops at the candidate's own final component when it is a link,
 // for the exclusive create, which is decided on the standing entry.
 func walkWithinRoot(rootArg, R string, mayCanonicalize bool, candidate string, followFinal bool) walkResult {
+	return walkNaming(rootArg, R, mayCanonicalize, candidate, followFinal, nil)
+}
+
+// walkNaming is walkWithinRoot, and onName, when set, is told each name's place before the
+// name is read, as the names from the root to it.
+func walkNaming(rootArg, R string, mayCanonicalize bool, candidate string, followFinal bool, onName func(names []string)) walkResult {
 	var abs string
 	var ok bool
 	if windows {
 		// Before any call sees the candidate: the normalization below would turn a
-		// final device name into the device path.
+		// final device name into the device path, and drop a name's final dots and
+		// spaces.
 		if reservedBeforeNormalizing(rootArg, candidate) {
-			return unsettledWalk("a reserved device name")
+			return unsettledWalk(stopReread)
 		}
 		rewritten, plain := rewritePrefix(candidate)
 		if !plain {
@@ -576,9 +769,11 @@ func walkWithinRoot(rootArg, R string, mayCanonicalize bool, candidate string, f
 		return unsettledWalk("a spelling the runtime refuses")
 	}
 	held := heldSpellings(rootArg, R)
-	// enter is the text entry against the held spellings. A spelling that matches one in
-	// letters but not in case asks once for R's canonical spelling, whichever spelling
-	// it is, the candidate or a link's absolute target, and enters by it or not at all.
+	// enter is the text entry against the held spellings. A spelling that matches none
+	// asks once for R's canonical spelling, whichever spelling it is, the candidate or a
+	// link's absolute target, and enters by it or not at all: the canonical one can differ
+	// in more than case, by the Unicode form a name is stored in. On Windows it is asked
+	// for only when the letters match and the case does not.
 	// R takes the canonical spelling; the location below it is rebuilt from entry, so
 	// both spellings name the same directory.
 	enter := func(spelled pathSpelling) ([]string, bool) {
@@ -586,7 +781,7 @@ func walkWithinRoot(rootArg, R string, mayCanonicalize bool, candidate string, f
 		if entered || !mayCanonicalize {
 			return remainder, entered
 		}
-		if _, folded := enterRoot(spelled, held, strings.EqualFold); !folded {
+		if _, folded := enterRoot(spelled, held, strings.EqualFold); windows && !folded {
 			return remainder, entered
 		}
 		mayCanonicalize = false
@@ -605,8 +800,8 @@ func walkWithinRoot(rootArg, R string, mayCanonicalize bool, candidate string, f
 		if !entered {
 			tested = spelled.names
 		}
-		if slices.ContainsFunc(tested, reservedDeviceName) {
-			return unsettledWalk("a reserved device name")
+		if slices.ContainsFunc(tested, rereadByWin32) {
+			return unsettledWalk(stopReread)
 		}
 	}
 	if !entered {
@@ -646,7 +841,7 @@ walk:
 		ownFinal := len(pending) < own && len(pending) == 0
 		own = min(own, len(pending))
 		if len(missing) == 0 && locKind != kindDir {
-			return unsettledWalk("under a non-directory")
+			return unsettledWalk(stopBelowFile)
 		}
 		switch {
 		case name == ".":
@@ -667,6 +862,9 @@ walk:
 			continue
 		}
 		dir := joinedUnder(R, names)
+		if onName != nil {
+			onName(append(slices.Clone(names), name))
+		}
 		var found classified
 		if windows {
 			found = classifyWindows(dir, name, listings)
@@ -714,8 +912,8 @@ walk:
 			}
 			if drive == "" && rooted == "" {
 				next = componentsOf(rewritten)
-				if slices.ContainsFunc(next, reservedDeviceName) {
-					return unsettledWalk("a reserved device name")
+				if slices.ContainsFunc(next, rereadByWin32) {
+					return unsettledWalk(stopReread)
 				}
 			} else {
 				volume := drive
@@ -728,8 +926,8 @@ walk:
 				if !enters {
 					tested = spelledTarget.names
 				}
-				if slices.ContainsFunc(tested, reservedDeviceName) {
-					return unsettledWalk("a reserved device name")
+				if slices.ContainsFunc(tested, rereadByWin32) {
+					return unsettledWalk(stopReread)
 				}
 				if !enters {
 					return escapesWalk()
@@ -737,7 +935,7 @@ walk:
 				next, names, locKind = inside, nil, kindDir
 			}
 			if dotdotAfterName(next) {
-				return unsettledWalk("a .. after a name in a target text")
+				return unsettledWalk(stopDotdotAfterName)
 			}
 		case filepath.IsAbs(target):
 			inside, enters := enter(spellingOf(target))
@@ -791,21 +989,339 @@ func locatedWithinRoot(rootArg, R string, mayCanonicalize bool, candidate string
 	}
 	names, err := canonicalBelow(walk.root, walk.names, walk.existing)
 	if err != nil {
-		return unsettledWalk("an unlistable directory")
+		return unsettledWalk("an unlistable directory, or a name no single entry answers to")
 	}
 	walk.names = names
 	walk.location = joinedUnder(walk.root, names)
 	return walk
 }
 
+// PrivatePaths is the question whether a path under root leads into leji's private folder:
+// yes where layout.ServablePath refuses the path as asked, or at the place it is located. A
+// reader whose result leji publishes asks it before it takes anything from the path. A path
+// that leaves the root or that the walk cannot settle is not private: its reader refuses it
+// for its own reason. The walk is the readers' own, handed the root as they are handed it,
+// so a link that names the root by that spelling is followed here as it is there. The root
+// is resolved once, so one answer costs a walk.
+//
+// The walk's own location decides first, and one that ServablePath allows is not private:
+// no directory is listed for it, so a folder that cannot be listed reads as it did. It can
+// differ from the located one only in the spelling of a name. `.leji` is known under any
+// spelling, and where a disk takes another letter case of `.leji/viewer` for that name, the
+// two are one folder, leji's viewer. A refused location is located by listing, since
+// `.leji/viewer` may be spelled another way there. Where that listing fails, the refusal
+// stands.
+func PrivatePaths(root string) func(relPath string) bool {
+	asked := privatePlaces(root)
+	return func(relPath string) bool {
+		private, _ := asked(relPath)
+		return private
+	}
+}
+
+// PrivateStoredPaths is PrivatePaths asked of a path that a stored index holds and the layer
+// does not index today, where an earlier run may have read a private document. It is private
+// when the walk read any name in the private folder, however the walk went on and whatever
+// stands at its end, and when a lookup failed, since what the path leads to cannot be told
+// then. Where a link leads out of the root, both are asked of the way the disk takes from
+// there (wayOnDisk), since an earlier release followed it: so a link that names the root by
+// any spelling gives one answer, whichever spelling the root is asked by. Each name is judged
+// by the spelling the disk holds, the path as asked included. Nothing at the path is opened.
+// StoredPlaces says which of the two it was.
+func PrivateStoredPaths(root string) func(relPath string) bool {
+	placed := StoredPlaces(root)
+	return func(relPath string) bool { return placed(relPath) != StoredElsewhere }
+}
+
+// PrivatePlace is PrivatePaths asked of one path, and whether there was a place to judge:
+// none where the root cannot be resolved, or the walk leaves it or cannot settle, a failed
+// lookup included. For a reader that refuses such a path rather than leave that to a later
+// read, whose lookups may work.
+func PrivatePlace(root, relPath string) (private, placed bool) {
+	return privatePlaces(root)(relPath)
+}
+
+func privatePlaces(root string) func(relPath string) (private, placed bool) {
+	R, ok := standingRoot(root, false)
+	return func(relPath string) (private, placed bool) {
+		if !ok {
+			return false, false
+		}
+		abs := filepath.Join(R, relPath)
+		if !layout.ServablePath(R, abs) {
+			return true, true
+		}
+		walk := walkWithinRoot(root, R, true, abs, true)
+		if walk.outcome != walkInside {
+			return false, false
+		}
+		if layout.ServablePath(walk.root, walk.location) {
+			return false, true
+		}
+		located := locatedWithinRoot(root, R, true, abs)
+		return located.outcome != walkInside || !layout.ServablePath(located.root, located.location), true
+	}
+}
+
+// StoredPlace is why a stored path counts as private, or that it does not.
+type StoredPlace int
+
+const (
+	// StoredElsewhere is a path that is not private.
+	StoredElsewhere StoredPlace = iota
+	// StoredPrivate is a path that leads into leji's private folder.
+	StoredPrivate
+	// StoredUnknown is a path on whose way a lookup failed.
+	StoredUnknown
+)
+
+// walkedPlace is a place the walk read: its names below the root, the first known of which
+// stand and are no links. The next one, when there is one, may be a link or nothing.
+type walkedPlace struct {
+	names []string
+	known int
+}
+
+// spelledBelow is a walked place below R, spelled as its directories hold it, or an error
+// when a spelling cannot be told.
+func spelledBelow(R string, place walkedPlace) (string, error) {
+	names, err := canonicalBelow(R, place.names, place.known)
+	if err != nil {
+		return "", err
+	}
+	if place.known < len(names) {
+		name := names[place.known]
+		held, err := realName(joinedUnder(R, names[:place.known]), name, true)
+		if err != nil {
+			return "", err
+		}
+		if !strings.EqualFold(held, name) {
+			return "", errors.New("the name is reached under other letters")
+		}
+		names[place.known] = held
+	}
+	return joinedUnder(R, names), nil
+}
+
+// diskWay is wayOnDisk's answer: the places read in the root, as walkNaming names them to its
+// onName, and its last one; whether a lookup failed for another reason than absence; and the
+// location, "" where nothing stands, a name below a file, a loop and a way past the hop budget
+// included.
+type diskWay struct {
+	places   []walkedPlace
+	failed   bool
+	location string
+}
+
+// wayOnDisk is the way the disk takes from the root R to candidate, for the one question the
+// walk cannot answer: where a link that leads out of the root goes. Each name is looked up
+// where it stands, outside the root too, and each link is followed by its text, as the kernel
+// does; at the top of a volume a `..` stays there. A folder is the root when it has the root's
+// device and number, so a way back in is seen under any spelling.
+//
+// Nothing is opened to be read and no folder is listed: a name outside the root is only looked
+// up, and the answer is for a comparison, never to be read, written or named.
+func wayOnDisk(R, candidate string) diskWay {
+	var places []walkedPlace
+	failed := func() diskWay { return diskWay{places: places, failed: true} }
+	nothing := func() diskWay { return diskWay{places: places} }
+	abs, ok := oneSpelling(candidate)
+	if !ok {
+		return failed()
+	}
+	rest, entered := enterRoot(spellingOf(abs), []pathSpelling{spellingOf(R)}, sameName)
+	if !entered {
+		return nothing()
+	}
+	own, err := lstat(R)
+	if err != nil {
+		return failed()
+	}
+	top := spellingOf(R)
+	volume, names := top.volume, top.names
+	// dir is the folder the way stands in, from the top of the volume.
+	dir := func() string { return joinedUnder(volume+string(filepath.Separator), names) }
+	// roots holds the depths at which the root stands, as counts of names from the top.
+	roots := []int{len(names)}
+	place := func(extra ...string) {
+		if len(roots) > 0 {
+			below := names[roots[len(roots)-1]:]
+			places = append(places, walkedPlace{slices.Concat(below, extra), len(below)})
+		}
+	}
+	isDir := true
+	var missing []string
+	pending := slices.Clone(rest)
+	slices.Reverse(pending)
+	hops := 0
+	seen := map[string]bool{}
+	for len(pending) > 0 {
+		name := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if len(missing) == 0 && !isDir {
+			return nothing()
+		}
+		switch {
+		case name == ".":
+			continue
+		case name == ".." && len(missing) > 0:
+			missing = missing[:len(missing)-1]
+			continue
+		case name == "..":
+			names = names[:max(len(names)-1, 0)]
+			roots = slices.DeleteFunc(roots, func(depth int) bool { return depth > len(names) })
+			isDir = true
+			continue
+		case len(missing) > 0:
+			missing = append(missing, name)
+			continue
+		}
+		place(name)
+		info, err := lstat(joinedUnder(dir(), []string{name}))
+		if os.IsNotExist(err) {
+			missing = append(missing, name)
+			continue
+		}
+		if err != nil {
+			return failed()
+		}
+		link := info.Mode()&os.ModeSymlink != 0
+		if windows && !link {
+			// A junction is a link too, which only its reparse tag tells.
+			typed := typeWindows(dir(), name)
+			if typed.kind == kindStop {
+				return failed()
+			}
+			link = typed.kind == kindLink
+		}
+		if !link {
+			names = append(slices.Clone(names), name)
+			isDir = info.IsDir()
+			if os.SameFile(info, own) {
+				roots = append(roots, len(names))
+			}
+			continue
+		}
+		if hops++; hops > maxLinkHops {
+			return nothing()
+		}
+		text, err := readlink(joinedUnder(dir(), []string{name}))
+		if err != nil {
+			return failed()
+		}
+		rooted, tail := filepath.IsAbs(text), text
+		if windows {
+			// A volume named by its identifier is kept so; every other prefix is rewritten.
+			if plain, ok := rewritePrefix(text); ok {
+				text = plain
+			} else if norm := strings.ReplaceAll(text, "/", `\`); strings.HasPrefix(norm, `\??\`) {
+				text = `\\?\` + norm[4:]
+			}
+			drive, separator, below := splitRootWin(text)
+			rooted, tail = drive != "" || separator != "", below
+			// Where the working directory of a drive decides, or Win32 would not read the
+			// text as written, the walk cannot tell the way.
+			following := componentsOf(tail)
+			if len(drive) == 2 && drive[1] == ':' && separator == "" || slices.ContainsFunc(following, rereadByWin32) || dotdotAfterName(following) {
+				return failed()
+			}
+			if drive != "" {
+				volume = strings.ReplaceAll(drive, "/", `\`)
+			}
+		}
+		if rooted {
+			names, roots = nil, nil
+			info, err := lstat(dir())
+			if err != nil {
+				return failed()
+			}
+			if os.SameFile(info, own) {
+				roots = []int{0}
+			}
+		}
+		next := componentsOf(tail)
+		slices.Reverse(next)
+		pending = append(pending, next...)
+		state := fmt.Sprintf("%q %q %q", volume, names, pending)
+		if seen[state] {
+			return nothing()
+		}
+		seen[state] = true
+	}
+	place(missing...)
+	if len(missing) > 0 {
+		return nothing()
+	}
+	return diskWay{places: places, location: dir()}
+}
+
+// StoredPlaces is PrivateStoredPaths with the reason.
+func StoredPlaces(root string) func(relPath string) StoredPlace {
+	R, ok := standingRoot(root, false)
+	entered := func(places []walkedPlace) bool {
+		for i, place := range places {
+			// A folder the walk only went through is judged by the next name, which stands
+			// below it: `.leji` holds the viewer too.
+			next := ""
+			if i+1 < len(places) {
+				next = joinedUnder(R, places[i+1].names)
+			}
+			open := func(at string) bool {
+				return layout.ServablePath(R, at) || strings.HasPrefix(next, at+string(filepath.Separator))
+			}
+			if open(joinedUnder(R, place.names)) {
+				continue
+			}
+			if spelled, err := spelledBelow(R, place); err != nil || !open(spelled) {
+				return true
+			}
+		}
+		return false
+	}
+	return func(relPath string) StoredPlace {
+		if !ok {
+			return StoredElsewhere
+		}
+		abs := filepath.Join(R, relPath)
+		var places []walkedPlace
+		walk := walkNaming(root, R, true, abs, true, func(names []string) {
+			places = append(places, walkedPlace{names, len(names) - 1})
+		})
+		if walk.outcome == walkInside {
+			places = append(places, walkedPlace{walk.names, walk.existing})
+		}
+		private := entered(places)
+		if len(places) == 0 {
+			private = !layout.ServablePath(R, abs)
+		}
+		switch {
+		case private:
+			return StoredPrivate
+		case walk.lookupFailed():
+			return StoredUnknown
+		case walk.outcome != walkEscapes || len(places) == 0:
+			return StoredElsewhere
+		}
+		way := wayOnDisk(R, abs)
+		switch {
+		case entered(way.places):
+			return StoredPrivate
+		case way.failed:
+			return StoredUnknown
+		}
+		return StoredElsewhere
+	}
+}
+
 // canonicalBelow is names, the first existing of which stand below R, with each of
 // those spelled as its directory holds it: the name itself when the listing holds it
-// exactly, else the entry equal to it ignoring letter case (realName). Only R and
-// directories under it are listed, and a listing that fails is an error: a spelling
-// that cannot be known is not one to decide on. On Linux a name swappedSpelling
-// accepts is first asked of its directory (heldAsGiven), and a name held as given needs
-// no listing; after the first answer that does not confirm a name, every later name of
-// this call is listed.
+// exactly, or when no entry is equal to it ignoring letter case; else the one entry the
+// walk reached (entryReached), and an error when that cannot be told or the one is not so
+// equal. Only R and directories under it are listed, and a listing that fails is an error:
+// a spelling that cannot be known is not one to decide on. On Linux a name swappedSpelling
+// accepts is first asked of its directory (heldAsGiven), and a name held as given needs no
+// listing; after the first answer that does not confirm a name, every later name of this
+// call is listed.
 func canonicalBelow(R string, names []string, existing int) ([]string, error) {
 	out := slices.Clone(names)
 	asking := onLinux
@@ -818,18 +1334,55 @@ func canonicalBelow(R string, names []string, existing int) ([]string, error) {
 				asking = false
 			}
 		}
-		real, err := realName(joinedUnder(R, out[:i]), out[i])
+		real, err := realName(joinedUnder(R, out[:i]), out[i], false)
 		if err != nil {
 			return nil, err
+		}
+		if !strings.EqualFold(real, out[i]) {
+			return nil, errors.New("the name is reached under other letters")
 		}
 		out[i] = real
 	}
 	return out, nil
 }
 
+// entryReached is the entry of entries, which dir holds, that the system reaches at
+// name: every entry is asked, without following it, and exactly one may be no link and be
+// the file name is, since two that look the same cannot be told apart. link lets that one
+// be a link, for a caller that has typed it as one. It is an error when none or several
+// are, or when a lookup fails. An entry gone since the listing is passed over.
+func entryReached(dir, name string, entries []os.DirEntry, link bool) (string, error) {
+	at, err := lstat(joinedUnder(dir, []string{name}))
+	if err != nil {
+		return "", err
+	}
+	held, same := "", 0
+	for _, e := range entries {
+		st, err := lstat(joinedUnder(dir, []string{e.Name()}))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if (link || st.Mode()&os.ModeSymlink == 0) && os.SameFile(st, at) {
+			held = e.Name()
+			same++
+		}
+	}
+	if same != 1 {
+		return "", errors.New("no single entry answers to the name")
+	}
+	return held, nil
+}
+
 // realName returns the filesystem's own spelling of name inside dir: name itself
-// when the directory holds it verbatim, otherwise the entry that differs from it
-// only in case. This is what closes case-variant role aliasing, which Node closes
+// when the directory holds it verbatim or holds no entry that differs from it only in
+// case, otherwise the entry the system reaches at it (entryReached): an entry equal only
+// in letters can be another one, a link elsewhere included. On Windows it is the first
+// entry that differs only in case.
+//
+// Reading the directory is what closes case-variant role aliasing, which Node closes
 // with `realpathSync.native`: on a case-insensitive volume `.LEJI/mounts` opens the
 // very directory `.leji/mounts` names, yet compares unequal to it as a string, so a
 // decision made on the spelling is not a decision about the file. filepath.EvalSymlinks
@@ -841,7 +1394,7 @@ func canonicalBelow(R string, names []string, existing int) ([]string, error) {
 // `.LEJI/` alias be judged as a location outside the roles it actually opens. Mere
 // nonexistence is not a failure: that is the not-yet-created target the caller
 // rebuilds lexically.
-func realName(dir, name string) (string, error) {
+func realName(dir, name string, link bool) (string, error) {
 	entries, err := readDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -858,10 +1411,13 @@ func realName(dir, name string) (string, error) {
 			folded = e.Name()
 		}
 	}
-	if folded != "" {
+	if folded == "" {
+		return name, nil
+	}
+	if windows {
 		return folded, nil
 	}
-	return name, nil
+	return entryReached(dir, name, entries, link)
 }
 
 // swappedSpelling is name with each ASCII letter's case swapped, and false when a
@@ -943,7 +1499,7 @@ func canonicalCase(base, abs string) (string, error) {
 				asking = false
 			}
 		}
-		real, err := realName(cur, seg)
+		real, err := realName(cur, seg, false)
 		if err != nil {
 			return "", err
 		}
@@ -1324,10 +1880,18 @@ func GuardedWrite(rootAbs, targetAbs, ownRoleRel string, op func(resolved string
 // WriteOptions tunes WriteFileGuarded. Mode is the mode set at creation (0 means
 // the ordinary 0o644 every written file carries); Exclusive creates with O_EXCL, so
 // a target that already exists comes back as the Exists verdict rather than being
-// overwritten or followed through a planted symlink.
+// overwritten or followed through a planted symlink. Location, when not empty, is
+// where a verified read found the target: a target this write's own walk resolves
+// anywhere else is refused before anything is created or opened, so bytes decided from
+// one file never replace another. Within, when not empty, is a resolved directory: a
+// target that resolves anywhere but below it is refused the same way, for a caller that
+// writes only in a directory of its own, where the rule alone would let a link inside it
+// lead to ordinary content.
 type WriteOptions struct {
 	Mode      fs.FileMode
 	Exclusive bool
+	Location  string
+	Within    string
 }
 
 // WriteFileGuarded writes bytes to a guarded target, creating its parent directories
@@ -1360,8 +1924,16 @@ func WriteFileGuarded(rootAbs, targetAbs, ownRoleRel string, bytes []byte, opts 
 	if mode == 0 {
 		mode = 0o644
 	}
-	exists := false
+	exists, moved := false, false
 	verdict, err := GuardedWrite(rootAbs, targetAbs, ownRoleRel, func(resolved string) error {
+		if opts.Location != "" && resolved != opts.Location {
+			moved = true
+			return nil
+		}
+		if opts.Within != "" && !strings.HasPrefix(resolved, opts.Within+string(filepath.Separator)) {
+			moved = true
+			return nil
+		}
 		if err := os.MkdirAll(filepath.Dir(resolved), 0o755); err != nil {
 			return err
 		}
@@ -1382,6 +1954,9 @@ func WriteFileGuarded(rootAbs, targetAbs, ownRoleRel string, bytes []byte, opts 
 		}
 		return f.Close()
 	})
+	if moved {
+		return layout.TargetVerdict{Unresolvable: true}, nil
+	}
 	if exists {
 		return layout.TargetVerdict{Exists: true}, nil
 	}
@@ -1431,7 +2006,7 @@ func clearableBelow(target string) bool {
 			name := e.Name()
 			var found classified
 			if windows {
-				if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") || reservedDeviceName(name) {
+				if rereadByWin32(name) {
 					return false
 				}
 				found = classifyWindows(dir, name, map[string][]os.DirEntry{dir: {e}})
@@ -1454,14 +2029,58 @@ func clearableBelow(target string) bool {
 	return true
 }
 
+// StandingEntry is the entry at abs, its link not followed, or nil when nothing stands
+// there, which only "no such file" shows. A lookup that fails for another reason is an
+// error, since what stands there is not known, and so are numbers that cannot be read.
+// os.SameFile reads them on Windows when it first compares, by the path, so they are read
+// here, and a later comparison is with the entry found now.
+func StandingEntry(abs string) (os.FileInfo, error) {
+	st, err := lstat(abs)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(st, st) {
+		return nil, errors.New("no file number for " + strconv.Quote(abs))
+	}
+	return st, nil
+}
+
+// JudgedTarget is a target a caller has judged by a rule of its own: where it was, and what
+// stood there, nil for nothing.
+type JudgedTarget struct {
+	Location string
+	Entry    os.FileInfo
+}
+
+// asJudged reports whether a clear at resolved would meet what judged names: the same
+// location, and the entry that stood there or nothing.
+func asJudged(judged JudgedTarget, resolved string) bool {
+	if resolved != judged.Location {
+		return false
+	}
+	found, err := StandingEntry(resolved)
+	if err != nil {
+		return false
+	}
+	return found == nil || judged.Entry != nil && os.SameFile(found, judged.Entry)
+}
+
 // RmGuarded clears a guarded target: recursive, and absent is success (the
 // clean-rebuild form every generator uses). Nothing below the target is followed: an
 // entry that cannot be classified refuses the clear before anything is removed, and the
 // removal deletes each entry as itself, opening a directory only without following it.
-func RmGuarded(rootAbs, targetAbs, ownRoleRel string) (layout.TargetVerdict, error) {
+//
+// judged, at most one, is the target as a caller has already judged it by a rule of its
+// own. Where the walk lands elsewhere, or another entry stands there, or one where there was
+// none, that rule did not allow what stands at the target now, so the clear is refused
+// before anything is listed or removed.
+func RmGuarded(rootAbs, targetAbs, ownRoleRel string, judged ...JudgedTarget) (layout.TargetVerdict, error) {
 	refused := false
 	verdict, err := GuardedWrite(rootAbs, targetAbs, ownRoleRel, func(resolved string) error {
-		if !clearableBelow(resolved) {
+		if len(judged) > 0 && !asJudged(judged[0], resolved) || !clearableBelow(resolved) {
 			refused = true
 			return nil
 		}
@@ -1779,13 +2398,14 @@ const (
 
 // TargetRead is what stood at a read-then-act target, judged by the same rule the
 // write will be: nothing (ReadAbsent), a regular file whose verified bytes are
-// carried along (ReadRegular), or a standing entry this run refuses to act through
-// (ReadRefused, with the reason and, when it resolved at all, Resolved: where it
-// resolved).
+// carried along with, in Linked, whether the walk followed a link to it (ReadRegular),
+// or a standing entry this run refuses to act through (ReadRefused, with the reason and,
+// when it resolved at all, Resolved: where it resolved).
 type TargetRead struct {
 	Status   ReadStatus
 	Real     string
 	Resolved bool
+	Linked   bool
 	Bytes    []byte
 	Reason   RefusalReason
 }
@@ -1856,7 +2476,7 @@ func VerifiedTargetRead(rootAbs, targetAbs, ownRoleRel string) (TargetRead, erro
 		if rerr != nil {
 			return TargetRead{}, rerr
 		}
-		return TargetRead{Status: ReadRegular, Real: src.Real, Resolved: true, Bytes: bytes}, nil
+		return TargetRead{Status: ReadRegular, Real: src.Real, Resolved: true, Linked: walk.links > 0, Bytes: bytes}, nil
 	}
 	// What the walk judged did not stay put long enough to be read: a refusal, never a
 	// read of whatever stands there now.
@@ -1914,7 +2534,12 @@ func ReadTextWithin(root, abs string) (string, bool) {
 // path that links out of the root lists nothing. Each child is judged by the walk
 // before its kind decides descent or collection. Output paths are the declared path
 // plus each child's place below it, so they read as declared.
-func WalkMd(root, relPath string) []string {
+//
+// leaveOut, when it is not nil, is asked the declared path and then each directory before
+// it is entered, by its output path; what it says yes to contributes nothing. A collected
+// file below them is a plain file in its directory, so it leads nowhere else and is not
+// asked.
+func WalkMd(root, relPath string, leaveOut func(relPath string) bool) []string {
 	abs := filepath.Join(root, relPath)
 	R, ok := standingRoot(root, false)
 	if !ok {
@@ -1924,14 +2549,21 @@ func WalkMd(root, relPath string) []string {
 	if declared.outcome != walkInside {
 		return []string{}
 	}
+	if declared.kind != kindFile && declared.kind != kindDir {
+		return []string{}
+	}
+	if leaveOut != nil && leaveOut(relPath) {
+		return []string{}
+	}
 	if declared.kind == kindFile {
 		if strings.HasSuffix(relPath, ".md") {
 			return []string{ToPosix(relPath)}
 		}
 		return []string{}
 	}
-	if declared.kind != kindDir {
-		return []string{}
+	placed := func(below []string) (string, bool) {
+		rel, err := filepath.Rel(root, filepath.Join(append([]string{abs}, below...)...))
+		return ToPosix(rel), err == nil
 	}
 	type listed struct {
 		dir   string   // the location it is listed at
@@ -1962,13 +2594,16 @@ func WalkMd(root, relPath string) []string {
 				if name == "node_modules" {
 					continue
 				}
+				if leaveOut != nil {
+					if rel, ok := placed(below); ok && leaveOut(rel) {
+						continue
+					}
+				}
 				stack = append(stack, listed{dir: full, below: below})
 			} else if entry.Type().IsRegular() && strings.HasSuffix(name, ".md") {
-				rel, err := filepath.Rel(root, filepath.Join(append([]string{abs}, below...)...))
-				if err != nil {
-					continue
+				if rel, ok := placed(below); ok {
+					out = append(out, rel)
 				}
-				out = append(out, ToPosix(rel))
 			}
 		}
 	}
@@ -1978,8 +2613,8 @@ func WalkMd(root, relPath string) []string {
 
 // WalkTree is the viewer's sidebar browse walk; an alias for WalkMd, so it
 // inherits the dotfile/node_modules skip and symlink containment.
-func WalkTree(root, relPath string) []string {
-	return WalkMd(root, relPath)
+func WalkTree(root, relPath string, leaveOut func(relPath string) bool) []string {
+	return WalkMd(root, relPath, leaveOut)
 }
 
 func StripSlash(p string) string {

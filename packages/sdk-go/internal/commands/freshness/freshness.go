@@ -1,5 +1,5 @@
-// Package freshness reports review horizons across category documents and agent
-// profiles. Report-only by default; --strict raises expired horizons to errors.
+// Package freshness reports review horizons across category documents and the
+// agent profile set. Report-only by default; --strict raises expired horizons to errors.
 package freshness
 
 import (
@@ -23,12 +23,21 @@ type Report struct {
 	Findings []findings.Finding
 }
 
-// FreshnessReport scans category docs and agent profiles for review horizons.
+// FreshnessReport scans category docs and the profile set for review horizons.
 func FreshnessReport(root string, m *manifest.Manifest, strict bool) Report {
 	today := time.Now().UTC().Format("2006-01-02")
 	horizon := time.Now().UTC().Add(30 * 24 * time.Hour).Format("2006-01-02")
 
 	var items []Item
+	// Two paths can reach one file: each file is one item, under the first path.
+	files := layer.NewFileSet(root)
+	add := func(relPath, reviewAfter string) {
+		if files.Has(relPath) {
+			return
+		}
+		items = append(items, Item{Path: relPath, ReviewAfter: reviewAfter})
+		files.Add(relPath)
+	}
 	for _, doc := range layer.ScanCategories(root, m).Docs {
 		// Freshness is an intent mechanism: records are dated evidence and carry
 		// no review horizon (a horizon on a record is a validation error).
@@ -36,12 +45,12 @@ func FreshnessReport(root string, m *manifest.Manifest, strict bool) Report {
 			continue
 		}
 		if ra := layer.ReadReviewAfter(doc.Frontmatter).Horizon; ra != "" {
-			items = append(items, Item{Path: doc.RelPath, ReviewAfter: ra})
+			add(doc.RelPath, ra)
 		}
 	}
-	for _, p := range layer.ScanAgentProfiles(root, m) {
+	for _, p := range layer.ScanProfileSet(root, m) {
 		if ra := layer.ReadReviewAfter(p.Frontmatter).Horizon; ra != "" {
-			items = append(items, Item{Path: p.RelPath, ReviewAfter: ra})
+			add(p.RelPath, ra)
 		}
 	}
 	sort.SliceStable(items, func(i, j int) bool {
